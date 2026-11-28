@@ -449,7 +449,7 @@ dependencies = [
 [[package]]
 name = "jterm_core"
 version = "0.2.0"
-source = "git+https://github.com/beamiter/jterm_core.git?rev=69cc4788b71e655eb51d527158236d110ec5da79#69cc4788b71e655eb51d527158236d110ec5da79"
+source = "git+https://github.com/beamiter/jterm_core.git?rev=db45162fa5a9932e10115e0a018f1af5afebe6ca#db45162fa5a9932e10115e0a018f1af5afebe6ca"
 dependencies = [
  "companion-client",
  "companion-core",
@@ -484,7 +484,7 @@ dependencies = [
 [[package]]
 name = "jterm_engine"
 version = "0.1.0"
-source = "git+https://github.com/beamiter/jterm_core.git?rev=69cc4788b71e655eb51d527158236d110ec5da79#69cc4788b71e655eb51d527158236d110ec5da79"
+source = "git+https://github.com/beamiter/jterm_core.git?rev=db45162fa5a9932e10115e0a018f1af5afebe6ca#db45162fa5a9932e10115e0a018f1af5afebe6ca"
 dependencies = [
  "smallvec",
  "unicode-normalization",
@@ -495,7 +495,7 @@ dependencies = [
 [[package]]
 name = "jterm_protocol"
 version = "0.1.0"
-source = "git+https://github.com/beamiter/jterm_core.git?rev=69cc4788b71e655eb51d527158236d110ec5da79#69cc4788b71e655eb51d527158236d110ec5da79"
+source = "git+https://github.com/beamiter/jterm_core.git?rev=db45162fa5a9932e10115e0a018f1af5afebe6ca#db45162fa5a9932e10115e0a018f1af5afebe6ca"
 dependencies = [
  "jterm_engine",
  "serde",
@@ -504,7 +504,7 @@ dependencies = [
 [[package]]
 name = "jterm_remote_client"
 version = "0.1.0"
-source = "git+https://github.com/beamiter/jterm_core.git?rev=69cc4788b71e655eb51d527158236d110ec5da79#69cc4788b71e655eb51d527158236d110ec5da79"
+source = "git+https://github.com/beamiter/jterm_core.git?rev=db45162fa5a9932e10115e0a018f1af5afebe6ca#db45162fa5a9932e10115e0a018f1af5afebe6ca"
 dependencies = [
  "serde",
  "serde_json",
@@ -513,7 +513,7 @@ dependencies = [
 [[package]]
 name = "jterm_runtime"
 version = "0.1.0"
-source = "git+https://github.com/beamiter/jterm_core.git?rev=69cc4788b71e655eb51d527158236d110ec5da79#69cc4788b71e655eb51d527158236d110ec5da79"
+source = "git+https://github.com/beamiter/jterm_core.git?rev=db45162fa5a9932e10115e0a018f1af5afebe6ca#db45162fa5a9932e10115e0a018f1af5afebe6ca"
 dependencies = [
  "crossbeam-channel",
  "libc",
