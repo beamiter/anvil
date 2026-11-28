@@ -12,7 +12,12 @@ def forbidden(name):
 for name in re.findall(r'^name = "([^"]+)"$', (root / 'Cargo.lock').read_text(), re.M):
     if forbidden(name):
         raise SystemExit(f'production Cargo.lock contains {name}')
-metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--locked', '--offline', '--format-version=1'], cwd=root))
+rustc = subprocess.check_output(['rustc', '-vV'], cwd=root, text=True)
+host = next(line.removeprefix('host: ') for line in rustc.splitlines() if line.startswith('host: '))
+metadata = json.loads(subprocess.check_output(
+    ['cargo', 'metadata', '--locked', '--offline', '--format-version=1', '--filter-platform', host],
+    cwd=root,
+))
 for package in metadata['packages']:
     if forbidden(package['name']):
         raise SystemExit(f"production Cargo graph contains {package['name']}")
