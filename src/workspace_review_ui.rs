@@ -522,17 +522,19 @@ impl ReviewSurface {
                         self.dependencies.append(&button);
                         button
                     });
-                    button.set_label(Some(&format!(
-                        "{} · {}",
-                        row.title,
-                        row.presentation().status_label
-                    )));
-                    if let Some(label) = button.child().and_downcast::<gtk::Label>() {
-                        label.set_wrap(true);
-                        label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-                        label.set_xalign(0.0);
+                    let label_text = format!("{} · {}", row.title, row.presentation().status_label);
+                    if button.label().as_deref() != Some(label_text.as_str()) {
+                        button.set_label(Some(&label_text));
+                        if let Some(label) = button.child().and_downcast::<gtk::Label>() {
+                            label.set_wrap(true);
+                            label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+                            label.set_xalign(0.0);
+                        }
                     }
-                    button.set_tooltip_text(Some(&format!("{}\n{}", row.cwd, row.id.0)));
+                    let tooltip = format!("{}\n{}", row.cwd, row.id.0);
+                    if button.tooltip_text().as_deref() != Some(tooltip.as_str()) {
+                        button.set_tooltip_text(Some(&tooltip));
+                    }
                     button.set_active(entry.intent.dependencies.contains(&row.id));
                     button.set_sensitive(!queue_busy);
                 }
@@ -634,4 +636,96 @@ fn result_material(report: &WorkspaceResultReport, log: bool) -> Option<Workspac
         kind: if log { MaterialKind::Log } else { MaterialKind::Diff },
         text: format!("Source conversation: {}\nRun: {}\nSequence: {}\nCaptured: {captured}\nFingerprint: {fingerprint}\n{attribution}\n\n{text}", report.conversation.0, report.run_id, report.source_sequence),
         source: None, truncated: log && report.validation_output_truncated })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jterm_core::agent_workspace::{RuntimeState, WorkspaceQueueIntent, WorkspaceQueuedIntent};
+    use std::time::{Duration, Instant};
+
+    fn task(name: &str) -> WorkspaceRow {
+        WorkspaceRow {
+            id: ConversationId(format!(r#"jterm:task:v1:["local","fixture","{name}"]"#)),
+            kind: ConversationKind::Task,
+            title: name.into(),
+            provider: "Codex".into(),
+            cwd: format!("/tmp/{name}"),
+            preview: String::new(),
+            updated_at_ms: 1,
+            archived: false,
+            pinned: false,
+            tags: Vec::new(),
+            runtime: RuntimeState::Idle,
+            facts: Default::default(),
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GTK display"]
+    fn dependency_refresh_keeps_unchanged_native_controls_quiet() {
+        gtk::init().expect("GTK display");
+        let callback: Rc<dyn Fn(Action)> = Rc::new(|_| {});
+        let surface = ReviewSurface::new(callback.clone(), ContextSurface::new(callback));
+        let queued = task("queued task");
+        let dependency = task("dependency");
+        {
+            let mut state = surface.state.borrow_mut();
+            state.rows = vec![queued.clone(), dependency.clone()];
+            state.queue.entries.push(WorkspaceQueuedIntent {
+                intent: WorkspaceQueueIntent {
+                    id: queued.id.clone(),
+                    dependencies: Vec::new(),
+                    location: Default::default(),
+                },
+                queued_at_ms: 1,
+            });
+        }
+        surface.select(&queued);
+        let window = gtk::Window::builder()
+            .default_width(800)
+            .default_height(850)
+            .child(&surface.run)
+            .build();
+        window.present();
+        let main = gtk::glib::MainContext::default();
+        let until = Instant::now() + Duration::from_secs(2);
+        let button = surface.dependency_widgets.borrow()[&dependency.id].clone();
+        while !button.is_mapped() && Instant::now() < until {
+            main.iteration(false);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(button.is_mapped());
+        let notifications = Rc::new(Cell::new(0));
+        for property in ["label", "tooltip-text"] {
+            let notifications = notifications.clone();
+            button.connect_notify_local(Some(property), move |_, _| {
+                notifications.set(notifications.get() + 1);
+            });
+        }
+        for _ in 0..3 {
+            surface.render();
+        }
+        assert_eq!(notifications.get(), 0);
+
+        {
+            let mut state = surface.state.borrow_mut();
+            state.rows[1].title = "Renamed dependency".into();
+            state.rows[1].cwd = "/tmp/new & directory".into();
+            state.queue.entries[0]
+                .intent
+                .dependencies
+                .push(dependency.id.clone());
+        }
+        surface.render();
+        assert_eq!(surface.dependency_widgets.borrow()[&dependency.id], button);
+        assert!(button.label().unwrap().starts_with("Renamed dependency"));
+        assert!(button
+            .tooltip_text()
+            .unwrap()
+            .starts_with("/tmp/new & directory\n"));
+        assert!(button.is_active());
+        assert_eq!(notifications.get(), 2);
+        window.close();
+    }
 }

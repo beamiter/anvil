@@ -83,6 +83,8 @@ mod local_preview_tokens;
 mod local_reference;
 mod navigation_ui;
 mod notebook;
+#[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+mod ordered_pty;
 mod organism_ui;
 mod palette;
 mod pane_header;
@@ -2293,6 +2295,7 @@ impl SimpleComponent for AppModel {
                 gtk::glib::ControlFlow::Continue
             });
         }
+        model.connect_session_chrome_refresh(&sender);
         model.refresh_bottom_bar();
 
         // anvil prefers jsh as its shell, so it is worth noticing when the
@@ -2311,22 +2314,6 @@ impl SimpleComponent for AppModel {
             });
         }
 
-        {
-            let sender = sender.clone();
-            let window = root.downgrade();
-            glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
-                if window.upgrade().is_none() {
-                    return glib::ControlFlow::Break;
-                }
-                if window
-                    .upgrade()
-                    .is_some_and(|w| eva_companion::close_waiting(w.upcast_ref()))
-                {
-                    sender.input(AppMsg::EvaClosePoll);
-                }
-                glib::ControlFlow::Continue
-            });
-        }
         let preview_sender = sender.clone();
         let capture_preview = model.shell.local_preview_capture(&model.side_stack);
         model.preview_tree_file = Some(local_preview::install(
@@ -2426,6 +2413,9 @@ impl SimpleComponent for AppModel {
             AppMsg::ForceQuit => self.force_quit(&sender),
             AppMsg::GuardedQuit => self.guarded_quit(&sender),
             AppMsg::EvaClosePoll => {
+                if !eva_companion::close_waiting(self.window.upcast_ref()) {
+                    return;
+                }
                 let busy = self
                     .tabs
                     .iter()
@@ -2798,6 +2788,7 @@ impl SimpleComponent for AppModel {
                 // the user closes the window.
                 self.report_persistence_failures();
             }
+            AppMsg::RefreshSessionChrome => self.refresh_bottom_bar(),
             AppMsg::TitleChanged(pane_id, title) => {
                 if let Some((idx, pane_index)) = self.find_pane(pane_id) {
                     self.tabs[idx].panes[pane_index].title =

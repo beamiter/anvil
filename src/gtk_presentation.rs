@@ -3,6 +3,7 @@
 //! Construct only after painting; prepare only after actual complete GDK timing
 //! with a nonzero presentation time, never from elapsed time or visibility.
 use companion_host::{HostGate, Token};
+use std::time::{Duration, Instant};
 
 /// A sequence local to one GUI, independent of any native clock's counter.
 /// A stamp is created before painting and can only be captured after painting
@@ -189,6 +190,71 @@ enum Content {
     Cleared { token: Token, after: u64 },
 }
 
+/// Pace redraws requested solely to obtain native presentation evidence.
+/// Frames requested by GTK or the animation are still eligible for capture.
+#[derive(Default)]
+pub(crate) struct PresentationRetry {
+    pending: Option<PendingProbe>,
+}
+
+struct PendingProbe {
+    content: Content,
+    connection: u64,
+    admission: u64,
+    delay: Duration,
+    next: Instant,
+}
+
+impl PresentationRetry {
+    pub(crate) fn should_probe(
+        &mut self,
+        gate: &HostGate,
+        body_visible: bool,
+        now: Instant,
+    ) -> bool {
+        const INITIAL_DELAY: Duration = Duration::from_millis(100);
+        const MAX_DELAY: Duration = Duration::from_secs(1);
+        let content = if body_visible {
+            gate.token()
+                .filter(|_| gate.body_presentation_pending())
+                .cloned()
+                .map(Content::Body)
+        } else {
+            gate.pending_retirement_boundary()
+                .map(|(token, after)| Content::Cleared {
+                    token: token.clone(),
+                    after,
+                })
+        };
+        let Some(content) = content else {
+            self.pending = None;
+            return false;
+        };
+        let connection = gate.connection_generation();
+        let admission = gate.admission_generation();
+        if let Some(pending) = self.pending.as_mut().filter(|pending| {
+            pending.content == content
+                && pending.connection == connection
+                && pending.admission == admission
+        }) {
+            if now < pending.next {
+                return false;
+            }
+            pending.delay = (pending.delay * 2).min(MAX_DELAY);
+            pending.next = now + pending.delay;
+        } else {
+            self.pending = Some(PendingProbe {
+                content,
+                connection,
+                admission,
+                delay: INITIAL_DELAY,
+                next: now + INITIAL_DELAY,
+            });
+        }
+        true
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CapturedFrame {
     frame: i64,
@@ -312,6 +378,54 @@ mod tests {
             revision: 1,
         });
         gate
+    }
+
+    #[test]
+    fn missing_presentation_probes_back_off_and_keep_retrying() {
+        let gate = active();
+        let mut retry = PresentationRetry::default();
+        let now = Instant::now();
+        assert!(retry.should_probe(&gate, true, now));
+        for next_ms in [100, 300, 700, 1500, 2500, 3500] {
+            assert!(!retry.should_probe(&gate, true, now + Duration::from_millis(next_ms - 1)));
+            assert!(retry.should_probe(&gate, true, now + Duration::from_millis(next_ms)));
+        }
+        assert!(gate.body_presentation_pending());
+    }
+
+    #[test]
+    fn retirement_and_replacement_body_each_probe_immediately() {
+        let mut gate = active();
+        let mut retry = PresentationRetry::default();
+        let now = Instant::now();
+        assert!(retry.should_probe(&gate, true, now));
+        let first = CapturedFrame::capture(stamp(1), true, &gate).unwrap();
+        assert!(first.prepare(&mut gate));
+        assert!(matches!(
+            gate.frame_presented(first.serial()),
+            Some(Request::Presented { .. })
+        ));
+
+        gate.begin_frame(first.serial());
+        gate.receive(Reply::Revoke { token: token() });
+        assert!(retry.should_probe(&gate, false, now));
+        assert!(!retry.should_probe(&gate, false, now));
+        let cleared = CapturedFrame::capture(stamp(2), false, &gate).unwrap();
+        assert!(cleared.prepare(&mut gate));
+        assert!(matches!(
+            gate.frame_presented(cleared.serial()),
+            Some(Request::Retired { .. })
+        ));
+
+        gate.receive(Reply::Grant {
+            token: Token {
+                epoch: 2,
+                ..token()
+            },
+            revision: 2,
+        });
+        assert!(retry.should_probe(&gate, true, now));
+        assert!(!retry.should_probe(&gate, false, now));
     }
     #[test]
     fn completed_body_frame_is_not_starved_by_a_newer_draw() {

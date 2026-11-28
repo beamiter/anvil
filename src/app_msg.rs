@@ -123,6 +123,7 @@ pub(crate) enum AppMsg {
     /// Periodic refresh of the split panes' status headers (cwd and the
     /// running command are polled, not pushed).
     RefreshPaneHeaders,
+    RefreshSessionChrome,
     TitleChanged(u64, String),
     /// A program in the pane rang the terminal bell (BEL).
     Bell(u64),

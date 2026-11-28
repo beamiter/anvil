@@ -62,6 +62,7 @@ tests=(
     vte_reference::tests::mapped_vte_blocks_ambiguous_paths_and_preserves_native_selection
     eva_companion::tests::navigation_background_hosts_body_without_covering_controls
     workspace_context_ui::tests::pending_context_additions_preserve_order_capacity_and_cancellation
+    workspace_review_ui::tests::dependency_refresh_keeps_unchanged_native_controls_quiet
     block_view::allocation_observer::tests::canvas_observer_preserves_resize_without_occluding_picks
     workspace_mission_ui::tests::mission_window_is_narrow_and_construction_does_not_start_work
     workspace_shell::panel_tests::files_inspector_roundtrip_preserves_browser_model_selection_and_draft

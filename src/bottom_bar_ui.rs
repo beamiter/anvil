@@ -7,7 +7,9 @@
 
 use super::*;
 
+use crate::workspace_visibility::{window_is_presented, window_toplevel, HIDDEN_WINDOW_STATES};
 use jterm_core::bottom_bar::{self, Segment, Tone};
+use std::cell::Cell;
 
 /// CSS class for a tone. The class-to-color mapping lives in
 /// `AppModel::apply_dynamic_css` so the bar follows theme changes.
@@ -33,6 +35,27 @@ fn fill_segments(holder: &gtk::Box, segments: &[Segment]) {
 }
 
 impl AppModel {
+    pub(crate) fn connect_session_chrome_refresh(&self, sender: &ComponentSender<Self>) {
+        let map_sender = sender.clone();
+        self.window
+            .connect_map(move |_| map_sender.input(AppMsg::RefreshSessionChrome));
+
+        let state_sender = sender.clone();
+        self.window.connect_realize(move |window| {
+            let Some(toplevel) = window_toplevel(window.upcast_ref()) else {
+                return;
+            };
+            let was_hidden = Cell::new(toplevel.state().intersects(HIDDEN_WINDOW_STATES));
+            let sender = state_sender.clone();
+            toplevel.connect_state_notify(move |toplevel| {
+                let hidden = toplevel.state().intersects(HIDDEN_WINDOW_STATES);
+                if was_hidden.replace(hidden) && !hidden {
+                    sender.input(AppMsg::RefreshSessionChrome);
+                }
+            });
+        });
+    }
+
     /// Apply the config's `bottom_bar` toggle. Shaped like
     /// `set_sidebar_visible`, minus persistence: the key is file-only.
     pub(crate) fn set_bottom_bar_visible(&self, visible: bool) {
@@ -43,8 +66,7 @@ impl AppModel {
     }
 
     /// Recompute the focused pane's snapshot and redraw the bar. Cheap enough
-    /// for the 1 Hz tick: git metadata comes from the worker-backed cache in
-    /// `jterm_core::git_meta`, everything else is state already in hand.
+    /// for the 1 Hz tick. Git metadata is requested only for a visible reader.
     pub(crate) fn refresh_bottom_bar(&self) {
         let tab = self.tabs.get(self.active);
         let pane = tab.and_then(|tab| tab.panes.get(tab.active_pane));
@@ -61,13 +83,18 @@ impl AppModel {
             pane_count: tab.map_or(0, |tab| tab.panes.len()),
             private: tab.is_some_and(|tab| tab.private_title),
         });
-        self.window.set_title(Some(&title.window_title));
+        if self.window.title().as_deref() != Some(title.window_title.as_str()) {
+            self.window.set_title(Some(&title.window_title));
+        }
         let presentation = match pane.map(|pane| &pane.terminal) {
             Some(TermCtl::Block(controller)) => controller.model().mode(),
             _ => TerminalMode::Block,
         };
         let private = tab.is_some_and(|tab| tab.private_title);
-        let git = (!private)
+        let window_presented = window_is_presented(self.window.upcast_ref());
+        let bottom_bar_visible = window_presented && self.bottom_bar.is_mapped();
+        let context_visible = window_presented && self.shell.session_context_is_mapped();
+        let git = (!private && (bottom_bar_visible || context_visible))
             .then(|| {
                 cwd.as_deref()
                     .and_then(crate::git_meta_ui::read_cached_and_refresh)
@@ -86,11 +113,12 @@ impl AppModel {
             pane.and_then(|pane| pane.cwd.as_deref())
                 .unwrap_or("Directory not reported"),
             presentation,
-            tab.is_some_and(|tab| tab.private_title),
+            private,
         );
-        let process = (!private)
+        let process = (bottom_bar_visible || (context_visible && !private))
             .then(|| pane.and_then(Pane::foreground_process))
             .flatten();
+        let grid = pane.map(|pane| pane.terminal.grid_size()).unwrap_or((0, 0));
         let remote = tab
             .and_then(|tab| tab.remote.as_ref())
             .filter(|remote| pane.is_some_and(|pane| pane.id == remote.pane_id));
@@ -113,10 +141,10 @@ impl AppModel {
             presentation: pane
                 .map(|pane| pane.terminal.mode().as_str())
                 .unwrap_or("No session"),
-            process: process.as_deref(),
+            process: if private { None } else { process.as_deref() },
             last_exit: pane.and_then(|pane| pane.last_exit),
             duration_ms: pane.and_then(|pane| pane.last_duration_ms),
-            grid: pane.map(|pane| pane.terminal.grid_size()).unwrap_or((0, 0)),
+            grid,
             branch: git.as_ref().map(|meta| meta.branch.as_str()),
             share_command_context: crate::agent_task_ui::prompt_policy(&self.config.borrow())
                 .share_command_context,
@@ -131,17 +159,15 @@ impl AppModel {
                 .collect::<Vec<_>>(),
         );
         self.refresh_workspace_task_overview();
-        // The own visible property, not effective visibility: the initial
-        // refresh runs before the window is mapped.
-        if !self.bottom_bar.get_visible() {
+        if !bottom_bar_visible {
             return;
         }
-        let (cols, rows) = pane.map(|p| p.terminal.grid_size()).unwrap_or((0, 0));
+        let (cols, rows) = grid;
         let content = bottom_bar::compose(&bottom_bar::Snapshot {
             cwd: cwd.as_deref(),
             home: home.as_deref(),
             git: git.as_ref(),
-            running: pane.is_some_and(|p| p.foreground_process().is_some()),
+            running: process.is_some(),
             last_exit: pane.and_then(|p| p.last_exit),
             last_duration_ms: pane.and_then(|p| p.last_duration_ms),
             cols,

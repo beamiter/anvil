@@ -1701,6 +1701,7 @@ impl AppModel {
             .map(|pane| pane.withdrawal_work_probe())
             .collect();
         let ready_sender = sender.clone();
+        let poll_sender = sender.clone();
         let action = if guarded {
             AppMsg::GuardedQuit
         } else {
@@ -1710,12 +1711,21 @@ impl AppModel {
             self.window.upcast_ref(),
             guarded,
             move || probes.iter().any(|probe| probe()),
+            move || poll_sender.input(AppMsg::EvaClosePoll),
             move |revision| ready_sender.input(AppMsg::EvaCloseReady(revision, guarded)),
             || {},
         ) {
             return;
         }
 
+        for view in self
+            .tabs
+            .iter()
+            .flat_map(|tab| tab.panes.iter())
+            .filter_map(|pane| pane.terminal.term_view())
+        {
+            view.finish_ordered_reads_before_close();
+        }
         self.quit_draining.set(true);
         let ready_sender = sender.clone();
         let children = self
@@ -2283,6 +2293,13 @@ impl AppModel {
         if closes_agent {
             self.agent_close();
         }
+        for view in self.tabs[idx]
+            .panes
+            .iter()
+            .filter_map(|pane| pane.terminal.term_view())
+        {
+            view.save_history_before_close();
+        }
         crate::gtk_process::retain_children(
             self.window.upcast_ref(),
             self.tabs[idx]
@@ -2797,6 +2814,13 @@ impl AppModel {
         let mut index = 0;
         while index < self.tabs.len() {
             if selected.contains(&self.tabs[index].id) {
+                for view in self.tabs[index]
+                    .panes
+                    .iter()
+                    .filter_map(|pane| pane.terminal.term_view())
+                {
+                    view.save_history_before_close();
+                }
                 crate::gtk_process::retain_children(
                     self.window.upcast_ref(),
                     self.tabs[index]
@@ -3126,6 +3150,9 @@ impl AppModel {
             if was_remote {
                 tab.remote = None;
             }
+        }
+        if let Some(view) = removed.terminal.term_view() {
+            view.save_history_before_close();
         }
         drop(removed);
         self.forget_agent_session_pane(pane_id);

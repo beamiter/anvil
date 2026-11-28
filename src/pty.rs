@@ -32,7 +32,7 @@ enum PtyMsg {
 
 pub struct OwnedPty {
     #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
-    shared_session: Option<jterm_gtk_view::PreparedPtySession>,
+    shared_session: Option<crate::ordered_pty::PreparedPtySession>,
     master: Arc<std::sync::Mutex<Option<OwnedFd>>>,
     /// A bounded, non-blocking userspace queue keeps kernel PTY backpressure
     /// away from GTK without letting a query storm grow memory indefinitely.
@@ -1256,7 +1256,7 @@ impl OwnedPty {
                 #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
                 let (master, shared_session) = if use_shared_session {
                     let reap = Arc::clone(&guard);
-                    let session = jterm_gtk_view::PreparedPtySession::start(
+                    let session = crate::ordered_pty::PreparedPtySession::start(
                         master,
                         Arc::clone(&child_lifecycle),
                         EscalationPolicy::SESSION_DRAIN,
@@ -1628,6 +1628,21 @@ impl OwnedPty {
         self.close_master_fd();
         self.child_lifecycle
             .terminate(EscalationPolicy::SESSION_DRAIN);
+    }
+
+    #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+    pub(crate) fn start_ordered_reader<F>(
+        &self,
+        output: impl FnMut(Vec<u8>, Option<std::time::Instant>) -> F + 'static,
+        on_exit: impl FnOnce(PtyExit) + 'static,
+    ) -> io::Result<glib::JoinHandle<()>>
+    where
+        F: std::future::Future<Output = ()> + 'static,
+    {
+        self.shared_session
+            .as_ref()
+            .ok_or(io::ErrorKind::Unsupported)?
+            .attach_ordered(output, on_exit)
     }
 
     pub(crate) fn start_stamped_reader(

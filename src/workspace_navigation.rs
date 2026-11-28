@@ -240,6 +240,7 @@ struct RowWidgets {
     pin: Option<(gtk::Button, Rc<RefCell<Action>>)>,
     archive: Option<(gtk::Button, Rc<RefCell<Action>>)>,
     popover: Option<gtk::Popover>,
+    menu_update_deferred: Cell<bool>,
     delete: Option<gtk::Button>,
 }
 
@@ -707,7 +708,12 @@ impl Navigation {
                 || self.scroll.vadjustment().value() > 1.0);
         let order_changed = stable_reading_order(&mut visible, &old_order, freeze);
         self.reorder.set_visible(order_changed);
-        *self.all_rows.borrow_mut() = visible.clone();
+        {
+            let mut all_rows = self.all_rows.borrow_mut();
+            if all_rows.as_slice() != visible.as_slice() {
+                all_rows.clone_from(&visible);
+            }
+        }
         if let Some(requested) = self.requested_selection.borrow().as_ref() {
             if let Some(index) = visible.iter().position(|row| &row.identity() == requested) {
                 self.visible_limit
@@ -732,7 +738,17 @@ impl Navigation {
             total.saturating_sub(visible.len())
         ));
 
-        let selected = self.requested_selection.borrow_mut().take().or_else(|| {
+        let requested = self.requested_selection.borrow_mut().take();
+        if requested.is_none() && self.rows.borrow().as_slice() == visible.as_slice() {
+            for (widgets, row) in self.widgets.borrow().iter().zip(&visible) {
+                if widgets.menu_update_deferred.get() {
+                    widgets.update_menu(row);
+                }
+            }
+            return;
+        }
+
+        let selected = requested.or_else(|| {
             self.list.selected_row().and_then(|selected| {
                 self.widgets
                     .borrow()
@@ -1052,6 +1068,7 @@ impl RowWidgets {
             pin: None,
             archive: None,
             popover: None,
+            menu_update_deferred: Cell::new(false),
             delete: None,
         };
         if let Some(id) = row.shared_id() {
@@ -1161,21 +1178,34 @@ impl RowWidgets {
                 delete.set_tooltip_text(tooltip);
             }
         }
-        // A visible menu is a concrete action snapshot. A remote change must
-        // not reverse Pin/Unpin between the user's press and release.
-        if !self
+        self.update_menu(row);
+    }
+
+    fn update_menu(&self, row: &Row) {
+        // Keep the open menu's actions stable until it closes, even if no
+        // further row data changes after the current update.
+        if self
             .popover
             .as_ref()
             .is_some_and(|popup| popup.is_visible())
         {
-            if let Some((button, action)) = &self.pin {
-                button.set_label(if row.pinned { "Unpin" } else { "Pin" });
-                *action.borrow_mut() = organization_action(row, false);
+            self.menu_update_deferred.set(true);
+            return;
+        }
+        self.menu_update_deferred.set(false);
+        if let Some((button, action)) = &self.pin {
+            let label = if row.pinned { "Unpin" } else { "Pin" };
+            if button.label().as_deref() != Some(label) {
+                button.set_label(label);
             }
-            if let Some((button, action)) = &self.archive {
-                button.set_label(if row.archived { "Restore" } else { "Archive" });
-                *action.borrow_mut() = organization_action(row, true);
+            *action.borrow_mut() = organization_action(row, false);
+        }
+        if let Some((button, action)) = &self.archive {
+            let label = if row.archived { "Restore" } else { "Archive" };
+            if button.label().as_deref() != Some(label) {
+                button.set_label(label);
             }
+            *action.borrow_mut() = organization_action(row, true);
         }
     }
 }
@@ -1571,6 +1601,7 @@ mod tests {
         cli.action = Action::Cli(id.clone());
         cli.source = None;
         cli.busy = false;
+        cli.pinned = false;
         cli.source = Some(cli.search_row());
         cli.busy = true;
         navigation.sync(vec![cli.clone()], &Filter::default());
@@ -1583,6 +1614,30 @@ mod tests {
         };
         assert!(!delete.is_sensitive());
         assert!(delete.tooltip_text().is_some());
+
+        let (popover, pin) = {
+            let widgets = navigation.widgets.borrow();
+            (
+                widgets[0].popover.clone().unwrap(),
+                widgets[0].pin.as_ref().unwrap().0.clone(),
+            )
+        };
+        assert_eq!(pin.label().as_deref(), Some("Pin"));
+        popover.popup();
+        assert!(popover.is_visible());
+        cli.pinned = true;
+        cli.source.as_mut().unwrap().pinned = true;
+        navigation.sync(vec![cli.clone()], &Filter::default());
+        assert_eq!(pin.label().as_deref(), Some("Pin"));
+        popover.set_visible(false);
+        navigation.sync(vec![cli.clone()], &Filter::default());
+        assert_eq!(pin.label().as_deref(), Some("Unpin"));
+        pin.emit_clicked();
+        assert_eq!(
+            actions.borrow().last(),
+            Some(&Action::PinCli(id.clone(), false))
+        );
+
         let row_updates = Rc::new(Cell::new(0));
         let delete_updates = Rc::new(Cell::new(0));
         cli_widget.connect_tooltip_text_notify({

@@ -22,6 +22,12 @@ fn composer_control_height(scale: f64) -> i32 {
         .ceil() as i32
 }
 
+fn set_tooltip_if_changed(widget: &impl IsA<gtk::Widget>, text: &str) {
+    if widget.tooltip_text().as_deref() != Some(text) {
+        widget.set_tooltip_text(Some(text));
+    }
+}
+
 pub(crate) struct Chrome {
     pub top: gtk::Overlay,
     pub rail: gtk::Box,
@@ -1495,6 +1501,8 @@ impl Chrome {
         context_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
         context_scroll.set_vexpand(true);
         context_scroll.set_child(Some(&context_page));
+        let context_sender = sender.clone();
+        context_scroll.connect_map(move |_| context_sender.input(AppMsg::RefreshSessionChrome));
         panel.add_named(&context_scroll, Some("context"));
         panel.set_visible_child_name(if side_stack.is_visible() {
             "live"
@@ -1890,6 +1898,10 @@ impl Chrome {
         self.inspector_pages.visible_child_name().as_deref() == Some("live")
     }
 
+    pub(crate) fn session_context_is_mapped(&self) -> bool {
+        self.context_state.is_mapped()
+    }
+
     /// Snapshot the outer inspector before a temporary source preview changes
     /// the inner live stack. Restore with weak widgets, never retain a window.
     pub(crate) fn local_preview_capture(
@@ -1974,11 +1986,17 @@ impl Chrome {
         }
         let path = if private { "Private session" } else { path };
         // Same breadcrumb as Forge's canvas header.
-        let heading = format!("Workspace  /  {title}");
+        let heading = if jterm_core::reference_conversation::fixture_enabled() {
+            self.mode
+                .set_label(jterm_core::reference_conversation::FIXTURE_LABEL);
+            jterm_core::reference_conversation::acceptance_fixture().title
+        } else {
+            format!("Workspace  /  {title}")
+        };
         self.title.set_label(&heading);
-        self.title.set_tooltip_text(Some(&heading));
+        set_tooltip_if_changed(&self.title, &heading);
         self.path.set_label(path);
-        self.path.set_tooltip_text(Some(path));
+        set_tooltip_if_changed(&self.path, path);
         self.workspace_name.set_label(if private {
             "Private session"
         } else {
@@ -1987,9 +2005,9 @@ impl Chrome {
                 .and_then(|value| value.to_str())
                 .unwrap_or("Local workspace")
         });
-        self.workspace_name.set_tooltip_text(Some(path));
+        set_tooltip_if_changed(&self.workspace_name, path);
         self.context_details.set_label(path);
-        self.status.set_tooltip_text(Some(path));
+        set_tooltip_if_changed(&self.status, path);
         if mode == TerminalMode::Block {
             self.center.add_css_class("block-workspace");
         } else {
@@ -2012,11 +2030,11 @@ impl Chrome {
                 }
             }
         }
-        self.block_mode.remove_css_class("shell-current-mode");
-        self.chat_mode.remove_css_class("shell-current-mode");
         if mode == TerminalMode::Chat {
+            self.block_mode.remove_css_class("shell-current-mode");
             self.chat_mode.add_css_class("shell-current-mode");
         } else {
+            self.chat_mode.remove_css_class("shell-current-mode");
             self.block_mode.add_css_class("shell-current-mode");
         }
         let mode = if mode == TerminalMode::Chat {
@@ -2025,15 +2043,6 @@ impl Chrome {
             "Block"
         };
         self.presentation_navigation.set_label(mode);
-        if jterm_core::reference_conversation::fixture_enabled() {
-            let fixture = jterm_core::reference_conversation::acceptance_fixture();
-            self.title.set_label(&fixture.title);
-            self.title.set_tooltip_text(Some(&fixture.title));
-            self.mode
-                .set_label(jterm_core::reference_conversation::FIXTURE_LABEL);
-        } else {
-            self.mode.set_label(&format!("{mode} session · Local"));
-        }
     }
 }
 

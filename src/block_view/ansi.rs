@@ -43,6 +43,9 @@ pub(crate) fn skip_escape_sequence(bytes: &[u8], i: usize) -> usize {
             }
             j
         }
+        // An invalid escape consumes one complete scalar. Advancing a single
+        // byte here would leave the strip inside a UTF-8 character.
+        next if !next.is_ascii() => i + 1 + next_lossy_char(bytes, i + 1).1,
         _ => i + 2,
     }
 }
@@ -362,21 +365,46 @@ pub(crate) fn ansi_has_visible_text(bytes: &[u8]) -> bool {
 }
 
 pub(crate) fn strip_ansi_with_clear_detect(input: &str) -> (String, bool) {
-    // Plain command output is overwhelmingly the common case. LF does not
-    // alter replay semantics: the slow path splits rows and serializes the
-    // same separators again. Only ESC, CR, and BS can change or erase already
-    // emitted cells, so avoid the per-character grid and row allocations when
-    // none of those bytes are present.
-    if memchr::memchr3(0x1b, b'\r', b'\x08', input.as_bytes()).is_none() {
+    let Some(mut control) = memchr::memchr3(0x1b, b'\r', b'\x08', input.as_bytes()) else {
         return (input.to_owned(), false);
+    };
+
+    // SGR and CRLF leave the text a byte-for-byte copy apart from the
+    // controls themselves. Copy spans until a control needs cursor state.
+    let mut result = String::with_capacity(input.len());
+    let mut remaining = input;
+    loop {
+        result.push_str(&remaining[..control]);
+        let tail = &remaining[control..];
+        let consumed = match tail.as_bytes() {
+            [b'\r', b'\n', ..] => Some(1),
+            [0x1b, b'[', fields @ ..] => fields
+                .iter()
+                .position(|&byte| !matches!(byte, b'0'..=b'9' | b';' | b':'))
+                .filter(|&end| fields[end] == b'm')
+                .map(|end| end + 3),
+            _ => None,
+        };
+        let Some(consumed) = consumed else {
+            return strip_ansi_with_clear_detect_replay(tail, result);
+        };
+        remaining = &tail[consumed..];
+        let Some(next) = memchr::memchr3(0x1b, b'\r', b'\x08', remaining.as_bytes()) else {
+            result.push_str(remaining);
+            return (result, false);
+        };
+        control = next;
     }
-    strip_ansi_with_clear_detect_replay(input)
 }
 
-fn strip_ansi_with_clear_detect_replay(input: &str) -> (String, bool) {
+fn strip_ansi_with_clear_detect_replay(input: &str, mut result: String) -> (String, bool) {
     let bytes = input.as_bytes();
-    let mut lines: Vec<Vec<char>> = vec![Vec::new()];
-    let mut cursor = 0usize;
+    // Cursor edits in this strip affect only the current row. Completed rows
+    // can stay in the result without retaining a second allocation per row.
+    let row_start = result.rfind('\n').map_or(0, |index| index + 1);
+    let mut cells: Vec<char> = result[row_start..].chars().collect();
+    result.truncate(row_start);
+    let mut cursor = cells.len();
     let mut i = 0;
     let mut should_clear = false;
     let mut param_buf: Vec<u8> = Vec::with_capacity(16);
@@ -395,7 +423,6 @@ fn strip_ansi_with_clear_detect_replay(input: &str) -> (String, bool) {
                         let final_byte = bytes[i];
                         i += 1;
 
-                        let cells = lines.last_mut().unwrap();
                         match final_byte {
                             b'J' => {
                                 if param_buf == b"2" || param_buf == b"3" {
@@ -439,7 +466,8 @@ fn strip_ansi_with_clear_detect_replay(input: &str) -> (String, bool) {
                 }
             }
         } else if bytes[i] == b'\n' {
-            lines.push(Vec::new());
+            result.extend(cells.drain(..));
+            result.push('\n');
             cursor = 0;
             i += 1;
         } else if bytes[i] == b'\r' {
@@ -451,7 +479,6 @@ fn strip_ansi_with_clear_detect_replay(input: &str) -> (String, bool) {
         } else {
             let ch = input[i..].chars().next().unwrap_or('\u{FFFD}');
             i += ch.len_utf8();
-            let cells = lines.last_mut().unwrap();
             if cursor < cells.len() {
                 cells[cursor] = ch;
             } else {
@@ -464,15 +491,7 @@ fn strip_ansi_with_clear_detect_replay(input: &str) -> (String, bool) {
             cursor += 1;
         }
     }
-    let mut result = String::with_capacity(input.len());
-    for (line_idx, cells) in lines.iter().enumerate() {
-        if line_idx > 0 {
-            result.push('\n');
-        }
-        for &ch in cells {
-            result.push(ch);
-        }
-    }
+    result.extend(cells);
     (result, should_clear)
 }
 
@@ -605,7 +624,7 @@ mod tests {
             assert!(memchr::memchr3(0x1b, b'\r', b'\x08', input.as_bytes()).is_none());
             assert_eq!(
                 strip_ansi_with_clear_detect(input),
-                strip_ansi_with_clear_detect_replay(input),
+                strip_ansi_with_clear_detect_replay(input, String::new()),
                 "plain fast path diverged for {input:?}"
             );
             assert_eq!(
@@ -616,6 +635,34 @@ mod tests {
     }
 
     #[test]
+    fn styled_prefix_preserves_the_current_row_when_replay_takes_over() {
+        for (capture, expected, clear) in [
+            ("\x1b[38:5:5m界\x1b[m\r\nnext\n", "界\nnext\n", false),
+            ("first\r\n\x1b[31m界🙂\x1b[m\x08a", "first\n界a", false),
+            ("first\r\nabc\x1b[31m\rxy", "first\nxyc", false),
+            ("first\r\nabc\x1b[3J\nnext", "first\nabc\nnext", true),
+            ("first\r\nabc\x1b]0;title\x07\x1b[2Kx", "first\n   x", false),
+            ("first\r\n\x1b[0m\x1b", "first\n\x1b", false),
+        ] {
+            let stripped = strip_ansi_with_clear_detect(capture);
+            assert_eq!(stripped, (expected.to_owned(), clear), "{capture:?}");
+            assert_eq!(
+                stripped,
+                strip_ansi_with_clear_detect_replay(capture, String::new()),
+                "{capture:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_escape_does_not_split_a_multibyte_character() {
+        assert_eq!(
+            strip_ansi_with_clear_detect("\x1b[31mbefore\x1bé\x1b界\x1b🙂 after\r\n"),
+            ("before after\n".to_owned(), false)
+        );
+    }
+
+    #[test]
     #[ignore = "micro-benchmark; run explicitly with --ignored --nocapture"]
     fn plain_strip_ansi_micro_benchmark() {
         for bytes in [1 << 20, 8 << 20] {
@@ -623,7 +670,10 @@ mod tests {
             input.truncate(bytes);
 
             let replay_started = std::time::Instant::now();
-            std::hint::black_box(strip_ansi_with_clear_detect_replay(&input));
+            std::hint::black_box(strip_ansi_with_clear_detect_replay(
+                &input,
+                String::with_capacity(input.len()),
+            ));
             let replay_elapsed = replay_started.elapsed();
 
             let fast_started = std::time::Instant::now();

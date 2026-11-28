@@ -668,9 +668,13 @@ impl SessionRow {
             self.meta.set_text(&meta);
             self.meta.set_tooltip_text(Some(&meta));
         }
-        set_label(&self.cwd, &session.cwd.to_string_lossy());
-        self.cwd
-            .set_tooltip_text(Some(&session.cwd.to_string_lossy()));
+        if self.cwd.get_visible() {
+            let cwd = session.cwd.to_string_lossy();
+            if self.cwd.text().as_str() != cwd.as_ref() {
+                self.cwd.set_text(&cwd);
+                self.cwd.set_tooltip_text(Some(&cwd));
+            }
+        }
     }
 }
 
@@ -3067,7 +3071,14 @@ fn build(
         if let Some(catalog) = catalog {
             manager.accept_catalog(catalog);
         }
-        if auto_scan {
+        // Bound sessions still supply desktop reveal entries while minimized.
+        // Pending launches and confirmations also keep quiet discovery active.
+        if auto_scan
+            && (crate::workspace_visibility::window_is_presented(&window)
+                || !manager.existing.borrow().is_empty()
+                || manager.activation.borrow().is_some()
+                || manager.confirmation.borrow().is_some())
+        {
             manager.refresh_in_background();
         }
         gtk::glib::ControlFlow::Continue

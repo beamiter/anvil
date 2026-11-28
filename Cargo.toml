@@ -51,6 +51,12 @@ unicode-bidi-mirroring = "0.4"
 io-lifetimes = "3"
 env_logger = "0.11"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+futures-channel = "0.3"
+futures-util = { version = "0.3", default-features = false }
+jterm_runtime = { version = "0.1.0", features = ["linux-pty"], git = "https://github.com/beamiter/jterm_core.git", rev = "22f4fa7ceeac21220acf4bdd809109739667c66a" }
+tokio = { version = "1", default-features = false, features = ["sync"] }
+
 [dev-dependencies]
 jterm_core = { version = "0.2.0", features = ["session-parity-tests"], git = "https://github.com/beamiter/jterm_core.git", rev = "22f4fa7ceeac21220acf4bdd809109739667c66a" }
 

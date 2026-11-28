@@ -2115,6 +2115,7 @@ impl TermView {
 
     /// Queue the last pane snapshot while the persistence worker still accepts work.
     pub(crate) fn save_history_before_close(&self) {
+        self.finish_ordered_reads_before_close();
         if self.history_close_started.replace(true) {
             return;
         }

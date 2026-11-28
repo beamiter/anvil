@@ -2,6 +2,20 @@
 use gtk::prelude::*;
 use relm4::gtk;
 
+pub(crate) const HIDDEN_WINDOW_STATES: gtk::gdk::ToplevelState =
+    gtk::gdk::ToplevelState::MINIMIZED.union(gtk::gdk::ToplevelState::SUSPENDED);
+
+pub(crate) fn window_toplevel(window: &gtk::Window) -> Option<gtk::gdk::Toplevel> {
+    window.surface()?.dynamic_cast().ok()
+}
+
+pub(crate) fn window_is_presented(window: &gtk::Window) -> bool {
+    // A window manager can hide the toplevel while its GTK children stay mapped.
+    window.is_mapped()
+        && window_toplevel(window)
+            .is_some_and(|toplevel| !toplevel.state().intersects(HIDDEN_WINDOW_STATES))
+}
+
 pub(crate) fn group(
     content: &gtk::Widget,
     terminals: &gtk::Widget,

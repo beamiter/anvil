@@ -16,10 +16,16 @@ def check(root):
         raise ValueError("Production jterm_core must use one exact Git revision, not a path")
     if dependency.get("git") != "https://github.com/beamiter/jterm_core.git":
         raise ValueError("Unexpected production core repository")
-    for section in ("dependencies", "dev-dependencies", "build-dependencies"):
-        other = manifest.get(section, {}).get("jterm_core")
-        if other and (other.get("git") != dependency["git"] or other.get("rev") != revision or "path" in other):
-            raise ValueError(f"{section} resolves a different shared core")
+    core_packages = {"jterm_core", "jterm_gtk_view", "jterm_runtime"}
+    for scope in (manifest, *manifest.get("target", {}).values()):
+        for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+            entries = scope.get(section, {})
+            for name in core_packages & entries.keys():
+                other = entries[name]
+                if not isinstance(other, dict) or (
+                    other.get("git") != dependency["git"] or other.get("rev") != revision or "path" in other
+                ):
+                    raise ValueError(f"{section} resolves a different shared core package: {name}")
     configs = [root / ".cargo/config", root / ".cargo/config.toml"]
     if (root / ".cargo").is_symlink():
         raise ValueError("Cargo config directory must not be a symlink")
@@ -29,20 +35,21 @@ def check(root):
         if config.is_file():
             data = tomllib.loads(config.read_text())
             for overrides in data.get("patch", {}).values():
-                if "jterm_core" in overrides:
+                if core_packages & overrides.keys():
                     raise ValueError("A committed Cargo config overrides the production core")
             if data.get("paths"):
                 raise ValueError("Committed Cargo paths can override the production source")
             if data.get("replace") or any("replace-with" in source for source in data.get("source", {}).values()):
                 raise ValueError("Committed Cargo config replaces a production source")
     for overrides in manifest.get("patch", {}).values():
-        if "jterm_core" in overrides:
+        if core_packages & overrides.keys():
             raise ValueError("Cargo.toml overrides the production core")
     locked = tomllib.loads((root / "Cargo.lock").read_text())
-    cores = [package for package in locked["package"] if package["name"] == "jterm_core"]
     expected = f"git+{dependency['git']}?rev={revision}#{revision}"
-    if len(cores) != 1 or cores[0].get("source") != expected:
-        raise ValueError("Cargo.lock does not resolve the exact declared production core")
+    for name in core_packages:
+        packages = [package for package in locked["package"] if package["name"] == name]
+        if len(packages) != 1 or packages[0].get("source") != expected:
+            raise ValueError(f"Cargo.lock does not resolve the exact declared production core package: {name}")
     sources = json.loads((root / "packaging/flatpak/cargo-sources.json").read_text())
     git_sources = [entry for entry in sources if entry.get("type") == "git" and entry.get("url", "").removesuffix(".git") == dependency["git"].removesuffix(".git")]
     if len(git_sources) != 1 or git_sources[0].get("commit") != revision:

@@ -38,6 +38,31 @@ class SourceContract(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Cargo.lock"):
             checker.check(self.root)
 
+    def test_direct_gtk_and_runtime_pins_are_checked(self):
+        path = self.root / "Cargo.toml"
+        original = path.read_text()
+        revision = checker.check(self.root)
+        for name in ("jterm_gtk_view", "jterm_runtime"):
+            with self.subTest(package=name):
+                lines = original.splitlines(keepends=True)
+                index = next(i for i, line in enumerate(lines) if line.startswith(f"{name} = "))
+                lines[index] = lines[index].replace(revision, "0" * 40)
+                path.write_text("".join(lines))
+                with self.assertRaisesRegex(ValueError, name):
+                    checker.check(self.root)
+
+    def test_gtk_and_runtime_lock_sources_are_checked(self):
+        path = self.root / "Cargo.lock"
+        original = path.read_text()
+        revision = checker.check(self.root)
+        for name in ("jterm_gtk_view", "jterm_runtime"):
+            with self.subTest(package=name):
+                before, header, package = original.partition(f'[[package]]\nname = "{name}"\n')
+                self.assertTrue(header)
+                path.write_text(before + header + package.replace(revision, "0" * 40, 2))
+                with self.assertRaisesRegex(ValueError, f"Cargo.lock.*{name}"):
+                    checker.check(self.root)
+
     def test_stale_flatpak_pin_is_rejected(self):
         path = self.root / "packaging/flatpak/cargo-sources.json"
         sources = json.loads(path.read_text())

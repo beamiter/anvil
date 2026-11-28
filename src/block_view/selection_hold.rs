@@ -50,6 +50,7 @@ pub(crate) struct SelectionFeedHold {
     /// treat that mid-drag selection-changed signal as an instruction to flush.
     dragging: Cell<bool>,
     parked: RefCell<Vec<u8>>,
+    parsed_prefix: RefCell<Option<Box<dyn FnOnce()>>>,
     flush_cb: RefCell<Option<FlushFn>>,
     /// The indicator changes only once bytes are really parked, so a click
     /// without output never flashes a false paused state.
@@ -64,6 +65,7 @@ impl SelectionFeedHold {
             holding: Cell::new(false),
             dragging: Cell::new(false),
             parked: RefCell::new(Vec::new()),
+            parsed_prefix: RefCell::new(None),
             flush_cb: RefCell::new(None),
             state_cb: RefCell::new(None),
             release_cb: RefCell::new(None),
@@ -183,13 +185,37 @@ impl SelectionFeedHold {
 
     /// Returns true when the caller must skip normal processing. Overflow has
     /// already replayed the buffered bytes, including this chunk, in order.
+    #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+    pub(super) fn is_holding(&self) -> bool {
+        self.holding.get()
+    }
+
+    /// A partially dispatched read precedes any raw reads parked later.
+    #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+    pub(super) fn park_parsed_prefix(&self, resume: impl FnOnce() + 'static) {
+        debug_assert!(self.is_holding());
+        let previous = self.parsed_prefix.replace(Some(Box::new(resume)));
+        debug_assert!(previous.is_none());
+        if self.parked.borrow().is_empty() {
+            self.notify_state(true);
+        }
+    }
+
+    #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+    pub(super) fn discard_on_close(&self) {
+        self.holding.set(false);
+        self.dragging.set(false);
+        self.parked.borrow_mut().clear();
+        self.parsed_prefix.borrow_mut().take();
+    }
+
     pub(crate) fn try_buffer(&self, data: &[u8]) -> bool {
         if !self.holding.get() {
             return false;
         }
         let (first_park, overflow) = {
             let mut parked = self.parked.borrow_mut();
-            let was_empty = parked.is_empty();
+            let was_empty = parked.is_empty() && self.parsed_prefix.borrow().is_none();
             parked.extend_from_slice(data);
             (
                 was_empty && !parked.is_empty(),
@@ -216,16 +242,22 @@ impl SelectionFeedHold {
             return;
         }
         let parked = std::mem::take(&mut *self.parked.borrow_mut());
+        let prefix = self.parsed_prefix.take();
         if let Some(released) = self.release_cb.borrow().as_ref() {
             released();
         }
-        if parked.is_empty() {
+        if parked.is_empty() && prefix.is_none() {
             self.notify_watch(false);
             return;
         }
         self.notify_state(false);
-        if let Some(flush) = self.flush_cb.borrow().as_ref() {
-            flush(parked);
+        if let Some(prefix) = prefix {
+            prefix();
+        }
+        if !parked.is_empty() {
+            if let Some(flush) = self.flush_cb.borrow().as_ref() {
+                flush(parked);
+            }
         }
         // Replay may finish/change the command. Attach only after its final facts.
         self.notify_watch(false);

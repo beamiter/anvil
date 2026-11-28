@@ -3,7 +3,8 @@ use gtk::prelude::*;
 use gtk::{glib, Orientation, ScrolledWindow};
 use jterm_core::parser::ShellMarkerPosition;
 use jterm_core::screen_replay::{
-    CapturedExecutionSource, FinishedDocument, FinishedExecutionSource, RunningExecutionSource,
+    CapturedExecutionSource, FinishedDocument, FinishedExecutionSource, FinishedOutputProjection,
+    RunningExecutionSource,
 };
 use relm4::gtk;
 use std::cell::{Cell, OnceCell, Ref, RefCell};
@@ -50,6 +51,8 @@ mod chat;
 mod chat_layout_tests;
 mod command_row;
 mod cross_selection;
+#[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+mod ordered_reader;
 mod text_surface;
 use text_surface::TerminalTextSurface;
 mod css;
@@ -4806,6 +4809,8 @@ pub struct TermView {
     ftcs_seen: Rc<Cell<bool>>,
     /// Defers raw PTY chunks while a user selection covers the streaming live
     /// VTE, then replays them through the original parser/state pipeline.
+    #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+    ordered_reader: Option<ordered_reader::OrderedReader>,
     selection_feed_hold: Rc<SelectionFeedHold>,
     watch_reader: Rc<WatchReader>,
     /// Recompute live sizing and finished-card geometry after font or viewport
@@ -4836,6 +4841,10 @@ pub(crate) fn vim_source(
 impl Drop for TermView {
     fn drop(&mut self) {
         self.save_history_before_close();
+        #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+        if let Some(reader) = &self.ordered_reader {
+            reader.cancel();
+        }
         // Outer gesture controllers capture pane-owned Rc state, while child
         // buttons/VTEs own their signal closures. Explicitly sever both sides
         // before the widget tree disappears so closing a pane cannot leave its
@@ -5244,6 +5253,8 @@ struct BlockRenderPayload {
     output_with_ansi: String,
     output_plain: String,
     capture_size: (u16, u16),
+    // The horizontal strip preserves the row counter's original input rule.
+    plain_from_ansi_strip: bool,
     /// Part of the command's output is gone before the card was built: the
     /// raw ring dropped its front, or the screen replay's cell budget evicted
     /// its oldest history rows. The card says so instead of passing the
@@ -5257,6 +5268,7 @@ struct ReplayedOutput {
     with_ansi: String,
     /// `BlockData.output`: copy, find, persistence, the journal.
     plain: String,
+    plain_from_ansi_strip: bool,
     head_dropped: bool,
 }
 
@@ -5307,6 +5319,7 @@ fn replay_captured_output(
         return ReplayedOutput {
             with_ansi,
             plain,
+            plain_from_ansi_strip: true,
             head_dropped: dropped_front,
         };
     }
@@ -5321,6 +5334,7 @@ fn replay_captured_output(
     ReplayedOutput {
         with_ansi: replay.to_ansi(),
         plain: replay.to_plain(),
+        plain_from_ansi_strip: false,
         head_dropped: dropped_front || replay.head_dropped,
     }
 }
@@ -5342,11 +5356,49 @@ fn materialize_plain_output_legacy(output_with_ansi: &str) -> String {
     strip_ansi(output_with_ansi).to_string()
 }
 
+struct BlockCardPreparation {
+    projection: FinishedOutputProjection,
+    display_projection: Option<FinishedOutputProjection>,
+    output_rows: i64,
+    cols: i64,
+}
+
+impl BlockCardPreparation {
+    #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+    fn new(replayed: &ReplayedOutput, capture_size: (u16, u16), cols: i64) -> Self {
+        let projection = FinishedDocument::project_for_display(&replayed.with_ansi, capture_size);
+        let display_size = blocks::finished_output_display_size(cols);
+        let (capture_cols, capture_rows) = capture_size;
+        let same_geometry =
+            capture_cols == display_size.0 && (capture_rows == 0 || capture_rows == display_size.1);
+        let display_projection = (projection.clipped && !same_geometry).then(|| {
+            FinishedDocument::project_for_display(&replayed.with_ansi, (display_size.0, 0))
+        });
+        let output_rows = blocks::output_visual_row_count_with_plain(
+            &replayed.with_ansi,
+            replayed
+                .plain_from_ansi_strip
+                .then_some(replayed.plain.as_str()),
+            cols,
+        );
+        Self {
+            projection,
+            display_projection,
+            output_rows,
+            cols,
+        }
+    }
+}
+
 /// Object-safe, memoized accessor handed to every backend. Block calls
 /// `materialize`; Unified calls only the bounded `output_snapshot`, which
 /// never builds or memoizes the full card payload.
 trait BlockRenderPayloadAccessor {
     fn materialize(&self) -> &BlockRenderPayload;
+
+    fn take_card_preparation(&self) -> Option<BlockCardPreparation> {
+        None
+    }
 
     /// Bounded plain-text TAIL of the captured output: at most `max_bytes`
     /// raw bytes are decoded and ANSI-stripped, and `truncated` reports any
@@ -5364,6 +5416,8 @@ trait BlockRenderPayloadAccessor {
 struct LazyBlockRenderPayload {
     execution_source: Option<FinishedExecutionSource>,
     value: OnceCell<BlockRenderPayload>,
+    prepared: RefCell<Option<(ReplayedOutput, BlockCardPreparation)>>,
+    card_preparation: RefCell<Option<BlockCardPreparation>>,
     prompt: RefCell<Option<String>>,
     output: RefCell<Option<CapturedFinalizeOutput>>,
     /// The capture's wrap marker, read from the engine before construction.
@@ -5386,6 +5440,8 @@ impl LazyBlockRenderPayload {
     ) -> Self {
         Self {
             value: OnceCell::new(),
+            prepared: RefCell::new(None),
+            card_preparation: RefCell::new(None),
             execution_source: None,
             prompt: RefCell::new(Some(prompt)),
             output: RefCell::new(Some(output)),
@@ -5411,32 +5467,42 @@ impl BlockRenderPayloadAccessor for LazyBlockRenderPayload {
                 .borrow_mut()
                 .take()
                 .expect("a finalize payload is materialized at most once");
-            let replayed = match self
+            let capture = self
                 .output
                 .borrow_mut()
                 .take()
-                .expect("a finalize payload is materialized at most once")
-            {
-                CapturedFinalizeOutput::Foreground(output) => replay_captured_output(
-                    output.borrow_mut().make_contiguous(),
-                    self.dropped_front,
-                    self.pty_winsize,
-                ),
-                CapturedFinalizeOutput::Background(mut output) => replay_captured_output(
-                    output.make_contiguous(),
-                    self.dropped_front,
-                    self.pty_winsize,
-                ),
+                .expect("a finalize payload is materialized at most once");
+            let replayed = if let Some((replayed, card)) = self.prepared.take() {
+                self.card_preparation.replace(Some(card));
+                replayed
+            } else {
+                match capture {
+                    CapturedFinalizeOutput::Foreground(output) => replay_captured_output(
+                        output.borrow_mut().make_contiguous(),
+                        self.dropped_front,
+                        self.pty_winsize,
+                    ),
+                    CapturedFinalizeOutput::Background(mut output) => replay_captured_output(
+                        output.make_contiguous(),
+                        self.dropped_front,
+                        self.pty_winsize,
+                    ),
+                }
             };
             BlockRenderPayload {
                 execution_source: self.execution_source.clone(),
                 prompt,
                 output_with_ansi: replayed.with_ansi,
                 output_plain: replayed.plain,
+                plain_from_ansi_strip: replayed.plain_from_ansi_strip,
                 capture_size: self.pty_winsize,
                 output_head_dropped: replayed.head_dropped,
             }
         })
+    }
+
+    fn take_card_preparation(&self) -> Option<BlockCardPreparation> {
+        self.card_preparation.take()
     }
 
     fn output_snapshot(&self, max_bytes: usize) -> Option<ZoneOutputSnapshot> {
@@ -6648,7 +6714,19 @@ struct LegacyUnifiedSurface {
 /// `TermView::new` does not carry the reader closure inline. Widget-owning
 /// handles live behind [`ReaderCtx::backend`]; the fields here are the parse
 /// pipeline, the engine state, and the shared lifecycle cells.
+struct PendingPromptFinalize {
+    record: CompletedCommandRecord,
+    payload: LazyBlockRenderPayload,
+    journal_lifecycle: Option<jterm_core::execution_journal::ExecutionLifecycle>,
+    #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+    shell_is_foreground: bool,
+}
+
 struct ReaderCtx {
+    #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+    pending_ordered_read: RefCell<Option<ordered_reader::PendingOrderedRead>>,
+    #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+    closing: Cell<bool>,
     /// Every widget/surface effect and query goes through this seam.
     backend: Rc<dyn RenderBackend>,
     source_stream_id: uuid::Uuid,
@@ -7051,38 +7129,37 @@ impl ReaderCtx {
         }
         let parts = self.reset_splitter.borrow_mut().feed(bytes);
         for part in parts {
-            match part {
-                ResetAwareParserPart::Bytes(bytes) => {
-                    self.observe_capability_bytes(&bytes);
-                    self.parse_and_dispatch(&bytes);
-                }
-                ResetAwareParserPart::OpaqueBytes(bytes) => {
-                    // Capability packets nested in an opaque control string
-                    // are data, not shell-integration authority.
-                    self.parser.borrow_mut().skip_source_bytes(bytes.len());
-                    self.on_bytes(&bytes, self.bstate_rc.get());
-                }
-                ResetAwareParserPart::ApcSequence(payload) => {
-                    // Complete APC retains the exact payload plus two bytes at each edge.
-                    self.parser
-                        .borrow_mut()
-                        .skip_source_bytes(payload.len() + 4);
-                    self.on_apc_sequence(&payload);
-                }
-                ResetAwareParserPart::SkippedSourceBytes(len) => {
-                    self.parser.borrow_mut().skip_source_bytes(len);
-                }
-                ResetAwareParserPart::Reset { bytes, .. } => {
-                    // Pure ordering barrier: the splitter carved these exact
-                    // bytes into their own part so prefix parts were observed
-                    // and parsed before the reset and suffix parts after it.
-                    // Core emits the EraseScrollback/HardReset barrier event
-                    // when the bytes are fed, and handle_event performs the
-                    // invalidation exactly once from there — the splitter no
-                    // longer calls the handlers itself.
-                    self.observe_capability_bytes(&bytes);
-                    self.parse_and_dispatch(&bytes);
-                }
+            if let Some(bytes) = self.parser_part_bytes(part) {
+                self.observe_capability_bytes(&bytes);
+                self.parse_and_dispatch(&bytes);
+            }
+        }
+    }
+
+    /// Keep atomic control-string/reset handling at the part boundary so an
+    /// ordered read only admits the next part after it dispatches this one.
+    fn parser_part_bytes(&self, part: ResetAwareParserPart) -> Option<Vec<u8>> {
+        match part {
+            ResetAwareParserPart::Bytes(bytes) | ResetAwareParserPart::Reset { bytes, .. } => {
+                // Core emits the reset barrier when fed these isolated bytes.
+                Some(bytes)
+            }
+            ResetAwareParserPart::OpaqueBytes(bytes) => {
+                // Embedded capability packets are data, never shell authority.
+                self.parser.borrow_mut().skip_source_bytes(bytes.len());
+                self.on_bytes(&bytes, self.bstate_rc.get());
+                None
+            }
+            ResetAwareParserPart::ApcSequence(payload) => {
+                self.parser
+                    .borrow_mut()
+                    .skip_source_bytes(payload.len() + 4);
+                self.on_apc_sequence(&payload);
+                None
+            }
+            ResetAwareParserPart::SkippedSourceBytes(len) => {
+                self.parser.borrow_mut().skip_source_bytes(len);
+                None
             }
         }
     }
@@ -7192,6 +7269,15 @@ impl ReaderCtx {
     }
 
     fn on_prompt_start(&self, position: Option<ShellMarkerPosition>) {
+        if let Some(completion) = self.prepare_prompt_start(position) {
+            self.commit_prompt_start(completion);
+        }
+    }
+
+    fn prepare_prompt_start(
+        &self,
+        position: Option<ShellMarkerPosition>,
+    ) -> Option<PendingPromptFinalize> {
         self.ftcs_seen_rc.set(true);
         let mut state = self.bstate_rc.get();
         // One OSC 133 A event gets one foreground-ownership observation. The
@@ -7201,7 +7287,7 @@ impl ReaderCtx {
         let shell_is_foreground = self.pty_for_init.shell_is_foreground();
         if state == BlockState::CollectingOutput || state == BlockState::AltScreen {
             if !prompt_boundary_infers_command_end(state, shell_is_foreground) {
-                return;
+                return None;
             }
             self.watch_reader.command_finished(Instant::now());
             if let Some(execution) = self.active_agent_execution_rc.take() {
@@ -7269,7 +7355,7 @@ impl ReaderCtx {
             self.engine.borrow_mut().pending_exit_code = None;
             self.cmd_running_rc.set(true);
             self.bstate_rc.set(BlockState::CollectingOutput);
-            return;
+            return None;
         }
         // Read out of the engine cell first: an `if` condition's temporary
         // `Ref` would otherwise stay alive across the fan-out in the body.
@@ -7377,7 +7463,7 @@ impl ReaderCtx {
                     self.bstate_rc.set(BlockState::CollectingPrompt);
                     self.engine.borrow_mut().prompt_buf.clear();
                     self.backend.mark_scroll_dirty();
-                    return;
+                    return None;
                 }
             }
 
@@ -7551,107 +7637,129 @@ impl ReaderCtx {
                 .then(|| self.started_execution_rc.borrow_mut().take())
                 .flatten()
                 .and_then(|started| started.lifecycle);
-            let truncation_limit = self.config_for_cb.borrow().truncation_threshold_lines as usize;
-            if let Some(submitted) = build_journal_completion(
+            return Some(PendingPromptFinalize {
+                record,
+                payload,
                 journal_lifecycle,
-                jterm_core::execution_journal::output_capture_enabled(),
-                &payload,
-                truncation_limit,
+                #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+                shell_is_foreground: shell_is_foreground == Some(true),
+            });
+        }
+        self.finish_prompt_start();
+        None
+    }
+
+    fn commit_prompt_start(&self, completion: PendingPromptFinalize) {
+        let PendingPromptFinalize {
+            record,
+            payload,
+            journal_lifecycle,
+            ..
+        } = completion;
+        let truncation_limit = self.config_for_cb.borrow().truncation_threshold_lines as usize;
+        if let Some(submitted) = build_journal_completion(
+            journal_lifecycle,
+            jterm_core::execution_journal::output_capture_enabled(),
+            &payload,
+            truncation_limit,
+        ) {
+            if let Err(error) = jterm_core::execution_journal::submit(submitted) {
+                log::warn!("jsh execution journal rejected a block's output: {error:?}");
+            }
+        }
+
+        self.backend.finalize_block(&record, &payload);
+
+        // Command-only history is a metadata consumer shared by both
+        // backends. Keeping it engine-side prevents Unified from missing
+        // palette/history entries without forcing output materialization.
+        let (history_path, history_limit) = {
+            let cfg = self.config_for_cb.borrow();
+            (
+                cfg.command_history_enabled
+                    .then(|| cfg.command_history_path.clone())
+                    .flatten(),
+                cfg.command_history_max_entries as usize,
+            )
+        };
+        if let (Some(path), Some(history_exit_code)) =
+            (history_path, command_history_exit_code(record.exit_code))
+        {
+            if let Err(err) = crate::command_history::enqueue(
+                std::path::Path::new(&path),
+                history_limit,
+                &record.cmd,
+                record.cwd.as_deref(),
+                history_exit_code,
+                record.end_time_ms,
             ) {
-                if let Err(error) = jterm_core::execution_journal::submit(submitted) {
-                    log::warn!("jsh execution journal rejected a block's output: {error:?}");
-                }
+                log::warn!("command history: {err}");
             }
-
-            self.backend.finalize_block(&record, &payload);
-
-            // Command-only history is a metadata consumer shared by both
-            // backends. Keeping it engine-side prevents Unified from missing
-            // palette/history entries without forcing output materialization.
-            let (history_path, history_limit) = {
-                let cfg = self.config_for_cb.borrow();
-                (
-                    cfg.command_history_enabled
-                        .then(|| cfg.command_history_path.clone())
-                        .flatten(),
-                    cfg.command_history_max_entries as usize,
-                )
-            };
-            if let (Some(path), Some(history_exit_code)) =
-                (history_path, command_history_exit_code(record.exit_code))
-            {
-                if let Err(err) = crate::command_history::enqueue(
-                    std::path::Path::new(&path),
-                    history_limit,
-                    &record.cmd,
-                    record.cwd.as_deref(),
-                    history_exit_code,
-                    record.end_time_ms,
-                ) {
-                    log::warn!("command history: {err}");
-                }
-            }
-            // DECISION: the block-finished fan-out — and the jsh journal
-            // submission bundled with it — is engine policy and now runs AFTER
-            // the whole backend finalize. Pre-split it ran mid-finalize: after
-            // the finished-blocks push, before the long-block notification, the
-            // context menu and selection installs, the second retention pass,
-            // the command-history enqueue, reset_active, and the deferred scroll
-            // pin. Audit of every registered connect_block_finished consumer:
-            // terminal/block.rs (relm4 `sender.output` of CommandFinished +
-            // BlockFinished — queued messages, no widget reads) and
-            // organism_ui.rs (re-pins the inline organism card before the live
-            // widget, which finalize never replaces, then defers a bottom pin).
-            // Neither reads pre-reset_active surface state synchronously, so
-            // the later emission point is observationally equivalent; bstate is
-            // still PostCommand here, exactly as at the old emission point.
-            // The Agent correlation resolved into the fan-out stays engine-side
-            // by construction: on_prompt_start's foreground/trusted-completion
-            // guards above already dropped an untrusted execution as lost
-            // before this point, so finalize never sees the trust decision. The
-            // `take` below therefore only moved later, not earlier — the sole
-            // reader of the cell outside this engine is `agent_command_active`,
-            // which the organism calls from a command-started handler, never
-            // from a widget callback finalize installs or runs.
-            if !is_background {
-                let agent_execution = self.active_agent_execution_rc.take();
-                let output_sample = OnceCell::new();
-                for cb in self.block_finished_cbs.borrow().iter() {
-                    match cb {
-                        BlockFinishedCallback::Checkpoint(schedule) => schedule(),
-                        BlockFinishedCallback::Metadata(callback) => callback(
+        }
+        // DECISION: the block-finished fan-out — and the jsh journal
+        // submission bundled with it — is engine policy and now runs AFTER
+        // the whole backend finalize. Pre-split it ran mid-finalize: after
+        // the finished-blocks push, before the long-block notification, the
+        // context menu and selection installs, the second retention pass,
+        // the command-history enqueue, reset_active, and the deferred scroll
+        // pin. Audit of every registered connect_block_finished consumer:
+        // terminal/block.rs (relm4 `sender.output` of CommandFinished +
+        // BlockFinished — queued messages, no widget reads) and
+        // organism_ui.rs (re-pins the inline organism card before the live
+        // widget, which finalize never replaces, then defers a bottom pin).
+        // Neither reads pre-reset_active surface state synchronously, so
+        // the later emission point is observationally equivalent; bstate is
+        // still PostCommand here, exactly as at the old emission point.
+        // The Agent correlation resolved into the fan-out stays engine-side
+        // by construction: on_prompt_start's foreground/trusted-completion
+        // guards above already dropped an untrusted execution as lost
+        // before this point, so finalize never sees the trust decision. The
+        // `take` below therefore only moved later, not earlier — the sole
+        // reader of the cell outside this engine is `agent_command_active`,
+        // which the organism calls from a command-started handler, never
+        // from a widget callback finalize installs or runs.
+        if !record.is_background {
+            let agent_execution = self.active_agent_execution_rc.take();
+            let output_sample = OnceCell::new();
+            for cb in self.block_finished_cbs.borrow().iter() {
+                match cb {
+                    BlockFinishedCallback::Checkpoint(schedule) => schedule(),
+                    BlockFinishedCallback::Metadata(callback) => callback(
+                        record.cmd.clone(),
+                        record.exit_code,
+                        agent_execution,
+                        record.duration_ms,
+                    ),
+                    BlockFinishedCallback::ConditionalOutput {
+                        needs_output,
+                        callback,
+                    } => {
+                        let sample = needs_output(agent_execution).then(|| {
+                            output_sample
+                                .get_or_init(|| {
+                                    sample_output_for_event(&payload.materialize().output_plain)
+                                })
+                                .clone()
+                        });
+                        callback(
                             record.cmd.clone(),
                             record.exit_code,
+                            record.completion_provenance,
+                            sample,
                             agent_execution,
                             record.duration_ms,
-                        ),
-                        BlockFinishedCallback::ConditionalOutput {
-                            needs_output,
-                            callback,
-                        } => {
-                            let sample = needs_output(agent_execution).then(|| {
-                                output_sample
-                                    .get_or_init(|| {
-                                        sample_output_for_event(&payload.materialize().output_plain)
-                                    })
-                                    .clone()
-                            });
-                            callback(
-                                record.cmd.clone(),
-                                record.exit_code,
-                                record.completion_provenance,
-                                sample,
-                                agent_execution,
-                                record.duration_ms,
-                            );
-                        }
+                        );
                     }
                 }
             }
-            // Keep the engine-owned ring alive through backend finalization and
-            // every conditional output observer; clear it only after fan-out.
-            self.clear_live_raw_output();
         }
+        // Keep the engine-owned ring alive through backend finalization and
+        // every conditional output observer; clear it only after fan-out.
+        self.clear_live_raw_output();
+        self.finish_prompt_start();
+    }
+
+    fn finish_prompt_start(&self) {
         self.bstate_rc.set(BlockState::CollectingPrompt);
         self.engine.borrow_mut().prompt_buf.clear();
         self.verified_submission
@@ -8490,7 +8598,12 @@ fn truncate_output_for_journal(output_plain: &str, line_limit: usize) -> String 
 /// `finalize_block` only ever consumed the count. Materializing the truncated
 /// transcript to call `.lines().count()` on it cost a `Vec<&str>` over every
 /// line plus a full second copy of the output, on the main thread, per command.
-fn truncated_journal_line_count(total_lines: usize, line_limit: usize) -> usize {
+fn truncated_journal_line_count(output: &str, line_limit: usize) -> usize {
+    let total_lines = output
+        .trim()
+        .lines()
+        .take(line_limit.saturating_add(1))
+        .count();
     if total_lines <= line_limit {
         return total_lines;
     }
@@ -10008,7 +10121,9 @@ impl RenderBackend for BlockBackend {
     ) {
         // Block is the sole production backend that always asks for render
         // data. Every widget/persistence derivative stays on this side.
-        let payload = payload.materialize();
+        let accessor = payload;
+        let payload = accessor.materialize();
+        let prepared = accessor.take_card_preparation();
         let block_id = record.id;
         let prompt = payload.prompt.as_str();
         let cmd = record.cmd.as_str();
@@ -10020,38 +10135,62 @@ impl RenderBackend for BlockBackend {
                 capture_size: payload.capture_size,
             }
         });
-        let projection =
-            FinishedDocument::project_for_display(output_with_ansi, payload.capture_size);
-        let finished_document = (!projection.clipped).then(|| {
+        let cols = bounded_finished_vte_columns(self.grid_cols());
+        let (mut projection, display_projection, prepared_rows) = match prepared {
+            Some(card) => (
+                card.projection,
+                (card.cols == cols)
+                    .then_some(card.display_projection)
+                    .flatten(),
+                (card.cols == cols).then_some(card.output_rows),
+            ),
+            None => (
+                FinishedDocument::project_for_display(output_with_ansi, payload.capture_size),
+                None,
+                None,
+            ),
+        };
+        let (finished_document, clipped_output) = if projection.clipped {
+            let (display_cols, display_rows) = blocks::finished_output_display_size(cols);
+            let (capture_cols, capture_rows) = payload.capture_size;
+            // A different grid can retain a different part of the transcript.
+            let same_geometry =
+                capture_cols == display_cols && (capture_rows == 0 || capture_rows == display_rows);
+            projection.document.capture_size = None;
+            (
+                None,
+                same_geometry.then_some(projection).or(display_projection),
+            )
+        } else {
             let mut document = projection.document;
             document.execution_source = output_source
                 .as_ref()
                 .map(|source| source.execution.clone());
-            std::sync::Arc::new(document)
-        });
+            (Some(std::sync::Arc::new(document)), None)
+        };
         let output_plain = finished_document.as_ref().map_or_else(
             || payload.output_plain.as_str(),
             |document| &document.archive.text,
         );
         let plain_output_bytes = output_plain.len();
         let block_cwd = record.cwd.as_deref();
-        let cols = bounded_finished_vte_columns(self.grid_cols());
         let truncation_limit = self.config_for_cb.borrow().truncation_threshold_lines as usize;
         // The journal's own string is built where the journal consumes it. All
         // this side ever wanted was the line count, and reaching it through
         // `truncate_output_for_journal` meant a `Vec<&str>` over every line of
         // the transcript plus a second full copy of it.
-        let line_count =
-            truncated_journal_line_count(output_plain.trim().lines().count(), truncation_limit);
-        // One unicode-width walk for the whole finalize, and it must be over the
-        // SAME string the card constructor measures — `output_with_ansi`.
-        // Counting `output_plain` instead would be cheaper (the strip replay is
-        // already paid) but `strip_ansi` is not idempotent: a capture ending in
-        // a lone ESC after cursor motion replays that ESC as a literal cell, and
-        // a second strip then consumes it as the head of an escape sequence,
-        // swallowing the byte after it. The card would be sized from a row count
-        // the render never produces.
-        let output_rows = output_visual_row_count(output_with_ansi, cols);
+        let line_count = truncated_journal_line_count(output_plain, truncation_limit);
+        // Full screen replay can serialize literal cells differently from its
+        // plain text. Reuse only an exact strip of the card's ANSI payload.
+        let output_rows = prepared_rows.unwrap_or_else(|| {
+            blocks::output_visual_row_count_with_plain(
+                output_with_ansi,
+                payload
+                    .plain_from_ansi_strip
+                    .then_some(payload.output_plain.as_str()),
+                cols,
+            )
+        });
         let estimated_height = estimated_finished_block_height_for_rows(
             &self.config_for_cb.borrow(),
             output_rows,
@@ -10171,6 +10310,7 @@ impl RenderBackend for BlockBackend {
         precomputed.output_preview = Some(fold_preview::from_plain(output_plain));
         precomputed.retained_bytes = Some(newest_estimated_bytes);
         precomputed.finished_document = finished_document;
+        precomputed.clipped_output = clipped_output;
         let finished = FinishedBlock::new_with_pool(
             block_id,
             prompt,
@@ -11409,6 +11549,11 @@ impl RenderBackend for UnifiedBackend {
     }
 }
 
+#[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+type ReaderInstallation = ordered_reader::OrderedReader;
+#[cfg(not(all(anvil_shared_terminal, target_os = "linux")))]
+type ReaderInstallation = ();
+
 impl ReaderCtx {
     /// `live_vte` is passed in rather than read back off the backend:
     /// `ReaderCtx` itself no longer names widget types, and the selection
@@ -11418,7 +11563,7 @@ impl ReaderCtx {
         pty: &Rc<OwnedPty>,
         #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))] live_vte: Option<&Terminal>,
         first_pty_output: Rc<jterm_core::pty_reader::FirstPtyOutput>,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<Option<ReaderInstallation>> {
         // Installed ahead of the live VTE's own commit handler (TermView::new
         // connects that one later), so the hold reads the CPR ledger before
         // the handler settles a matched report.
@@ -11447,6 +11592,11 @@ impl ReaderCtx {
                 watch.set_held(held, Instant::now());
             }
         });
+        #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+        if pty.uses_shared_session() && ctx.backend.persists_block_history() {
+            let reader = ordered_reader::OrderedReader::install(ctx, pty, first_pty_output)?;
+            return Ok(Some(reader));
+        }
         let exit_ctx = ctx.clone();
         pty.start_stamped_reader(
             move |data, read_at| {
@@ -11460,20 +11610,23 @@ impl ReaderCtx {
                 }
                 ctx.process_watch_input(&data, origin);
             },
-            move |status| {
-                exit_ctx.selection_feed_hold.flush_then(|| {
-                    exit_ctx.watch_reader.source_ended(Instant::now());
-                    log::debug!("Shell exited with code {}", status.code);
-                    #[cfg(anvil_shared_terminal)]
-                    if let Some(output) = &exit_ctx.terminal_output {
-                        output.finish(status);
-                    }
-                    for cb in exit_ctx.exited_cbs.borrow().iter() {
-                        cb(status);
-                    }
-                });
-            },
-        )
+            move |status| exit_ctx.handle_reader_exit(status),
+        )?;
+        Ok(None)
+    }
+
+    fn handle_reader_exit(&self, status: jterm_core::exit_status::PtyExit) {
+        self.selection_feed_hold.flush_then(|| {
+            self.watch_reader.source_ended(Instant::now());
+            log::debug!("Shell exited with code {}", status.code);
+            #[cfg(anvil_shared_terminal)]
+            if let Some(output) = &self.terminal_output {
+                output.finish(status);
+            }
+            for cb in self.exited_cbs.borrow().iter() {
+                cb(status);
+            }
+        });
     }
 }
 
@@ -14797,6 +14950,7 @@ impl TermView {
         }));
 
         // ── Wire PTY → parser → block events ─────────────────────────────
+        let _ordered_reader;
         let render_backend_slot: Rc<RefCell<Option<Rc<dyn RenderBackend>>>> =
             Rc::new(RefCell::new(None));
         // Same late-binding shape: cross-block selection needs widgets the
@@ -15003,7 +15157,11 @@ impl TermView {
                 })
             };
             *render_backend_slot.borrow_mut() = Some(backend.clone());
-            ReaderCtx {
+            _ordered_reader = ReaderCtx {
+                #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+                pending_ordered_read: RefCell::new(None),
+                #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+                closing: Cell::new(false),
                 source_stream_id: uuid::Uuid::new_v4(),
                 backend,
                 #[cfg(anvil_shared_terminal)]
@@ -16653,6 +16811,8 @@ impl TermView {
             sticky_timer_id: RefCell::new(Some(sticky_timer_id)),
             cross_selection,
             ftcs_seen: ftcs_seen.clone(),
+            #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+            ordered_reader: _ordered_reader,
             selection_feed_hold,
             watch_reader,
             layout_active_surface,
@@ -17265,8 +17425,20 @@ impl TermView {
         self.pty_winsize.publish(&self.pty, (cols, rows));
     }
 
+    pub(crate) fn finish_ordered_reads_before_close(&self) {
+        #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+        if let Some(reader) = &self.ordered_reader {
+            reader.finish_before_close();
+        }
+    }
+
     /// Kill the child process.
     pub fn kill(&self) {
+        self.finish_ordered_reads_before_close();
+        #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+        if let Some(reader) = &self.ordered_reader {
+            reader.cancel();
+        }
         self.pty.kill();
     }
 
@@ -22375,6 +22547,10 @@ mod tests {
             };
 
             let ctx = ReaderCtx {
+                #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+                pending_ordered_read: RefCell::new(None),
+                #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+                closing: Cell::new(false),
                 source_stream_id: uuid::Uuid::new_v4(),
                 backend: backend.clone(),
                 #[cfg(anvil_shared_terminal)]
@@ -24499,12 +24675,11 @@ mod tests {
             "a\r\nb\r\nc",
         ];
         for text in corpora {
-            for limit in [0usize, 1, 2, 3, 5, 100] {
+            for limit in [0usize, 1, 2, 3, 5, 100, usize::MAX] {
                 let built = super::truncate_output_for_journal(text, limit);
                 let expected = built.lines().count();
-                let total = text.trim().lines().count();
                 assert_eq!(
-                    super::truncated_journal_line_count(total, limit),
+                    super::truncated_journal_line_count(text, limit),
                     expected,
                     "text={text:?} limit={limit}"
                 );
@@ -24519,9 +24694,8 @@ mod tests {
         // `output_with_ansi`. The two must agree exactly, or the card is sized
         // from a number its own render never produces.
         //
-        // They agree only because both measure `output_with_ansi`. Measuring
-        // the already-stripped `output_plain` instead would be cheaper and is
-        // WRONG: `strip_ansi` is not idempotent. This corpus is the
+        // Both must use the exact strip of `output_with_ansi`. Stripping the
+        // already-stripped `output_plain` can change the result. This is the
         // counter-example — a capture ending in a lone ESC after a carriage
         // return replays the ESC as a literal cell, and stripping that a second
         // time consumes it together with the byte after it.
@@ -24541,11 +24715,24 @@ mod tests {
             "\x1b[31mred\x1b[0m and \x1b[1mbold\x1b[0m\nnext",
             "progress\rprogress done\nafter",
             "wide 中文字符 line\ntab\tseparated",
+            "before\r\n\x1b[2;1Hafter",
             not_idempotent.as_str(),
             "",
         ] {
+            let replayed = super::replay_captured_output(with_ansi.as_bytes(), false, (80, 24));
             for cols in [1i64, 20, 80] {
-                assert!(super::output_visual_row_count(with_ansi, cols) >= 1);
+                let expected = super::output_visual_row_count(&replayed.with_ansi, cols);
+                assert!(expected >= 1);
+                assert_eq!(
+                    super::blocks::output_visual_row_count_with_plain(
+                        &replayed.with_ansi,
+                        replayed
+                            .plain_from_ansi_strip
+                            .then_some(replayed.plain.as_str()),
+                        cols,
+                    ),
+                    expected
+                );
             }
         }
     }

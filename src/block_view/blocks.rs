@@ -2,7 +2,9 @@
 use super::*;
 use crate::config::Config;
 use gtk::Orientation;
-use jterm_core::screen_replay::{CapturedExecutionSource, FinishedDocument};
+use jterm_core::screen_replay::{
+    CapturedExecutionSource, FinishedDocument, FinishedOutputProjection,
+};
 use relm4::gtk;
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
@@ -232,6 +234,12 @@ pub(crate) fn estimated_live_finished_block_retained_bytes(
 ) -> usize {
     let cols = cols.clamp(1, MAX_FINISHED_VTE_COLUMNS) as usize;
     let command = rendered_command_bytes(cmd, cmd_ansi);
+    let materialized_output_bytes = plain_output_bytes.max(raw_output.len());
+    let materialized_output_bytes = if materialized_output_bytes >= MAX_FINISHED_VTE_GRID_CELLS {
+        MAX_FINISHED_VTE_GRID_CELLS
+    } else {
+        materialized_output_bytes.max(terminal_grid_units_upper_bound(raw_output.as_bytes(), cols))
+    };
     let image_pixel_bytes = images.iter().fold(0usize, |total, texture| {
         total.saturating_add(
             (texture.width().max(0) as usize)
@@ -247,7 +255,7 @@ pub(crate) fn estimated_live_finished_block_retained_bytes(
             .len()
             .max(terminal_grid_units_upper_bound(&command, cols)),
         raw_output.len(),
-        plain_output_bytes.max(terminal_grid_units_upper_bound(raw_output.as_bytes(), cols)),
+        materialized_output_bytes,
         plain_output_bytes,
         cwd.map_or(0, str::len),
         image_pixel_bytes,
@@ -1131,6 +1139,14 @@ struct OutputVisualRowsCacheEntry {
 /// this rather than the logical line count, otherwise a stack trace containing
 /// very long type names is still pushed into the VTE's private scrollback.
 pub(crate) fn output_visual_row_count(text: &str, cols: i64) -> i64 {
+    output_visual_row_count_with_plain(text, None, cols)
+}
+
+pub(super) fn output_visual_row_count_with_plain(
+    text: &str,
+    stripped: Option<&str>,
+    cols: i64,
+) -> i64 {
     #[cfg(test)]
     OUTPUT_VISUAL_ROW_COUNT_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
     use unicode_width::UnicodeWidthChar;
@@ -1153,6 +1169,8 @@ pub(crate) fn output_visual_row_count(text: &str, cols: i64) -> i64 {
     let rendered;
     let text = if memchr::memchr3(0x1b, b'\r', b'\x08', text.as_bytes()).is_none() {
         text
+    } else if let Some(stripped) = stripped {
+        stripped
     } else {
         rendered = strip_ansi(text);
         rendered.as_str()
@@ -1164,11 +1182,21 @@ pub(crate) fn output_visual_row_count(text: &str, cols: i64) -> i64 {
 
     text.split('\n')
         .map(|line| {
+            let line = line.trim_end_matches('\r');
+            // A glyph is at most as wide as its UTF-8 encoding here. Tabs
+            // can advance farther, so they still need the column walk.
+            if cols > 1 && line.len() <= cols && !line.as_bytes().contains(&b'\t') {
+                return 1;
+            }
+            if line.len() > cols && line.bytes().all(|byte| matches!(byte, b' '..=b'~')) {
+                return line.len().div_ceil(cols) as i64;
+            }
+
             // Preserve the existing conservative estimate for a degenerate
             // one-column grid, where a two-cell glyph cannot fit at all.
             if cols == 1 {
                 let mut width = 0usize;
-                for ch in line.trim_end_matches('\r').chars() {
+                for ch in line.chars() {
                     width += match ch {
                         '\t' => 8 - (width % 8),
                         _ => UnicodeWidthChar::width(ch).unwrap_or(0),
@@ -1179,7 +1207,7 @@ pub(crate) fn output_visual_row_count(text: &str, cols: i64) -> i64 {
 
             let mut rows = 1i64;
             let mut column = 0usize;
-            for ch in line.trim_end_matches('\r').chars() {
+            for ch in line.chars() {
                 if ch == '\t' {
                     // VTE's default tab stops are eight columns apart. HT
                     // stops at the right margin and never triggers autowrap;
@@ -3517,6 +3545,7 @@ mod tests {
             ("abc\t\u{301}", 3, 1),
             ("\t\t\t", 3, 1),
             ("\t界", 3, 2),
+            ("\t界", 4, 2),
             ("a\tb", 4, 1),
             ("a\tb", 8, 1),
             ("a\tb", 9, 1),
@@ -3532,6 +3561,21 @@ mod tests {
         }
         // The single-column fallback remains deliberately conservative.
         assert_eq!(output_visual_row_count("a\tb", 1), 9);
+    }
+
+    #[test]
+    fn visual_row_count_short_line_byte_bound_covers_unicode_width() {
+        use unicode_width::UnicodeWidthChar;
+
+        for ch in (0..=0x10ffff).filter_map(char::from_u32) {
+            assert!(
+                UnicodeWidthChar::width(ch).unwrap_or(0) <= ch.len_utf8(),
+                "terminal width exceeds UTF-8 length for {ch:?}"
+            );
+        }
+        assert_eq!(output_visual_row_count("aα界🙂", 10), 1);
+        assert_eq!(output_visual_row_count("ab cd ef", 4), 2);
+        assert_eq!(output_visual_row_count("ab cd ef!", 4), 3);
     }
 
     #[test]
@@ -4120,6 +4164,11 @@ fn finished_card_refit_height(rows: i64, cell_height: i32, compact: bool) -> i32
         .saturating_add(finished_card_vchrome_px(compact))
 }
 
+pub(super) fn finished_output_display_size(cols: i64) -> (u16, u16) {
+    // The card historically uses Core's 24-row default replay.
+    (cols.clamp(1, MAX_FINISHED_VTE_COLUMNS) as u16, 24)
+}
+
 /// Values `finalize_block` already derived from the very bytes it is about to
 /// hand to [`FinishedBlock::new_with_pool`].
 ///
@@ -4129,9 +4178,11 @@ fn finished_card_refit_height(rows: i64, cell_height: i32, compact: bool) -> i32
 /// Recomputing them inside the constructor walked a 1.3 MB transcript a second
 /// and third time for numbers the caller was already holding. `None` keeps the
 /// old self-sufficient behavior for restore paths and tests.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(crate) struct FinishedBlockPrecomputed {
     pub(super) finished_document: Option<Arc<FinishedDocument>>,
+    // A clipped projection is only used for display.
+    pub(super) clipped_output: Option<FinishedOutputProjection>,
     #[cfg(anvil_shared_terminal)]
     pub(crate) document_command: bool,
     #[cfg(anvil_shared_terminal)]
@@ -5377,10 +5428,12 @@ impl FinishedBlock {
                     (Some(document), false, notice)
                 }
                 None => {
-                    let projection = FinishedDocument::project_for_display(
-                        output,
-                        (cols.clamp(1, u16::MAX as i64) as u16, 0),
-                    );
+                    let projection = precomputed.clipped_output.unwrap_or_else(|| {
+                        FinishedDocument::project_for_display(
+                            output,
+                            (finished_output_display_size(cols).0, 0),
+                        )
+                    });
                     let notice = projection.notice();
                     (
                         Some(Arc::new(projection.document)),
