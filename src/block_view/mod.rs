@@ -11132,6 +11132,16 @@ impl RenderBackend for UnifiedBackend {
             retired
         };
         prune_retired_record_bookmarks(&self.bookmarks, &retired_record_ids);
+        self.chrome.retire_ids(&retired_record_ids);
+        self.chrome.enforce_limit(max_zones);
+        self.chrome
+            .record_completed(unified_chrome::ZoneChromeRecord {
+                id: record.id,
+                exit_code: record.exit_code,
+                duration_ms: record.duration_ms,
+                is_background: record.is_background,
+                lifecycle_health: record.lifecycle_health(),
+            });
         match &self.surface {
             #[cfg(anvil_shared_terminal)]
             UnifiedSurface::Shared(terminal) => {
@@ -11141,16 +11151,6 @@ impl RenderBackend for UnifiedBackend {
             }
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             UnifiedSurface::Legacy(_) => {
-                self.chrome.retire_ids(&retired_record_ids);
-                self.chrome.enforce_limit(max_zones);
-                self.chrome
-                    .record_completed(unified_chrome::ZoneChromeRecord {
-                        id: record.id,
-                        exit_code: record.exit_code,
-                        duration_ms: record.duration_ms,
-                        is_background: record.is_background,
-                        lifecycle_health: record.lifecycle_health(),
-                    });
                 log::debug!(
                     "unified zone {} recorded: exit={:?} duration_ms={:?} background={} zones={}",
                     record.id,
