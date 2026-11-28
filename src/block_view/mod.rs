@@ -23108,7 +23108,10 @@ mod tests {
     #[test]
     fn prompt_evidence_invalidation_has_only_post_mutation_loss_hooks() {
         let source = include_str!("mod.rs");
-        let production = source.split("#[cfg(all(test, anvil_vte_oracle))]\nmod tests").next().unwrap();
+        let production = source
+            .split("#[cfg(all(test, anvil_vte_oracle))]\nmod tests")
+            .next()
+            .unwrap();
         let compact: String = production.chars().filter(|c| !c.is_whitespace()).collect();
         assert_eq!(
             compact

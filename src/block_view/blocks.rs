@@ -5423,7 +5423,10 @@ impl FinishedBlock {
         });
         #[cfg(all(anvil_shared_terminal, any(anvil_vte_oracle, anvil_legacy_renderer)))]
         let uses_output_vte = output_document.is_none();
-        #[cfg(all(anvil_shared_terminal, not(any(anvil_vte_oracle, anvil_legacy_renderer))))]
+        #[cfg(all(
+            anvil_shared_terminal,
+            not(any(anvil_vte_oracle, anvil_legacy_renderer))
+        ))]
         let uses_output_vte = false;
         #[cfg(not(anvil_shared_terminal))]
         let uses_output_vte = true;
@@ -5730,7 +5733,10 @@ impl FinishedBlock {
         let output_adjustment = output_vte
             .as_ref()
             .and_then(|terminal| terminal.vadjustment());
-        #[cfg(all(anvil_shared_terminal, not(any(anvil_vte_oracle, anvil_legacy_renderer))))]
+        #[cfg(all(
+            anvil_shared_terminal,
+            not(any(anvil_vte_oracle, anvil_legacy_renderer))
+        ))]
         let output_adjustment = output_document.as_ref().map(|output| output.adjustment());
         let output_scrollbar =
             gtk::Scrollbar::new(Orientation::Vertical, output_adjustment.as_ref());
@@ -6219,7 +6225,10 @@ impl FinishedBlock {
                             } else {
                                 present_document()
                             };
-                            #[cfg(all(anvil_shared_terminal, not(any(anvil_vte_oracle, anvil_legacy_renderer))))]
+                            #[cfg(all(
+                                anvil_shared_terminal,
+                                not(any(anvil_vte_oracle, anvil_legacy_renderer))
+                            ))]
                             present_document();
                             let has_query = filter_enabled.get() && !q.trim().is_empty();
                             if has_query {
@@ -6709,7 +6718,10 @@ impl FinishedBlock {
                 .cloned()
                 .map(TerminalTextSurface::Native)
         }
-        #[cfg(all(anvil_shared_terminal, not(any(anvil_vte_oracle, anvil_legacy_renderer))))]
+        #[cfg(all(
+            anvil_shared_terminal,
+            not(any(anvil_vte_oracle, anvil_legacy_renderer))
+        ))]
         {
             None
         }
@@ -6730,7 +6742,10 @@ impl FinishedBlock {
                     .clone(),
             )
         }
-        #[cfg(all(anvil_shared_terminal, not(any(anvil_vte_oracle, anvil_legacy_renderer))))]
+        #[cfg(all(
+            anvil_shared_terminal,
+            not(any(anvil_vte_oracle, anvil_legacy_renderer))
+        ))]
         {
             panic!("a shared completed card must own its output document")
         }
@@ -6803,7 +6818,10 @@ impl FinishedBlock {
     /// [`fitted_output_rows_for_viewport`]. Virtualized (unmapped) cards are
     /// left alone; their own `connect_map` handler fits them on the way back in.
     pub(crate) fn refit_output_to_viewport(&self) -> Option<i32> {
-        #[cfg(all(anvil_shared_terminal, not(any(anvil_vte_oracle, anvil_legacy_renderer))))]
+        #[cfg(all(
+            anvil_shared_terminal,
+            not(any(anvil_vte_oracle, anvil_legacy_renderer))
+        ))]
         {
             self.refit_output_document_height()
         }

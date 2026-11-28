@@ -416,7 +416,9 @@ pub(crate) fn install_with_handoffs(
             let Some(state) = weak.upgrade() else {
                 return;
             };
-            let Some(focus) = gtk::prelude::GtkWindowExt::focus(window).filter(|focus| focus.is_mapped()) else {
+            let Some(focus) =
+                gtk::prelude::GtkWindowExt::focus(window).filter(|focus| focus.is_mapped())
+            else {
                 return;
             };
             let pane = if has_remote_ancestor(&focus) {
@@ -1229,11 +1231,14 @@ pub(crate) fn install_with_handoffs(
             s.geometry = (0, 0, false, 0, 0, 0, 0);
             s.last_exclusions.clear();
             s.last_task = None;
-            for pane in s.shell_panes.values_mut() { pane.reported = None; }
+            for pane in s.shell_panes.values_mut() {
+                pane.reported = None;
+            }
             s.current_context = None;
             s.dialogue_save.clear();
-            if let Some(pane_id) =
-                gtk::prelude::GtkWindowExt::focus(&window).filter(|focus| focus.is_mapped()).and_then(|focus| native_pane_id(&focus))
+            if let Some(pane_id) = gtk::prelude::GtkWindowExt::focus(&window)
+                .filter(|focus| focus.is_mapped())
+                .and_then(|focus| native_pane_id(&focus))
             {
                 let task_id = s.shell_task_id(&pane_id, &window);
                 let context = host::ContextRef {
@@ -3109,11 +3114,20 @@ mod tests {
         assert_eq!(shell.finish(Some(7), true), None);
         assert_eq!(shell.latest, Some(finished));
         assert!(shell.start().unwrap().sequence > started.sequence);
-        assert_eq!(shell.finish(Some(7), true).unwrap().status, ShellStatus::Failed);
+        assert_eq!(
+            shell.finish(Some(7), true).unwrap().status,
+            ShellStatus::Failed
+        );
         let _ = shell.start();
-        assert_eq!(shell.finish(Some(0), false).unwrap().status, ShellStatus::Unknown);
+        assert_eq!(
+            shell.finish(Some(0), false).unwrap().status,
+            ShellStatus::Unknown
+        );
         let _ = shell.start();
-        assert_eq!(shell.finish(None, true).unwrap().status, ShellStatus::Unknown);
+        assert_eq!(
+            shell.finish(None, true).unwrap().status,
+            ShellStatus::Unknown
+        );
     }
 
     #[test]
@@ -3126,10 +3140,16 @@ mod tests {
         let _ = a.finish(Some(0), true);
         assert_eq!(b.latest, Some(b_fact));
         assert_eq!(active_shell_fact("A", Some("B"), true, a.latest), None);
-        assert_eq!(active_shell_fact("B", Some("B"), true, b.latest), Some(b_fact));
+        assert_eq!(
+            active_shell_fact("B", Some("B"), true, b.latest),
+            Some(b_fact)
+        );
         assert_eq!(active_shell_fact("B", Some("B"), false, b.latest), None);
         assert_ne!(shell_task_id("host", "A", 1), shell_task_id("host", "B", 1));
-        assert_ne!(shell_task_id("host", "B", 1), shell_task_id("other", "B", 1));
+        assert_ne!(
+            shell_task_id("host", "B", 1),
+            shell_task_id("other", "B", 1)
+        );
         drop(a);
         assert_eq!(b.latest, Some(b_fact));
         b.sequence = u64::MAX;

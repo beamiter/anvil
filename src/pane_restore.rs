@@ -1,6 +1,6 @@
 use gtk::{glib, prelude::*};
-use std::cell::{Cell, RefCell};
 use relm4::gtk;
+use std::cell::{Cell, RefCell};
 
 /// Retain the saved dividers before replacing the prepared first-leaf slot.
 /// GTK may recompute a Paned position while its children or first allocation

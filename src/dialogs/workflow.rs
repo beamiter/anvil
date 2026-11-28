@@ -222,7 +222,9 @@ impl Component for WorkflowModel {
                 use gtk::gdk::ModifierType;
                 if opening.borrow().is_none()
                     || !state.intersects(
-                        ModifierType::CONTROL_MASK | ModifierType::ALT_MASK | ModifierType::SUPER_MASK,
+                        ModifierType::CONTROL_MASK
+                            | ModifierType::ALT_MASK
+                            | ModifierType::SUPER_MASK,
                     )
                 {
                     return false.into();

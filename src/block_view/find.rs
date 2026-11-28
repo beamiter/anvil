@@ -1731,8 +1731,7 @@ impl TermView {
                     }
                 }
                 #[cfg(anvil_shared_terminal)]
-                if let Some(command) = backend_surface.presentation.document()
-                {
+                if let Some(command) = backend_surface.presentation.document() {
                     paint_completed_command_matches(command, &re, false, plan.count);
                     highlighted_commands.push(command.clone());
                 }
