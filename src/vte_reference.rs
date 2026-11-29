@@ -7,7 +7,9 @@ use unicode_width::UnicodeWidthStr;
 use vte4::{Format, Terminal, TerminalExt};
 
 #[cfg(anvil_legacy_renderer)]
-use jterm_core::link::{detect_delimited_references, DelimitedReference};
+use jterm_core::link::{
+    detect_delimited_references, detect_quoted_file_references_with_wrapping, DelimitedReference,
+};
 
 use relm4::gtk as gtk4;
 
@@ -24,6 +26,39 @@ fn rows(terminal: &Terminal, first: i64, last: i64) -> Vec<String> {
                 .map_or_else(String::new, |text| text.to_string())
         })
         .collect()
+}
+
+#[cfg(anvil_legacy_renderer)]
+fn soft_wraps_at(terminal: &Terminal, first: i64, selected: usize, rows: &[&str]) -> Vec<bool> {
+    let mut soft_wraps = vec![false; rows.len()];
+    let columns = terminal.column_count();
+    let joins = |index: usize| {
+        let left = rows[index];
+        let right = rows[index + 1];
+        if left.is_empty() || right.is_empty() {
+            return false;
+        }
+        let row = first + index as i64;
+        // VTE omits a line feed in a pair range only at an actual soft wrap.
+        // Require exact bytes so spacing or a synthetic margin cannot alter the path.
+        terminal
+            .text_range_format(Format::Text, row, 0, row + 1, columns)
+            .0
+            .is_some_and(|pair| pair.strip_prefix(left) == Some(right))
+    };
+    for index in (0..selected).rev() {
+        if !joins(index) {
+            break;
+        }
+        soft_wraps[index] = true;
+    }
+    for index in selected..rows.len().saturating_sub(1) {
+        if !joins(index) {
+            break;
+        }
+        soft_wraps[index] = true;
+    }
+    soft_wraps
 }
 
 #[cfg(anvil_legacy_renderer)]
@@ -46,18 +81,34 @@ pub(crate) fn hit(terminal: &Terminal, x: f64, y: f64) -> Option<DelimitedRefere
     let first = (row - CONTEXT_ROWS).max(adjustment.lower() as i64);
     let last = (row + CONTEXT_ROWS).min(adjustment.upper().ceil() as i64 - 1);
     let lines = rows(terminal, first, last);
-    let selected_row = (row - first) as usize;
+    let selected_row = usize::try_from(row - first).ok()?;
+    lines.get(selected_row)?;
     let col = dx.floor() as usize;
     let rows: Vec<_> = lines.iter().map(String::as_str).collect();
+    let contains_click = |reference: &DelimitedReference| {
+        reference.spans.iter().any(|(row, bytes)| {
+            *row == selected_row
+                && (lines[*row][..bytes.start].width()..lines[*row][..bytes.end].width())
+                    .contains(&col)
+        })
+    };
+    if rows
+        .iter()
+        .any(|row| row.contains(['"', '\'', '`', '「', '“']))
+    {
+        let soft_wraps = soft_wraps_at(terminal, first, selected_row, &rows);
+        if soft_wraps.contains(&true) {
+            if let Some(reference) = detect_quoted_file_references_with_wrapping(&rows, &soft_wraps)
+                .into_iter()
+                .find(&contains_click)
+            {
+                return Some(reference);
+            }
+        }
+    }
     detect_delimited_references(&rows)
         .into_iter()
-        .find(|reference| {
-            reference.spans.iter().any(|(row, bytes)| {
-                *row == selected_row
-                    && (lines[*row][..bytes.start].width()..lines[*row][..bytes.end].width())
-                        .contains(&col)
-            })
-        })
+        .find(contains_click)
 }
 
 #[cfg(anvil_legacy_renderer)]
