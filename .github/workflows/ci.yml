@@ -140,7 +140,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           core=$(python3 scripts/shared-core-path.py)
-          dbus-run-session -- xvfb-run -a --server-args='-screen 0 1440x1100x24 -nolisten tcp' \
+          dbus-run-session -- xvfb-run -a --server-args='-screen 0 1440x1100x24 -noreset -nolisten tcp' \
             /usr/bin/python3 -B "$core/crates/jterm_gtk_view/tests/native_colors.py" \
             anvil target/release/anvil
       - name: Verify shared PTY ownership, replies and cleanup with old override variables
