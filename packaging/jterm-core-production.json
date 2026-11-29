@@ -1,10 +1,10 @@
 {
   "repository": "https://github.com/beamiter/jterm_core.git",
-  "revision": "cd4c032f5442dc6bfd3cd7b6bb4aa9bd63a3393c",
-  "tree": "4ec02a95fc653d12e13f649a56ad840f770eeb6b",
-  "source_nar_sha256": "sha256-swVCez21RVxkMUQYZKP/eF0ot2XDs/HRYnEuBSvUymg=",
+  "revision": "d30fc9874d752921494f55f193bc6f091317caaa",
+  "tree": "29e81112cc5163d9cd9130bdf10109f14b9bbaa0",
+  "source_nar_sha256": "sha256-sIAd5nsr15Unz+Aa1rsMmYE4tmAMU0mK/8I6LlDIQpk=",
   "source_policy": "Cargo, Nix and Flatpak resolve the published Git revision. The bundled audit archive is historical and is not a production build input.",
   "nar_verification": "Canonical NAR of the published Git archive, checked against the preceding production revision hash.",
-  "local_verification_at": "2026-11-29T17:34:19.645677+00:00",
-  "publication_verified_at": "2026-11-29T17:34:19.645677+00:00"
+  "local_verification_at": "2026-11-29T17:42:51.905481+00:00",
+  "publication_verified_at": "2026-11-29T17:42:51.905481+00:00"
 }
