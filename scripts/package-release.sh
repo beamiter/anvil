@@ -70,6 +70,9 @@ if [[ ! -x "${BINARY}" ]]; then
 fi
 
 PACKAGE_NAME="anvil-${VERSION}-${TARGET}"
+if [[ -n ${JTERM_GTK_X11_DEB:-} ]]; then
+    PACKAGE_NAME+="-noble-gtk"
+fi
 ARCHIVE_NAME="${PACKAGE_NAME}.tar.gz"
 STAGE_DIR="$(mktemp -d)"
 PACKAGE_ROOT="${STAGE_DIR}/${PACKAGE_NAME}"
@@ -83,6 +86,14 @@ cleanup() {
 trap cleanup EXIT
 
 install -Dm755 "${BINARY}" "${PACKAGE_ROOT}/bin/anvil"
+if [[ -n ${JTERM_GTK_X11_DEB:-} ]]; then
+    die() { printf 'anvil package: %s\n' "$*" >&2; exit 1; }
+    # shellcheck source=private-gtk-runtime.sh
+    source "${SCRIPT_DIR}/private-gtk-runtime.sh"
+    stage_private_gtk_runtime "${JTERM_GTK_X11_DEB}" "${STAGE_DIR}/gtk" "${PACKAGE_ROOT}" "${TARGET}"
+    install -Dm0644 "${SCRIPT_DIR}/private-gtk-runtime.sh" \
+        "${PACKAGE_ROOT}/libexec/private-gtk-runtime.sh"
+fi
 install -Dm755 scripts/support-bundle.sh "${PACKAGE_ROOT}/bin/anvil-support-bundle"
 install -Dm755 packaging/install-release.sh "${PACKAGE_ROOT}/install.sh"
 install -Dm0644 scripts/install-config.sh "${PACKAGE_ROOT}/libexec/install-config.sh"

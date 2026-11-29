@@ -18,6 +18,21 @@ A graphical Linux desktop with GTK 4 and libadwaita libraries is
 required. Optional integrations include `notify-send`, OpenSSH, and an AI
 provider configured through environment variables.
 
+The optional `-noble-gtk` archive carries an application-local GTK runtime.
+GTK uses Cairo automatically on software Xorg with llvmpipe. This archive
+requires amd64 Ubuntu Noble with the matching stock `libgtk-4-1` and
+`libgtk-4-common` versions. The installer verifies both package versions, the
+runtime checksum and the application-local library path before replacing the
+executable. GTK modules and other dependencies use the installed system
+libraries. Rebuild this archive against a newer Noble GTK base when it changes.
+
+Build this optional archive from a system-linked Release and a matching
+downstream `libgtk-4-1` .deb whose version ends in `+jterm` plus its revision.
+Set `JTERM_GTK_X11_DEB` to that file when running
+`scripts/package-release.sh`. The build uses `dpkg-deb`, `readelf` and
+`patchelf`. The archive includes GTK's copyright notice. Distributors of the
+optional archive must provide the corresponding GTK source alongside it.
+
 ## Verify, extract, and install
 
 From the directory containing the downloaded archive and checksum:
@@ -32,6 +47,10 @@ cd anvil-*/
 The extracted `./uninstall.sh` removes the binary and installed assets while
 preserving configuration and state by default. Add `--purge-config` only when
 those user files should also be removed.
+
+A running Anvil process keeps the executable and GTK libraries it already
+loaded. After upgrading or returning to the standard system-GTK bundle, exit
+Anvil normally and open it again to use the updated installation.
 
 After installation:
 

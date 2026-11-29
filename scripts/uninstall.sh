@@ -15,6 +15,7 @@ BIN_DIR=""
 DATA_HOME=""
 PURGE_CONFIG=0
 DRY_RUN=0
+GTK_RUNTIME_LOCK=""
 
 usage() {
     cat <<'USAGE'
@@ -220,8 +221,53 @@ if ((PURGE_CONFIG == 1)); then
     validate_staging_removal_target "${DESTDIR}${STATE_HOME}/anvil"
 fi
 
+private_gtk_digest() {
+    local file="$1" version digest
+    [[ -f ${file} && -r ${file} && ! -L ${file} ]] || return 1
+    { IFS= read -r version && IFS= read -r digest; } < "${file}" || return 1
+    [[ ${version} =~ ^version=4[.]14[.]5[+]ds-0ubuntu0[.][0-9]+[+]jterm[1-9][0-9]*$ \
+        && ${digest} =~ ^sha256=[0-9a-f]{64}$ ]] || return 1
+    cmp -s -- "${file}" <(printf '%s\n' "${version}" "${digest}") || return 1
+    printf '%s\n' "${digest#sha256=}"
+}
+
+lock_private_gtk() {
+    local root="${DESTDIR}${PREFIX}/lib/anvil"
+    [[ ${BIN_DIR} == "${PREFIX}/bin" && -d ${root} \
+        && ! -L ${root} && ! -L ${root%/*} ]] || return 0
+    validate_staging_removal_target "${root}/gtk-runtime"
+    exec {GTK_RUNTIME_LOCK}<"${root}"
+    flock -x "${GTK_RUNTIME_LOCK}"
+}
+
+remove_private_gtk() {
+    local root="${DESTDIR}${PREFIX}/lib/anvil" runtime receipt digest library checksum
+    [[ -n ${GTK_RUNTIME_LOCK} ]] || return 0
+    for runtime in "${root}"/gtk-*; do
+        [[ -d ${runtime} && ! -L ${runtime} ]] || continue
+        receipt="${runtime}/.anvil-gtk-runtime"
+        digest="$(private_gtk_digest "${receipt}")" || continue
+        [[ ${runtime##*/} == "gtk-${digest}" ]] || continue
+        library="${runtime}/libgtk-4.so.1"
+        if [[ -e ${library} || -L ${library} ]]; then
+            [[ -f ${library} && ! -L ${library} ]] || continue
+            checksum="$(sha256sum < "${library}")"
+            [[ ${checksum%% *} == "${digest}" ]] || continue
+            remove_file "${library}"
+        fi
+        remove_file "${receipt}"
+        remove_dir_if_empty "${runtime}"
+    done
+    if private_gtk_digest "${root}/gtk-runtime" >/dev/null; then
+        remove_file "${root}/gtk-runtime"
+        remove_file "${DESTDIR}${DATA_HOME}/doc/anvil/Gtk4-COPYRIGHT"
+    fi
+}
+
+lock_private_gtk
 remove_file "${DESTDIR}${BIN_DIR}/anvil"
 remove_file "${DESTDIR}${BIN_DIR}/anvil-support-bundle"
+remove_private_gtk
 LEGACY_SOURCE_BIN="${HOME_DIR}/.cargo/bin/anvil"
 if ((DESTDIR_ACTIVE == 0)) \
     && [[ "${LEGACY_SOURCE_BIN}" != "${BIN_DIR}/anvil" ]] \

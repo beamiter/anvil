@@ -118,13 +118,13 @@ install_config_if_absent() {
 }
 
 install_release_binary() {
-    local source="$1" dest="$2"
+    local source="$1" dest="$2" mode="${3:-0755}"
     [[ -f "${source}" && ! -L "${source}" && -s "${source}" ]] \
         || die "release binary must be a nonempty regular file: ${source}"
     install -d -m 0755 "${dest%/*}"
     reserve_install_temp "${dest}"
     cat -- "${source}" >&"${INSTALL_TEMP_FD}"
-    chmod 0755 -- "/proc/self/fd/${INSTALL_TEMP_FD}"
+    chmod "${mode}" -- "/proc/self/fd/${INSTALL_TEMP_FD}"
     install_temp_is_owned || die "binary staging file changed: ${dest}"
     mv -fT -- "${INSTALL_TEMP}" "${dest}"
     INSTALL_TEMP=""
@@ -138,6 +138,63 @@ fi
 
 # Refuse paths the desktop format cannot represent before replacing binaries.
 validate_desktop_exec_path "${INSTALL_DIR}/anvil"
+
+GTK_MANIFEST="${SCRIPT_DIR}/lib/anvil/gtk-runtime"
+GTK_INSTALL_ROOT="${HOME}/.local/lib/anvil"
+GTK_COPYRIGHT="${SCRIPT_DIR}/share/doc/anvil/Gtk4-COPYRIGHT"
+lock_private_gtk() {
+    # Hold this directory descriptor through publication of the executable.
+    exec {GTK_LOCK_FD}<"${GTK_INSTALL_ROOT}"
+    flock -x "${GTK_LOCK_FD}"
+}
+if [[ -e ${GTK_MANIFEST} || -L ${GTK_MANIFEST} || -e ${GTK_COPYRIGHT} \
+    || -e ${SCRIPT_DIR}/libexec/private-gtk-runtime.sh ]]; then
+    # shellcheck source=../scripts/private-gtk-runtime.sh
+    source "${SCRIPT_DIR}/libexec/private-gtk-runtime.sh"
+    check_private_gtk_install "${GTK_MANIFEST}"
+    [[ -f ${GTK_COPYRIGHT} && ! -L ${GTK_COPYRIGHT} ]] || die "missing private GTK copyright"
+    GTK_INSTALL_DIR="${GTK_INSTALL_ROOT}/gtk-${GTK_RUNTIME_SHA}"
+    for directory in "${INSTALL_DIR}" "${GTK_INSTALL_ROOT%/*}" "${GTK_INSTALL_ROOT}" "${GTK_INSTALL_DIR}"; do
+        [[ ! -L ${directory} && ( -d ${directory} || ! -e ${directory} ) ]] \
+            || die "invalid private GTK install directory: ${directory}"
+    done
+    install -d -m 0755 "${GTK_INSTALL_ROOT}"
+    lock_private_gtk
+    GTK_DEST="${GTK_INSTALL_DIR}/libgtk-4.so.1"
+    GTK_RECEIPT="${GTK_INSTALL_DIR}/.anvil-gtk-runtime"
+    GTK_INSTALLED_MANIFEST="${GTK_INSTALL_ROOT}/gtk-runtime"
+    if [[ -e ${GTK_INSTALLED_MANIFEST} || -L ${GTK_INSTALLED_MANIFEST} ]]; then
+        read_private_gtk_manifest "${GTK_INSTALLED_MANIFEST}" >/dev/null \
+            || die "invalid existing private GTK manifest"
+    fi
+    GTK_INSTALLED_COPYRIGHT="${DOC_DIR}/Gtk4-COPYRIGHT"
+    if [[ -e ${GTK_INSTALLED_COPYRIGHT} || -L ${GTK_INSTALLED_COPYRIGHT} ]]; then
+        [[ -f ${GTK_INSTALLED_COPYRIGHT} && ! -L ${GTK_INSTALLED_COPYRIGHT} ]] \
+            || die "invalid existing private GTK copyright path"
+        [[ -f ${GTK_INSTALLED_MANIFEST} ]] || cmp -s -- "${GTK_COPYRIGHT}" "${GTK_INSTALLED_COPYRIGHT}" \
+            || die "existing private GTK copyright differs"
+    fi
+    if [[ -e ${GTK_RECEIPT} || -L ${GTK_RECEIPT} ]]; then
+        GTK_RECEIPT_CONTENTS="$(read_private_gtk_manifest "${GTK_RECEIPT}")" \
+            || die "invalid existing private GTK receipt"
+        [[ ${GTK_RECEIPT_CONTENTS#*$'\n'} == "${GTK_RUNTIME_SHA}" ]] \
+            || die "private GTK receipt checksum mismatch"
+    fi
+    if [[ -e ${GTK_DEST} || -L ${GTK_DEST} ]]; then
+        [[ -f ${GTK_DEST} && ! -L ${GTK_DEST} ]] || die "invalid private GTK install path"
+        GTK_INSTALLED_SHA="$(sha256sum < "${GTK_DEST}")"
+        [[ ${GTK_INSTALLED_SHA%% *} == "${GTK_RUNTIME_SHA}" ]] || die "private GTK install checksum mismatch"
+    else
+        # A receipt published before its library is safe to resume or uninstall.
+        install_release_binary "${GTK_MANIFEST}" "${GTK_RECEIPT}" 0644
+        install_release_binary "${GTK_RUNTIME_SOURCE}" "${GTK_DEST}" 0644
+    fi
+    install_release_binary "${GTK_COPYRIGHT}" "${GTK_INSTALLED_COPYRIGHT}" 0644
+    install_release_binary "${GTK_MANIFEST}" "${GTK_INSTALLED_MANIFEST}" 0644
+elif [[ -d ${GTK_INSTALL_ROOT} && ! -L ${GTK_INSTALL_ROOT} \
+    && ! -L ${GTK_INSTALL_ROOT%/*} && -f ${GTK_INSTALL_ROOT}/gtk-runtime ]]; then
+    lock_private_gtk
+fi
 
 printf 'Installing anvil for %s...\n' "${USER:-the current user}"
 install_release_binary "${SCRIPT_DIR}/bin/anvil" "${INSTALL_DIR}/anvil"
