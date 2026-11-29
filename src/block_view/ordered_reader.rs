@@ -2,7 +2,7 @@
 //! The native actor retains every subsequent read until this callback finishes.
 
 use super::{
-    coalesce_bytes_events, replay_captured_output, BlockCardPreparation, CompletionProvenance,
+    coalesce_bytes_events, replay_finished_output, BlockCardPreparation, CompletionProvenance,
     OwnedPty, ParserEvent, PendingPromptFinalize, ReaderCtx, ReplayedOutput, ResetAwareParserPart,
     ShellMarkerPosition,
 };
@@ -221,7 +221,7 @@ impl ReaderCtx {
         let cols = super::bounded_finished_vte_columns(self.backend.grid_cols());
         gio::spawn_blocking(move || {
             let _slot = slot;
-            let replayed = replay_captured_output(&output, dropped_front, capture_size);
+            let replayed = replay_finished_output(&output, dropped_front, capture_size);
             let card = BlockCardPreparation::new(&replayed, capture_size, cols);
             (replayed, card)
         })

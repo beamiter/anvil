@@ -5252,6 +5252,7 @@ struct BlockRenderPayload {
     prompt: String,
     output_with_ansi: String,
     output_plain: String,
+    file_reference_proof: Option<FinishedOutputProjection>,
     capture_size: (u16, u16),
     // The horizontal strip preserves the row counter's original input rule.
     plain_from_ansi_strip: bool,
@@ -5268,6 +5269,7 @@ struct ReplayedOutput {
     with_ansi: String,
     /// `BlockData.output`: copy, find, persistence, the journal.
     plain: String,
+    file_reference_proof: Option<FinishedOutputProjection>,
     plain_from_ansi_strip: bool,
     head_dropped: bool,
 }
@@ -5319,6 +5321,7 @@ fn replay_captured_output(
         return ReplayedOutput {
             with_ansi,
             plain,
+            file_reference_proof: None,
             plain_from_ansi_strip: true,
             head_dropped: dropped_front,
         };
@@ -5334,9 +5337,69 @@ fn replay_captured_output(
     ReplayedOutput {
         with_ansi: replay.to_ansi(),
         plain: replay.to_plain(),
+        file_reference_proof: None,
         plain_from_ansi_strip: false,
         head_dropped: dropped_front || replay.head_dropped,
     }
+}
+
+fn replay_finished_output(
+    bytes: &[u8],
+    dropped_front: bool,
+    winsize: (u16, u16),
+) -> ReplayedOutput {
+    let mut replayed = replay_captured_output(bytes, dropped_front, winsize);
+    if !replayed.plain_from_ansi_strip && !bytes.is_ascii() {
+        let bytes = if dropped_front {
+            jterm_core::screen_replay::resync_ring_head(bytes)
+        } else {
+            bytes
+        };
+        let winsize = if winsize.0 == 0 || winsize.1 == 0 {
+            UNPUBLISHED_PTY_WINSIZE
+        } else {
+            winsize
+        };
+        // Replaying to ANSI makes an erased margin indistinguishable from a
+        // printed space. Obtain the file-read restrictions from the capture.
+        let source = FinishedDocument::project_for_display(&String::from_utf8_lossy(bytes), winsize);
+        if source.clipped || !source.document.archive.file_reference_blockers.is_empty() {
+            replayed.file_reference_proof = Some(source);
+        }
+    }
+    replayed
+}
+
+fn project_finished_card(
+    output: &str,
+    geometry: (u16, u16),
+    proof: Option<&FinishedOutputProjection>,
+) -> FinishedOutputProjection {
+    let mut projection = FinishedDocument::project_for_display(output, geometry);
+    if let Some(proof) = proof {
+        let archive = &mut projection.document.archive;
+        let source = &proof.document.archive;
+        if proof.clipped || archive.text != source.text {
+            if !archive.text.is_empty() {
+                archive.file_reference_blockers = vec![0..archive.text.len()];
+            }
+            return projection;
+        }
+        let mut blockers = std::mem::take(&mut archive.file_reference_blockers);
+        blockers.extend(source.file_reference_blockers.iter().cloned());
+        blockers.sort_unstable_by_key(|range| range.start);
+        for range in blockers {
+            match archive.file_reference_blockers.last_mut() {
+                Some(last) if last.end >= range.start => last.end = last.end.max(range.end),
+                _ => archive.file_reference_blockers.push(range),
+            }
+        }
+        // The core history format accepts at most 512 reference blockers.
+        if archive.file_reference_blockers.len() > 512 {
+            archive.file_reference_blockers = vec![0..archive.text.len()];
+        }
+    }
+    projection
 }
 
 #[inline]
@@ -5366,13 +5429,14 @@ struct BlockCardPreparation {
 impl BlockCardPreparation {
     #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
     fn new(replayed: &ReplayedOutput, capture_size: (u16, u16), cols: i64) -> Self {
-        let projection = FinishedDocument::project_for_display(&replayed.with_ansi, capture_size);
+        let proof = replayed.file_reference_proof.as_ref();
+        let projection = project_finished_card(&replayed.with_ansi, capture_size, proof);
         let display_size = blocks::finished_output_display_size(cols);
         let (capture_cols, capture_rows) = capture_size;
         let same_geometry =
             capture_cols == display_size.0 && (capture_rows == 0 || capture_rows == display_size.1);
         let display_projection = (projection.clipped && !same_geometry).then(|| {
-            FinishedDocument::project_for_display(&replayed.with_ansi, (display_size.0, 0))
+            project_finished_card(&replayed.with_ansi, (display_size.0, 0), proof)
         });
         let output_rows = blocks::output_visual_row_count_with_plain(
             &replayed.with_ansi,
@@ -5477,12 +5541,12 @@ impl BlockRenderPayloadAccessor for LazyBlockRenderPayload {
                 replayed
             } else {
                 match capture {
-                    CapturedFinalizeOutput::Foreground(output) => replay_captured_output(
+                    CapturedFinalizeOutput::Foreground(output) => replay_finished_output(
                         output.borrow_mut().make_contiguous(),
                         self.dropped_front,
                         self.pty_winsize,
                     ),
-                    CapturedFinalizeOutput::Background(mut output) => replay_captured_output(
+                    CapturedFinalizeOutput::Background(mut output) => replay_finished_output(
                         output.make_contiguous(),
                         self.dropped_front,
                         self.pty_winsize,
@@ -5494,6 +5558,7 @@ impl BlockRenderPayloadAccessor for LazyBlockRenderPayload {
                 prompt,
                 output_with_ansi: replayed.with_ansi,
                 output_plain: replayed.plain,
+                file_reference_proof: replayed.file_reference_proof,
                 plain_from_ansi_strip: replayed.plain_from_ansi_strip,
                 capture_size: self.pty_winsize,
                 output_head_dropped: replayed.head_dropped,
@@ -10151,7 +10216,11 @@ impl RenderBackend for BlockBackend {
                 (card.cols == cols).then_some(card.output_rows),
             ),
             None => (
-                FinishedDocument::project_for_display(output_with_ansi, payload.capture_size),
+                project_finished_card(
+                    output_with_ansi,
+                    payload.capture_size,
+                    payload.file_reference_proof.as_ref(),
+                ),
                 None,
                 None,
             ),
@@ -10165,7 +10234,18 @@ impl RenderBackend for BlockBackend {
             projection.document.capture_size = None;
             (
                 None,
-                same_geometry.then_some(projection).or(display_projection),
+                same_geometry
+                    .then_some(projection)
+                    .or(display_projection)
+                    .or_else(|| {
+                        payload.file_reference_proof.as_ref().map(|proof| {
+                            project_finished_card(
+                                output_with_ansi,
+                                (display_cols, 0),
+                                Some(proof),
+                            )
+                        })
+                    }),
             )
         } else {
             let mut document = projection.document;
