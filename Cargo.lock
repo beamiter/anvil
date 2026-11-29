@@ -78,8 +78,6 @@ dependencies = [
  "dirs 6.0.0",
  "env_logger",
  "eva-character-atlas",
- "futures-channel",
- "futures-util",
  "fuzzy-matcher",
  "image",
  "io-lifetimes",

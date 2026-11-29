@@ -83,8 +83,6 @@ mod local_preview_tokens;
 mod local_reference;
 mod navigation_ui;
 mod notebook;
-#[cfg(all(anvil_shared_terminal, target_os = "linux"))]
-mod ordered_pty;
 mod organism_ui;
 mod palette;
 mod pane_header;
@@ -2286,7 +2284,6 @@ impl SimpleComponent for AppModel {
                 glib::ControlFlow::Continue
             });
         }
-        crate::vim9_ide::install_shell_host(&root);
         model.init_file_tree();
         {
             let ttl_sender = sender.clone();
@@ -3528,12 +3525,12 @@ fn main() {
             // NON_UNIQUE: each launch is its own process with its own window.
             // Session persistence uses per-process snapshots so instances do
             // not overwrite one another.
-            let app = RelmApp::from_app(
-                adw::Application::builder()
-                    .application_id(host::APP_ID)
-                    .flags(gio::ApplicationFlags::NON_UNIQUE)
-                    .build(),
-            )
+            let application = adw::Application::builder()
+                .application_id(host::APP_ID)
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            vim9_ide::install_shell_host(application.upcast_ref());
+            let app = RelmApp::from_app(application)
             // anvil has already parsed its command line. Passing only argv[0]
             // prevents GApplication from rejecting our launch options as
             // unknown GTK options during its second-stage initialization.

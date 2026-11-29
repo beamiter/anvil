@@ -4,6 +4,7 @@
 
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
+use jterm_core::runtime_wake::WakeSink;
 use jterm_core::vim9::{
     list_project_directory, ProjectEntry, Vim9Command, Vim9EntryRequest, Vim9Session, Vim9UiConfig,
 };
@@ -13,6 +14,10 @@ use std::cell::{Cell, RefCell};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
 #[cfg(anvil_legacy_renderer)]
 use vte4::prelude::*;
@@ -95,6 +100,13 @@ fn button(icon: &str, title: &str) -> gtk::Button {
     button.update_property(&[gtk::accessible::Property::Label(title)]);
     button.add_css_class("flat");
     button
+}
+
+fn set_tooltip_if_changed(widget: &impl IsA<gtk::Widget>, tooltip: &str) {
+    // GTK queries the pointer on X11 even when the text is unchanged.
+    if widget.tooltip_text().as_deref() != Some(tooltip) {
+        widget.set_tooltip_text(Some(tooltip));
+    }
 }
 
 fn scroll(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
@@ -648,43 +660,54 @@ fn shell_source(
     None
 }
 
-pub(crate) fn install_shell_host(window: &adw::ApplicationWindow) {
-    let weak = window.downgrade();
-    glib::timeout_add_local(Duration::from_millis(100), move || {
-        let Some(window) = weak.upgrade() else {
-            return glib::ControlFlow::Break;
-        };
-        let Some(application) = window.application() else {
-            return glib::ControlFlow::Break;
-        };
-        for invocation in jterm_core::vim9::take_shell_vim_requests() {
-            let destination = application.windows().into_iter().find_map(|window| {
-                let window = window.downcast::<adw::ApplicationWindow>().ok()?;
-                let (container, source) = shell_source(window.upcast_ref(), &invocation)?;
-                Some((window, container, source))
-            });
-            let Some((window, container, source)) = destination else {
-                continue;
-            };
-            if has_embedded_editor(&container) {
-                continue;
-            }
-            let config = crate::config::load_config().0.vim9;
-            open_with_config_and_exit(
-                &application,
-                Some(&window),
-                invocation.request,
-                config,
-                None,
-                Some(EmbeddedLaunch {
-                    container,
-                    source,
-                    completion: invocation.completion,
-                }),
-            );
+pub(crate) fn install_shell_host(application: &gtk::Application) {
+    let application = glib::SendWeakRef::from(application.downgrade());
+    let pending = Arc::new(AtomicBool::new(false));
+    let wake = WakeSink::new(move || {
+        if pending.swap(true, Ordering::AcqRel) {
+            return;
         }
-        glib::ControlFlow::Continue
+        let application = application.clone();
+        let pending = pending.clone();
+        glib::idle_add_once(move || {
+            pending.store(false, Ordering::Release);
+            if let Some(application) = application.upgrade() {
+                open_pending_shell_vim(&application);
+            }
+        });
     });
+    if let Err(error) = jterm_core::vim9::set_shell_vim_wake(wake) {
+        log::warn!("Could not register the Vim9 shell host wake: {error}");
+    }
+}
+
+fn open_pending_shell_vim(application: &gtk::Application) {
+    for invocation in jterm_core::vim9::take_shell_vim_requests() {
+        let destination = application.windows().into_iter().find_map(|window| {
+            let window = window.downcast::<adw::ApplicationWindow>().ok()?;
+            let (container, source) = shell_source(window.upcast_ref(), &invocation)?;
+            Some((window, container, source))
+        });
+        let Some((window, container, source)) = destination else {
+            continue;
+        };
+        if has_embedded_editor(&container) {
+            continue;
+        }
+        let config = crate::config::load_config().0.vim9;
+        open_with_config_and_exit(
+            application,
+            Some(&window),
+            invocation.request,
+            config,
+            None,
+            Some(EmbeddedLaunch {
+                container,
+                source,
+                completion: invocation.completion,
+            }),
+        );
+    }
 }
 
 /// Standalone fallback for an explicit shell CLI without a managed host.
@@ -2036,13 +2059,12 @@ fn open_with_config_and_exit(
                 .iter()
                 .any(|available| available == capability);
             button.set_sensitive(ready && supported);
-            if supported {
-                button.set_tooltip_text(Some(tooltip));
+            let tooltip = if supported {
+                tooltip
             } else {
-                button.set_tooltip_text(Some(
-                    "Requires a configured Vim language server plugin providing this action",
-                ));
-            }
+                "Requires a configured Vim language server plugin providing this action"
+            };
+            set_tooltip_if_changed(button, tooltip);
         }
         if connected && !was_connected {
             if closing.get() {
@@ -2109,7 +2131,11 @@ fn open_with_config_and_exit(
             modified
         ));
         if embedded_poll.is_none() {
-            window.set_title(Some(&format!("{}{} — Vim9 IDE", visible(file), modified)));
+            let window_title = format!("{}{} — Vim9 IDE", visible(file), modified);
+            // GTK's X11 backend republishes even an unchanged window title.
+            if window.title().as_deref() != Some(window_title.as_str()) {
+                window.set_title(Some(&window_title));
+            }
         }
         if snapshot.error != last_error {
             if let Some(error) = &snapshot.error {
@@ -2259,12 +2285,15 @@ fn open_with_config_and_exit(
                 _ => "Vim",
             }
         ));
-        problems_title.set_tooltip_text(Some(&format!(
-            "{} · quickfix item {} of {}. Vim may also supply location-list or language-server diagnostics.",
-            visible(&snapshot.quickfix.title),
-            snapshot.quickfix.index,
-            snapshot.quickfix.count
-        )));
+        set_tooltip_if_changed(
+            &problems_title,
+            &format!(
+                "{} · quickfix item {} of {}. Vim may also supply location-list or language-server diagnostics.",
+                visible(&snapshot.quickfix.title),
+                snapshot.quickfix.index,
+                snapshot.quickfix.count
+            ),
+        );
         let empty = project_search::empty_results(&snapshot);
         problems_empty.set_visible(empty.is_some());
         if let Some(empty) = empty {

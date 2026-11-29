@@ -2713,14 +2713,11 @@ impl NativeBuffer {
         let poll_surface = surface.clone();
         let poll_badge = badge.clone();
         let poll = RefCell::new((None, 0, 0, String::new()));
-        // Follow the compositor's frame clock (including high refresh displays)
-        // rather than a fixed 16 ms polling timer. Hidden widgets do no work.
-        widget.add_tick_callback(move |_, clock| {
+        let update = move |now: f64| {
             let mut poll = poll.borrow_mut();
             let (subscribed, font_generation, render_revision_floor, old_status) = &mut *poll;
-            let now = clock.frame_time() as f64 / 1_000_000.0;
             let Some(terminal) = weak_terminal.upgrade() else {
-                return glib::ControlFlow::Break;
+                return None;
             };
             let wanted = enabled.is_active();
             let input = session.input_snapshot();
@@ -2870,8 +2867,17 @@ impl NativeBuffer {
                 render_status.set_label(&status);
                 *old_status = status;
             }
-            glib::ControlFlow::Continue
-        });
+            Some(
+                !poll_surface.imp().motions.borrow().is_empty()
+                    || poll_surface
+                        .imp()
+                        .pixels
+                        .borrow()
+                        .values()
+                        .any(Vim9PixelScroll::is_animating),
+            )
+        };
+        install_update_driver(&widget, update);
         Self {
             widget,
             menu,
@@ -2879,6 +2885,103 @@ impl NativeBuffer {
             surface,
         }
     }
+}
+
+// An X11 frame-clock tick can keep the display server busy even when the
+// editor never queues a paint. Reconcile mapped editor state independently;
+// use real frame ticks only while scroll animation needs them.
+fn install_update_driver(widget: &gtk::Overlay, update: impl Fn(f64) -> Option<bool> + 'static) {
+    if widget.display().type_().name() != "GdkX11Display" {
+        widget.add_tick_callback(move |_, clock| {
+            if update(clock.frame_time() as f64 / 1_000_000.0).is_some() {
+                glib::ControlFlow::Continue
+            } else {
+                glib::ControlFlow::Break
+            }
+        });
+        return;
+    }
+
+    let update = Rc::new(update);
+    let current_source = Rc::new(RefCell::new(None::<glib::SourceId>));
+    let animation = Rc::new(RefCell::new(None::<gtk::TickCallbackId>));
+    {
+        let current_source = current_source.clone();
+        let animation = animation.clone();
+        widget.connect_map(move |widget| {
+            let weak_widget = widget.downgrade();
+            let animation_for_poll = animation.clone();
+            let source_for_poll = current_source.clone();
+            let update = update.clone();
+            // Preserve the monitor's ordinary sampling cadence. Do not request
+            // a GTK frame for a poll that keeps the visible editor unchanged.
+            let refresh = widget
+                .native()
+                .and_then(|native| native.surface())
+                .and_then(|surface| widget.display().monitor_at_surface(&surface))
+                .map(|monitor| monitor.refresh_rate())
+                .filter(|rate| *rate > 0)
+                .unwrap_or(60_000);
+            let interval_ms = (1_000_000 / refresh).clamp(4, 16) as u64;
+            let source =
+                glib::timeout_add_local(std::time::Duration::from_millis(interval_ms), move || {
+                    let Some(widget) = weak_widget.upgrade() else {
+                        source_for_poll.borrow_mut().take();
+                        return glib::ControlFlow::Break;
+                    };
+                    if animation_for_poll.borrow().is_some() || !editor_toplevel_visible(&widget) {
+                        return glib::ControlFlow::Continue;
+                    }
+                    let now = glib::monotonic_time() as f64 / 1_000_000.0;
+                    match update(now) {
+                        Some(true) => {
+                            let update = update.clone();
+                            let completed = animation_for_poll.clone();
+                            let id = widget.add_tick_callback(move |widget, clock| {
+                                if editor_toplevel_visible(widget)
+                                    && update(clock.frame_time() as f64 / 1_000_000.0) == Some(true)
+                                {
+                                    glib::ControlFlow::Continue
+                                } else {
+                                    completed.borrow_mut().take();
+                                    glib::ControlFlow::Break
+                                }
+                            });
+                            *animation_for_poll.borrow_mut() = Some(id);
+                        }
+                        Some(false) => {}
+                        None => {
+                            source_for_poll.borrow_mut().take();
+                            return glib::ControlFlow::Break;
+                        }
+                    }
+                    glib::ControlFlow::Continue
+                });
+            *current_source.borrow_mut() = Some(source);
+        });
+    }
+    widget.connect_unmap(move |_| {
+        if let Some(source) = current_source.borrow_mut().take() {
+            source.remove();
+        }
+        if let Some(id) = animation.borrow_mut().take() {
+            id.remove();
+        }
+    });
+}
+
+fn editor_toplevel_visible(widget: &gtk::Overlay) -> bool {
+    widget
+        .native()
+        .and_then(|native| native.surface())
+        .is_some_and(|surface| {
+            surface.is_mapped()
+                && surface
+                    .downcast::<gdk::Toplevel>()
+                    .map_or(true, |toplevel| {
+                        !toplevel.state().contains(gdk::ToplevelState::MINIMIZED)
+                    })
+        })
 }
 
 fn terminal_metrics(terminal: &EditorTerminal) -> Metrics {

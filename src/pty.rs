@@ -32,7 +32,7 @@ enum PtyMsg {
 
 pub struct OwnedPty {
     #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
-    shared_session: Option<crate::ordered_pty::PreparedPtySession>,
+    shared_session: Option<jterm_gtk_view::PreparedPtySession>,
     master: Arc<std::sync::Mutex<Option<OwnedFd>>>,
     /// A bounded, non-blocking userspace queue keeps kernel PTY backpressure
     /// away from GTK without letting a query storm grow memory indefinitely.
@@ -1256,7 +1256,7 @@ impl OwnedPty {
                 #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
                 let (master, shared_session) = if use_shared_session {
                     let reap = Arc::clone(&guard);
-                    let session = crate::ordered_pty::PreparedPtySession::start(
+                    let session = jterm_gtk_view::PreparedPtySession::start(
                         master,
                         Arc::clone(&child_lifecycle),
                         EscalationPolicy::SESSION_DRAIN,
