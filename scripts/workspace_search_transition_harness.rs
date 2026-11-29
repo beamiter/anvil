@@ -19,6 +19,7 @@ enum Event {
     Terminal(u64, VteInput),
     Surface(String),
     Retained(Vec<u64>),
+    HistorySaveQueued(u64),
     Replay,
     Removed(u64),
     Quit,
@@ -30,6 +31,16 @@ struct Terminal {
     draft: String,
 }
 impl Terminal {
+    fn term_view(&self) -> Option<&Self> {
+        Some(self)
+    }
+
+    fn save_history_before_close(&self) {
+        self.events
+            .borrow_mut()
+            .push(Event::HistorySaveQueued(self.id));
+    }
+
     fn emit(&self, input: VteInput) {
         self.events
             .borrow_mut()
@@ -322,6 +333,7 @@ fn closing_active_split_replays_after_removal() {
         vec![
             Event::Terminal(1, VteInput::SearchClear),
             Event::Retained(vec![1]),
+            Event::HistorySaveQueued(1),
             Event::Replay,
             Event::Terminal(2, VteInput::GrabFocus),
         ]
@@ -337,6 +349,7 @@ fn closing_inactive_split_does_not_clear_search() {
         *e.borrow(),
         vec![
             Event::Retained(vec![2]),
+            Event::HistorySaveQueued(2),
             Event::Terminal(1, VteInput::GrabFocus)
         ]
     );
@@ -432,6 +445,8 @@ fn closing_selected_first_tab_clears_destroyed_owner_and_replays_once() {
         *e.borrow(),
         vec![
             Event::Terminal(11, VteInput::SearchClear),
+            Event::HistorySaveQueued(10),
+            Event::HistorySaveQueued(11),
             Event::Retained(vec![10, 11]),
             Event::Removed(10),
             Event::Terminal(21, VteInput::GrabFocus),
@@ -459,6 +474,8 @@ fn closing_selected_last_tab_uses_previous_pane_identity() {
         *e.borrow(),
         vec![
             Event::Terminal(31, VteInput::SearchClear),
+            Event::HistorySaveQueued(30),
+            Event::HistorySaveQueued(31),
             Event::Retained(vec![30, 31]),
             Event::Removed(30),
             Event::Terminal(21, VteInput::GrabFocus),
@@ -474,7 +491,12 @@ fn background_tab_close_preserves_focus_and_search() {
     assert_eq!(m.active_pane_id(), Some(21));
     assert_eq!(
         *e.borrow(),
-        vec![Event::Retained(vec![10, 11]), Event::Removed(10)]
+        vec![
+            Event::HistorySaveQueued(10),
+            Event::HistorySaveQueued(11),
+            Event::Retained(vec![10, 11]),
+            Event::Removed(10),
+        ]
     );
 }
 #[test]
@@ -486,8 +508,12 @@ fn batch_selected_close_replays_only_once_after_all_removals() {
         *e.borrow(),
         vec![
             Event::Terminal(11, VteInput::SearchClear),
+            Event::HistorySaveQueued(10),
+            Event::HistorySaveQueued(11),
             Event::Retained(vec![10, 11]),
             Event::Removed(10),
+            Event::HistorySaveQueued(20),
+            Event::HistorySaveQueued(21),
             Event::Retained(vec![20, 21]),
             Event::Removed(20),
             Event::Terminal(31, VteInput::GrabFocus),
@@ -514,8 +540,12 @@ fn batch_background_close_does_not_replay_or_grab_focus() {
     assert_eq!(
         *e.borrow(),
         vec![
+            Event::HistorySaveQueued(10),
+            Event::HistorySaveQueued(11),
             Event::Retained(vec![10, 11]),
             Event::Removed(10),
+            Event::HistorySaveQueued(30),
+            Event::HistorySaveQueued(31),
             Event::Retained(vec![30, 31]),
             Event::Removed(30),
         ]
@@ -530,6 +560,8 @@ fn closing_last_tab_does_not_replay_to_missing_destination() {
         *e.borrow(),
         vec![
             Event::Terminal(11, VteInput::SearchClear),
+            Event::HistorySaveQueued(10),
+            Event::HistorySaveQueued(11),
             Event::Retained(vec![10, 11]),
             Event::Removed(10),
             Event::Quit
@@ -618,7 +650,12 @@ fn closing_background_terminals_preserves_the_native_surface() {
         assert_eq!(m.tasks_panel_visible.get(), previous == "tasks");
         assert_eq!(
             *e.borrow(),
-            vec![Event::Retained(vec![30, 31]), Event::Removed(30)]
+            vec![
+                Event::HistorySaveQueued(30),
+                Event::HistorySaveQueued(31),
+                Event::Retained(vec![30, 31]),
+                Event::Removed(30),
+            ]
         );
     }
 }
