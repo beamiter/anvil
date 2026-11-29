@@ -17467,6 +17467,21 @@ impl TermView {
         }
     }
 
+    #[cfg(anvil_shared_terminal)]
+    pub(crate) fn local_reference_text_at(
+        &self,
+        screen: &gtk::TextView,
+        x: f64,
+        y: f64,
+    ) -> Option<(String, usize)> {
+        let active = self.active.try_borrow().ok()?;
+        let pane = active.shared_terminal()?.embedded().pane();
+        if screen != pane.screen() || !pane.view_is_attached() {
+            return None;
+        }
+        pane.local_reference_text_at(x, y)
+    }
+
     #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
     #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
     pub(crate) fn legacy_terminal(&self) -> Option<&Terminal> {

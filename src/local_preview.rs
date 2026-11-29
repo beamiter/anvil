@@ -88,21 +88,63 @@ struct PreviewUi {
     capture: Box<dyn Fn() -> Box<dyn Fn()>>,
 }
 
-fn hit(window: &gtk4::Widget, x: f64, y: f64) -> Option<(usize, PathBuf)> {
+type PreviewHit = (gtk4::Widget, PathBuf);
+
+#[cfg(anvil_shared_terminal)]
+fn shared_text_at(document: &gtk4::TextView, x: f64, y: f64) -> Option<(String, usize)> {
+    if let Some(text) = jterm_gtk_view::finished_text_at(document, x, y) {
+        return Some(text);
+    }
+    let embedded = OWNERS.with(|owners| {
+        owners
+            .borrow()
+            .iter()
+            .filter_map(std::rc::Weak::upgrade)
+            .find_map(|view| view.local_reference_text_at(document, x, y))
+    });
+    if embedded.is_some() {
+        return embedded;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let ancestors =
+            std::iter::successors(Some(document.clone().upcast()), gtk4::Widget::parent);
+        ancestors.into_iter().find_map(|widget| {
+            crate::shared_terminal::SharedTerminal::local_reference_text_at(&widget, document, x, y)
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+fn has_selection(widget: &gtk4::Widget) -> bool {
+    if let Some(text) = widget.downcast_ref::<gtk4::TextView>() {
+        return text.buffer().has_selection();
+    }
+    #[cfg(anvil_legacy_renderer)]
+    if let Some(terminal) = widget.downcast_ref::<vte4::Terminal>() {
+        return terminal.has_selection();
+    }
+    false
+}
+
+fn hit(window: &gtk4::Widget, x: f64, y: f64, plain: bool) -> Option<PreviewHit> {
     let mut picked = window.pick(x, y, gtk4::PickFlags::DEFAULT)?;
     loop {
         #[cfg(anvil_shared_terminal)]
         if let Some(document) = picked.downcast_ref::<gtk4::TextView>() {
+            if plain && has_selection(&picked) {
+                return None;
+            }
             let point =
                 window.compute_point(document, &gtk4::graphene::Point::new(x as f32, y as f32))?;
-            let (text, byte) =
-                jterm_gtk_view::finished_text_at(document, point.x().into(), point.y().into())?;
+            let (text, byte) = shared_text_at(document, point.x().into(), point.y().into())?;
             let reference = jterm_core::link::document_local_reference_at(&text, byte)?;
-            return candidate(&reference).map(|path| (document.as_ptr() as usize, path));
+            return candidate(&reference).map(|path| (picked, path));
         }
         #[cfg(anvil_legacy_renderer)]
-        if let Ok(terminal) = picked.clone().downcast::<vte4::Terminal>() {
-            return native_hit(window, terminal, x, y);
+        if let Some(terminal) = picked.downcast_ref::<vte4::Terminal>() {
+            return native_hit(window, terminal, x, y, plain);
         }
         picked = picked.parent()?;
     }
@@ -111,19 +153,23 @@ fn hit(window: &gtk4::Widget, x: f64, y: f64) -> Option<(usize, PathBuf)> {
 #[cfg(anvil_legacy_renderer)]
 fn native_hit(
     window: &gtk4::Widget,
-    terminal: vte4::Terminal,
+    terminal: &vte4::Terminal,
     x: f64,
     y: f64,
-) -> Option<(usize, PathBuf)> {
-    if !host_owns_click(&terminal) {
+    plain: bool,
+) -> Option<PreviewHit> {
+    if !host_owns_click(terminal) || (plain && terminal.has_selection()) {
         return None;
     }
-    let point = window.compute_point(&terminal, &gtk4::graphene::Point::new(x as f32, y as f32))?;
+    let point = window.compute_point(terminal, &gtk4::graphene::Point::new(x as f32, y as f32))?;
     // Explicit hyperlinks and the existing URL matcher take priority; never
     // reinterpret a refused remote OSC8 label as a local path.
     let explicit = terminal.check_hyperlink_at(point.x().into(), point.y().into());
+    if plain && explicit.is_some() {
+        return None;
+    }
     let reference = if explicit.is_none() {
-        crate::vte_reference::hit(&terminal, point.x().into(), point.y().into())
+        crate::vte_reference::hit(terminal, point.x().into(), point.y().into())
     } else {
         None
     };
@@ -142,7 +188,7 @@ fn native_hit(
                 .0
                 .map(|s| s.to_string())
         });
-    let owner = terminal.as_ptr() as usize;
+    let owner = terminal.clone().upcast();
     if let Some(raw) = raw {
         return candidate(&raw).map(|path| (owner, path));
     }
@@ -1282,8 +1328,24 @@ pub(crate) fn install(
     let click_state = state.clone();
     crate::vte_reference::click(
         window,
-        move |x, y| hit(&weak_window.upgrade()?, x, y),
+        move |x, y| hit(&weak_window.upgrade()?, x, y, false),
         move |(_, path)| show_candidate(&click_ui, &click_state, path, true),
+    );
+    let weak_window = window.downgrade();
+    let click_ui = ui.clone();
+    let click_state = state.clone();
+    crate::vte_reference::observe_plain_click(
+        window,
+        move |x, y| hit(&weak_window.upgrade()?, x, y, true),
+        move |(screen, path)| {
+            let ui = click_ui.clone();
+            let state = click_state.clone();
+            gtk4::glib::idle_add_local_once(move || {
+                if screen.is_mapped() && !has_selection(&screen) {
+                    show_candidate(&ui, &state, path, true);
+                }
+            });
+        },
     );
     Box::new(move |path, source| {
         if state.restore.borrow().is_none() {

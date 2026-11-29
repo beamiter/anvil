@@ -4,12 +4,12 @@ In **Files**, right-click a single file in the local tree and choose
 **Preview file**. The sidebar reads that exact filename, including any
 literal colons.
 
-Ctrl+left-click an OSC8 local `file:///` link or an unambiguous absolute Unix
-path (or a relative path such as `src/App.tsx` or a common source filename
-such as `README.md` / `package.json`) in host-owned Block output to open the right inspector's **Local source
-preview** page. No file is read by the click. Confirm **Read local
-file** only when the displayed path belongs to this machine: terminal
-output, including a `file:` URI, does not authenticate a local filesystem.
+Left-click an unambiguous Unix path, relative path such as `src/App.tsx`, or
+common source filename such as `README.md` in an ordinary terminal or an
+embedded terminal's host-owned primary screen. The right inspector opens to
+**Local source preview**. Ctrl+left-click also selects a path. Confirm
+**Read local file** after checking which local path the terminal reference
+points to. Explicit OSC 8 links keep their existing click behavior.
 
 Relative paths require an explicitly typed absolute local directory in the sidebar.
 Click **Prepare local target** to freeze the complete path, then separately
@@ -45,10 +45,9 @@ unbounded queue. Closing or replacing the preview retires its result. This is
 not a sandbox/root restriction or a guarantee that concurrently edited content
 is an immutable snapshot.
 
-Unknown live conventional VTE mouse ownership is left to VTE. Live Block output
-is eligible only while its host reports mouse mode off and no alternate screen;
-read-only finished output has no application mouse receiver. Existing OSC8/web
-URLs, ordinary selection, and non-Ctrl clicks retain their existing routing.
+The terminal application handles mouse input on the alternate screen and
+while mouse reporting is active. Conventional VTE keeps mouse input when its
+live ownership is unknown. Dragging selects text and leaves the preview closed.
 
 Numeric `:line[:column]` suffixes are tried as the exact literal filename first.
 The confirmation panel discloses both candidates before reading; only a definite

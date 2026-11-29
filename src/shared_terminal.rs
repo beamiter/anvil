@@ -545,6 +545,22 @@ impl SharedTerminal {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn local_reference_text_at(
+        widget: &gtk::Widget,
+        screen: &gtk::TextView,
+        x: f64,
+        y: f64,
+    ) -> Option<(String, usize)> {
+        // SAFETY: register_vim_source stores this key with the same weak types.
+        let (pane, _) = unsafe { widget.data::<VimSource>(PANE_DATA)?.as_ref() };
+        let pane = pane.upgrade()?;
+        if screen != pane.screen() || !pane.view_is_attached() {
+            return None;
+        }
+        pane.local_reference_text_at(x, y)
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn vim_source(
         widget: &gtk::Widget,
         invocation: &jterm_core::vim9::Vim9ShellInvocation,
