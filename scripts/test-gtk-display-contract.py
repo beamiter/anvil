@@ -53,7 +53,9 @@ if name == "dbus-run-session":
 elif name == "xvfb-run":
     assert args[:2] == ["--auto-servernum", "--server-args=-screen 0 1280x800x24 -nolisten tcp"], args
     os.execvp(args[2], args[2:])
-elif name == "cargo":
+elif name == "python3":
+    assert args[0] == "tools/vte-oracle/run.py", args
+    args = args[1:]
     if args == ["test", "--locked", "--", "--ignored", "--list"]:
         if env["CONTRACT_MODE"] == "list-failure":
             sys.exit(31)
@@ -118,7 +120,7 @@ def main():
         # A closed PATH prevents any real Cargo, D-Bus, or Xvfb fallback.
         for command in ("dirname", "mktemp", "mkdir", "chmod", "rm", "grep"):
             (bindir / command).symlink_to(shutil.which(command))
-        for command in ("cargo", "dbus-run-session", "dbus-daemon", "xvfb-run", "xdotool"):
+        for command in ("python3", "dbus-run-session", "dbus-daemon", "xvfb-run", "xdotool"):
             child = bindir / command
             child.write_text(f"#!{sys.executable}\n" + FAKE_CHILD)
             child.chmod(0o755)
@@ -138,15 +140,15 @@ def main():
             output = result.stdout + result.stderr
             assert result.returncode == status, (mode, result.returncode, output)
             records = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
-            calls = [record for record in records if record["command"] == "cargo"
+            calls = [record for record in records if record["command"] == "python3"
                      and "--list" not in record["args"]]
             if mode in ("success", "failures"):
                 assert len(calls) == len(expected), (mode, len(calls), len(expected))
                 assert len({call["pid"] for call in calls}) == len(calls)
                 assert [record["command"] for record in records[1:]] == \
-                    ["dbus-run-session", "xvfb-run", "cargo"] * len(expected)
+                    ["dbus-run-session", "xvfb-run", "python3"] * len(expected)
                 for call, (test, variant) in zip(calls, expected):
-                    assert call["args"][2] == test
+                    assert call["args"][3] == test
                     actual = {key: call["env"][key] for key in VARIANT_KEYS if key in call["env"]}
                     assert actual == variant, (test, actual, variant)
                     for key, value in {"G_DEBUG": "gc-friendly,fatal-warnings" if test == CONTEXT_QUEUE else "gc-friendly",
