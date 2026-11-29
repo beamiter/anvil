@@ -1712,9 +1712,9 @@ Node installations managed by NVM when a desktop launcher supplies a minimal
 
 ### Claude / Codex CLI 会话滚动
 
-本地终端默认让 Claude 使用 classic renderer，并让 Codex 使用
-`--no-alt-screen`，将会话输出保留在主屏历史中。可拖动右侧滑轨向上阅读、
-向下回到最新输出；滚动范围受终端的 scrollback 容量限制。
+本地终端默认让 Claude 使用 classic renderer。Codex 按自己的 `[tui]` 设置选择渲染模式，
+支持备用屏幕的侧栏及其中的图片预览。主屏会话可拖动右侧滑轨阅读历史，
+滚动范围受终端的 scrollback 容量限制。
 运行中的 Codex / Claude 会话也支持直接按 `PageUp` / `PageDown` 翻阅，
 相邻页保留两行上下文；滚轮和翻页沿同一条逐帧轨迹移动，触控板与拖动滑轨
 直接跟随手势。向上阅读时，后续输出不会抢回阅读位置。
@@ -1722,8 +1722,9 @@ Node installations managed by NVM when a desktop launcher supplies a minimal
 和带修饰键的操作继续交给应用。
 新会话、任务终端和恢复的会话采用相同设置，不改写 CLI 配置文件。
 
-Codex 的兼容入口仅加入子进程 PATH；用户自己的 alias/function 仍有优先权。
-`CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=0 claude` 可显式使用 Claude 全屏模式；
-用 `JTERM_AGENT_SCROLLBACK=0` 启动终端可关闭上述兼容默认值。
+用 `JTERM_AGENT_SCROLLBACK=1` 启动终端可为 Codex 添加 `--no-alt-screen`，
+将输出保留在主屏历史中。用户也可以直接传入此参数。
+`CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=0 claude` 可显式使用 Claude 全屏模式。
+用 `JTERM_AGENT_SCROLLBACK=0` 启动终端可关闭主屏 CLI 阅读适配及 Claude 的兼容默认值。
 
 Click the **Agent Workspace** heading in the sidebar to show or hide its conversations, filters, and tasks. The setting is saved as `agent_workspace_enabled` (default `true`); terminal navigation, active sessions, drafts, and background work stay in place.

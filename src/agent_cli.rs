@@ -1,4 +1,4 @@
-//! Child-local CLI defaults: keep interactive conversations in terminal history.
+//! Child-local settings for reading interactive CLI conversations.
 //! Kept identical in the four frontends until the next shared-core release.
 
 use std::ffi::{CString, OsStr};
@@ -25,7 +25,7 @@ done
 PATH=$clean
 export PATH
 program=$(command -v codex) || { printf '%s\n' 'codex: executable not found' >&2; exit 127; }
-if [ "${JTERM_AGENT_SCROLLBACK-1}" = 0 ]; then
+if [ "${JTERM_AGENT_SCROLLBACK-}" != 1 ]; then
     exec "$program" "$@"
 fi
 for arg do
@@ -103,10 +103,11 @@ pub(crate) fn is_inline_launch(argv: &[String]) -> bool {
         .is_some_and(is_inline_session)
 }
 
-/// Absolute launchers (task tabs and session resume) bypass PATH shims.
+/// Keep direct launches aligned with the shell shim's scrollback opt-in.
+/// Codex otherwise decides whether to use the alternate screen for its sidebar.
 pub(crate) fn inline_argv(argv: &[String]) -> Vec<String> {
     let mut argv = argv.to_vec();
-    if std::env::var_os("JTERM_AGENT_SCROLLBACK").as_deref() != Some(OsStr::new("0"))
+    if std::env::var_os("JTERM_AGENT_SCROLLBACK").as_deref() == Some(OsStr::new("1"))
         && argv
             .first()
             .and_then(|program| Path::new(program).file_name())
@@ -199,25 +200,30 @@ mod tests {
             vec!["中文 prompt; $(false)"],
             vec!["resume", "session-id"],
             vec!["exec", "a b"],
+            vec!["--no-alt-screen", "resume", "session-id"],
         ] {
-            let output = std::process::Command::new(shim.join("codex"))
-                .args(&args)
-                .env("PATH", OsStr::from_bytes(value(&block, "PATH").unwrap()))
-                .output()
-                .unwrap();
-            assert_eq!(output.status.code(), Some(23));
-            assert_eq!(
-                String::from_utf8(output.stdout).unwrap(),
-                format!("--no-alt-screen\n{}\n", args.join("\n"))
-            );
+            for setting in [None, Some("0"), Some("1")] {
+                let mut command = std::process::Command::new(shim.join("codex"));
+                command
+                    .args(&args)
+                    .env("PATH", OsStr::from_bytes(value(&block, "PATH").unwrap()))
+                    .env_remove("JTERM_AGENT_SCROLLBACK");
+                if let Some(setting) = setting {
+                    command.env("JTERM_AGENT_SCROLLBACK", setting);
+                }
+                let output = command.output().unwrap();
+                let prefix = if setting == Some("1") && !args.contains(&"--no-alt-screen") {
+                    "--no-alt-screen\n"
+                } else {
+                    ""
+                };
+                assert_eq!(output.status.code(), Some(23));
+                assert_eq!(
+                    String::from_utf8(output.stdout).unwrap(),
+                    format!("{prefix}{}\n", args.join("\n"))
+                );
+            }
         }
-        let output = std::process::Command::new(shim.join("codex"))
-            .arg("--version")
-            .env("PATH", OsStr::from_bytes(value(&block, "PATH").unwrap()))
-            .env("JTERM_AGENT_SCROLLBACK", "0")
-            .output()
-            .unwrap();
-        assert_eq!(output.stdout, b"--version\n");
         std::fs::remove_dir_all(root).unwrap();
     }
 }
