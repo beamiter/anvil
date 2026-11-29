@@ -14,8 +14,8 @@
     {
         "type": "git",
         "url": "https://github.com/beamiter/jterm_core",
-        "commit": "e85a41844751e95de28c323648ca75f5767e746e",
-        "dest": "flatpak-cargo/git/jterm_core-e85a418"
+        "commit": "cd4c032f5442dc6bfd3cd7b6bb4aa9bd63a3393c",
+        "dest": "flatpak-cargo/git/jterm_core-cd4c032"
     },
     {
         "type": "archive",
@@ -1413,7 +1413,7 @@
     {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-e85a418/.\" \"cargo/vendor/jterm_core\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-cd4c032/.\" \"cargo/vendor/jterm_core\""
         ]
     },
     {
@@ -1431,7 +1431,7 @@
     {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-e85a418/crates/jterm_engine\" \"cargo/vendor/jterm_engine\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-cd4c032/crates/jterm_engine\" \"cargo/vendor/jterm_engine\""
         ]
     },
     {
@@ -1449,7 +1449,7 @@
     {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-e85a418/crates/jterm_gtk_view\" \"cargo/vendor/jterm_gtk_view\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-cd4c032/crates/jterm_gtk_view\" \"cargo/vendor/jterm_gtk_view\""
         ]
     },
     {
@@ -1467,7 +1467,7 @@
     {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-e85a418/crates/jterm_protocol\" \"cargo/vendor/jterm_protocol\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-cd4c032/crates/jterm_protocol\" \"cargo/vendor/jterm_protocol\""
         ]
     },
     {
@@ -1485,7 +1485,7 @@
     {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-e85a418/crates/jterm_remote_client\" \"cargo/vendor/jterm_remote_client\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-cd4c032/crates/jterm_remote_client\" \"cargo/vendor/jterm_remote_client\""
         ]
     },
     {
@@ -1503,7 +1503,7 @@
     {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-e85a418/crates/jterm_runtime\" \"cargo/vendor/jterm_runtime\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-cd4c032/crates/jterm_runtime\" \"cargo/vendor/jterm_runtime\""
         ]
     },
     {
@@ -3210,7 +3210,7 @@
     },
     {
         "type": "inline",
-        "contents": "[source.vendored-sources]\ndirectory = \"cargo/vendor\"\n\n[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n[source.\"https://github.com/beamiter/jcompanion\"]\ngit = \"https://github.com/beamiter/jcompanion\"\nreplace-with = \"vendored-sources\"\nrev = \"9aa569540091524d637a7115b64c587b9177a55b\"\n\n[source.\"https://github.com/beamiter/jagent\"]\ngit = \"https://github.com/beamiter/jagent\"\nreplace-with = \"vendored-sources\"\nrev = \"f269c3c6afafcf9b6d60b3cccd741649fdb74576\"\n\n[source.\"https://github.com/beamiter/jterm_core\"]\ngit = \"https://github.com/beamiter/jterm_core\"\nreplace-with = \"vendored-sources\"\nrev = \"e85a41844751e95de28c323648ca75f5767e746e\"\n",
+        "contents": "[source.vendored-sources]\ndirectory = \"cargo/vendor\"\n\n[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n[source.\"https://github.com/beamiter/jcompanion\"]\ngit = \"https://github.com/beamiter/jcompanion\"\nreplace-with = \"vendored-sources\"\nrev = \"9aa569540091524d637a7115b64c587b9177a55b\"\n\n[source.\"https://github.com/beamiter/jagent\"]\ngit = \"https://github.com/beamiter/jagent\"\nreplace-with = \"vendored-sources\"\nrev = \"f269c3c6afafcf9b6d60b3cccd741649fdb74576\"\n\n[source.\"https://github.com/beamiter/jterm_core\"]\ngit = \"https://github.com/beamiter/jterm_core\"\nreplace-with = \"vendored-sources\"\nrev = \"cd4c032f5442dc6bfd3cd7b6bb4aa9bd63a3393c\"\n",
         "dest": "cargo",
         "dest-filename": "config"
     }
