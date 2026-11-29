@@ -1,5 +1,6 @@
 //! Only called for the immutable target after explicit local-machine confirmation.
 use super::{local_preview_file as file, local_preview_image as image};
+use jterm_core::link::SourceLocation;
 use std::{io, path::Path};
 
 pub enum Content {
@@ -10,7 +11,7 @@ pub enum Content {
 pub struct LocatedContent {
     pub content: Content,
     pub path: std::path::PathBuf,
-    pub location: Option<crate::local_reference::SourceLocationCandidate>,
+    pub location: Option<SourceLocation>,
 }
 
 /// Pure disclosure; never probes either candidate before user confirmation.
@@ -62,7 +63,10 @@ fn read_reference_with(
             Ok(LocatedContent {
                 content,
                 path: target,
-                location: Some(location),
+                location: Some(SourceLocation {
+                    line: location.line.get() as usize,
+                    column: location.column.map(|column| column.get() as usize),
+                }),
             })
         }
         Err(error) => Err(error),
@@ -145,7 +149,7 @@ mod tests {
         std::fs::remove_file(&exact).unwrap();
         let result = read_reference(&exact).unwrap();
         assert_eq!(result.path, base);
-        assert_eq!(result.location.unwrap().line.get(), 12);
+        assert_eq!(result.location.unwrap().line, 12);
         assert!(matches!(result.content, Content::Text(s) if s == "BASE"));
         std::os::unix::fs::symlink(&base, &exact).unwrap();
         assert!(read_reference(&exact).is_err());
