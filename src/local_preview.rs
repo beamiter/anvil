@@ -215,6 +215,7 @@ struct ReadTarget {
 struct PreviewPanel {
     remote: Option<RemoteSource>,
     root: gtk4::Box,
+    focus_origin: gtk4::glib::WeakRef<gtk4::Widget>,
     path: gtk4::Label,
     approval: gtk4::ScrolledWindow,
     disclosure: gtk4::Label,
@@ -288,6 +289,36 @@ fn scroll_body() -> gtk4::ScrolledWindow {
 }
 
 impl PreviewPanel {
+    fn owns_focus(&self) -> bool {
+        self.root
+            .root()
+            .and_then(|root| gtk4::prelude::RootExt::focus(&root))
+            .is_some_and(|widget| widget.is_ancestor(&self.root))
+    }
+
+    fn focus_on_first_map(self: &Rc<Self>, relative: bool) {
+        let weak = Rc::downgrade(self);
+        let first = Cell::new(true);
+        self.root.connect_map(move |_| {
+            if !first.replace(false) {
+                return;
+            }
+            let weak = weak.clone();
+            gtk4::glib::idle_add_local_once(move || {
+                if let Some(panel) = weak
+                    .upgrade()
+                    .filter(|panel| panel.active.get() && panel.root.is_mapped())
+                {
+                    if relative {
+                        panel.directory.grab_focus();
+                    } else {
+                        panel.confirm.grab_focus();
+                    }
+                }
+            });
+        });
+    }
+
     fn new(
         path: PathBuf,
         from_terminal: bool,
@@ -474,6 +505,7 @@ impl PreviewPanel {
         let panel = Rc::new(Self {
             remote,
             root,
+            focus_origin: gtk4::glib::WeakRef::new(),
             path: path_label,
             approval,
             disclosure,
@@ -591,21 +623,44 @@ impl PreviewPanel {
         });
         let weak = Rc::downgrade(&panel);
         let keys = gtk4::EventControllerKey::new();
+        keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let escape_pressed = Rc::new(Cell::new(false));
+        let esc = escape_pressed.clone();
         keys.connect_key_pressed(move |_, key, _, _| {
-            if key == gtk4::gdk::Key::Escape {
-                if let Some(panel) = weak.upgrade() {
-                    close_preview(&panel);
-                    return gtk4::glib::Propagation::Stop;
-                }
+            if key != gtk4::gdk::Key::Escape {
+                return gtk4::glib::Propagation::Proceed;
             }
-            gtk4::glib::Propagation::Proceed
+            esc.set(true);
+            gtk4::glib::Propagation::Stop
+        });
+        keys.connect_key_released(move |_, key, _, _| {
+            if key != gtk4::gdk::Key::Escape || !escape_pressed.replace(false) {
+                return;
+            }
+            // The terminal regains focus after the physical key-up, so a
+            // held Escape cannot repeat into the terminal after dismissal.
+            let weak = weak.clone();
+            let close = close_preview.clone();
+            gtk4::glib::idle_add_local_once(move || {
+                if let Some(panel) = weak.upgrade().filter(|panel| panel.owns_focus()) {
+                    close(&panel);
+                }
+            });
         });
         panel.root.add_controller(keys);
+        if from_terminal {
+            panel.focus_on_first_map(relative);
+        }
         for button in [&panel.confirm, &panel.reload] {
             let weak = Rc::downgrade(&panel);
-            button.connect_clicked(move |_| {
+            let close = close.clone();
+            button.connect_clicked(move |button| {
                 if let Some(panel) = weak.upgrade() {
+                    let had_focus = button.has_focus();
                     panel.read();
+                    if had_focus && (!button.is_mapped() || !button.is_sensitive()) {
+                        close.grab_focus();
+                    }
                 }
             });
         }
@@ -1234,17 +1289,13 @@ impl PreviewState {
 }
 
 impl PreviewState {
-    fn present(self: &Rc<Self>, stack: &gtk4::Stack, path: PathBuf, from_terminal: bool) {
-        self.present_source(stack, path, from_terminal, None);
-    }
-
     fn present_source(
         self: &Rc<Self>,
         stack: &gtk4::Stack,
         path: PathBuf,
         from_terminal: bool,
         remote: Option<RemoteSource>,
-    ) {
+    ) -> Rc<PreviewPanel> {
         if stack.visible_child_name().as_deref() != Some(PAGE) {
             *self.previous.borrow_mut() = stack
                 .visible_child_name()
@@ -1277,10 +1328,15 @@ impl PreviewState {
         if !from_terminal {
             panel.read();
         }
+        panel
     }
 
     fn close(&self, stack: &gtk4::Stack) {
         let retired = self.current.borrow_mut().take();
+        let focus_origin = retired
+            .as_ref()
+            .filter(|panel| panel.owns_focus())
+            .and_then(|panel| panel.focus_origin.upgrade());
         if let Some(retired) = retired {
             let previous = self.previous.borrow();
             if stack.child_by_name(&previous).is_some() {
@@ -1293,19 +1349,25 @@ impl PreviewState {
         if let Some(restore) = self.restore.borrow_mut().take() {
             restore();
         }
+        if let Some(origin) =
+            focus_origin.filter(|origin| origin.is_mapped() && origin.root() == stack.root())
+        {
+            origin.grab_focus();
+        }
     }
 }
 
 fn show_candidate(
     ui: &Rc<PreviewUi>,
     state: &Rc<PreviewState>,
+    origin: &gtk4::Widget,
     path: PathBuf,
-    from_terminal: bool,
 ) {
     if state.restore.borrow().is_none() {
         *state.restore.borrow_mut() = Some((ui.capture)());
     }
-    state.present(&ui.side_stack, path, from_terminal);
+    let panel = state.present_source(&ui.side_stack, path, true, None);
+    panel.focus_origin.set(Some(origin));
     ui.side_stack.set_visible(true);
     (ui.show)();
 }
@@ -1329,7 +1391,7 @@ pub(crate) fn install(
     crate::vte_reference::click(
         window,
         move |x, y| hit(&weak_window.upgrade()?, x, y, false),
-        move |(_, path)| show_candidate(&click_ui, &click_state, path, true),
+        move |(screen, path)| show_candidate(&click_ui, &click_state, &screen, path),
     );
     let weak_window = window.downgrade();
     let click_ui = ui.clone();
@@ -1342,7 +1404,7 @@ pub(crate) fn install(
             let state = click_state.clone();
             gtk4::glib::idle_add_local_once(move || {
                 if screen.is_mapped() && !has_selection(&screen) {
-                    show_candidate(&ui, &state, path, true);
+                    show_candidate(&ui, &state, &screen, path);
                 }
             });
         },
@@ -1439,7 +1501,7 @@ mod tests {
         };
 
         let reference = fixture.join("source.rs:1400:3");
-        state.present(&stack, reference.clone(), true);
+        state.present_source(&stack, reference.clone(), true, None);
         let panel = state.current.borrow().as_ref().unwrap().clone();
         assert!(panel.approval.is_visible() && !panel.loading.get());
         panel.confirm.emit_clicked();
@@ -1517,7 +1579,7 @@ mod tests {
         assert_eq!(panel.target.borrow().as_ref().unwrap().path, path);
         assert_eq!(panel.text.buffer().line_count(), 1602);
 
-        state.present(&stack, reference, false);
+        state.present_source(&stack, reference, false, None);
         let exact = state.current.borrow().as_ref().unwrap().clone();
         wait("exact filename read", &|| exact.loaded.get());
         assert_eq!(exact.text.buffer().line_count(), 1);
@@ -1528,7 +1590,7 @@ mod tests {
         image::RgbaImage::from_pixel(640, 480, image::Rgba([24, 80, 130, 255]))
             .save(&image_path)
             .unwrap();
-        state.present(&stack, image_path, false);
+        state.present_source(&stack, image_path, false, None);
         let image = state.current.borrow().as_ref().unwrap().clone();
         wait("image read", &|| image.loaded.get());
         assert_eq!(image.status.text(), "640 × 480 pixels");
