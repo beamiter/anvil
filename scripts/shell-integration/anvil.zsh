@@ -1,7 +1,7 @@
 # anvil shell integration for zsh.
 #
 # Source from ~/.zshrc:
-#     [[ $TERM_PROGRAM == anvil ]] && source /path/to/anvil.zsh
+#     [[ $TERM_PROGRAM == anvil || $TERM_PROGRAM == anvil-kitty ]] && source /path/to/anvil.zsh
 # or unconditionally.
 #
 # Emits OSC 133 (FTCS) command lifecycle marks and OSC 7 cwd updates.
@@ -105,4 +105,4 @@ autoload -Uz add-zsh-hook
 add-zsh-hook preexec __anvil_preexec
 add-zsh-hook precmd  __anvil_precmd
 
-export TERM_PROGRAM=anvil
+[[ ${TERM_PROGRAM:-} == anvil-kitty ]] || export TERM_PROGRAM=anvil

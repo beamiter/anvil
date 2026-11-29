@@ -4,7 +4,7 @@
 # and know each command's exit code, plus OSC 7 so it tracks the working dir.
 #
 # Source from your $PROFILE, e.g.
-#     if ($env:TERM_PROGRAM -eq 'anvil') { . /path/to/anvil.ps1 }
+#     if ($env:TERM_PROGRAM -in 'anvil', 'anvil-kitty') { . /path/to/anvil.ps1 }
 # or unconditionally:
 #     . /path/to/anvil.ps1
 #
@@ -149,4 +149,4 @@ if (Get-Module -ListAvailable PSReadLine) {
     }
 }
 
-$env:TERM_PROGRAM = 'anvil'
+if ($env:TERM_PROGRAM -ne 'anvil-kitty') { $env:TERM_PROGRAM = 'anvil' }

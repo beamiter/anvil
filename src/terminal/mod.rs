@@ -237,11 +237,8 @@ mod tests {
         );
     }
 
-    /// The shell-integration snippets are sourced from an rc file behind
-    /// `[[ $TERM_PROGRAM == anvil ]]`, and `TERM_PROGRAM` now comes from the
-    /// shared child-environment policy instead of being spelled out per spawn
-    /// site. If the identity this app registers ever stops matching that gate,
-    /// every shell silently loses OSC 133 and block mode stops finding commands.
+    /// The shell integration gate must recognize the base and graphics
+    /// profiles so OSC 133 remains available to the block renderer.
     #[test]
     fn the_child_environment_reports_the_term_program_the_rc_snippets_gate_on() {
         jterm_core::identity::init(jterm_core::identity::AppIdentity {
@@ -263,7 +260,7 @@ mod tests {
             let source = std::fs::read_to_string(integration_path(script))
                 .unwrap_or_else(|error| panic!("read {script}: {error}"));
             assert!(
-                source.contains("anvil"),
+                source.contains("anvil-kitty"),
                 "{script} must still name the TERM_PROGRAM it is gated on"
             );
         }

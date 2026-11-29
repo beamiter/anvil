@@ -1,7 +1,7 @@
 # anvil shell integration for fish.
 #
 # Source from ~/.config/fish/config.fish:
-#     if test "$TERM_PROGRAM" = anvil
+#     if contains -- "$TERM_PROGRAM" anvil anvil-kitty
 #         source /path/to/anvil.fish
 #     end
 #
@@ -75,4 +75,4 @@ end
 # Initial cwd report on first load.
 __anvil_report_cwd
 
-set -gx TERM_PROGRAM anvil
+test "$TERM_PROGRAM" = anvil-kitty; or set -gx TERM_PROGRAM anvil

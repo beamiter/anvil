@@ -2,8 +2,9 @@ use super::{DynamicColors, OwnedPty, SelectionFeedHold, SubmissionSurface};
 use crate::{config::Config, shared_terminal::SharedTerminal};
 use gtk::prelude::*;
 use jterm_gtk_view::{
-    EmbeddedTerminal, FindFrame, FindMatch, FindRegion, FindSnapshot, HistoryAnchor, PaneEvent,
-    Pty, PtyExit, TerminalOutput, TerminalProfile, TranscriptAnchor, TranscriptView,
+    EmbeddedTerminal, FindFrame, FindMatch, FindRegion, FindSnapshot, HistoryAnchor,
+    KittyScreenRouting, PaneEvent, Pty, PtyExit, TerminalOutput, TerminalProfile, TranscriptAnchor,
+    TranscriptView,
 };
 use relm4::gtk;
 use std::{
@@ -22,20 +23,28 @@ pub(super) struct SharedActiveTerminal {
     input: Rc<OnceCell<InputBinding>>,
 }
 
-pub(super) struct ActiveTerminalOutput(TerminalOutput<Transport>);
+pub(super) struct ActiveTerminalOutput {
+    runtime: TerminalOutput<Transport>,
+    kitty: KittyScreenRouting,
+}
 
 impl ActiveTerminalOutput {
     pub(super) fn apply(&self, bytes: &[u8]) {
-        if let Err(error) = self.0.apply(bytes) {
+        if let Err(error) = self.runtime.apply(bytes) {
             log::warn!("Could not process active terminal output: {error}");
         }
     }
 
+    pub(super) fn apply_kitty_screen(&self, payload: &[u8], alternate: bool) -> bool {
+        self.kitty.forward(payload, alternate, |bytes| self.apply(bytes))
+    }
+
     pub(super) fn finish(&self, status: PtyExit) {
-        self.0.finish(status);
+        self.runtime.finish(status);
     }
 
     pub(super) fn reset_prompt(&self, preserve_scrollback: bool) {
+        self.kitty.reset();
         if preserve_scrollback {
             self.apply(b"\x1b[0m");
             self.apply(super::MOUSE_AND_FOCUS_REPORTING_OFF);
@@ -81,8 +90,17 @@ impl Pty for Transport {
     }
 
     fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
+        self.resize_with_pixels(cols, rows, None)
+    }
+
+    fn resize_with_pixels(
+        &self,
+        cols: u16,
+        rows: u16,
+        pixels: Option<(u16, u16)>,
+    ) -> Result<(), String> {
         self.pty
-            .try_resize(cols, rows)
+            .try_resize_with_pixels(cols, rows, pixels.unwrap_or_default())
             .map_err(|error| error.to_string())
     }
 
@@ -135,7 +153,10 @@ impl SharedActiveTerminal {
             .then(|| TranscriptView::new(terminal.clone()));
         Ok(Rc::new(Self {
             terminal,
-            output: Rc::new(ActiveTerminalOutput(runtime)),
+            output: Rc::new(ActiveTerminalOutput {
+                runtime,
+                kitty: KittyScreenRouting::default(),
+            }),
             transcript,
             output_start: Cell::new(None),
             widget,

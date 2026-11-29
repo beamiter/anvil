@@ -219,7 +219,7 @@ impl SharedTerminal {
                 Self::runtime_environment(
                     argv,
                     config.borrow().vim9.auto_gui,
-                    &jterm_gtk_view::INTERACTIVE_CHILD_ENV,
+                    &crate::pty::GRAPHICS_CHILD_ENV,
                 )
             },
         )
@@ -235,7 +235,7 @@ impl SharedTerminal {
                 Self::runtime_environment(
                     argv,
                     config.borrow().vim9.auto_gui,
-                    &jterm_gtk_view::INTERACTIVE_CHILD_ENV,
+                    &crate::pty::GRAPHICS_CHILD_ENV,
                 )
             },
         );
@@ -289,7 +289,7 @@ impl SharedTerminal {
         let result = Self::runtime_environment(
             argv,
             config.borrow().vim9.auto_gui,
-            &jterm_gtk_view::INTERACTIVE_CHILD_ENV,
+            &crate::pty::GRAPHICS_CHILD_ENV,
         )
         .and_then(|environment| RuntimeShell::spawn_pane_command(&launch, cwd, None, environment))
         .map(Some);
@@ -299,7 +299,7 @@ impl SharedTerminal {
                 Self::runtime_environment(
                     argv,
                     config.borrow().vim9.auto_gui,
-                    &jterm_gtk_view::INTERACTIVE_CHILD_ENV,
+                    &crate::pty::GRAPHICS_CHILD_ENV,
                 )
             });
         Self::from_runtime(config, &launch, result, false, false)
@@ -323,10 +323,12 @@ impl SharedTerminal {
         } else {
             Vec::new()
         };
-        let extra: Vec<_> = vim
-            .iter()
-            .chain(env_extra)
-            .map(|(name, value)| (name.as_str(), value.as_str()))
+        let extra: Vec<_> = std::iter::once(crate::pty::GRAPHICS_TERM_PROGRAM)
+            .chain(
+                vim.iter()
+                    .chain(env_extra)
+                    .map(|(name, value)| (name.as_str(), value.as_str())),
+            )
             .collect();
         let argv = crate::agent_cli::inline_argv(argv);
         let launch = if host_pin.is_some() {
@@ -359,7 +361,7 @@ impl SharedTerminal {
         argv: &[String],
         cwd: Option<&str>,
     ) -> Option<Self> {
-        let environment = &jterm_gtk_view::INTERACTIVE_CHILD_ENV;
+        let environment = &crate::pty::GRAPHICS_CHILD_ENV;
         let launch = crate::host::wrap_argv(argv, cwd, environment);
         #[cfg(not(anvil_vte_oracle))]
         let result = Self::runtime_environment(argv, config.borrow().vim9.auto_gui, environment)

@@ -54,10 +54,8 @@ mod host {
     pub use jterm_core::host::*;
 
     pub const APP_ID: &str = "io.github.beamiter.anvil";
-    /// Also the `TERM_PROGRAM` every spawn path reports, via
-    /// `jterm_core::child_env`. The shell-integration snippets gate on this exact
-    /// string (`[[ $TERM_PROGRAM == anvil ]] && source …`), so changing it
-    /// silently disables OSC 133 block detection.
+    /// The base `TERM_PROGRAM` supplied by `jterm_core::child_env`.
+    /// Shell integration recognizes this name and the `anvil-kitty` profile.
     pub const APP_NAME: &str = "anvil";
 }
 

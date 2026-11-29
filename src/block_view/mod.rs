@@ -8420,6 +8420,12 @@ impl ReaderCtx {
         // Non-G APC payloads keep today's behaviour: consumed
         // silently, since libvte would ignore them anyway.
         if jterm_core::kitty_graphics::is_graphics_payload(payload) {
+            #[cfg(anvil_shared_terminal)]
+            if self.terminal_output.as_ref().is_some_and(|output| {
+                output.apply_kitty_screen(payload, self.bstate_rc.get() == BlockState::AltScreen)
+            }) {
+                return;
+            }
             let status = if self.bstate_rc.get() == BlockState::AltScreen {
                 self.backend.reset_kitty_pipeline();
                 kitty_graphics::FeedStatus::Skipped

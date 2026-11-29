@@ -4,7 +4,7 @@
 # and know each command's exit code, plus OSC 7 so it tracks the working dir.
 #
 # Source from ~/.bashrc, e.g.
-#     [[ $TERM_PROGRAM == anvil ]] && source /path/to/anvil.bash
+#     [[ $TERM_PROGRAM == anvil || $TERM_PROGRAM == anvil-kitty ]] && source /path/to/anvil.bash
 # or unconditionally:
 #     source /path/to/anvil.bash
 #
@@ -269,7 +269,7 @@ __anvil_prompt_command() {
 
 unset PROMPT_COMMAND
 PROMPT_COMMAND=__anvil_prompt_command
-export TERM_PROGRAM=anvil
+[[ ${TERM_PROGRAM:-} == anvil-kitty ]] || export TERM_PROGRAM=anvil
 # Capture at top-level: non-inherited DEBUG traps are hidden from trap -p
 # inside ordinary functions. The metadata policy needs this exact observation.
 __anvil_active_traps=

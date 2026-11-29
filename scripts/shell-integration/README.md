@@ -12,13 +12,13 @@ Source the file matching your shell from its rc file:
 Example (bash):
 
 ```bash
-[[ $TERM_PROGRAM == anvil ]] && source /path/to/anvil.bash
+[[ $TERM_PROGRAM == anvil || $TERM_PROGRAM == anvil-kitty ]] && source /path/to/anvil.bash
 ```
 
 Example (PowerShell):
 
 ```powershell
-if ($env:TERM_PROGRAM -eq 'anvil') { . /path/to/anvil.ps1 }
+if ($env:TERM_PROGRAM -in 'anvil', 'anvil-kitty') { . /path/to/anvil.ps1 }
 ```
 
 The PowerShell script requires PSReadLine (bundled with pwsh 7+; preinstalled

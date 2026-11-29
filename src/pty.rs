@@ -783,6 +783,15 @@ fn child_environment_options() -> child_env::ChildEnv<'static> {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) const GRAPHICS_TERM_PROGRAM: (&str, &str) = ("TERM_PROGRAM", "anvil-kitty");
+
+#[cfg(target_os = "linux")]
+pub(crate) const GRAPHICS_CHILD_ENV: [(&str, &str); 4] = {
+    let [term, vte, color] = jterm_gtk_view::INTERACTIVE_CHILD_ENV;
+    [term, vte, color, GRAPHICS_TERM_PROGRAM]
+};
+
 /// anvil's policy for the PTY boundary net.
 ///
 /// `strip_controls` stays off here: the boundary sees every keystroke and every
@@ -927,7 +936,7 @@ impl OwnedPty {
         enable_shell_token: bool,
     ) -> io::Result<Self> {
         let mut environment = env_extra.to_vec();
-        environment.extend(jterm_gtk_view::INTERACTIVE_CHILD_ENV);
+        environment.extend(GRAPHICS_CHILD_ENV);
         Self::spawn_inner(argv, cwd, &environment, enable_shell_token, true)
     }
 
@@ -1571,9 +1580,18 @@ impl OwnedPty {
     }
 
     pub(crate) fn try_resize(&self, cols: u16, rows: u16) -> io::Result<()> {
+        self.try_resize_with_pixels(cols, rows, (0, 0))
+    }
+
+    pub(crate) fn try_resize_with_pixels(
+        &self,
+        cols: u16,
+        rows: u16,
+        pixels: (u16, u16),
+    ) -> io::Result<()> {
         #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
         if let Some(session) = &self.shared_session {
-            return session.resize(cols, rows);
+            return session.resize_with_pixels(cols, rows, pixels);
         }
         let guard = self
             .master
@@ -1585,8 +1603,8 @@ impl OwnedPty {
         let ws = libc::winsize {
             ws_row: rows,
             ws_col: cols,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
+            ws_xpixel: pixels.0,
+            ws_ypixel: pixels.1,
         };
         if unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCSWINSZ, &ws) } == -1 {
             return Err(io::Error::last_os_error());
@@ -2349,6 +2367,16 @@ impl jterm_gtk_view::Pty for OwnedPty {
 
     fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
         self.try_resize(cols, rows)
+            .map_err(|error| error.to_string())
+    }
+
+    fn resize_with_pixels(
+        &self,
+        cols: u16,
+        rows: u16,
+        pixels: Option<(u16, u16)>,
+    ) -> Result<(), String> {
+        self.try_resize_with_pixels(cols, rows, pixels.unwrap_or_default())
             .map_err(|error| error.to_string())
     }
 
