@@ -3529,10 +3529,10 @@ fn main() {
                 .build();
             vim9_ide::install_shell_host(application.upcast_ref());
             let app = RelmApp::from_app(application)
-            // anvil has already parsed its command line. Passing only argv[0]
-            // prevents GApplication from rejecting our launch options as
-            // unknown GTK options during its second-stage initialization.
-            .with_args(vec!["anvil".to_string()]);
+                // anvil has already parsed its command line. Passing only argv[0]
+                // prevents GApplication from rejecting our launch options as
+                // unknown GTK options during its second-stage initialization.
+                .with_args(vec!["anvil".to_string()]);
             app.run::<AppModel>(options);
         }
     }

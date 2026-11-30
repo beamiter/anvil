@@ -36,7 +36,8 @@ impl ActiveTerminalOutput {
     }
 
     pub(super) fn apply_kitty_screen(&self, payload: &[u8], alternate: bool) -> bool {
-        self.kitty.forward(payload, alternate, |bytes| self.apply(bytes))
+        self.kitty
+            .forward(payload, alternate, |bytes| self.apply(bytes))
     }
 
     pub(super) fn finish(&self, status: PtyExit) {

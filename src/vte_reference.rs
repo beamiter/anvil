@@ -98,9 +98,10 @@ pub(crate) fn hit(terminal: &Terminal, x: f64, y: f64) -> Option<DelimitedRefere
     {
         let soft_wraps = soft_wraps_at(terminal, first, selected_row, &rows);
         if soft_wraps.contains(&true) {
-            if let Some(reference) = detect_explicit_file_references_with_wrapping(&rows, &soft_wraps)
-                .into_iter()
-                .find(&contains_click)
+            if let Some(reference) =
+                detect_explicit_file_references_with_wrapping(&rows, &soft_wraps)
+                    .into_iter()
+                    .find(&contains_click)
             {
                 return Some(reference);
             }

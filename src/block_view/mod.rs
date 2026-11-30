@@ -5362,7 +5362,8 @@ fn replay_finished_output(
         };
         // Replaying to ANSI makes an erased margin indistinguishable from a
         // printed space. Obtain the file-read restrictions from the capture.
-        let source = FinishedDocument::project_for_display(&String::from_utf8_lossy(bytes), winsize);
+        let source =
+            FinishedDocument::project_for_display(&String::from_utf8_lossy(bytes), winsize);
         if source.clipped || !source.document.archive.file_reference_blockers.is_empty() {
             replayed.file_reference_proof = Some(source);
         }
@@ -5435,9 +5436,8 @@ impl BlockCardPreparation {
         let (capture_cols, capture_rows) = capture_size;
         let same_geometry =
             capture_cols == display_size.0 && (capture_rows == 0 || capture_rows == display_size.1);
-        let display_projection = (projection.clipped && !same_geometry).then(|| {
-            project_finished_card(&replayed.with_ansi, (display_size.0, 0), proof)
-        });
+        let display_projection = (projection.clipped && !same_geometry)
+            .then(|| project_finished_card(&replayed.with_ansi, (display_size.0, 0), proof));
         let output_rows = blocks::output_visual_row_count_with_plain(
             &replayed.with_ansi,
             replayed
@@ -10239,11 +10239,7 @@ impl RenderBackend for BlockBackend {
                     .or(display_projection)
                     .or_else(|| {
                         payload.file_reference_proof.as_ref().map(|proof| {
-                            project_finished_card(
-                                output_with_ansi,
-                                (display_cols, 0),
-                                Some(proof),
-                            )
+                            project_finished_card(output_with_ansi, (display_cols, 0), Some(proof))
                         })
                     }),
             )

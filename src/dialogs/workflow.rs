@@ -315,9 +315,7 @@ impl Component for WorkflowModel {
                     return true.into();
                 }
                 if !state.intersects(
-                    ModifierType::CONTROL_MASK
-                        | ModifierType::ALT_MASK
-                        | ModifierType::SUPER_MASK,
+                    ModifierType::CONTROL_MASK | ModifierType::ALT_MASK | ModifierType::SUPER_MASK,
                 ) {
                     return false.into();
                 }
@@ -376,7 +374,11 @@ impl Component for WorkflowModel {
                 widgets.error_label.set_visible(false);
 
                 let form = ArgsForm::new(workflow);
-                update_workflow_preview_and_missing(&form, &widgets.preview, &widgets.missing_label);
+                update_workflow_preview_and_missing(
+                    &form,
+                    &widgets.preview,
+                    &widgets.missing_label,
+                );
                 let mut rows = self.rows.guard();
                 rows.clear();
                 for (index, arg) in form.args().iter().enumerate() {
