@@ -5,14 +5,18 @@ pub mod handoff;
 pub mod history;
 pub mod notice;
 pub mod proposal;
+mod provider_card;
 pub mod pty_session;
 pub mod shell_identity;
 pub mod voice_text;
+pub mod work_card;
 pub use companion_core::geometry::{choose, Placement};
 pub use companion_protocol::*;
 pub use dialogue_save::DialogueSave;
 pub use eva_character_atlas as atlas;
 use std::{
+    io,
+    os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
     sync::{mpsc, Arc},
     time::Duration,
 };
@@ -135,6 +139,11 @@ pub struct HostGate {
     notices_supported: bool,
     proposals_supported: bool,
     delegation_supported: bool,
+    conversation_supported: bool,
+    provider_controls_supported: bool,
+    proactivity_supported: bool,
+    conversation_transfer_supported: bool,
+    dialogue_progress_supported: bool,
 }
 impl HostGate {
     pub fn new(host: Host) -> Self {
@@ -172,15 +181,32 @@ impl HostGate {
             notices_supported: false,
             proposals_supported: false,
             delegation_supported: false,
+            conversation_supported: false,
+            provider_controls_supported: false,
+            proactivity_supported: false,
+            conversation_transfer_supported: false,
+            dialogue_progress_supported: false,
         }
     }
     /// The current connection negotiated `CognitionDelegationV1`.
     pub fn delegation_supported(&self) -> bool {
         self.delegation_supported
     }
+    pub fn provider_controls_supported(&self) -> bool {
+        self.provider_controls_supported
+    }
+    pub fn conversation_supported(&self) -> bool {
+        self.conversation_supported
+    }
+    pub fn conversation_transfer_supported(&self) -> bool {
+        self.conversation_transfer_supported
+    }
     /// The current connection negotiated `CognitionProposalV1`.
     pub fn proposals_supported(&self) -> bool {
         self.proposals_supported
+    }
+    pub fn proactivity_supported(&self) -> bool {
+        self.proactivity_supported
     }
     /// The current connection negotiated `CognitionNoticeV1`.
     pub fn notices_supported(&self) -> bool {
@@ -318,6 +344,9 @@ impl HostGate {
     pub fn has_connection(&self) -> bool {
         self.boot.is_some() && (!self.modern || self.connection_nonce.is_some())
     }
+    pub fn admits_work_card(&self) -> bool {
+        self.has_connection() && self.admitted && self.withdrawal.is_none()
+    }
     pub fn token(&self) -> Option<&Token> {
         if self.modern && (!self.admitted || self.withdrawal.is_some()) {
             return None;
@@ -386,7 +415,12 @@ impl HostGate {
         self.voice_text_supported = false;
         self.notices_supported = false;
         self.proposals_supported = false;
+        self.proactivity_supported = false;
         self.delegation_supported = false;
+        self.conversation_supported = false;
+        self.provider_controls_supported = false;
+        self.conversation_transfer_supported = false;
+        self.dialogue_progress_supported = false;
         self.connection_nonce = None;
         self.admitted = false;
         self.admission_epoch = 0;
@@ -422,7 +456,16 @@ impl HostGate {
                 self.voice_text_supported = features.contains(&HostFeature::VoiceTextV1);
                 self.notices_supported = features.contains(&HostFeature::CognitionNoticeV1);
                 self.proposals_supported = features.contains(&HostFeature::CognitionProposalV1);
+                self.proactivity_supported = features.contains(&HostFeature::ProactivityControlsV1);
                 self.delegation_supported = features.contains(&HostFeature::CognitionDelegationV1);
+                self.provider_controls_supported =
+                    features.contains(&HostFeature::ProviderControlsV1);
+                self.conversation_supported =
+                    features.contains(&HostFeature::ConversationContextV1);
+                self.conversation_transfer_supported =
+                    features.contains(&HostFeature::ConversationTransferV1);
+                self.dialogue_progress_supported =
+                    features.contains(&HostFeature::DialogueProgressV1);
                 self.connection_generation = self.connection_generation.saturating_add(1);
                 self.admission_generation = self.admission_generation.saturating_add(1);
                 self.admitted = false;
@@ -686,17 +729,202 @@ enum WorkerEvent {
     Reply(Reply),
     Disconnected,
 }
+
+/// The control data stays in bounded queues. The eventfd only signals work.
+struct ControlWake(OwnedFd);
+
+impl ControlWake {
+    fn new() -> io::Result<Self> {
+        // The returned descriptor is unique, nonblocking, and closed on exec.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    fn notify(&self) {
+        let value = 1u64.to_ne_bytes();
+        loop {
+            // An eventfd that is already full remains readable.
+            if unsafe { libc::write(self.0.as_raw_fd(), value.as_ptr().cast(), value.len()) } >= 0
+                || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted
+            {
+                return;
+            }
+        }
+    }
+
+    fn clear(&self) -> io::Result<()> {
+        let mut count = [0u8; 8];
+        loop {
+            if unsafe { libc::read(self.0.as_raw_fd(), count.as_mut_ptr().cast(), count.len()) }
+                >= 0
+            {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            match error.kind() {
+                io::ErrorKind::WouldBlock => return Ok(()),
+                io::ErrorKind::Interrupted => continue,
+                _ => return Err(error),
+            }
+        }
+    }
+}
+const WORKER_QUEUE_CAPACITY: usize = 64;
+
+type PassiveMetadata = Arc<std::sync::Mutex<[Option<Request>; 3]>>;
+
+struct HostWorker<W> {
+    control: Arc<ControlWake>,
+    requests: mpsc::Receiver<Request>,
+    events: mpsc::SyncSender<WorkerEvent>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    metadata: PassiveMetadata,
+    host: Host,
+    wake: W,
+    delegates: bool,
+    native_x11_window: Option<u32>,
+}
+
+impl<W: Fn()> HostWorker<W> {
+    fn stopped(&self) -> bool {
+        self.stop.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn run(self) {
+        let session = std::env::var("XDG_SESSION_ID").unwrap_or_default();
+        let path = std::env::var_os("EVA_COMPANION_SOCKET")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_default())
+                    .join("jcompanion/eva.sock")
+            });
+        let mut disconnected_notice = false;
+        let mut level = FEATURES.len() - usize::from(!self.delegates)
+            + usize::from(self.native_x11_window.is_some());
+        while !self.stopped() {
+            if self
+                .connected(&path, &session, &mut level, &mut disconnected_notice)
+                .is_ok()
+            {
+                break;
+            }
+            if !disconnected_notice {
+                // If delivery fails, terminate and let the GUI observe channel closure.
+                let sent = self.events.try_send(WorkerEvent::Disconnected);
+                (self.wake)();
+                if sent.is_err() {
+                    break;
+                }
+                disconnected_notice = true;
+            }
+            for _ in 0..20 {
+                if self.stopped() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+
+    fn connected(
+        &self,
+        path: &std::path::Path,
+        session: &str,
+        level: &mut usize,
+        disconnected_notice: &mut bool,
+    ) -> io::Result<()> {
+        let mut features = worker_features(*level, self.delegates);
+        if self.native_x11_window.is_some() && *level > features.len() {
+            features.push(HostFeature::X11LossV1);
+        }
+        let mut client = companion_client::Client::connect_with_features(
+            path,
+            session,
+            self.host.clone(),
+            features,
+        )?;
+        let mut accepted = false;
+        loop {
+            // An enqueue after this clear still leaves a signal for the next wait.
+            // Check shutdown after clearing so its wake cannot be consumed and lost.
+            self.control.clear()?;
+            if self.stopped() {
+                return Ok(());
+            }
+            if !client.boot_id().is_empty() {
+                self.flush(&mut client)?;
+            }
+            let replies = client.poll()?;
+            if replies.is_empty() {
+                client.wait_for_activity(self.control.0.as_fd())?;
+                continue;
+            }
+            if *level > 1 && predates_features(&replies, accepted) {
+                *level -= 1;
+            }
+            let accepted_native_window = !accepted && replies.iter().any(|reply| {
+                matches!(reply, Reply::HostAccepted { features, .. } if features.contains(&HostFeature::X11LossV1))
+            });
+            if let Some(window_xid) = self.native_x11_window.filter(|_| accepted_native_window) {
+                client.send(Request::X11LossClaim { window_xid })?;
+            }
+            accepted |= replies
+                .iter()
+                .any(|reply| matches!(reply, Reply::HostAccepted { .. }));
+            let reconnect = replies.iter().any(requires_reconnect);
+            for reply in replies {
+                self.events
+                    .try_send(WorkerEvent::Reply(reply))
+                    .map_err(|_| io::Error::other("GUI event queue saturated"))?;
+            }
+            *disconnected_notice = false;
+            (self.wake)();
+            if reconnect {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "daemon rejected session; reconnect required",
+                ));
+            }
+            // A handshake can unlock queued controls and EOF can follow the
+            // final frame. Check both before blocking again.
+        }
+    }
+
+    fn flush(&self, client: &mut companion_client::Client) -> io::Result<()> {
+        let [focus, geometry, input] = self
+            .metadata
+            .lock()
+            .map(|mut latest| std::mem::take(&mut *latest))
+            .map_err(|_| io::Error::other("metadata lock poisoned"))?;
+        for request in [geometry, focus, input].into_iter().flatten() {
+            client.send(request)?;
+        }
+        for request in self.requests.try_iter().take(WORKER_QUEUE_CAPACITY) {
+            client.send(request)?;
+        }
+        Ok(())
+    }
+}
+
 /// GUI owner; do not create one per split, block, history entry or preview.
 pub struct SharedHost {
     pub gate: HostGate,
     tx: mpsc::SyncSender<Request>,
     rx: mpsc::Receiver<WorkerEvent>,
     stop: Arc<std::sync::atomic::AtomicBool>,
+    control_wake: Option<Arc<ControlWake>>,
     failed: bool,
-    metadata: Arc<std::sync::Mutex<[Option<Request>; 3]>>,
+    metadata: PassiveMetadata,
     dialogue: std::collections::VecDeque<Reply>,
     memory: std::collections::VecDeque<Reply>,
     context_access: std::collections::VecDeque<Reply>,
+    conversation: Option<Reply>,
+    conversation_transfer: Option<Reply>,
+    proactivity: Option<(ContextRef, Option<ProactivityView>)>,
+    withdrawal_generation: u64,
     /// Read-only history page for this window; see [`history::HistoryView`].
     pub history: history::HistoryView,
     /// Outcome of explicit voice-text requests; see [`voice_text::VoiceTextStatus`].
@@ -707,21 +935,32 @@ pub struct SharedHost {
     pub proposals: proposal::ProposalBoard,
     /// Agent handoffs into this window's task composer; see [`handoff::HandoffBoard`].
     pub handoffs: handoff::HandoffBoard,
+    pub provider_card: work_card::ProviderCard,
     handoff_generation: u64,
 }
-const FEATURES: [HostFeature; 6] = [
+const FEATURES: [HostFeature; 11] = [
     HostFeature::WithdrawalResumeV1,
     HostFeature::DialogueHistoryV1,
     HostFeature::VoiceTextV1,
     HostFeature::CognitionNoticeV1,
     HostFeature::CognitionProposalV1,
     HostFeature::CognitionDelegationV1,
+    HostFeature::ConversationContextV1,
+    HostFeature::DialogueProgressV1,
+    HostFeature::ConversationTransferV1,
+    HostFeature::ProviderControlsV1,
+    HostFeature::ProactivityControlsV1,
 ];
 /// The first `level` features a modern host asks for. An older coordinator
 /// rejects a longer list as a schema error before admission; the worker then
 /// retries one level shorter and the missing features stay unavailable.
-fn worker_features(level: usize) -> Vec<HostFeature> {
-    FEATURES[..level.clamp(1, FEATURES.len())].to_vec()
+fn worker_features(level: usize, delegates: bool) -> Vec<HostFeature> {
+    FEATURES
+        .iter()
+        .copied()
+        .filter(|feature| delegates || *feature != HostFeature::CognitionDelegationV1)
+        .take(level.max(1))
+        .collect()
 }
 fn predates_features(replies: &[Reply], accepted: bool) -> bool {
     !accepted
@@ -738,7 +977,7 @@ impl SharedHost {
         capability: RetirementCapability,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
-        Self::from_env_with(app, capability, wake, FEATURES.len() - 1)
+        Self::from_env_with(app, capability, wake, false, None)
     }
     /// A host that can open its own task composer for an approved handoff.
     pub fn from_env_delegating(
@@ -746,13 +985,23 @@ impl SharedHost {
         capability: RetirementCapability,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
-        Self::from_env_with(app, capability, wake, FEATURES.len())
+        Self::from_env_with(app, capability, wake, true, None)
+    }
+    /// Opt in using only the pinned, native drawing window of this host.
+    pub fn from_env_delegating_with_x11(
+        app: &str,
+        capability: RetirementCapability,
+        native_x11_window: Option<u32>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        Self::from_env_with(app, capability, wake, true, native_x11_window.filter(|xid| *xid != 0))
     }
     fn from_env_with(
         app: &str,
         capability: RetirementCapability,
         wake: impl Fn() + Send + Sync + 'static,
-        max_level: usize,
+        delegates: bool,
+        native_x11_window: Option<u32>,
     ) -> Self {
         let host = Host {
             id: format!("{app}-{}", uuid::Uuid::new_v4()),
@@ -760,115 +1009,49 @@ impl SharedHost {
             surface_id: "eva-overlay".into(),
             retirement: capability,
         };
-        let (tx, requests) = mpsc::sync_channel(64);
-        let (events, rx) = mpsc::sync_channel(64);
+        let (tx, requests) = mpsc::sync_channel(WORKER_QUEUE_CAPACITY);
+        let (events, rx) = mpsc::sync_channel(WORKER_QUEUE_CAPACITY);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stopping = stop.clone();
+        let control_wake = ControlWake::new().ok().map(Arc::new);
         let metadata = Arc::new(std::sync::Mutex::new([None, None, None]));
-        let worker_metadata = metadata.clone();
-        let worker_host = host.clone();
-        let wake = Arc::new(wake);
-        let spawned = std::thread::Builder::new()
-            .name(format!("{app}-eva-ipc"))
-            .spawn(move || {
-                let session = std::env::var("XDG_SESSION_ID").unwrap_or_default();
-                let path = std::env::var_os("EVA_COMPANION_SOCKET")
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| {
-                        std::path::PathBuf::from(
-                            std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_default(),
-                        )
-                        .join("jcompanion/eva.sock")
-                    });
-                let mut disconnected_notice = false;
-                let mut level = max_level.clamp(1, FEATURES.len());
-                while !stopping.load(std::sync::atomic::Ordering::Relaxed) {
-                    let result = (|| -> std::io::Result<()> {
-                        let mut client = companion_client::Client::connect_with_features(
-                            &path,
-                            &session,
-                            worker_host.clone(),
-                            worker_features(level),
-                        )?;
-                        let mut accepted = false;
-                        while !stopping.load(std::sync::atomic::Ordering::Relaxed) {
-                            if !client.boot_id().is_empty() {
-                                let pending = if let Ok(mut latest) = worker_metadata.lock() {
-                                    std::mem::take(&mut *latest)
-                                } else {
-                                    return Err(std::io::Error::other("metadata lock poisoned"));
-                                };
-                                // Geometry precedes focus, but task results and user intents remain ordered controls.
-                                let [focus, geometry, input] = pending;
-                                for request in [geometry, focus, input].into_iter().flatten() {
-                                    client.send(request)?;
-                                }
-                                while let Ok(request) = requests.try_recv() {
-                                    client.send(request)?;
-                                }
-                            }
-                            let replies = client.poll()?;
-                            if !replies.is_empty() {
-                                if level > 1 && predates_features(&replies, accepted) {
-                                    level -= 1;
-                                }
-                                accepted |= replies
-                                    .iter()
-                                    .any(|r| matches!(r, Reply::HostAccepted { .. }));
-                                let reconnect = replies.iter().any(requires_reconnect);
-                                for reply in replies {
-                                    events.try_send(WorkerEvent::Reply(reply)).map_err(|_| {
-                                        std::io::Error::other("GUI event queue saturated")
-                                    })?;
-                                }
-                                disconnected_notice = false;
-                                wake();
-                                if reconnect {
-                                    return Err(std::io::Error::new(
-                                        std::io::ErrorKind::ConnectionAborted,
-                                        "daemon rejected session; reconnect required",
-                                    ));
-                                }
-                            }
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
-                        Ok(())
-                    })();
-                    if result.is_ok() {
-                        break;
-                    }
-                    if !disconnected_notice {
-                        // If delivery itself fails, terminate and let the GUI observe channel closure.
-                        if events.try_send(WorkerEvent::Disconnected).is_err() {
-                            wake();
-                            break;
-                        }
-                        wake();
-                        disconnected_notice = true;
-                    }
-                    for _ in 0..20 {
-                        if stopping.load(std::sync::atomic::Ordering::Relaxed) {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                }
-            });
+        let spawned = control_wake.as_ref().cloned().is_some_and(|control| {
+            let worker = HostWorker {
+                control,
+                requests,
+                events,
+                stop: stop.clone(),
+                metadata: metadata.clone(),
+                host: host.clone(),
+                wake,
+                delegates,
+                native_x11_window,
+            };
+            std::thread::Builder::new()
+                .name(format!("{app}-eva-ipc"))
+                .spawn(move || worker.run())
+                .is_ok()
+        });
         Self {
             gate: HostGate::new_modern(host),
             tx,
             rx,
             stop,
-            failed: spawned.is_err(),
+            control_wake,
+            failed: !spawned,
             metadata,
             dialogue: Default::default(),
             memory: Default::default(),
             context_access: Default::default(),
+            conversation: None,
+            conversation_transfer: None,
+            proactivity: None,
+            withdrawal_generation: 0,
             history: Default::default(),
             voice_text: Default::default(),
             notices: Default::default(),
             proposals: Default::default(),
             handoffs: Default::default(),
+            provider_card: Default::default(),
             handoff_generation: 0,
         }
     }
@@ -1022,16 +1205,77 @@ impl SharedHost {
         let mut changed = false;
         loop {
             match self.rx.try_recv() {
-                Ok(WorkerEvent::Reply(r)) => {
+                Ok(WorkerEvent::Reply(mut r)) => {
                     changed = true;
+                    if matches!(r, Reply::DialogueHistoryWithdrawn { .. }) {
+                        self.clear_work_card();
+                    }
+                    if matches!(r, Reply::ConversationContext { .. }) {
+                        if self.gate.conversation_supported {
+                            self.conversation = Some(r);
+                        }
+                        continue;
+                    }
+                    if matches!(r, Reply::ConversationTransfer { .. }) {
+                        if self.gate.conversation_transfer_supported {
+                            self.conversation_transfer = Some(r);
+                        }
+                        continue;
+                    }
+                    if let Reply::DialogueProgress {
+                        turn_id,
+                        context,
+                        phase,
+                    } = r
+                    {
+                        if !self.gate.dialogue_progress_supported {
+                            continue;
+                        }
+                        let status = match phase {
+                            DialoguePhase::WaitingProvider => "waiting_provider",
+                            DialoguePhase::UsingTool { name } => match name.as_str() {
+                                "get_task_status" => "using_tool_get_task_status",
+                                "search_memory" => "using_tool_search_memory",
+                                "list_goals" => "using_tool_list_goals",
+                                _ => "using_tool",
+                            },
+                        };
+                        // Existing native cards share the dialogue render path.
+                        r = Reply::Dialogue {
+                            turn_id,
+                            context,
+                            status: status.into(),
+                            reply: None,
+                        };
+                    }
+                    if self.gate.provider_controls_supported && self.provider_card.observe(&r) {
+                        continue;
+                    }
+                    if let Reply::ProactivityState { context, view } = &r {
+                        if self.gate.proactivity_supported && self.gate.admits_work_card() {
+                            if let Some((_, current)) = self
+                                .proactivity
+                                .as_mut()
+                                .filter(|(expected, _)| expected == context)
+                            {
+                                *current = Some(view.clone());
+                            }
+                        }
+                        continue;
+                    }
                     if self.history.observe(&r) || self.voice_text.observe(&r) {
                         continue;
                     }
                     if matches!(
                         &r,
-                        Reply::CognitionNotice { .. } | Reply::CognitionNoticeWithdrawn { .. }
+                        Reply::CognitionNotice { .. }
+                            | Reply::CognitionNoticeWithdrawn { .. }
+                            | Reply::CognitionNoticeRevoked { .. }
                     ) {
-                        if self.gate.notices_supported {
+                        if self.gate.notices_supported
+                            && (!matches!(&r, Reply::CognitionNoticeRevoked { .. })
+                                || self.gate.proactivity_supported)
+                        {
                             self.notices.observe(&r);
                         }
                         continue;
@@ -1057,7 +1301,7 @@ impl SharedHost {
                         if self.context_access.len() >= 8 {
                             self.gate.disconnect();
                             self.failed = true;
-                            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                            self.stop_worker();
                             return true;
                         }
                         self.context_access.push_back(r);
@@ -1067,7 +1311,7 @@ impl SharedHost {
                         if self.dialogue.len() >= 32 {
                             self.gate.disconnect();
                             self.failed = true;
-                            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                            self.stop_worker();
                             return true;
                         }
                         self.dialogue.push_back(r);
@@ -1085,7 +1329,7 @@ impl SharedHost {
                         if self.memory.len() >= 32 {
                             self.gate.disconnect();
                             self.failed = true;
-                            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                            self.stop_worker();
                             return true;
                         }
                         self.memory.push_back(r);
@@ -1101,16 +1345,21 @@ impl SharedHost {
                 Ok(WorkerEvent::Disconnected) => {
                     self.gate.disconnect();
                     self.history.disconnected();
+                    self.clear_work_card();
                     changed = true;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.gate.disconnect();
                     self.history.disconnected();
+                    self.clear_work_card();
                     self.failed = true;
                     return true;
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
             }
+        }
+        if !self.gate.provider_controls_supported || self.failed {
+            self.provider_card.disconnect();
         }
         if !self.gate.history_supported || self.failed {
             // Every disconnect path, including bounded-queue failures.
@@ -1138,6 +1387,79 @@ impl SharedHost {
         }
         self.flush_controls();
         changed
+    }
+    fn clear_work_card(&mut self) {
+        self.withdrawal_generation = self.withdrawal_generation.wrapping_add(1);
+        self.conversation = None;
+        self.conversation_transfer = None;
+        self.proactivity = None;
+        self.dialogue.clear();
+        self.context_access.clear();
+        self.memory.clear();
+    }
+    pub fn inspect_provider(&mut self) {
+        if self.gate.admits_work_card() && self.gate.provider_controls_supported {
+            self.send(Request::ProviderInspect {});
+        }
+    }
+    pub fn set_cloud_mode(&mut self, mode: provider::CloudMode) -> Result<(), &'static str> {
+        if !self.gate.admits_work_card() || !self.gate.provider_controls_supported {
+            return Err("Provider settings are unavailable.");
+        }
+        self.send(Request::ProviderSetMode { mode });
+        Ok(())
+    }
+    pub fn proactivity(&self, context: &ContextRef) -> Option<&ProactivityView> {
+        if !self.gate.proactivity_supported || !self.gate.admits_work_card() {
+            return None;
+        }
+        self.proactivity
+            .as_ref()
+            .filter(|(current, _)| current == context)?
+            .1
+            .as_ref()
+    }
+
+    pub fn control_proactivity(
+        &mut self,
+        context: &ContextRef,
+        action: ProactivityAction,
+    ) -> Result<(), &'static str> {
+        if self.failed || !self.gate.proactivity_supported || !self.gate.admits_work_card() {
+            return Err("Temporary suggestion controls are unavailable.");
+        }
+        if self
+            .proactivity
+            .as_ref()
+            .is_none_or(|(current, _)| current != context)
+        {
+            return Err("The task or window context changed.");
+        }
+        self.send(Request::ProactivityControl {
+            context: context.clone(),
+            action,
+        });
+        Ok(())
+    }
+    pub fn check_provider(
+        &mut self,
+        role: provider::ModelRole,
+        live: bool,
+    ) -> Result<(), &'static str> {
+        if !self.gate.admits_work_card() || !self.gate.provider_controls_supported {
+            return Err("Connection checks are unavailable.");
+        }
+        self.send(Request::ProviderCheck { role, live });
+        Ok(())
+    }
+    pub fn work_card_withdrawal_generation(&self) -> u64 {
+        self.withdrawal_generation
+    }
+    pub fn take_conversation(&mut self) -> Option<Reply> {
+        self.conversation.take()
+    }
+    pub fn take_conversation_transfer(&mut self) -> Option<Reply> {
+        self.conversation_transfer.take()
     }
     pub fn take_context_access(&mut self) -> Option<Reply> {
         self.context_access.pop_front()
@@ -1179,6 +1501,15 @@ impl SharedHost {
             Request::ContextObserved { context } => {
                 self.notices.context_changed(&context);
                 self.proposals.context_changed(&context);
+                if self.gate.proactivity_supported
+                    && self.gate.admits_work_card()
+                    && self
+                        .proactivity
+                        .as_ref()
+                        .is_none_or(|(current, _)| current != &context)
+                {
+                    self.proactivity = Some((context.clone(), None));
+                }
                 self.send_metadata(HostMetadata::ContextObserved { context })
             }
             request => self.send_control(request),
@@ -1219,14 +1550,26 @@ impl SharedHost {
         if let Some(slot) = slot {
             if let Ok(mut latest) = self.metadata.lock() {
                 latest[slot] = Some(request);
+                self.notify_worker();
                 return;
             }
         }
         if self.tx.try_send(request).is_err() {
             self.gate.disconnect();
             self.failed = true;
-            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.stop_worker();
+        } else {
+            self.notify_worker();
         }
+    }
+    fn notify_worker(&self) {
+        if let Some(wake) = &self.control_wake {
+            wake.notify();
+        }
+    }
+    fn stop_worker(&self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.notify_worker();
     }
     pub fn frame_presented(&mut self, serial: u64) {
         if let Some(request) = self.gate.frame_presented(serial) {
@@ -1254,7 +1597,7 @@ impl SharedHost {
 }
 impl Drop for SharedHost {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.stop_worker();
     }
 }
 
@@ -1465,16 +1808,22 @@ mod tests {
             tx,
             rx,
             stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            control_wake: None,
             failed: false,
             metadata: Arc::new(std::sync::Mutex::new([None, None, None])),
             dialogue: Default::default(),
             memory: Default::default(),
             context_access: Default::default(),
+            conversation: None,
+            conversation_transfer: None,
+            proactivity: None,
+            withdrawal_generation: 0,
             history: Default::default(),
             voice_text: Default::default(),
             notices: Default::default(),
             proposals: Default::default(),
             handoffs: Default::default(),
+            provider_card: Default::default(),
             handoff_generation: 0,
         };
         for n in 0..1000 {
@@ -1512,16 +1861,22 @@ mod tests {
             tx,
             rx,
             stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            control_wake: None,
             failed: false,
             metadata: Arc::new(std::sync::Mutex::new([None, None, None])),
             dialogue: Default::default(),
             memory: Default::default(),
             context_access: Default::default(),
+            conversation: None,
+            conversation_transfer: None,
+            proactivity: None,
+            withdrawal_generation: 0,
             history: Default::default(),
             voice_text: Default::default(),
             notices: Default::default(),
             proposals: Default::default(),
             handoffs: Default::default(),
+            provider_card: Default::default(),
             handoff_generation: 0,
         };
         let discovery = Reply::MemoryScopes {
@@ -1672,11 +2027,14 @@ mod modern_admission_tests {
             }],
             false
         ));
-        assert_eq!(worker_features(1), [HostFeature::WithdrawalResumeV1]);
-        for level in 1..=FEATURES.len() {
-            assert!(valid_host_features(&worker_features(level)));
+        assert_eq!(worker_features(1, false), [HostFeature::WithdrawalResumeV1]);
+        for delegates in [true, false] {
+            let all = worker_features(FEATURES.len(), delegates);
+            assert_eq!(all.contains(&HostFeature::CognitionDelegationV1), delegates);
+            for level in 1..=all.len() {
+                assert!(valid_host_features(&worker_features(level, delegates)));
+            }
         }
-        assert_eq!(worker_features(9).len(), FEATURES.len());
     }
     fn ready(nonce: &str, intent: u64, retired_token: Option<Token>) -> Reply {
         Reply::WithdrawalReady {

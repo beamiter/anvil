@@ -250,6 +250,7 @@ impl AppModel {
         }));
         let namespace = format!("anvil:{}", crate::config::config_file_path().display());
         let mut owned = std::collections::HashSet::new();
+        let mut attention_rows = Vec::new();
         for task in self.task_manager.tasks() {
             let Some(metadata) = self
                 .agent_runtime
@@ -312,6 +313,10 @@ impl AppModel {
                 projection.tags.clone_from(&shared.tags);
             }
             let presentation = projection.presentation();
+            attention_rows.push((
+                projection.clone(),
+                crate::eva_companion::attention_project(task),
+            ));
             rows.push(Row {
                 action: WorkspaceAction::Task(task.id, metadata),
                 title: projection.title.clone(),
@@ -346,5 +351,6 @@ impl AppModel {
         );
         self.workspace_navigation
             .sync(rows, &self.session_sidebar.filter());
+        crate::eva_companion::set_attention_rows(self.window.upcast_ref(), attention_rows);
     }
 }

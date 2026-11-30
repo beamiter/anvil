@@ -63,6 +63,7 @@ mod agent_workspace_ui;
 mod eva_companion;
 mod eva_companion_clip;
 mod eva_companion_paint;
+mod eva_task_attention;
 mod jsh_ops;
 #[path = "../vendor/jwm-remote/gtk.rs"]
 mod jwm_remote_gtk;
@@ -546,6 +547,8 @@ struct AppModel {
     pending_validation_pins:
         std::collections::HashMap<u64, crate::agent_task::PreparedTaskValidation>,
     agent_tasks_timer_armed: std::cell::Cell<bool>,
+    #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
+    workspace_task_watch: Option<jterm_gtk_view::WorkspaceChangeWatch>,
     /// Last Tasks button state sent to the top bar, to skip redundant updates.
     task_badge: std::cell::RefCell<Option<(bool, usize, Option<String>)>>,
     ai_conversation: Option<String>,
@@ -1699,11 +1702,16 @@ impl SimpleComponent for AppModel {
         let handoff_sink: eva_companion::HandoffSink = std::rc::Rc::new(move |handoff| {
             handoff_sender.input(AppMsg::EvaHandoff(handoff));
         });
+        let attention_sender = sender.clone();
+        let attention_sink: eva_companion::AttentionSink = std::rc::Rc::new(move |item| {
+            attention_sender.input(AppMsg::EvaInspectTask(item));
+        });
         eva_companion::install_with_handoffs(
             root.upcast_ref(),
             &workspace_body,
             "anvil",
             Some(handoff_sink),
+            Some(attention_sink),
         );
         content_paned.set_hexpand(true);
         workspace_shell::observe_layout(
@@ -1836,6 +1844,8 @@ impl SimpleComponent for AppModel {
             pending_task_creation: None,
             pending_validation_pins: std::collections::HashMap::new(),
             agent_tasks_timer_armed: std::cell::Cell::new(false),
+            #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
+            workspace_task_watch: None,
             task_badge: std::cell::RefCell::new(None),
             ai_conversation: None,
             command_suggestion: Rc::new(RefCell::new(None)),
@@ -2270,6 +2280,10 @@ impl SimpleComponent for AppModel {
         }
 
         model.sync_workspace_navigation();
+        #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
+        if !init.safe_mode {
+            model.install_workspace_task_wake(&sender);
+        }
         model.ensure_agent_tasks_timer(&sender);
         {
             let sender = sender.clone();
@@ -2472,7 +2486,17 @@ impl SimpleComponent for AppModel {
             AppMsg::ConnectPickedRemote(host) => self.connect_picked_remote(&host, &sender),
             AppMsg::TaskPanelAction(action) => self.execute_task_panel_action(action, &sender),
             AppMsg::EvaHandoff(handoff) => self.compose_eva_handoff(handoff, &sender),
+            AppMsg::EvaInspectTask(item) => {
+                if eva_companion::attention_current(self.window.upcast_ref(), &item) {
+                    self.workspace_action(
+                        workspace_navigation::Action::Inspect(item.conversation),
+                        &sender,
+                    );
+                }
+            }
             AppMsg::AgentTasksTick => self.agent_tasks_tick(&sender),
+            #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
+            AppMsg::WorkspaceTasksReady(changed) => self.workspace_tasks_ready(changed, &sender),
             AppMsg::ReloadConfig => self.reload_config(&sender),
             AppMsg::PaneLaunched(pane_id) => {
                 if let Some(request) = self.agent_session_pending.remove(&pane_id) {

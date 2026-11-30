@@ -1,7 +1,11 @@
 //! Bounded, content-free coordination protocol. Same-UID peers are not a security boundary.
 use serde::{Deserialize, Serialize};
 pub mod history;
+pub mod proactivity;
+pub mod provider;
 pub mod strict_json;
+pub mod x11_loss;
+pub use proactivity::{ProactivityAction, ProactivityStatus, ProactivityView};
 pub const VERSION: u16 = 1;
 pub const MAX_FRAME: usize = 65536;
 pub const MAX_REGIONS: usize = 64;
@@ -47,43 +51,70 @@ pub enum HostFeature {
     /// Agent-task handoffs into the host's own task composer, and their receipts.
     /// Requires proposals.
     CognitionDelegationV1,
+    /// Scoped recent dialogue and explicit controls for reusable selection consent.
+    ConversationContextV1,
+    /// Provider turn stage updates in addition to the original dialogue response.
+    DialogueProgressV1,
+    /// Explicit one-use moves of a conversation's clean working context.
+    ConversationTransferV1,
+    /// Per-turn model choice and local provider settings.
+    ProviderControlsV1,
+    /// Temporary, scoped suppression of model-initiated suggestions.
+    ProactivityControlsV1,
+    /// A GTK host may identify its single native X11 drawing surface.
+    X11LossV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
-    matches!(
-        features,
-        [HostFeature::WithdrawalResumeV1]
-            | [
-                HostFeature::WithdrawalResumeV1,
-                HostFeature::DialogueHistoryV1
-            ]
-            | [
-                HostFeature::WithdrawalResumeV1,
-                HostFeature::DialogueHistoryV1,
-                HostFeature::VoiceTextV1
-            ]
-            | [
-                HostFeature::WithdrawalResumeV1,
-                HostFeature::DialogueHistoryV1,
-                HostFeature::VoiceTextV1,
-                HostFeature::CognitionNoticeV1
-            ]
-            | [
-                HostFeature::WithdrawalResumeV1,
-                HostFeature::DialogueHistoryV1,
-                HostFeature::VoiceTextV1,
-                HostFeature::CognitionNoticeV1,
-                HostFeature::CognitionProposalV1
-            ]
-            | [
-                HostFeature::WithdrawalResumeV1,
-                HostFeature::DialogueHistoryV1,
-                HostFeature::VoiceTextV1,
-                HostFeature::CognitionNoticeV1,
-                HostFeature::CognitionProposalV1,
-                HostFeature::CognitionDelegationV1
-            ]
-    )
+    use HostFeature::*;
+    let required = [
+        WithdrawalResumeV1,
+        DialogueHistoryV1,
+        VoiceTextV1,
+        CognitionNoticeV1,
+        CognitionProposalV1,
+    ];
+    if features.len() <= required.len() {
+        return !features.is_empty() && required.starts_with(features);
+    }
+    if !features.starts_with(&required) {
+        return false;
+    }
+    if features.contains(&ConversationTransferV1) && !features.contains(&ConversationContextV1) {
+        return false;
+    }
+    let mut remaining = &features[required.len()..];
+    for optional in [
+        CognitionDelegationV1,
+        ConversationContextV1,
+        DialogueProgressV1,
+        ConversationTransferV1,
+        ProviderControlsV1,
+        ProactivityControlsV1,
+        X11LossV1,
+    ] {
+        if remaining.first() == Some(&optional) {
+            remaining = &remaining[1..];
+        }
+    }
+    remaining.is_empty()
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ConversationAction {
+    Inspect,
+    New,
+    Pause,
+    Resume,
+    Clear,
+    RevokeSelection,
+}
+
+pub fn valid_conversation_transfer_code(code: &str) -> bool {
+    code.len() == 32
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 pub const MAX_HANDOFF_TITLE: usize = 256;
 pub const MAX_HANDOFF_GOAL: usize = 4096;
@@ -388,6 +419,12 @@ pub struct ContextRef {
     pub revision: u64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DialoguePhase {
+    WaitingProvider,
+    UsingTool { name: String },
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SelectionEvidence {
     pub context: ContextRef,
@@ -584,6 +621,40 @@ pub enum Request {
         text: String,
         approved_selection: Option<SelectionEvidence>,
     },
+    DialogueStartRouted {
+        turn_id: String,
+        context: ContextRef,
+        text: String,
+        approved_selection: Option<SelectionEvidence>,
+        role: provider::ModelRole,
+    },
+    ProviderInspect {},
+    ProviderSetMode {
+        mode: provider::CloudMode,
+    },
+    ProviderCheck {
+        role: provider::ModelRole,
+        live: bool,
+    },
+    ConversationControl {
+        context: ContextRef,
+        action: ConversationAction,
+    },
+    /// Extend consent for the exact currently reviewed selection to this conversation.
+    ConversationSelectionGrant {
+        context: ContextRef,
+        consent_id: String,
+    },
+    ConversationTransferExport {
+        context: ContextRef,
+    },
+    ConversationTransferImport {
+        context: ContextRef,
+        code: String,
+    },
+    ConversationTransferRevoke {
+        context: ContextRef,
+    },
     DialogueCancel {
         turn_id: String,
     },
@@ -616,6 +687,11 @@ pub enum Request {
     /// The user dismissed this notice; the coordinator quiets that cause longer.
     CognitionNoticeDismissed {
         notice_id: String,
+    },
+    /// Explicit work-card control for model-initiated suggestions.
+    ProactivityControl {
+        context: ContextRef,
+        action: ProactivityAction,
     },
     /// The user approved the exact proposal shown (negotiated `CognitionProposalV1`).
     CognitionProposalApprove {
@@ -681,6 +757,19 @@ pub enum Request {
     CompositorHello {
         host: Host,
     },
+    X11LossClaim {
+        window_xid: u32,
+    },
+    X11LossObserver {
+        observer_generation: String,
+    },
+    X11LossEnrollment {
+        challenge: String,
+        binding: Option<x11_loss::X11SurfaceBinding>,
+    },
+    X11LossConfirmation {
+        receipt: x11_loss::X11LossReceipt,
+    },
     Prepared {
         epoch: u64,
     },
@@ -713,6 +802,15 @@ pub enum Request {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reply {
+    X11LossEnroll {
+        offer: x11_loss::X11Enrollment,
+    },
+    X11LossRetain {
+        binding_id: Option<String>,
+    },
+    X11LossDisarm {
+        binding_id: String,
+    },
     HostAccepted {
         boot_id: String,
         companion_id: String,
@@ -828,6 +926,31 @@ pub enum Reply {
         status: String,
         reply: Option<String>,
     },
+    DialogueProgress {
+        turn_id: String,
+        context: ContextRef,
+        phase: DialoguePhase,
+    },
+    ProviderState {
+        view: provider::ProviderView,
+    },
+    ProviderCheckResult {
+        view: provider::ConnectionTestView,
+    },
+    /// Metadata about the selected conversation and the exact history used in a turn.
+    ConversationContext {
+        context: ContextRef,
+        conversation_id: String,
+        paused: bool,
+        selection_expires_in_ms: Option<u64>,
+        turn_id: Option<String>,
+        used_turn_ids: Vec<String>,
+    },
+    ConversationTransfer {
+        context: ContextRef,
+        status: String,
+        code: Option<String>,
+    },
     DialogueHistory {
         request_id: u64,
         context: ContextRef,
@@ -854,6 +977,14 @@ pub enum Reply {
     /// Clear every displayed notice (desktop locked or unknown).
     CognitionNoticeWithdrawn {
         reason: String,
+    },
+    /// Clear one proactive notice while leaving requested task receipts intact.
+    CognitionNoticeRevoked {
+        notice_id: String,
+    },
+    ProactivityState {
+        context: ContextRef,
+        view: ProactivityView,
     },
     /// A reviewable suggestion for this host's context (negotiated `CognitionProposalV1`).
     CognitionProposal {
@@ -1024,6 +1155,20 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
         Request::HelloWithFeatures { features, .. } if !valid_host_features(features) => {
             return Err("invalid_host_features".into())
         }
+        Request::X11LossClaim { window_xid } if *window_xid == 0 => {
+            return Err("invalid_x11_loss_claim".into())
+        }
+        Request::X11LossObserver { observer_generation } if !identifier(observer_generation) => {
+            return Err("invalid_x11_loss_observer".into())
+        }
+        Request::X11LossEnrollment { challenge, binding }
+            if !identifier(challenge) || binding.as_ref().is_some_and(|binding| !binding.valid()) =>
+        {
+            return Err("invalid_x11_loss_enrollment".into())
+        }
+        Request::X11LossConfirmation { receipt } if !receipt.valid() => {
+            return Err("invalid_x11_loss_confirmation".into())
+        }
         Request::DialogueHistory {
             request_id,
             context,
@@ -1136,6 +1281,7 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
             return Err("invalid_voice_session".into())
         }
         Request::ContextObserved { context }
+        | Request::ProactivityControl { context, .. }
         | Request::MemoryUse { context, .. }
         | Request::ContextAccessGranted { context, .. }
             if !valid_context(context) =>
@@ -1212,6 +1358,13 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
             context,
             text,
             approved_selection,
+        }
+        | Request::DialogueStartRouted {
+            turn_id,
+            context,
+            text,
+            approved_selection,
+            ..
         } if !identifier(turn_id)
             || !valid_context(context)
             || text.is_empty()
@@ -1224,6 +1377,26 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
             }) =>
         {
             return Err("invalid_dialogue_context_or_limits".into())
+        }
+        Request::ConversationControl { context, .. } if !valid_context(context) => {
+            return Err("invalid_conversation_context".into())
+        }
+        Request::ConversationSelectionGrant {
+            context,
+            consent_id,
+        } if !valid_context(context) || !identifier(consent_id) => {
+            return Err("invalid_conversation_grant".into())
+        }
+        Request::ConversationTransferExport { context }
+        | Request::ConversationTransferRevoke { context }
+            if !valid_context(context) =>
+        {
+            return Err("invalid_conversation_transfer".into())
+        }
+        Request::ConversationTransferImport { context, code }
+            if !valid_context(context) || !valid_conversation_transfer_code(code) =>
+        {
+            return Err("invalid_conversation_transfer".into())
         }
         Request::DialogueCancel { turn_id } | Request::DialogueDisplayed { turn_id }
             if !identifier(turn_id) =>

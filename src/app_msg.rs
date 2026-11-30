@@ -406,9 +406,12 @@ pub(crate) enum AppMsg {
     TaskPanelAction(crate::agent_task_ui::TaskPanelAction),
     /// An approved Eva handoff: open the task composer prefilled.
     EvaHandoff(crate::eva_companion::EvaHandoff),
+    EvaInspectTask(crate::eva_task_attention::Item),
     /// Self-re-arming drain of native runtime events, worktree creation, and
     /// the diff worker.
     AgentTasksTick,
+    #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
+    WorkspaceTasksReady(bool),
     PaletteRunWorkflow(std::path::PathBuf, Option<u64>),
     AsciiOrganismHello(Option<u64>),
     InspectAsciiOrganism(Option<u64>),

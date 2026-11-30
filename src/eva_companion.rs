@@ -3,9 +3,19 @@ use relm4::gtk;
 mod close_rules;
 #[path = "eva_companion_scope.rs"]
 mod scope_rules;
+#[path = "gtk_work_controls.rs"]
+mod work_controls;
+#[path = "gtk_work_dock.rs"]
+mod work_dock;
+#[path = "gtk_work_wake.rs"]
+mod work_wake;
+#[path = "gtk_latency_trace.rs"]
+mod latency_trace;
 // One window-owned shared body. No PTY, output text, history or audio access.
+use crate::eva_task_attention;
 use companion_host::{self as host, atlas, Presence, Rect, Request};
 use gtk::prelude::*;
+use jterm_core::agent_workspace::WorkspaceRow;
 use std::{
     cell::RefCell,
     rc::Rc,
@@ -21,6 +31,7 @@ pub(crate) struct EvaHandoff {
     pub goal: String,
 }
 pub(crate) type HandoffSink = Rc<dyn Fn(EvaHandoff)>;
+pub(crate) type AttentionSink = Rc<dyn Fn(eva_task_attention::Item)>;
 /// What the task UI did with a handoff.
 pub(crate) enum HandoffReport {
     Opened,
@@ -135,11 +146,21 @@ fn focused_widget_blocks_body(widget: &gtk::Widget) -> bool {
 
 struct State {
     client: host::SharedHost,
+    wake: work_wake::WakeSender,
     handoff_sink: Option<HandoffSink>,
+    attention_sink: Option<AttentionSink>,
+    attention_rows: Vec<(WorkspaceRow, Option<String>)>,
+    attention_revision: u64,
     generation: u64,
     last_task: Option<(String, u64, host::TaskStatus)>,
     shell_panes: std::collections::HashMap<String, ShellPane>,
     active_turn: Option<(String, host::ContextRef)>,
+    card_menu: gtk::glib::WeakRef<gtk::ToggleButton>,
+    card_dock: std::rc::Weak<work_dock::WorkDock>,
+    terminal_grid: Option<work_dock::Grid>,
+    card_input: gtk::glib::WeakRef<gtk::TextView>,
+    card_selection: gtk::glib::WeakRef<gtk::Button>,
+    card_needs_you: gtk::glib::WeakRef<gtk::Expander>,
     dialogue_save: host::DialogueSave,
     history_rendered: u64,
     voice_text_rendered: u64,
@@ -161,7 +182,6 @@ struct State {
     pending_recall: bool,
     selection_request: Option<(host::ContextRef, String)>,
     selection_review: Option<host::SelectionEvidence>,
-    approved_selection: Option<host::SelectionEvidence>,
     memory_context: Option<host::ContextRef>,
     memory_review: Option<(host::ContextRef, host::MemoryReview)>,
     memory_entry: Option<host::MemoryEntry>,
@@ -195,6 +215,7 @@ struct State {
     pango_serial: u32,
     pango_context_id: usize,
     revision: u64,
+    latency: Option<latency_trace::Trace>,
     pending_frames: crate::gtk_presentation::PendingFrames<FrameDomain>,
     presentation_retry: crate::gtk_presentation::PresentationRetry,
     frame_sequence: crate::gtk_presentation::FrameSequence<FrameDomain>,
@@ -257,10 +278,16 @@ fn refresh_frame_clock(state: &Rc<RefCell<State>>, overlay: &gtk::Overlay, body:
     drop(s);
     let weak = Rc::downgrade(state);
     let surface = domain.surface.downgrade();
+    let realized_geometry = overlay.downgrade();
     let before = domain.clock.connect_before_paint(move |clock| {
         let (Some(state), Some(surface)) = (weak.upgrade(), surface.upgrade()) else { return; };
         if surface.is_destroyed() { return; }
         let Ok(mut s) = state.try_borrow_mut() else { return; };
+        if realized_geometry.upgrade().is_some_and(|overlay| {
+            (overlay.width(), overlay.height()) != (s.geometry.0, s.geometry.1)
+        }) {
+            s.wake.notify();
+        }
         let domain = FrameDomain { clock: clock.clone(), surface };
         if let Some(stamp) = s.frame_sequence.begin(&domain, clock.frame_counter()) {
             s.client.begin_frame(stamp.serial());
@@ -275,6 +302,9 @@ fn refresh_frame_clock(state: &Rc<RefCell<State>>, overlay: &gtk::Overlay, body:
         if surface.is_destroyed() { return; }
         let Ok(mut s) = state.try_borrow_mut() else { return; };
         let domain = FrameDomain { clock: clock.clone(), surface };
+        if let Some(trace) = &s.latency {
+            trace.after_paint(clock, &domain.surface);
+        }
         let mapped = body.is_mapped() && body.native().and_then(|native| native.surface()).as_ref() == Some(&domain.surface);
         if mapped {
             let Some(token) = s.client.gate.token().cloned() else { return; };
@@ -285,6 +315,7 @@ fn refresh_frame_clock(state: &Rc<RefCell<State>>, overlay: &gtk::Overlay, body:
         let Some(stamp) = s.frame_sequence.after_paint(&domain, clock.frame_counter()) else { return; };
         if let Some(frame) = crate::gtk_presentation::CapturedFrame::capture(stamp, mapped, &s.client.gate) {
             if s.pending_frames.record(domain, frame.clone()) {
+                s.wake.notify();
                 if frame.is_retirement() {
                     log::debug!(target: "eva_native_host", "GTK clearance submitted frame={}", frame.frame());
                 }
@@ -303,7 +334,7 @@ fn refresh_frame_clock(state: &Rc<RefCell<State>>, overlay: &gtk::Overlay, body:
 
 /// Called exactly once per GUI, never from pane construction or paint.
 pub(crate) fn install(window: &gtk::Window, overlay: &gtk::Overlay, app: &str) {
-    install_with_handoffs(window, overlay, app, None)
+    install_with_handoffs(window, overlay, app, None, None)
 }
 /// Like `install`, for a window whose app can open its own task composer for
 /// an approved Eva handoff.
@@ -312,6 +343,7 @@ pub(crate) fn install_with_handoffs(
     overlay: &gtk::Overlay,
     app: &str,
     handoff_sink: Option<HandoffSink>,
+    attention_sink: Option<AttentionSink>,
 ) {
     if !shared_mode_requested() {
         return;
@@ -331,22 +363,38 @@ pub(crate) fn install_with_handoffs(
     overlay.add_overlay(&clip);
     overlay.set_measure_overlay(&clip, false);
     overlay.set_clip_overlay(&clip, true);
+    let (wake, wake_receiver) = work_wake::channel();
+    let transport_wake = wake.clone();
     let state = Rc::new(RefCell::new(State {
+        wake: wake.clone(),
         // Only a window that can open its task composer asks for handoffs.
         client: if handoff_sink.is_some() {
             host::SharedHost::from_env_delegating(
                 app,
                 host::RetirementCapability::NativePresented,
-                || {},
+                move || transport_wake.notify(),
             )
         } else {
-            host::SharedHost::from_env(app, host::RetirementCapability::NativePresented, || {})
+            host::SharedHost::from_env(
+                app,
+                host::RetirementCapability::NativePresented,
+                move || transport_wake.notify(),
+            )
         },
         handoff_sink,
+        attention_sink,
+        attention_rows: Vec::new(),
+        attention_revision: 0,
         generation: 0,
         last_task: None,
         shell_panes: std::collections::HashMap::new(),
         active_turn: None,
+        card_menu: gtk::glib::WeakRef::new(),
+        card_dock: std::rc::Weak::new(),
+        terminal_grid: None,
+        card_input: gtk::glib::WeakRef::new(),
+        card_selection: gtk::glib::WeakRef::new(),
+        card_needs_you: gtk::glib::WeakRef::new(),
         dialogue_save: Default::default(),
         history_rendered: 0,
         voice_text_rendered: 0,
@@ -368,7 +416,6 @@ pub(crate) fn install_with_handoffs(
         pending_recall: false,
         selection_request: None,
         selection_review: None,
-        approved_selection: None,
         memory_context: None,
         memory_review: None,
         memory_entry: None,
@@ -409,6 +456,7 @@ pub(crate) fn install_with_handoffs(
         pango_serial: 0,
         pango_context_id: 0,
         revision: 0,
+        latency: latency_trace::Trace::requested(),
         pending_frames: crate::gtk_presentation::PendingFrames::default(),
         presentation_retry: crate::gtk_presentation::PresentationRetry::default(),
         frame_sequence: crate::gtk_presentation::FrameSequence::default(),
@@ -421,35 +469,7 @@ pub(crate) fn install_with_handoffs(
             let Some(state) = weak.upgrade() else {
                 return;
             };
-            let Some(focus) =
-                gtk::prelude::GtkWindowExt::focus(window).filter(|focus| focus.is_mapped())
-            else {
-                return;
-            };
-            let pane = if has_remote_ancestor(&focus) {
-                "remote-unavailable".to_owned()
-            } else {
-                let Some(pane) = native_pane_id(&focus) else {
-                    return;
-                };
-                pane
-            };
-            let mut s = state.borrow_mut();
-            let task_id = s.shell_task_id(&pane, window);
-            if s.current_context
-                .as_ref()
-                .is_some_and(|c| c.pane_id == pane && c.task_id == task_id)
-            {
-                return;
-            }
-            let context = host::ContextRef {
-                host_id: s.client.gate.host_id().into(),
-                pane_id: pane,
-                task_id,
-                project_id: None,
-                revision: 0,
-            };
-            s.register_context(context);
+            sync_focused_terminal(window, &state);
         });
     }
     HOSTS.with(|hosts| {
@@ -457,23 +477,23 @@ pub(crate) fn install_with_handoffs(
         h.retain(|(w, s)| w.upgrade().is_some() && s.upgrade().is_some());
         h.push((window.downgrade(), Rc::downgrade(&state)));
     });
-    // A plain, keyboard-accessible menu is not a second living avatar.
-    let menu = gtk::MenuButton::builder()
+    // A keyboard-accessible entry shares the host's single body.
+    let menu = gtk::ToggleButton::builder()
         .label("Eva")
         .valign(gtk::Align::Center)
         .build();
     menu.add_css_class("eva-companion-dock");
     menu.set_tooltip_text(Some("Open Eva companion"));
     let notice_menu = menu.downgrade();
-    let pop = gtk::Popover::new();
-    pop.add_css_class("eva-companion-popover");
-    pop.add_css_class("forge-popup");
     let controls = gtk::Box::new(gtk::Orientation::Vertical, 6);
     controls.add_css_class("eva-companion-card");
+    let dock = work_dock::WorkDock::install(window, overlay, &menu, &controls, wake.clone());
     let status = gtk::Label::new(Some("Eva connecting — shared body hidden"));
     status.set_wrap(true);
     status.set_max_width_chars(42);
     controls.append(&status);
+    let ask_controls = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    controls.append(&ask_controls);
     // Proactive notice (negotiated `cognition_notice_v1` only). Its offer is a
     // label: nothing here runs it.
     let notice_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -526,6 +546,7 @@ pub(crate) fn install_with_handoffs(
     }
     proposal_box.append(&proposal_row);
     controls.append(&proposal_box);
+    let mut attention = work_controls::AttentionControls::attach(&controls);
     let watch_task = gtk::Button::with_label("Tell me when this task finishes");
     watch_task.set_sensitive(false);
     let goals_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
@@ -550,6 +571,18 @@ pub(crate) fn install_with_handoffs(
     controls.append(&watch_task);
     controls.append(&goals_box);
     controls.append(&proposal_status);
+    let management_panel = gtk::Expander::new(Some("Memory and appearance"));
+    let management = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    management_panel.set_child(Some(&management));
+    controls.append(&management_panel);
+    let diagnostics = gtk::Expander::new(Some("Companion diagnostics"));
+    let residence_detail = gtk::Label::new(None);
+    residence_detail.set_wrap(true);
+    residence_detail.set_xalign(0.);
+    residence_detail.set_selectable(true);
+    diagnostics.set_child(Some(&residence_detail));
+    management.append(&diagnostics);
+    let proactivity = work_controls::ProactivityControls::attach(&management, &state);
     for (title, request) in [
         (
             "Follow me",
@@ -573,7 +606,7 @@ pub(crate) fn install_with_handoffs(
     ] {
         let button = gtk::Button::with_label(title);
         let state = state.clone();
-        let pop = pop.clone();
+        let dock = Rc::downgrade(&dock);
         button.connect_clicked(move |_| {
             if matches!(request, Request::Recall) {
                 {
@@ -582,12 +615,14 @@ pub(crate) fn install_with_handoffs(
                     s.input_until = Instant::now();
                     s.selecting = false;
                 }
-                pop.popdown();
+                if let Some(dock) = dock.upgrade() {
+                    dock.close();
+                }
             } else {
                 state.borrow_mut().client.send(request.clone());
             }
         });
-        controls.append(&button);
+        management.append(&button);
     }
     let applying = Rc::new(std::cell::Cell::new(false));
     let skin = gtk::DropDown::from_strings(&atlas::Skin::ALL.map(|s| s.name()));
@@ -608,10 +643,11 @@ pub(crate) fn install_with_handoffs(
                     motion,
                 });
                 st.next = Some(Instant::now());
+                st.wake.notify();
             }
         });
     }
-    controls.append(&skin);
+    management.append(&skin);
     let motion = gtk::DropDown::from_strings(&["Full motion", "Calm motion", "Static"]);
     motion.set_selected(if app == "anvil" { 2 } else { 1 });
     motion.set_tooltip_text(Some(
@@ -634,9 +670,10 @@ pub(crate) fn install_with_handoffs(
             let motion = motion_key(st.motion).to_owned();
             st.client.send(Request::Appearance { skin, motion });
             st.next = Some(Instant::now());
+            st.wake.notify();
         });
     }
-    controls.append(&motion);
+    management.append(&motion);
     let contrast = gtk::CheckButton::with_label("High contrast ASCII");
     {
         let state = state.clone();
@@ -644,113 +681,171 @@ pub(crate) fn install_with_handoffs(
             let mut s = state.borrow_mut();
             s.high_contrast = c.is_active();
             s.next = Some(Instant::now());
+            s.wake.notify();
         });
     }
-    controls.append(&contrast);
-    let dialogue = gtk::Label::new(Some("Ask Eva here. Terminal output is not attached."));
-    dialogue.set_wrap(true);
-    dialogue.set_max_width_chars(42);
-    dialogue.set_selectable(true);
-    controls.append(&dialogue);
+    management.append(&contrast);
+    let dialogue = work_controls::ReplyView::attach(&ask_controls, wake.clone());
     let earlier = gtk::Label::new(None);
     earlier.set_wrap(true);
     earlier.set_max_width_chars(42);
-    controls.append(&earlier);
-    let history = history_controls(&controls, &state);
-    let input = gtk::Entry::builder()
-        .placeholder_text("Message Eva — never sent to the shell")
-        .max_length(8192)
-        .build();
-    controls.append(&input);
+    earlier.set_xalign(0.);
+    ask_controls.append(&earlier);
+    let provider_controls =
+        work_controls::ProviderControls::attach(&ask_controls, &management, &state);
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let input = work_controls::Composer::attach(&row, &management);
+    if let Some(trace) = state.borrow().latency.clone() {
+        let hidden = trace.clone();
+        body.connect_unmap(move |_| hidden.observe_motion(latency_trace::Motion::Hidden));
+        let click = trace.clone();
+        menu.connect_toggled(move |entry| {
+            if entry.is_active() {
+                click.mark(latency_trace::Metric::Click, 1, entry);
+            }
+        });
+        input.view
+            .connect_map(move |view| trace.mark(latency_trace::Metric::CardOpened, 1, view));
+    }
+    let send = gtk::Button::with_label("Send");
+    send.set_valign(gtk::Align::Start);
+    row.append(&send);
+    ask_controls.append(&row);
     {
         let state = state.clone();
         let dialogue = dialogue.clone();
-        input.connect_activate(move |entry| {
-            let text = entry.text().to_string();
-            if text.trim().is_empty() {
-                return;
+        let provider_controls = provider_controls.clone();
+        input.on_submit(&send, move |view| {
+            let buffer = view.buffer();
+            let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+            let result =
+                state
+                    .borrow_mut()
+                    .send_dialogue(provider_controls.role(), text.as_str(), None);
+            match result {
+                Ok(()) => {
+                    buffer.set_text("");
+                    provider_controls.reset_role();
+                    dialogue.set_status(host::work_card::DialogueStatus::PREPARING.text);
+                }
+                Err(reason) => dialogue.set_status(reason),
             }
-            if text.len() > 8192 {
-                dialogue.set_text("Message exceeds 8192 bytes.");
-                return;
-            }
-            let mut s = state.borrow_mut();
-            let turn_id = uuid::Uuid::new_v4().to_string();
-            let mut context = host::ContextRef {
-                host_id: s.client.gate.host_id().to_owned(),
-                pane_id: "companion-card".into(),
-                task_id: None,
-                project_id: None,
-                revision: s.revision,
-            };
-            if let Some(current) = &s.current_context {
-                context = current.clone();
-            }
-            let approved_selection = s.approved_selection.take();
-            if let Some(e) = &approved_selection {
-                context = e.context.clone();
-            }
-            if approved_selection
-                .as_ref()
-                .is_some_and(|e| s.current_context.as_ref() != Some(&e.context))
-            {
-                dialogue.set_text("Selection context changed; review it again before sending.");
-                return;
-            }
-            let context = s.register_context(context);
-            s.pending_displayed = None;
-            s.active_turn = Some((turn_id.clone(), context.clone()));
-            s.dialogue_save.begin(&turn_id, &context, &text);
-            s.client.send(Request::DialogueStart {
-                turn_id,
-                context,
-                text,
-                approved_selection,
-            });
-            entry.set_text("");
-            dialogue.set_text("Eva is answering · no terminal text attached");
         });
     }
-    let selection_label = gtk::Label::new(Some("Selected text is never read automatically."));
+
+    let read_selection = gtk::Button::with_label("Review selected terminal text");
+    let selection_details = gtk::Expander::new(Some("Selected text"));
+    selection_details.set_visible(false);
+    let selection_controls = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    let selection_label = gtk::Label::new(None);
     selection_label.set_wrap(true);
     selection_label.set_max_width_chars(42);
     selection_label.set_selectable(true);
-    controls.append(&selection_label);
-    let read_selection = gtk::Button::with_label("Review selected terminal text");
+    selection_label.set_xalign(0.);
+    selection_controls.append(&selection_label);
+    let send_selection = gtk::Button::with_label("Send and analyze once");
+    let grant_selection = gtk::Button::with_label("Send and use for 30 minutes");
+    send_selection.set_sensitive(false);
+    grant_selection.set_sensitive(false);
     {
         let state = state.clone();
         let overlay = overlay.downgrade();
+        let window = window.downgrade();
         let label = selection_label.clone();
-        read_selection.connect_clicked(move |_|{
-        let Some(overlay)=overlay.upgrade()else{return;};let Some((pane_id,text))=capture_one_selection(overlay.upcast_ref())else{label.set_text("Select text in exactly one visible local terminal surface. Remote or ambiguous selections are unavailable.");return;};
-        let mut s=state.borrow_mut();let context=host::ContextRef{host_id:s.client.gate.host_id().into(),pane_id,task_id:None,project_id:None,revision:s.revision};let source_event_id=uuid::Uuid::new_v4().to_string();s.current_context=None;let context=s.register_context(context);s.selection_request=Some((context.clone(),source_event_id.clone()));s.approved_selection=None;s.selection_review=None;
-        let captured_at_ms=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-        s.client.send(Request::ContextAccessRequested{context,text,source_event_id,captured_at_ms});label.set_text("Preparing exact selection review — not sent to a model.");
-    });
-    }
-    controls.append(&read_selection);
-    let approve_selection = gtk::Button::with_label("Approve this exact text once");
-    approve_selection.set_sensitive(false);
-    {
-        let state = state.clone();
-        let label = selection_label.clone();
-        approve_selection.connect_clicked(move |b| {
+        let details = selection_details.clone();
+        let send_selection = send_selection.clone();
+        let grant_selection = grant_selection.clone();
+        read_selection.connect_clicked(move |_| {
+            let (Some(overlay), Some(window)) = (overlay.upgrade(), window.upgrade()) else {
+                return;
+            };
+            details.set_visible(true);
+            details.set_expanded(true);
             let mut s = state.borrow_mut();
-            if let Some(e) = s.selection_review.take() {
-                s.client.send(Request::ContextAccessGranted {
-                    context: e.context.clone(),
-                    consent_id: e.consent_id.clone(),
-                });
-                s.approved_selection = Some(e);
-                label.set_text(
-                    "Approved for your next Eva message only. No task or shell action authorized.",
-                );
+            s.selection_request = None;
+            s.selection_review = None;
+            send_selection.set_sensitive(false);
+            grant_selection.set_sensitive(false);
+            if !s.client.gate.admits_work_card() {
+                label.set_text("Eva is connecting.");
+                return;
             }
-            b.set_sensitive(false);
+            let Some((pane_id, text)) = capture_one_selection(overlay.upcast_ref()) else {
+                label.set_text("Select up to 4096 bytes in one visible local terminal pane.");
+                return;
+            };
+            let context = s
+                .current_context
+                .as_ref()
+                .filter(|context| context.pane_id == pane_id)
+                .cloned()
+                .unwrap_or_else(|| host::ContextRef {
+                    host_id: s.client.gate.host_id().into(),
+                    task_id: s.shell_task_id(&pane_id, &window),
+                    pane_id,
+                    project_id: None,
+                    revision: 0,
+                });
+            let context = s.register_context(context);
+            let source_event_id = uuid::Uuid::new_v4().to_string();
+            s.selection_request = Some((context.clone(), source_event_id.clone()));
+            let captured_at_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            s.client.send(Request::ContextAccessRequested {
+                context,
+                text,
+                source_event_id,
+                captured_at_ms,
+            });
+            label.set_text("Preparing the text for your review.");
         });
     }
-    controls.append(&approve_selection);
-    let cancel = gtk::Button::with_label("Stop reply (not task)");
+    for (button, reusable) in [(&send_selection, false), (&grant_selection, true)] {
+        let input = input.clone();
+        let state = state.clone();
+        let dialogue = dialogue.clone();
+        let provider_controls = provider_controls.clone();
+        let details = selection_details.clone();
+        let label = selection_label.clone();
+        let send_selection = send_selection.clone();
+        let grant_selection = grant_selection.clone();
+        button.connect_clicked(move |_| {
+            let mut s = state.borrow_mut();
+            let Some(evidence) = s.selection_review.clone() else {
+                label.set_text("Review a selection first.");
+                return;
+            };
+            let input_text = input.text();
+            let text = if input_text.trim().is_empty() {
+                "Explain the selected terminal text."
+            } else {
+                input_text.as_str()
+            };
+            match s.send_dialogue(provider_controls.role(), text, Some((evidence, reusable))) {
+                Ok(()) => {
+                    s.selection_request = None;
+                    s.selection_review = None;
+                    send_selection.set_sensitive(false);
+                    grant_selection.set_sensitive(false);
+                    label.set_text("");
+                    details.set_visible(false);
+                    input.set_text("");
+                    provider_controls.reset_role();
+                    dialogue.set_status(host::work_card::DialogueStatus::PREPARING.text);
+                }
+                Err(reason) => label.set_text(reason),
+            }
+        });
+        selection_controls.append(button);
+    }
+    selection_details.set_child(Some(&selection_controls));
+    ask_controls.append(&read_selection);
+    ask_controls.append(&selection_details);
+
+    let cancel = gtk::Button::with_label("Stop reply");
+    cancel.set_sensitive(false);
     {
         let state = state.clone();
         cancel.connect_clicked(move |_| {
@@ -760,17 +855,67 @@ pub(crate) fn install_with_handoffs(
             }
         });
     }
-    controls.append(&cancel);
-    let memory = memory_controls(&controls, &state);
-    let scroll = gtk::ScrolledWindow::new();
-    scroll.set_max_content_height(560);
-    scroll.set_min_content_width(440);
-    scroll.set_max_content_width(560);
-    scroll.set_propagate_natural_width(true);
-    scroll.set_propagate_natural_height(true);
-    scroll.set_child(Some(&controls));
-    pop.set_child(Some(&scroll));
-    menu.set_popover(Some(&pop));
+    ask_controls.append(&cancel);
+
+    let conversation = gtk::Expander::new(Some("Conversation and sources"));
+    conversation.set_visible(false);
+    let conversation_controls = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    let sources = gtk::Label::new(None);
+    sources.set_wrap(true);
+    sources.set_max_width_chars(42);
+    sources.set_xalign(0.);
+    conversation_controls.append(&sources);
+    let memory_sources = work_controls::MemorySources::attach(&conversation_controls, &state);
+    for (label, action) in [
+        ("New conversation", host::ConversationAction::New),
+        ("Pause recent messages", host::ConversationAction::Pause),
+        ("Resume recent messages", host::ConversationAction::Resume),
+        ("Clear recent messages", host::ConversationAction::Clear),
+        (
+            "Stop using selected material",
+            host::ConversationAction::RevokeSelection,
+        ),
+    ] {
+        let button = gtk::Button::with_label(label);
+        let state = state.clone();
+        let memory_sources = memory_sources.clone();
+        button.connect_clicked(move |_| {
+            let mut s = state.borrow_mut();
+            if let Some(context) = s
+                .current_context
+                .clone()
+                .filter(|_| s.client.gate.conversation_supported())
+            {
+                if matches!(
+                    action,
+                    host::ConversationAction::New | host::ConversationAction::Clear
+                ) {
+                    memory_sources.reset();
+                }
+                s.client
+                    .send(Request::ConversationControl { context, action });
+            }
+        });
+        conversation_controls.append(&button);
+    }
+    let transfer_controls = work_controls::TransferControls::attach(&conversation_controls, &state);
+    conversation.set_child(Some(&conversation_controls));
+    ask_controls.append(&conversation);
+    let history_panel = gtk::Expander::new(Some("Conversation history"));
+    let history_controls_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    let history = history_controls(&history_controls_box, &state);
+    history_panel.set_child(Some(&history_controls_box));
+    ask_controls.append(&history_panel);
+    let memory = memory_controls(&management, &state);
+    dock.set_input(&input.view);
+    {
+        let mut s = state.borrow_mut();
+        s.card_menu.set(Some(&menu));
+        s.card_dock = Rc::downgrade(&dock);
+        s.card_input.set(Some(&input.view));
+        s.card_selection.set(Some(&read_selection));
+        s.card_needs_you.set(Some(&attention.section));
+    }
     // Participate in the real toolbar allocation. An overlay at the window's
     // top-right covered mode/settings controls and inherited no chrome colors.
     if let Some(toolbar) = companion_toolbar(window.upcast_ref()) {
@@ -839,6 +984,7 @@ pub(crate) fn install_with_handoffs(
         let body = body.clone();
         keys.connect_key_pressed(move |_, key, code, _| {
             let mut s = state.borrow_mut();
+            let was_closing = s.close.waiting();
             let repeat = !s.pressed_keys.insert(code);
             let busy = s.close_work.as_ref().is_some_and(|probe| probe());
             if s.close.should_cancel_for_work(busy) {
@@ -866,13 +1012,20 @@ pub(crate) fn install_with_handoffs(
             if s.close.waiting() {
                 s.cancel_close();
             }
-            s.input_until = Instant::now() + Duration::from_secs(3);
-            let selecting = s.selecting;
-            s.client.send(Request::Input {
-                active: true,
-                selecting,
-            });
-            body.set_visible(false);
+            let now = Instant::now();
+            let new_burst = now >= s.input_until;
+            s.input_until = now + Duration::from_secs(3);
+            // Only the transition displaces the body. The armed main-loop
+            // deadline already rechecks the latest timestamp after a burst.
+            if new_burst || was_closing {
+                let selecting = s.selecting;
+                s.client.send(Request::Input {
+                    active: true,
+                    selecting,
+                });
+                body.set_visible(false);
+                s.wake.notify();
+            }
             gtk::glib::Propagation::Proceed
         });
     }
@@ -896,7 +1049,9 @@ pub(crate) fn install_with_handoffs(
         let state = state.clone();
         let body = body.clone();
         clicks.connect_pressed(move |_, _, _, _| {
-            state.borrow_mut().selecting = true;
+            let mut state = state.borrow_mut();
+            state.selecting = true;
+            state.wake.notify();
             body.set_visible(false);
         });
     }
@@ -906,6 +1061,7 @@ pub(crate) fn install_with_handoffs(
             let mut s = state.borrow_mut();
             s.selecting = false;
             s.input_until = Instant::now() + Duration::from_secs(3);
+            s.wake.notify();
         });
     }
     window.add_controller(clicks);
@@ -919,7 +1075,8 @@ pub(crate) fn install_with_handoffs(
             }
             s.client.send(Request::Focus {
                 focused: w.is_active(),
-            })
+            });
+            s.wake.notify();
         });
     }
     // Each mapped native surface gets its own signal binding. Missing clocks
@@ -930,6 +1087,7 @@ pub(crate) fn install_with_handoffs(
         let changed = move |overlay: &gtk::Overlay| {
             if let (Some(state), Some(body)) = (state.upgrade(), body.upgrade()) {
                 refresh_frame_clock(&state, overlay, &body);
+                state.borrow().wake.notify();
             }
         };
         if mapped {
@@ -943,13 +1101,22 @@ pub(crate) fn install_with_handoffs(
     let window = window.downgrade();
     let overlay = overlay.downgrade();
     let body = body.downgrade();
-    gtk::glib::timeout_add_local(Duration::from_millis(50), move || {
+    let mut withdrawal_generation = 0;
+    let mut caption_rendered = None;
+    let mut inspected_context = None;
+    let mut rendered_context: Option<host::ContextRef> = None;
+    let mut displayed_conversation: Option<String> = None;
+    let mut drafts = std::collections::VecDeque::new();
+    let deadline_state = state.clone();
+    let step = move || {
         let (Some(window), Some(overlay), Some(body)) =
             (window.upgrade(), overlay.upgrade(), body.upgrade())
         else {
             return gtk::glib::ControlFlow::Break;
         };
         refresh_frame_clock(&state, &overlay, &body);
+        let grid = state.borrow().terminal_grid.clone();
+        dock.refresh(grid.as_ref());
         let mut s = state.borrow_mut();
         let now = Instant::now();
         if now.duration_since(s.last_poll) > Duration::from_secs(2) {
@@ -1002,6 +1169,123 @@ pub(crate) fn install_with_handoffs(
         if changed && s.client.gate.pending_retirement() {
             log::debug!(target: "eva_native_host", "GTK retirement awaiting native presentation boundary={:?}", s.client.gate.pending_retirement_boundary());
         }
+        provider_controls.refresh(&s);
+        proactivity.refresh(&s);
+        let withdrawn = s.client.work_card_withdrawal_generation();
+        if withdrawal_generation != withdrawn {
+            withdrawal_generation = withdrawn;
+            s.active_turn = None;
+            s.pending_displayed = None;
+            s.selection_request = None;
+            s.selection_review = None;
+            s.dialogue_save.clear();
+            input.set_text("");
+            dialogue.clear();
+            earlier.set_text("");
+            cancel.set_sensitive(false);
+            selection_details.set_visible(false);
+            selection_label.set_text("");
+            send_selection.set_sensitive(false);
+            grant_selection.set_sensitive(false);
+            sources.set_text("");
+            inspected_context = None;
+            rendered_context = None;
+            displayed_conversation = None;
+            drafts.clear();
+            transfer_controls.clear();
+            memory_sources.reset();
+        }
+        let ready = s.client.gate.admits_work_card();
+        send.set_sensitive(ready && s.active_turn.is_none());
+        let has_conversation = s.client.gate.conversation_supported();
+        conversation.set_visible(has_conversation);
+        grant_selection.set_visible(has_conversation);
+        let current = s.current_context.clone();
+        if rendered_context != current {
+            if let Some(previous) = rendered_context.take() {
+                let draft = input.text();
+                if !draft.is_empty() {
+                    if drafts.len() == 24 {
+                        drafts.pop_front();
+                    }
+                    drafts.push_back((previous, draft));
+                }
+                input.set_text("");
+                dialogue.clear();
+                earlier.set_text("");
+                sources.set_text("");
+                s.pending_displayed = None;
+                selection_details.set_visible(false);
+                selection_label.set_text("");
+                send_selection.set_sensitive(false);
+                grant_selection.set_sensitive(false);
+            }
+            if let Some(context) = current.as_ref() {
+                if let Some(index) = drafts
+                    .iter()
+                    .position(|(key, _)| scope_rules::same_origin(key, context))
+                {
+                    if let Some((_, draft)) = drafts.remove(index) {
+                        input.set_text(draft.as_str());
+                    }
+                }
+            }
+            rendered_context = current.clone();
+            displayed_conversation = None;
+            transfer_controls.clear();
+            memory_sources.reset();
+        }
+        if transfer_controls.refresh(&mut s) {
+            displayed_conversation = None;
+            memory_sources.reset();
+            s.dialogue_save.clear();
+            dialogue.clear();
+            earlier.set_text("");
+            input.set_text("");
+        }
+        memory_sources.refresh(&s, now);
+        if has_conversation && dock.is_open() && inspected_context != current {
+            inspected_context = current.clone();
+            if let Some(context) = current {
+                s.client.send(Request::ConversationControl {
+                    context,
+                    action: host::ConversationAction::Inspect,
+                });
+            }
+        }
+        if let Some(host::Reply::ConversationContext {
+            context,
+            conversation_id,
+            paused,
+            selection_expires_in_ms,
+            used_turn_ids,
+            ..
+        }) = s.client.take_conversation()
+        {
+            if s.current_context.as_ref() == Some(&context) {
+                if displayed_conversation.as_ref().is_some_and(|known| known != &conversation_id) {
+                    s.active_turn = None;
+                    s.pending_displayed = None;
+                    s.dialogue_save.clear();
+                    dialogue.clear();
+                    earlier.set_text("");
+                }
+                displayed_conversation = Some(conversation_id);
+                let project = context.project_id.as_deref().unwrap_or("Current pane");
+                let history = if paused {
+                    "Recent messages paused"
+                } else {
+                    "Recent messages allowed"
+                };
+                let details = selection_expires_in_ms.map_or_else(String::new, |ms| {
+                    format!("\nSelected text expires in {} min.", ms.div_ceil(60_000))
+                });
+                sources.set_text(&format!(
+                    "{project} · {history}\nRecent messages used: {}{details}",
+                    used_turn_ids.len() * 2
+                ));
+            }
+        }
         while let Some(host::Reply::Dialogue {
             turn_id,
             context,
@@ -1009,31 +1293,33 @@ pub(crate) fn install_with_handoffs(
             reply,
         }) = s.client.take_dialogue()
         {
+            let status = host::work_card::DialogueStatus::from_wire(&reply_status);
             s.dialogue_save
                 .observe(&turn_id, &context, &reply_status, reply.as_deref());
             if s.active_turn.as_ref() == Some(&(turn_id.clone(), context.clone())) {
-                dialogue.set_text(&format!(
-                    "Eva · {} · source {} / {}\n{}",
-                    reply_status,
-                    context.host_id,
-                    context.pane_id,
-                    reply.as_deref().unwrap_or("")
-                ));
-                if reply.is_some() {
-                    s.pending_displayed = Some(turn_id);
+                let in_current_scope = s.current_context.as_ref() == Some(&context);
+                if in_current_scope {
+                    dialogue.set_status(status.text);
+                    if status.state == host::work_card::DialogueState::Cancelled {
+                        if let Some(trace) = &s.latency {
+                            trace.mark(latency_trace::Metric::Cancel, 1, dialogue.status_widget());
+                        }
+                    }
+                    if let Some(reply) = reply.as_deref() {
+                        dialogue.receive(reply);
+                        s.pending_displayed = Some(turn_id);
+                    }
+                } else if !status.pending() {
+                    earlier.set_text("A reply is available in conversation history.");
+                    dialogue.clear();
                 }
-            } else {
-                earlier.set_text(&format!(
-                    "Earlier turn {} · source {} / {} · {}\n{}",
-                    turn_id,
-                    context.host_id,
-                    context.pane_id,
-                    reply_status,
-                    reply.as_deref().unwrap_or("")
-                ));
+                if !status.pending() {
+                    s.active_turn = None;
+                }
             }
         }
-        if dialogue.is_mapped() && window.is_mapped() {
+        cancel.set_sensitive(s.active_turn.is_some());
+        if dialogue.latest_is_mapped() && window.is_mapped() {
             if let Some(turn_id) = s.pending_displayed.take() {
                 s.client.send(Request::DialogueDisplayed { turn_id });
             }
@@ -1057,12 +1343,30 @@ pub(crate) fn install_with_handoffs(
                 let latest = s.client.notices.latest();
                 notice_box.set_visible(latest.is_some());
                 notice_label.set_text(&latest.map(host::notice::card_text).unwrap_or_default());
+            }
+            let attention_count = attention.refresh(&s, &state, &dock);
+            if caption_rendered != Some((attention_count, revision)) {
+                let attention_changed = caption_rendered.is_none_or(|old| old.0 != attention_count);
+                caption_rendered = Some((attention_count, revision));
                 if let Some(menu) = notice_menu.upgrade() {
-                    menu.set_label(if latest.is_some() { "Eva •" } else { "Eva" });
-                    let tip = latest
-                        .map(|n| format!("Eva: {}", host::notice::headline(n)))
-                        .unwrap_or_else(|| "Open Eva companion".into());
-                    menu.set_tooltip_text(Some(&tip));
+                    let latest = s.client.notices.latest();
+                    let mut caption = "Eva".to_owned();
+                    let mut tooltip = "Open Eva companion".to_owned();
+                    if attention_count > 0 {
+                        caption.push_str(&format!(" {attention_count}"));
+                        tooltip.push_str(&format!(" · {attention_count} need your attention"));
+                    }
+                    if let Some(notice) = latest {
+                        caption.push_str(" •");
+                        tooltip.push_str(&format!(" · {}", host::notice::headline(notice)));
+                    }
+                    menu.set_label(&caption);
+                    if attention_changed {
+                        if let Some(trace) = &s.latency {
+                            trace.mark(latency_trace::Metric::LocalFact, attention_count as u64, &menu);
+                        }
+                    }
+                    menu.set_tooltip_text(Some(&tooltip));
                 }
             }
             // Acknowledge only what was actually on screen.
@@ -1126,9 +1430,21 @@ pub(crate) fn install_with_handoffs(
             if s.selection_request.as_ref()
                 == Some(&(evidence.context.clone(), evidence.source_event_id.clone()))
             {
-                selection_label.set_text(&format!("Review exact selection · source {} / {} · {} bytes\n{}\nCheck for secrets before approving.",evidence.context.host_id,evidence.context.pane_id,evidence.text.len(),evidence.text));
+                let project = evidence
+                    .context
+                    .project_id
+                    .as_deref()
+                    .unwrap_or("Current pane");
+                selection_label.set_text(&format!(
+                    "{project} · {} bytes\n\n{}",
+                    evidence.text.len(),
+                    evidence.text
+                ));
                 s.selection_review = Some(evidence);
-                approve_selection.set_sensitive(true);
+                selection_details.set_visible(true);
+                selection_details.set_expanded(true);
+                send_selection.set_sensitive(true);
+                grant_selection.set_sensitive(true);
             }
         }
         while let Some(reply) = s.client.take_memory() {
@@ -1259,8 +1575,9 @@ pub(crate) fn install_with_handoffs(
             s.memory_review = None;
             s.selection_request = None;
             s.selection_review = None;
-            s.approved_selection = None;
-            approve_selection.set_sensitive(false);
+            selection_details.set_visible(false);
+            send_selection.set_sensitive(false);
+            grant_selection.set_sensitive(false);
             s.memory_context = None;
             s.memory_entry = None;
             memory.approve.set_sensitive(false);
@@ -1287,12 +1604,14 @@ pub(crate) fn install_with_handoffs(
             atlas::Motion::Static => 2,
         });
         applying.set(false);
-        status.set_text(
-            s.client
-                .gate
-                .operation_error()
-                .unwrap_or(s.client.gate.status()),
-        );
+        let detail = s.client.gate.operation_error().unwrap_or(s.client.gate.status());
+        residence_detail.set_text(detail);
+        status.set_text(match detail {
+            "residence: safe_geometry_required" => "Eva is ready in the work card.",
+            "Eva moving — awaiting cleared frame" => "Eva is waiting for the original window to release it.",
+            "Eva connected — awaiting residence" | "Eva · waiting" => "Eva is connected.",
+            _ => detail,
+        });
         let busy = s.close_work.as_ref().is_some_and(|probe| probe());
         if s.close.should_cancel_for_work(busy) {
             log::debug!(target: "eva_native_host", "GTK close cancelled by new terminal work");
@@ -1341,11 +1660,14 @@ pub(crate) fn install_with_handoffs(
             status.set_text("Eva hidden — unsupported pose");
             return gtk::glib::ControlFlow::Continue;
         };
-        if pose != s.last_pose {
+        let pose_changed = pose != s.last_pose;
+        if pose_changed {
             s.last_pose = pose;
             s.started = now;
             s.next = Some(now);
         }
+        let animation_due = s.latency.is_some() && !changed && !pose_changed
+            && s.frame.is_some() && s.next.is_some_and(|t| now >= t);
         let mut paint_changed = changed || s.frame.is_none() || s.next.is_some_and(|t| now >= t);
         if paint_changed {
             let mut request = atlas::Request::new(s.skin, known_pose);
@@ -1410,7 +1732,7 @@ pub(crate) fn install_with_handoffs(
             || s.selecting
             || now < s.input_until
             || editable
-            || pop.is_visible();
+            || dock.is_open();
         if blocked != s.blocked {
             s.blocked = blocked;
             let selecting = s.selecting;
@@ -1497,7 +1819,7 @@ pub(crate) fn install_with_handoffs(
                 focused: window.is_active(),
             });
         }
-        if s.pending_recall && safe && !pop.is_visible() {
+        if s.pending_recall && safe && !dock.is_open() {
             s.client.send(Request::Recall);
             s.pending_recall = false;
         }
@@ -1530,6 +1852,11 @@ pub(crate) fn install_with_handoffs(
                 &s.full_markup
             };
             if body.label() != *text {
+                if animation_due && body.is_mapped() && !mode_changed {
+                    if let Some(trace) = &s.latency {
+                        trace.animation_submitted();
+                    }
+                }
                 body.set_markup(text);
             }
             if let Some(frame) = &s.frame {
@@ -1541,9 +1868,41 @@ pub(crate) fn install_with_handoffs(
             }
             body.set_visible(true);
         }
+        if body.is_mapped() {
+            if let Some(trace) = &s.latency {
+                let static_motion = s.motion == atlas::Motion::Static
+                    || gtk::Settings::default().is_some_and(|v| !v.is_gtk_enable_animations());
+                trace.observe_motion(if static_motion { latency_trace::Motion::Static }
+                    else { latency_trace::Motion::Animated });
+            }
+        }
         s.queue_presentation_probe(&overlay, true, now);
         gtk::glib::ControlFlow::Continue
-    });
+    };
+    let next = move || {
+        let state = deadline_state.borrow();
+        let now = Instant::now();
+        // A quiet reconciliation covers layout changes without a native event.
+        // Rendering and authority checks use their own earlier deadlines.
+        let mut deadline = now + Duration::from_millis(450);
+        for near in [
+            state.next,
+            (state.input_until > now).then_some(state.input_until),
+            state.presentation_retry.deadline().filter(|at| *at > now),
+            (!state.pending_frames.is_empty()).then(|| now + Duration::from_millis(25)),
+            state
+                .close
+                .waiting()
+                .then(|| now + Duration::from_millis(50)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            deadline = deadline.min(near);
+        }
+        deadline
+    };
+    work_wake::install(wake, wake_receiver, step, next);
 }
 
 use crate::eva_companion_paint::markup;
@@ -1569,17 +1928,187 @@ thread_local! {
     static HOSTS: RefCell<Vec<HostRegistration>> = const { RefCell::new(Vec::new()) };
 }
 fn with_state(window: &gtk::Window, f: impl FnOnce(&mut State)) {
-    HOSTS.with(|hosts| {
-        for (w, s) in hosts.borrow().iter() {
-            if w.upgrade().as_ref() == Some(window) {
-                if let Some(s) = s.upgrade() {
-                    f(&mut s.borrow_mut());
-                    return;
-                }
+    if let Some(state) = registered_state(window) {
+        let mut state = state.borrow_mut();
+        f(&mut state);
+        state.wake.notify();
+    }
+}
+
+fn sync_focused_terminal(window: &gtk::Window, state: &Rc<RefCell<State>>) {
+    let Some(focus) = gtk::prelude::GtkWindowExt::focus(window).filter(|focus| focus.is_mapped()) else {
+        return;
+    };
+    let pane = if has_remote_ancestor(&focus) {
+        "remote-unavailable".to_owned()
+    } else {
+        let Some(pane) = native_pane_id(&focus) else {
+            return;
+        };
+        pane
+    };
+    let Ok(mut s) = state.try_borrow_mut() else {
+        // Clearing old reply widgets can move GTK focus during an IPC update.
+        // Read the actual native focus after that update releases the state.
+        let window = window.downgrade();
+        let state = Rc::downgrade(state);
+        gtk::glib::idle_add_local_once(move || {
+            if let (Some(window), Some(state)) = (window.upgrade(), state.upgrade()) {
+                sync_focused_terminal(&window, &state);
             }
+        });
+        return;
+    };
+    let task_id = s.shell_task_id(&pane, window);
+    if s.current_context
+        .as_ref()
+        .is_some_and(|c| c.pane_id == pane && c.task_id == task_id)
+    {
+        return;
+    }
+    let context = host::ContextRef {
+        host_id: s.client.gate.host_id().into(),
+        pane_id: pane,
+        task_id,
+        project_id: None,
+        revision: 0,
+    };
+    s.register_context(context);
+}
+
+fn registered_state(window: &gtk::Window) -> Option<Rc<RefCell<State>>> {
+    HOSTS.with(|hosts| {
+        hosts.borrow().iter().find_map(|(registered, state)| {
+            if registered.upgrade().as_ref() == Some(window) {
+                state.upgrade()
+            } else {
+                None
+            }
+        })
+    })
+}
+
+pub(crate) fn set_attention_rows(window: &gtk::Window, rows: Vec<(WorkspaceRow, Option<String>)>) {
+    if let Some(state) = registered_state(window) {
+        let mut state = state.borrow_mut();
+        if state.attention_rows != rows {
+            state.attention_rows = rows;
+            state.attention_revision = state.attention_revision.wrapping_add(1);
+            state.wake.notify();
         }
+    }
+}
+
+pub(crate) fn attention_current(window: &gtk::Window, item: &eva_task_attention::Item) -> bool {
+    registered_state(window).is_some_and(|state| state.borrow().attention_current(item))
+}
+
+impl State {
+    fn attention_current(&self, item: &eva_task_attention::Item) -> bool {
+        self.attention_rows.iter().any(|(row, project)| {
+            row.facts.task_id == Some(item.task_id)
+                && eva_task_attention::for_row(
+                    row,
+                    self.current_context.as_ref(),
+                    project.as_deref(),
+                )
+                .is_some_and(|current| current.same_destination(item))
+        })
+    }
+}
+
+pub(crate) fn attention_project(task: &jterm_core::agent_task::AgentTask) -> Option<String> {
+    #[cfg(feature = "eva-handoff-recovery")]
+    {
+        task.eva_handoff
+            .as_ref()
+            .and_then(|binding| binding.project_id.clone())
+    }
+    #[cfg(not(feature = "eva-handoff-recovery"))]
+    {
+        let _ = task;
+        None
+    }
+}
+pub(crate) fn observe_terminal_grid(window: &gtk::Window, pane: Option<(gtk::Widget, u16)>) {
+    let Some(state) = registered_state(window) else {
+        return;
+    };
+    let Ok(mut state) = state.try_borrow_mut() else {
+        return;
+    };
+    let measurement = pane.and_then(|(pane, columns)| work_dock::Grid::observe(&pane, columns));
+    let changed = match (&state.terminal_grid, &measurement) {
+        (Some(old), Some(new)) => !old.same_measurement(new),
+        (None, None) => false,
+        _ => true,
+    };
+    if changed {
+        state.terminal_grid = measurement;
+        if state
+            .card_menu
+            .upgrade()
+            .is_some_and(|menu| menu.is_active())
+        {
+            state.wake.notify();
+        }
+    }
+}
+
+pub(crate) enum WorkCardEntry {
+    Ask,
+    ExplainSelection,
+    NeedsYou,
+}
+
+pub(crate) fn pause_cloud(window: &gtk::Window) {
+    with_state(window, |state| {
+        let _ = state
+            .client
+            .set_cloud_mode(host::provider::CloudMode::Local);
     });
 }
+
+pub(crate) fn open_work_card(window: &gtk::Window, entry: WorkCardEntry) {
+    with_state(window, |s| {
+        let menu = s.card_menu.clone();
+        let dock = s.card_dock.clone();
+        let grid = s.terminal_grid.clone();
+        let input = s.card_input.clone();
+        let selection = s.card_selection.clone();
+        let needs_you = s.card_needs_you.clone();
+        // Let the command palette finish releasing its keyboard grab first.
+        gtk::glib::idle_add_local_once(move || {
+            let (Some(menu), Some(dock)) = (menu.upgrade(), dock.upgrade()) else {
+                return;
+            };
+            // Review the native terminal before the work card can claim the
+            // primary selection through a focusable text label.
+            if matches!(entry, WorkCardEntry::ExplainSelection) {
+                if let Some(selection) = selection.upgrade() {
+                    selection.emit_clicked();
+                }
+            }
+            menu.set_active(true);
+            dock.refresh(grid.as_ref());
+            match entry {
+                WorkCardEntry::Ask => {
+                    if let Some(input) = input.upgrade() {
+                        input.grab_focus();
+                    }
+                }
+                WorkCardEntry::NeedsYou => {
+                    if let Some(needs_you) = needs_you.upgrade() {
+                        needs_you.set_expanded(true);
+                        needs_you.grab_focus();
+                    }
+                }
+                WorkCardEntry::ExplainSelection => {}
+            }
+        });
+    });
+}
+
 /// Report what the task UI did with an Eva handoff.
 pub(crate) fn report_handoff(window: &gtk::Window, operation_id: &str, report: HandoffReport) {
     with_state(window, |s| match report {
@@ -1588,6 +2117,25 @@ pub(crate) fn report_handoff(window: &gtk::Window, operation_id: &str, report: H
         HandoffReport::Unavailable(reason) => s.client.handoff_unavailable(operation_id, reason),
         HandoffReport::Created(task_id) => s.client.handoff_created(operation_id, &task_id),
     });
+}
+
+#[cfg(feature = "eva-handoff-recovery")]
+pub(crate) fn handoff_binding(
+    window: &gtk::Window,
+    operation_id: &str,
+) -> Option<jterm_core::agent_task::EvaTaskBinding> {
+    let mut binding = None;
+    with_state(window, |state| {
+        binding = state.client.handoffs.origin(operation_id).map(|context| {
+            jterm_core::agent_task::EvaTaskBinding {
+                operation_id: operation_id.into(),
+                origin_host_id: context.host_id.clone(),
+                project_id: context.project_id.clone(),
+                origin_revision: context.revision,
+            }
+        });
+    });
+    binding
 }
 fn agent_state(status: jterm_core::agent_task::TaskStatus) -> host::AgentTaskState {
     use jterm_core::agent_task::TaskStatus as T;
@@ -2753,16 +3301,8 @@ fn capture_one_selection(root: &gtk::Widget) -> Option<(String, String)> {
         } else {
             selection
         };
-        if let Some(mut text) = selection {
-            if found.is_some() {
-                return None;
-            }
-            let mut end = text.len().min(4096);
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            text.truncate(end);
-            if text.is_empty() {
+        if let Some(text) = selection {
+            if found.is_some() || text.is_empty() || text.len() > 4096 {
                 return None;
             }
             found = Some((native_pane_id(&w)?, text));
@@ -2935,6 +3475,65 @@ impl State {
             cancel();
         }
     }
+    fn send_dialogue(
+        &mut self,
+        role: host::provider::ModelRole,
+        text: &str,
+        selection: Option<(host::SelectionEvidence, bool)>,
+    ) -> Result<(), &'static str> {
+        if !self.client.gate.admits_work_card() {
+            return Err("Eva is connecting.");
+        }
+        if self.active_turn.is_some() {
+            return Err("Wait for the current reply or stop it first.");
+        }
+        if text.trim().is_empty() {
+            return Err("Enter a message for Eva.");
+        }
+        if text.len() > 8192 {
+            return Err("Shorten the message to 8192 bytes.");
+        }
+        if let Some((evidence, reusable)) = selection.as_ref() {
+            if self.current_context.as_ref() != Some(&evidence.context) {
+                return Err("The pane changed. Review the selection again.");
+            }
+            if *reusable && !self.client.gate.conversation_supported() {
+                return Err("Only one-time access is available.");
+            }
+        }
+        let context = active_memory_context(self);
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let approved_selection = selection.as_ref().map(|(evidence, _)| evidence.clone());
+        let dialogue = self.client.provider_card.dialogue(
+            role,
+            turn_id.clone(),
+            context.clone(),
+            text.to_owned(),
+            approved_selection,
+        )?;
+        if let Some((evidence, reusable)) = selection {
+            let context = evidence.context;
+            let consent_id = evidence.consent_id;
+            let request = if reusable {
+                Request::ConversationSelectionGrant {
+                    context,
+                    consent_id,
+                }
+            } else {
+                Request::ContextAccessGranted {
+                    context,
+                    consent_id,
+                }
+            };
+            self.client.send(request);
+        }
+        self.pending_displayed = None;
+        self.active_turn = Some((turn_id.clone(), context.clone()));
+        self.dialogue_save.begin(&turn_id, &context, text);
+        self.client.send(dialogue);
+        Ok(())
+    }
+
     fn invalidate_memory_management(&mut self) {
         self.managed_scope = None;
         self.scope_request = None;
@@ -2961,7 +3560,6 @@ impl State {
             self.invalidate_memory_management();
             self.selection_request = None;
             self.selection_review = None;
-            self.approved_selection = None;
         }
         if let Some(old) = &self.current_context {
             if old.host_id == context.host_id
@@ -2979,6 +3577,7 @@ impl State {
             context.revision = self.context_serial;
         }
         self.current_context = Some(context.clone());
+        self.wake.notify();
         self.client.send(Request::ContextObserved {
             context: context.clone(),
         });

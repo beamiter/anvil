@@ -394,6 +394,18 @@ impl AppModel {
             Action::InspectAsciiOrganism => {
                 self.inspect_ascii_organism(self.active_pane_id());
             }
+            Action::PauseEvaCloud => {
+                crate::eva_companion::pause_cloud(self.window.upcast_ref());
+            }
+            Action::AskEva | Action::ExplainWithEva | Action::ShowEvaNeedsYou => {
+                use crate::eva_companion::{open_work_card, WorkCardEntry};
+                let entry = match action {
+                    Action::ExplainWithEva => WorkCardEntry::ExplainSelection,
+                    Action::ShowEvaNeedsYou => WorkCardEntry::NeedsYou,
+                    _ => WorkCardEntry::Ask,
+                };
+                open_work_card(self.window.upcast_ref(), entry);
+            }
             // These actions require the palette's captured opening target.
             // A generic action dispatch must never retarget the current pane.
             Action::ExpandVteCompanion | Action::CollapseVteCompanion => {}

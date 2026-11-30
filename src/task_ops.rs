@@ -286,21 +286,38 @@ impl AppModel {
     /// Keep one self-re-arming poll timer alive while task machinery has
     /// anything to do. The tick drains only already-buffered state.
     pub(crate) fn ensure_agent_tasks_timer(&self, sender: &ComponentSender<AppModel>) {
-        if self.agent_tasks_timer_armed.replace(true) {
-            return;
-        }
-        let sender = sender.clone();
-        glib::timeout_add_local_once(TASKS_POLL_FAST, move || {
-            sender.input(AppMsg::AgentTasksTick);
+        self.ensure_agent_tasks_timer_with(TASKS_POLL_FAST, sender);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
+    pub(crate) fn install_workspace_task_wake(&mut self, sender: &ComponentSender<AppModel>) {
+        let hint = jterm_core::agent_workspace::native_catalog_hint_path().ok();
+        let sender = sender.input_sender().clone();
+        let (watch, wake) = jterm_gtk_view::WorkspaceChangeWatch::watch(hint.as_deref(), move |changed| {
+            let _ = sender.send(AppMsg::WorkspaceTasksReady(changed));
         });
+        self.agent_runtime.set_hosted_reply_wake(wake);
+        self.workspace_task_watch = Some(watch);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
+    pub(crate) fn workspace_tasks_ready(&mut self, changed: bool, sender: &ComponentSender<AppModel>) {
+        if changed {
+            self.agent_runtime.invalidate_hosted_catalog();
+        }
+        self.poll_agent_tasks(sender);
     }
 
     /// One nonblocking drain of every task-facing worker: native runtime
     /// events, pending worktree creation, and the diff worker. Rearms the
     /// timer at the cadence current activity justifies.
     pub(crate) fn agent_tasks_tick(&mut self, sender: &ComponentSender<AppModel>) {
-        self.announce_task_transitions();
         self.agent_tasks_timer_armed.set(false);
+        self.poll_agent_tasks(sender);
+    }
+
+    fn poll_agent_tasks(&mut self, sender: &ComponentSender<AppModel>) {
+        self.announce_task_transitions();
         let mut keep_fast = false;
 
         // Poll already-owned workers even after opt-out. The policy below
@@ -314,6 +331,10 @@ impl AppModel {
                 .flatten();
             self.agent_runtime.select_hosted_view(selected);
             let report = self.agent_runtime.poll(&mut self.task_manager, policy);
+            #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
+            if report.events_drained > 0 {
+                self.sync_workspace_navigation();
+            }
             for outcome in self.agent_runtime.take_prompt_outcomes() {
                 if let Some(request) = self.hosted_followups.remove(&outcome.receipt) {
                     self.tasks_panel
@@ -403,7 +424,9 @@ impl AppModel {
     ) {
         // The tick always re-arms through the guard flag so a burst of
         // messages cannot stack multiple timers.
-        self.agent_tasks_timer_armed.set(true);
+        if self.agent_tasks_timer_armed.replace(true) {
+            return;
+        }
         let sender = sender.clone();
         glib::timeout_add_local_once(interval, move || {
             sender.input(AppMsg::AgentTasksTick);
@@ -1028,6 +1051,14 @@ impl AppModel {
                     .and_then(|request| request.draft.eva_operation.as_deref())
                 {
                     use relm4::gtk::prelude::*;
+                    #[cfg(feature = "eva-handoff-recovery")]
+                    if let Some(binding) =
+                        crate::eva_companion::handoff_binding(self.window.upcast_ref(), operation)
+                    {
+                        if let Err(error) = self.task_manager.bind_eva_handoff(task_id, binding) {
+                            log::warn!("Eva task recovery could not record the origin: {error}");
+                        }
+                    }
                     crate::eva_companion::report_handoff(
                         self.window.upcast_ref(),
                         operation,

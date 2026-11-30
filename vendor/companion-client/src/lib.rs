@@ -3,6 +3,7 @@ use companion_protocol::*;
 use std::{
     collections::VecDeque,
     io::{self, Read, Write},
+    os::fd::{AsRawFd, BorrowedFd},
     os::unix::net::UnixStream,
     path::Path,
 };
@@ -382,6 +383,40 @@ impl Client {
     pub fn connected(&self) -> bool {
         self.connected
     }
+
+    /// Wait for coordinator input, blocked output, or the host's control wake.
+    /// A closed socket also wakes the caller so `poll` can drain a final receipt
+    /// before reporting EOF. No IPC envelope is read by this wait.
+    pub fn wait_for_activity(&self, control: BorrowedFd<'_>) -> io::Result<()> {
+        let mut fds = [
+            libc::pollfd {
+                fd: self.io.stream.as_raw_fd(),
+                events: libc::POLLIN
+                    | if self.io.pending() > 0 {
+                        libc::POLLOUT
+                    } else {
+                        0
+                    },
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: control.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        loop {
+            // Both fds stay borrowed during poll, so neither may be reused.
+            // The caller observes HUP/ERR through the normal framed I/O path.
+            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) } >= 0 {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -472,6 +507,7 @@ mod handshake_tests {
 #[cfg(test)]
 mod eof_tests {
     use super::*;
+    use std::os::fd::AsFd;
     #[test]
     fn complete_final_frame_survives_eof() {
         let (a, b) = UnixStream::pair().unwrap();
@@ -482,5 +518,43 @@ mod eof_tests {
         a.stream.shutdown(std::net::Shutdown::Write).unwrap();
         assert_eq!(b.read().unwrap().len(), 1);
         assert_eq!(b.read().unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn readiness_wakes_for_controls_and_the_receipt_before_eof() {
+        let (client_socket, server_socket) = UnixStream::pair().unwrap();
+        let (mut control, mut signal) = UnixStream::pair().unwrap();
+        let mut client = Client {
+            pending_control: VecDeque::new(),
+            pending_geometry: None,
+            pending_focus: None,
+            io: Framed::new(client_socket).unwrap(),
+            host: Host {
+                id: "host".into(),
+                incarnation: 1,
+                surface_id: "native".into(),
+                retirement: RetirementCapability::NativePresented,
+            },
+            session: "display".into(),
+            boot: "boot".into(),
+            seq: 0,
+            connected: true,
+        };
+        signal.write_all(b"x").unwrap();
+        client.wait_for_activity(control.as_fd()).unwrap();
+        control.read_exact(&mut [0]).unwrap();
+        assert!(client.poll().unwrap().is_empty());
+
+        let mut server = Framed::new(server_socket).unwrap();
+        server.queue(&Reply::Ack).unwrap();
+        server.flush().unwrap();
+        server.stream.shutdown(std::net::Shutdown::Write).unwrap();
+        client.wait_for_activity(control.as_fd()).unwrap();
+        assert_eq!(client.poll().unwrap(), vec![Reply::Ack]);
+        client.wait_for_activity(control.as_fd()).unwrap();
+        assert_eq!(
+            client.poll().unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
     }
 }

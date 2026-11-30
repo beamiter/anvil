@@ -69,6 +69,18 @@ impl NoticeBoard {
                 self.clear();
                 true
             }
+            Reply::CognitionNoticeRevoked { notice_id } => {
+                let before = self.items.len();
+                if notice_id.strip_prefix("notice-").is_some_and(|sequence| {
+                    !sequence.is_empty() && sequence.bytes().all(|byte| byte.is_ascii_digit())
+                }) {
+                    self.items.retain(|notice| &notice.notice_id != notice_id);
+                }
+                if self.items.len() != before {
+                    self.changed();
+                }
+                true
+            }
             _ => false,
         }
     }

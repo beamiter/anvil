@@ -11,6 +11,7 @@ keywords = ["terminal", "gtk", "rust", "shell", "productivity"]
 categories = ["command-line-utilities", "development-tools"]
 
 [features]
+eva-handoff-recovery = []
 default = ["shared-terminal"]
 shared-terminal = []
 

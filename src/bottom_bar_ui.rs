@@ -70,6 +70,10 @@ impl AppModel {
     pub(crate) fn refresh_bottom_bar(&self) {
         let tab = self.tabs.get(self.active);
         let pane = tab.and_then(|tab| tab.panes.get(tab.active_pane));
+        eva_companion::observe_terminal_grid(
+            self.window.upcast_ref(),
+            pane.map(|pane| (pane.terminal.widget(), pane.terminal.grid_size().0)),
+        );
         let cwd = pane.and_then(Pane::local_cwd).map(std::path::PathBuf::from);
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
         let title = jterm_core::title_bar::compose(&jterm_core::title_bar::Snapshot {

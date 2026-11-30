@@ -179,6 +179,10 @@ impl<C: PartialEq> PendingFrames<C> {
         std::mem::take(&mut self.frames)
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
     pub(crate) fn clear(&mut self) {
         self.frames.clear();
     }
@@ -206,6 +210,10 @@ struct PendingProbe {
 }
 
 impl PresentationRetry {
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.pending.as_ref().map(|pending| pending.next)
+    }
+
     pub(crate) fn should_probe(
         &mut self,
         gate: &HostGate,

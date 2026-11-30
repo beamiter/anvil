@@ -8,7 +8,8 @@
 //! lifecycle and validation. Reports are facts from the task runtime, never
 //! commands to it.
 use companion_protocol::{
-    valid_handoff, AgentHandoff, AgentTaskState, AgentValidation, HandoffOutcome, Reply, Request,
+    valid_handoff, AgentHandoff, AgentTaskState, AgentValidation, ContextRef, HandoffOutcome,
+    Reply, Request,
 };
 use std::collections::{BTreeMap, VecDeque};
 
@@ -24,6 +25,7 @@ fn ident(s: &str) -> bool {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Link {
+    origin: Option<ContextRef>,
     agent_task_id: Option<String>,
     last: Option<(AgentTaskState, AgentValidation)>,
 }
@@ -48,8 +50,13 @@ impl HandoffBoard {
                     self.links.remove(&old.operation_id);
                 }
             }
-            self.links
-                .insert(handoff.operation_id.clone(), Link::default());
+            self.links.insert(
+                handoff.operation_id.clone(),
+                Link {
+                    origin: Some(handoff.context.clone()),
+                    ..Link::default()
+                },
+            );
             self.pending.push_back(handoff.clone());
         }
         true
@@ -58,6 +65,11 @@ impl HandoffBoard {
     /// The next handoff for the window to open in its composer.
     pub fn take(&mut self) -> Option<AgentHandoff> {
         self.pending.pop_front()
+    }
+
+    /// The daemon-authored origin saved alongside a task before recovery.
+    pub fn origin(&self, operation_id: &str) -> Option<&ContextRef> {
+        self.links.get(operation_id)?.origin.as_ref()
     }
 
     fn receipt(&self, operation_id: &str, outcome: HandoffOutcome) -> Option<Request> {
