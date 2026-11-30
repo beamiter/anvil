@@ -16,12 +16,13 @@
     "src/gtk_process.rs": "Frontend shared-runtime lifecycle integration and explicit historical-oracle cfg isolation; this hash identifies the adapted consumer source, not an unchanged upstream export.",
     "src/gtk_spawn.rs": "Frontend ordinary legacy spawn controller isolated as a historical oracle; original adapter source base retained."
   },
-  "public_core_base": "5da217bd5da6875c34ee1d262b0c6580124e125b",
+  "public_core_base": "a81ef960392d55c2d280c0d1a85e70db6710a5a3",
   "schema": 1,
   "scope": "Versioned process observer and GTK launch ownership. The GTK adapter also tracks child drain in the opt-in shared runtime. The file hashes identify these exact adapter sources.",
   "version": "0.1.0",
   "core_pin_revalidation": {
     "previous_public_core_base": "cf56839b3b53c3ab507df7f7c59304076694e7d7",
+    "validated_public_core_base": "5da217bd5da6875c34ee1d262b0c6580124e125b",
     "unchanged_core_objects": {
       "src": "82511341b7a0349612f2158394b7c2e40efdc819",
       "crates/jterm_runtime": "03efe0edda0d05f25387c4238455fc04777c2759",
