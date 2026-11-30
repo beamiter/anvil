@@ -61,6 +61,8 @@ struct RemoteRow {
     source_index: usize,
     name: String,
     target: String,
+    badge: String,
+    is_docker: bool,
 }
 
 #[derive(Debug)]
@@ -82,6 +84,12 @@ impl FactoryComponent for RemoteRow {
             set_title: &self.name,
             set_subtitle: &self.target,
             set_activatable: true,
+            add_suffix = &gtk::Label {
+                set_label: &self.badge,
+                set_valign: gtk::Align::Center,
+                add_css_class: "dialog-badge",
+                add_css_class: if self.is_docker { "dialog-badge-docker" } else { "dialog-badge-ssh" },
+            },
             connect_activated[sender, source_index = self.source_index] => move |_| {
                 let _ = sender.output(RemoteRowOutput::Activate(source_index));
             },
@@ -97,10 +105,18 @@ impl FactoryComponent for RemoteRow {
             Some(user) => format!("{user}@{}", host.host),
             None => host.host,
         };
+        let transport = if host.docker { "Docker" } else { "SSH" };
+        let badge = match host.deploy {
+            jterm_core::jsh_remote::Deploy::Off => transport.to_string(),
+            jterm_core::jsh_remote::Deploy::Persist => format!("{transport} · persist"),
+            jterm_core::jsh_remote::Deploy::Incognito => format!("{transport} · incognito"),
+        };
         Self {
             source_index,
             name: jterm_core::review_input::safe_inline_display(&host.name, 256),
             target: jterm_core::review_input::safe_inline_display(&target, 512),
+            badge,
+            is_docker: host.docker,
         }
     }
 }
@@ -216,14 +232,26 @@ impl Component for RemotePickerModel {
                             set_hexpand: true,
                             set_xalign: 0.0,
                         },
+
+                        #[name(count_label)]
+                        gtk::Label {
+                            set_xalign: 1.0,
+                            add_css_class: "dialog-count",
+                        },
                     },
                 },
             },
 
             add_controller = gtk::EventControllerKey {
                 set_propagation_phase: gtk::PropagationPhase::Capture,
-                connect_key_pressed[sender] => move |_, key, _, _| {
-                    use gtk::gdk::Key;
+                connect_key_pressed[sender] => move |_, key, _, state| {
+                    use gtk::gdk::{Key, ModifierType};
+                    let ctrl_only = state.contains(ModifierType::CONTROL_MASK)
+                        && !state.intersects(
+                            ModifierType::SHIFT_MASK
+                                | ModifierType::ALT_MASK
+                                | ModifierType::SUPER_MASK,
+                        );
                     let message = match key {
                         Key::Escape => Some(RemotePickerMsg::Close),
                         Key::Return | Key::KP_Enter => Some(RemotePickerMsg::Accept),
@@ -231,6 +259,10 @@ impl Component for RemotePickerModel {
                         Key::Up => Some(RemotePickerMsg::Move(-1)),
                         Key::Page_Down => Some(RemotePickerMsg::Move(8)),
                         Key::Page_Up => Some(RemotePickerMsg::Move(-8)),
+                        Key::n | Key::N if ctrl_only => Some(RemotePickerMsg::Move(1)),
+                        Key::p | Key::P if ctrl_only => Some(RemotePickerMsg::Move(-1)),
+                        Key::Home if ctrl_only => Some(RemotePickerMsg::Move(i32::MIN)),
+                        Key::End if ctrl_only => Some(RemotePickerMsg::Move(i32::MAX)),
                         _ => None,
                     };
                     if let Some(message) = message {
@@ -314,7 +346,7 @@ impl Component for RemotePickerModel {
                     .selected_row()
                     .map(|row| row.index())
                     .unwrap_or(0);
-                let next = (current + delta).clamp(0, len - 1);
+                let next = current.saturating_add(delta).clamp(0, len - 1);
                 if let Some(row) = widgets.list_box.row_at_index(next) {
                     widgets.list_box.select_row(Some(&row));
                     scroll_row_into_view(&widgets.list_scroll, &widgets.list_box, &row);
@@ -363,9 +395,15 @@ impl RemotePickerModel {
     }
 
     fn select_first(&self, widgets: &RemotePickerModelWidgets) {
-        let empty = self.rows.is_empty();
+        let count = self.rows.len();
+        let empty = count == 0;
         widgets.empty_state.set_visible(empty);
         widgets.list_scroll.set_visible(!empty);
+        widgets.count_label.set_label(&match count {
+            0 => "0 hosts".to_string(),
+            1 => "1 host".to_string(),
+            n => format!("{n} hosts"),
+        });
         widgets
             .list_box
             .select_row(widgets.list_box.row_at_index(0).as_ref());

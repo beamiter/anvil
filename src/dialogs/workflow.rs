@@ -18,7 +18,7 @@ use relm4::prelude::*;
 
 use crate::keybindings::{chord_from_gdk, Action, KeybindingMap};
 use crate::workflows::{ArgsForm, Workflow};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -37,6 +37,7 @@ struct WorkflowArgInit {
     name: String,
     description: String,
     value: String,
+    has_default: bool,
 }
 
 #[derive(Debug)]
@@ -45,32 +46,49 @@ struct WorkflowArgRow {
     name: String,
     description: String,
     value: String,
+    has_default: bool,
+    entry: gtk::Entry,
+    programmatic_sync: Rc<Cell<bool>>,
+}
+
+#[derive(Debug)]
+enum WorkflowArgInput {
+    ResetTo(String),
 }
 
 #[derive(Debug)]
 enum WorkflowArgOutput {
     Changed(Arc<()>, String, String),
+    Reset(Arc<()>, String),
     Submit(Arc<()>),
 }
 
 #[relm4::factory]
 impl FactoryComponent for WorkflowArgRow {
     type Init = WorkflowArgInit;
-    type Input = ();
+    type Input = WorkflowArgInput;
     type Output = WorkflowArgOutput;
     type CommandOutput = ();
     type ParentWidget = gtk::Box;
 
     view! {
         root = adw::ActionRow {
-            set_title: &escape_markup(&self.name),
+            set_title: &escape_markup(&if self.has_default {
+                self.name.clone()
+            } else {
+                format!("{} *", self.name)
+            }),
             set_subtitle: &escape_markup(&self.description),
 
-            add_suffix = &gtk::Entry {
+            #[local_ref]
+            add_suffix = entry -> gtk::Entry {
                 set_text: &self.value,
                 set_hexpand: true,
                 set_valign: gtk::Align::Center,
-                connect_changed[sender, name = self.name.clone(), opening = self.opening.clone()] => move |entry| {
+                connect_changed[sender, name = self.name.clone(), opening = self.opening.clone(), sync = self.programmatic_sync.clone()] => move |entry| {
+                    if sync.get() {
+                        return;
+                    }
                     let _ = sender.output(WorkflowArgOutput::Changed(
                         opening.clone(),
                         name.clone(),
@@ -79,6 +97,21 @@ impl FactoryComponent for WorkflowArgRow {
                 },
                 connect_activate[sender, opening = self.opening.clone()] => move |_| {
                     let _ = sender.output(WorkflowArgOutput::Submit(opening.clone()));
+                },
+            },
+
+            add_suffix = &gtk::Button {
+                set_label: "Reset",
+                set_valign: gtk::Align::Center,
+                set_tooltip_text: Some(if self.has_default {
+                    "Restore the workflow's declared default"
+                } else {
+                    "Clear this value and mark it as required"
+                }),
+                add_css_class: "flat",
+                add_css_class: "workflow-arg-reset",
+                connect_clicked[sender, name = self.name.clone(), opening = self.opening.clone()] => move |_| {
+                    let _ = sender.output(WorkflowArgOutput::Reset(opening.clone(), name.clone()));
                 },
             },
         }
@@ -90,6 +123,32 @@ impl FactoryComponent for WorkflowArgRow {
             name: init.name,
             description: init.description,
             value: init.value,
+            has_default: init.has_default,
+            entry: gtk::Entry::new(),
+            programmatic_sync: Rc::new(Cell::new(false)),
+        }
+    }
+
+    fn init_widgets(
+        &mut self,
+        _index: &DynamicIndex,
+        root: Self::Root,
+        _returned_widget: &<Self::ParentWidget as relm4::factory::FactoryView>::ReturnedWidget,
+        sender: FactorySender<Self>,
+    ) -> Self::Widgets {
+        let entry = &self.entry;
+        let widgets = view_output!();
+        widgets
+    }
+
+    fn update(&mut self, msg: Self::Input, _sender: FactorySender<Self>) {
+        match msg {
+            WorkflowArgInput::ResetTo(value) => {
+                let previous = self.programmatic_sync.replace(true);
+                self.entry.set_text(&value);
+                self.programmatic_sync.set(previous);
+                self.value = value;
+            }
         }
     }
 }
@@ -98,6 +157,7 @@ impl FactoryComponent for WorkflowArgRow {
 pub(crate) enum WorkflowMsg {
     Open { workflow: Workflow, pane_id: u64 },
     Changed(Arc<()>, String, String),
+    Reset(Arc<()>, String),
     Submit(Arc<()>),
     Close(Arc<()>),
 }
@@ -170,6 +230,15 @@ impl Component for WorkflowModel {
                         add_css_class: "dim-label",
                     },
 
+                    #[name(missing_label)]
+                    gtk::Label {
+                        set_halign: gtk::Align::Start,
+                        set_wrap: true,
+                        set_visible: false,
+                        add_css_class: "warning",
+                        add_css_class: "workflow-missing-hint",
+                    },
+
                     #[name(error_label)]
                     gtk::Label {
                         set_halign: gtk::Align::Start,
@@ -183,6 +252,17 @@ impl Component for WorkflowModel {
                         set_orientation: gtk::Orientation::Horizontal,
                         set_spacing: 6,
                         set_halign: gtk::Align::End,
+                    },
+                },
+
+                add_bottom_bar = &gtk::Box {
+                    set_orientation: gtk::Orientation::Horizontal,
+                    add_css_class: "dialog-footer-hints",
+
+                    gtk::Label {
+                        set_label: "Tab Next field  ·  ↵ Insert for review  ·  Esc Cancel",
+                        set_hexpand: true,
+                        set_xalign: 0.0,
                     },
                 },
             },
@@ -202,6 +282,7 @@ impl Component for WorkflowModel {
                     WorkflowArgOutput::Changed(opening, name, value) => {
                         WorkflowMsg::Changed(opening, name, value)
                     }
+                    WorkflowArgOutput::Reset(opening, name) => WorkflowMsg::Reset(opening, name),
                     WorkflowArgOutput::Submit(opening) => WorkflowMsg::Submit(opening),
                 });
         let model = Self {
@@ -219,14 +300,25 @@ impl Component for WorkflowModel {
             let sender = sender.clone();
             let opening = model.opening.clone();
             move |_, key, _, state| {
-                use gtk::gdk::ModifierType;
-                if opening.borrow().is_none()
-                    || !state.intersects(
-                        ModifierType::CONTROL_MASK
-                            | ModifierType::ALT_MASK
-                            | ModifierType::SUPER_MASK,
-                    )
+                use gtk::gdk::{Key, ModifierType};
+                let Some(current_opening) = opening.borrow().clone() else {
+                    return false.into();
+                };
+                if key == Key::Escape {
+                    sender.input(WorkflowMsg::Close(current_opening));
+                    return true.into();
+                }
+                if matches!(key, Key::Return | Key::KP_Enter)
+                    && state.contains(ModifierType::CONTROL_MASK)
                 {
+                    sender.input(WorkflowMsg::Submit(current_opening));
+                    return true.into();
+                }
+                if !state.intersects(
+                    ModifierType::CONTROL_MASK
+                        | ModifierType::ALT_MASK
+                        | ModifierType::SUPER_MASK,
+                ) {
                     return false.into();
                 }
                 let action = chord_from_gdk(key, state)
@@ -263,6 +355,7 @@ impl Component for WorkflowModel {
         let expected = match &msg {
             WorkflowMsg::Open { .. } => None,
             WorkflowMsg::Changed(opening, ..)
+            | WorkflowMsg::Reset(opening, ..)
             | WorkflowMsg::Submit(opening)
             | WorkflowMsg::Close(opening) => Some(opening),
         };
@@ -279,13 +372,11 @@ impl Component for WorkflowModel {
                 widgets
                     .description
                     .set_visible(!workflow.description.is_empty());
-                widgets
-                    .preview
-                    .set_markup(&format!("<tt>{}</tt>", escape_markup(&workflow.command)));
                 widgets.empty_label.set_visible(workflow.args.is_empty());
                 widgets.error_label.set_visible(false);
 
                 let form = ArgsForm::new(workflow);
+                update_workflow_preview_and_missing(&form, &widgets.preview, &widgets.missing_label);
                 let mut rows = self.rows.guard();
                 rows.clear();
                 for (index, arg) in form.args().iter().enumerate() {
@@ -297,6 +388,7 @@ impl Component for WorkflowModel {
                         // which is also what it *means*, and why Insert will
                         // report it rather than substituting a blank.
                         value: form.value(index).to_string(),
+                        has_default: arg.default.is_some(),
                     });
                 }
                 drop(rows);
@@ -323,6 +415,8 @@ impl Component for WorkflowModel {
                 root.present(Some(&self.parent));
                 if self.rows.is_empty() {
                     run_button.grab_focus();
+                } else if let Some(first_row) = self.rows.widget().first_child() {
+                    let _ = first_row.child_focus(gtk::DirectionType::TabForward);
                 }
             }
             WorkflowMsg::Changed(_, name, value) => {
@@ -336,6 +430,28 @@ impl Component for WorkflowModel {
                 };
                 if let Some(index) = form.args().iter().position(|arg| arg.name == name) {
                     form.set(index, value);
+                    widgets.error_label.set_visible(false);
+                    update_workflow_preview_and_missing(
+                        form,
+                        &widgets.preview,
+                        &widgets.missing_label,
+                    );
+                }
+            }
+            WorkflowMsg::Reset(_, name) => {
+                let Some(form) = self.form.as_mut() else {
+                    return;
+                };
+                if let Some(index) = form.args().iter().position(|arg| arg.name == name) {
+                    form.clear(index);
+                    let value = form.value(index).to_string();
+                    self.rows.send(index, WorkflowArgInput::ResetTo(value));
+                    widgets.error_label.set_visible(false);
+                    update_workflow_preview_and_missing(
+                        form,
+                        &widgets.preview,
+                        &widgets.missing_label,
+                    );
                 }
             }
             WorkflowMsg::Submit(_) => {
@@ -371,6 +487,76 @@ impl Component for WorkflowModel {
                 root.force_close();
             }
         }
+    }
+}
+
+fn substitute_preview_placeholders(template: &str, bindings: &[(&str, &str)]) -> String {
+    let bytes = template.as_bytes();
+    let mut out = String::with_capacity(template.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                if let Some(rel_end) = template[i + 2..].find("}}") {
+                    let end = i + 2 + rel_end;
+                    let name = template[i + 2..end].trim();
+                    if let Some((_, value)) = bindings.iter().find(|(key, _)| *key == name) {
+                        out.push_str(value);
+                        i = end + 2;
+                        continue;
+                    }
+                    out.push_str(&template[i..end + 2]);
+                    i = end + 2;
+                    continue;
+                }
+            } else if let Some(rel_end) = template[i + 1..].find('}') {
+                let end = i + 1 + rel_end;
+                let name = template[i + 1..end].trim();
+                if let Some((_, value)) = bindings.iter().find(|(key, _)| *key == name) {
+                    out.push_str(value);
+                    i = end + 1;
+                    continue;
+                }
+                out.push_str(&template[i..=end]);
+                i = end + 1;
+                continue;
+            }
+        }
+        let ch = template[i..].chars().next().expect("UTF-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn workflow_live_preview(form: &ArgsForm) -> String {
+    if let Ok(rendered) = form.render() {
+        return jterm_core::review_input::safe_inline_display(&rendered, 4 * 1024);
+    }
+    let bindings: Vec<(&str, &str)> = form
+        .args()
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| form.is_set(*index))
+        .map(|(index, arg)| (arg.name.as_str(), form.value(index)))
+        .collect();
+    let preview = substitute_preview_placeholders(&form.workflow().command, &bindings);
+    jterm_core::review_input::safe_inline_display(&preview, 4 * 1024)
+}
+
+fn update_workflow_preview_and_missing(
+    form: &ArgsForm,
+    preview: &gtk::Label,
+    missing_label: &gtk::Label,
+) {
+    let preview_text = workflow_live_preview(form);
+    preview.set_markup(&format!("<tt>{}</tt>", escape_markup(&preview_text)));
+    let missing = form.missing();
+    if missing.is_empty() {
+        missing_label.set_visible(false);
+    } else {
+        missing_label.set_label(&format!("Still needs a value: {}", missing.join(", ")));
+        missing_label.set_visible(true);
     }
 }
 
@@ -495,6 +681,45 @@ mod tests {
         );
         assert!(
             close.find("self.form = None").unwrap() < close.find("root.force_close()").unwrap()
+        );
+    }
+
+    #[test]
+    fn workflow_live_preview_substitutes_single_and_double_brace_set_args() {
+        let workflow = crate::workflows::Workflow {
+            name: "Deploy".to_string(),
+            description: String::new(),
+            command: "deploy {{ service }} --env {env} --tag {tag}".to_string(),
+            tags: Vec::new(),
+            shell: None,
+            args: vec![
+                crate::workflows::WorkflowArg {
+                    name: "service".to_string(),
+                    description: String::new(),
+                    default: Some("api".to_string()),
+                },
+                crate::workflows::WorkflowArg {
+                    name: "env".to_string(),
+                    description: String::new(),
+                    default: None,
+                },
+                crate::workflows::WorkflowArg {
+                    name: "tag".to_string(),
+                    description: String::new(),
+                    default: Some(String::new()),
+                },
+            ],
+            source_path: None,
+        };
+        let mut form = crate::workflows::ArgsForm::new(workflow);
+        assert_eq!(
+            super::workflow_live_preview(&form),
+            "deploy api --env {env} --tag "
+        );
+        form.set(1, "prod");
+        assert_eq!(
+            super::workflow_live_preview(&form),
+            "deploy api --env prod --tag "
         );
     }
 }

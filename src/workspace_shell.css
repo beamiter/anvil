@@ -740,3 +740,74 @@ menubutton.eva-companion-dock > button,
 .workspace-surface scrollbar slider:active {
   background:rgba(92,126,240,0.72);
 }
+
+/* Inline find bar adapts cleanly to both light Chat and dark Block canvases */
+.workspace-center searchbar > revealer > box {
+  background:#f2f6fe;
+  border-bottom:1px solid #dae3ef;
+  padding:3px 12px;
+  color:#24334b;
+}
+.workspace-center searchbar searchentry {
+  min-height:26px;
+  background:#ffffff;
+  color:#24334b;
+  caret-color:#24334b;
+  border:1px solid #c5d4e9;
+  border-radius:7px;
+  box-shadow:none;
+  transition:border-color 120ms ease, box-shadow 120ms ease;
+}
+.workspace-center searchbar searchentry:focus-within {
+  border-color:#5c7ef0;
+  box-shadow:0 0 0 2px rgba(92,126,240,0.20);
+}
+.workspace-center searchbar button {
+  min-height:26px;
+  border-radius:6px;
+  border:1px solid #d4e0f0;
+  background:#f8fbff;
+  color:#4f6482;
+  box-shadow:none;
+  transition:background-color 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+.workspace-center searchbar button:not(:disabled):hover {
+  background:#e6eefb;
+  border-color:#aec4e6;
+  color:#24334b;
+}
+.workspace-center searchbar button:checked {
+  background:#dce7fb;
+  border-color:#5c7ef0;
+  color:#264694;
+}
+.workspace-center.block-workspace searchbar > revealer > box {
+  background:#101c30;
+  border-bottom:1px solid #293c57;
+  color:#d5deec;
+}
+.workspace-center.block-workspace searchbar searchentry {
+  background:#0a1322;
+  color:#d5deec;
+  caret-color:#d5deec;
+  border-color:#344864;
+}
+.workspace-center.block-workspace searchbar searchentry:focus-within {
+  border-color:#4199ff;
+  box-shadow:0 0 0 2px rgba(65,153,255,0.22);
+}
+.workspace-center.block-workspace searchbar button {
+  background:#17263d;
+  border-color:#344864;
+  color:#a8bad6;
+}
+.workspace-center.block-workspace searchbar button:not(:disabled):hover {
+  background:#223656;
+  border-color:#4b6ca0;
+  color:#eef4ff;
+}
+.workspace-center.block-workspace searchbar button:checked {
+  background:#283d6f;
+  border-color:#5c7ef0;
+  color:#ffffff;
+}

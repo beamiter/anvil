@@ -26,6 +26,7 @@ struct PaletteRow {
     label: String,
     sublabel: Option<String>,
     right: Option<String>,
+    row_class: &'static str,
     accept: Accept,
 }
 
@@ -47,6 +48,7 @@ impl FactoryComponent for PaletteRow {
             set_title: &escape_markup(&self.label),
             set_subtitle: &escape_markup(self.sublabel.as_deref().unwrap_or("")),
             set_activatable: true,
+            add_css_class: self.row_class,
             connect_activated[sender, accept = self.accept.clone(), generation = self.generation] => move |_| {
                 let _ = sender.output(PaletteRowOutput::Activate(generation, accept.clone()));
             },
@@ -62,11 +64,18 @@ impl FactoryComponent for PaletteRow {
     }
 
     fn init_model(entry: Self::Init, _index: &DynamicIndex, _sender: FactorySender<Self>) -> Self {
+        let row_class = match &entry.entry.accept {
+            Accept::Action(_) => "palette-row-action",
+            Accept::TypeCommand(_) => "palette-row-history",
+            Accept::AskAi(_) => "palette-row-ai",
+            Accept::RunWorkflow(_) => "palette-row-workflow",
+        };
         Self {
             generation: entry.generation,
             label: entry.entry.label,
             sublabel: entry.entry.sublabel,
             right: entry.entry.right,
+            row_class,
             accept: entry.entry.accept,
         }
     }
@@ -308,12 +317,19 @@ impl Component for PaletteModel {
 
                     gtk::Box {
                         set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 10,
                         add_css_class: "dialog-footer-hints",
 
                         gtk::Label {
                             set_label: "↑↓ Navigate  ·  ↵ Run  ·  Esc Close",
                             set_hexpand: true,
                             set_xalign: 0.0,
+                        },
+
+                        #[name(count_label)]
+                        gtk::Label {
+                            set_xalign: 1.0,
+                            add_css_class: "dialog-count",
                         },
 
                         gtk::Label {
@@ -351,6 +367,8 @@ impl Component for PaletteModel {
                         Key::Page_Up => Some(PaletteMsg::Move(generation, -8)),
                         Key::n | Key::N if ctrl_only => Some(PaletteMsg::Move(generation, 1)),
                         Key::p | Key::P if ctrl_only => Some(PaletteMsg::Move(generation, -1)),
+                        Key::Home if ctrl_only => Some(PaletteMsg::Move(generation, i32::MIN)),
+                        Key::End if ctrl_only => Some(PaletteMsg::Move(generation, i32::MAX)),
                         _ if close_shortcut => Some(PaletteMsg::Close(generation)),
                         _ => None,
                     };
@@ -510,7 +528,7 @@ impl Component for PaletteModel {
                     .selected_row()
                     .map(|row| row.index())
                     .unwrap_or(0);
-                let next = (current + delta).clamp(0, len - 1);
+                let next = current.saturating_add(delta).clamp(0, len - 1);
                 if let Some(row) = widgets.list_box.row_at_index(next) {
                     widgets.list_box.select_row(Some(&row));
                     scroll_row_into_view(&widgets.list_scroll, &widgets.list_box, &row);
@@ -610,9 +628,15 @@ impl PaletteModel {
     }
 
     fn sync_empty_state(&self, widgets: &PaletteModelWidgets) {
-        let empty = self.rows.is_empty();
+        let count = self.rows.len();
+        let empty = count == 0;
         widgets.empty_state.set_visible(empty);
         widgets.list_scroll.set_visible(!empty);
+        widgets.count_label.set_label(&match count {
+            0 => "0 results".to_string(),
+            1 => "1 result".to_string(),
+            n => format!("{n} results"),
+        });
     }
 
     fn select_first(&self, widgets: &PaletteModelWidgets) {

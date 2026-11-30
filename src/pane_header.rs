@@ -108,7 +108,7 @@ pub(crate) const PANE_HEADER_CSS: &str = "
         padding: 2px 8px;
         border-bottom: 1px solid rgba(145,164,191,0.18);
         background-color: rgba(16,28,48,0.72);
-        transition: background-color 120ms ease, border-bottom-color 120ms ease;
+        transition: background-color 120ms ease, border-bottom-color 120ms ease, box-shadow 120ms ease;
     }
     .pane-header:hover {
         background-color: rgba(29,48,77,0.78);
@@ -117,6 +117,7 @@ pub(crate) const PANE_HEADER_CSS: &str = "
     .pane-header.pane-header-focused {
         background-color: rgba(40,61,111,0.52);
         border-bottom-color: rgba(92,126,240,0.78);
+        box-shadow: inset 2px 0 0 #5c7ef0;
     }
     .pane-header.pane-header-focused:hover {
         background-color: rgba(48,74,132,0.62);
@@ -139,7 +140,13 @@ pub(crate) const PANE_HEADER_CSS: &str = "
     }
     .pane-header-title { font-weight: 600; }
     .pane-header-cwd { opacity: 0.68; }
-    .pane-header-command { color: #7cc4ff; font-weight: 500; }
+    .pane-header-command {
+        color: #8ccbff;
+        font-weight: 600;
+        padding: 0 6px;
+        border-radius: 4px;
+        background-color: rgba(65,153,255,0.16);
+    }
     .pane-frame-drop { outline: 2px solid rgba(120,190,255,0.9); outline-offset: -2px; }
     .pane-frame-drop-left { box-shadow: inset 6px 0 rgba(120,190,255,0.85); }
     .pane-frame-drop-right { box-shadow: inset -6px 0 rgba(120,190,255,0.85); }
