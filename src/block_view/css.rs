@@ -734,9 +734,10 @@ fn block_css(config: &Config) -> String {
             color: {dim_fg};
         }}
         .command-review-embedded {{
-            background-color: rgba({fg_r},{fg_g},{fg_b},0.045);
-            border: 1px solid rgba({acc_r},{acc_g},{acc_b},0.34);
-            border-radius: 9px;
+            background-color: rgba({fg_r},{fg_g},{fg_b},0.055);
+            border: 1px solid rgba({acc_r},{acc_g},{acc_b},0.38);
+            border-radius: 10px;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.16);
         }}
         .command-review-description {{
             color: {fg_hex};
@@ -745,7 +746,14 @@ fn block_css(config: &Config) -> String {
             color: {dim_fg};
             font-size: 0.9em;
         }}
-        .command-review-risk.error, .command-review-feedback.error {{
+        .command-review-risk.error {{
+            color: {err_hex};
+            background-color: rgba(255,100,111,0.10);
+            border: 1px solid rgba(255,100,111,0.30);
+            border-radius: 6px;
+            padding: 4px 8px;
+        }}
+        .command-review-feedback.error {{
             color: {err_hex};
         }}
         .command-review-feedback {{
@@ -757,23 +765,33 @@ fn block_css(config: &Config) -> String {
             font-size: {font_size};
             color: {fg_hex};
             background-color: {bg_hex};
-            border: 1px solid rgba({fg_r},{fg_g},{fg_b},0.18);
-            border-radius: 6px;
-            padding: 4px 8px;
+            border: 1px solid rgba({fg_r},{fg_g},{fg_b},0.20);
+            border-radius: 7px;
+            padding: 5px 9px;
+            transition: border-color 120ms ease, box-shadow 120ms ease;
         }}
         .command-review-entry:focus {{
-            border-color: rgba({acc_r},{acc_g},{acc_b},0.75);
+            border-color: rgba({acc_r},{acc_g},{acc_b},0.82);
+            box-shadow: 0 0 0 2px rgba({acc_r},{acc_g},{acc_b},0.22);
         }}
         .command-review-actions {{
-            margin-top: 2px;
+            margin-top: 3px;
         }}
         .command-review-secondary {{
             color: {fg_hex};
             background-color: rgba({fg_r},{fg_g},{fg_b},0.08);
-            border-color: rgba({fg_r},{fg_g},{fg_b},0.16);
+            border: 1px solid rgba({fg_r},{fg_g},{fg_b},0.16);
+            border-radius: 6px;
+            transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease;
         }}
         .command-review-secondary:hover {{
             background-color: rgba({fg_r},{fg_g},{fg_b},0.16);
+            border-color: rgba({fg_r},{fg_g},{fg_b},0.28);
+        }}
+        .command-review-copied {{
+            background-color: #12352e;
+            border: 1px solid #2c7a64;
+            color: #39dda0;
         }}
         .agent-msg-body {{
             color: {fg_hex};

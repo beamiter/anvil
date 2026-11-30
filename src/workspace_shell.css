@@ -811,3 +811,25 @@ menubutton.eva-companion-dock > button,
   border-color:#5c7ef0;
   color:#ffffff;
 }
+
+/* Raised glass-navy toast pills consistent with Ember and Frost */
+window.anvil-font-sync toastoverlay toast {
+  background:#162235;
+  color:#e4ecf8;
+  border:1px solid #394e6e;
+  border-radius:10px;
+  box-shadow:0 6px 20px rgba(4,10,20,0.36);
+  padding:4px 10px;
+}
+window.anvil-font-sync toastoverlay toast label {
+  color:#e4ecf8;
+}
+window.anvil-font-sync toastoverlay toast button {
+  color:#9bb8ff;
+  border-radius:6px;
+  transition:background-color 110ms ease, color 110ms ease;
+}
+window.anvil-font-sync toastoverlay toast button:hover {
+  background:#24385c;
+  color:#ffffff;
+}

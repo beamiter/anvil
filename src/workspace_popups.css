@@ -272,3 +272,14 @@ window.anvil-font-sync #reference-tools-menu button.reference-tool-row,
 }
 .workspace-dialog scrollbar slider:hover { background:rgba(225,233,246,0.44); }
 .workspace-dialog scrollbar slider:active { background:rgba(92,126,240,0.72); }
+.workspace-dialog preferencesgroup > box > box > label.heading {
+  color:#9ab0ce;
+  font-size:11px;
+  letter-spacing:0.4px;
+}
+.workspace-dialog .boxed-list > row {
+  border-bottom:1px solid rgba(57,73,96,0.55);
+}
+.workspace-dialog .boxed-list > row:last-child {
+  border-bottom:0;
+}

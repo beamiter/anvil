@@ -238,9 +238,27 @@ impl CommandReviewCard {
         {
             let entry = entry.clone();
             let feedback = feedback.clone();
+            let copy_gen = Rc::new(Cell::new(0u64));
             copy.connect_clicked(move |button| {
                 button.clipboard().set_text(&entry.text());
                 set_review_feedback(&feedback, "Copied. Nothing was inserted or run.", false);
+                let next_gen = copy_gen.get().wrapping_add(1);
+                copy_gen.set(next_gen);
+                button.set_label("Copied ✓");
+                button.add_css_class("command-review-copied");
+                let weak_btn = button.downgrade();
+                let copy_gen = copy_gen.clone();
+                gtk::glib::timeout_add_local_once(
+                    std::time::Duration::from_millis(1500),
+                    move || {
+                        if copy_gen.get() == next_gen {
+                            if let Some(btn) = weak_btn.upgrade() {
+                                btn.set_label("Copy");
+                                btn.remove_css_class("command-review-copied");
+                            }
+                        }
+                    },
+                );
             });
         }
 
