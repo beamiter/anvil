@@ -1,13 +1,12 @@
 {
-  "published_core_commit": "06bbe8c45bab2a51525116f2f4dabb4efc3e9c7e",
-  "published_core_tree": "1708165ed4d4a77962fdab630ea81ef61330003e",
-  "archive_sha256": "e3fdb982883d69ae05abcbc4c37d9a0cc78664083787fef1d8798e02d9396aa4",
-  "archive_members": 531,
-  "archive_files": 480,
+  "published_core_commit": "5f6818596c9e7912e567929bc02a79e639b13276",
+  "published_core_tree": "378cd34de76ff48a8c91e39f71f3368e547186c0",
+  "archive_sha256": "3ab84ddd7c9f9079d14640eb2f6bd3d10cb53da1c2a142e58a51b6746c3ad2db",
+  "archive_members": 742,
+  "archive_files": 681,
   "scope": "Cargo files, README.md, src/, runtime/, scripts/, tests/, assets/ and crates/ when present, exported from immutable committed blobs; docs and CI excluded.",
   "verification": "git archive exports committed blobs and executable modes; archive timestamps and owner IDs normalized.",
   "usage": "Audit export only; production Cargo, Nix and Flatpak use the published Git pin.",
-  "source_nar_sha256": "sha256-wl9nuwe8rHngycQsFVBOV3vkMeuLf5we2xx0Pj4WQBg=",
-  "publication_claimed": true,
-  "publication_boundary": "The published GitHub commit points to the validated source tree. This normalized archive is an audit export of that tree."
+  "source_nar_sha256": "sha256-4H5qI3GHXmyo0m0KPZP/66ml3n5cfdmsaND/oP6E/Pg=",
+  "publication_boundary": "Public source verified at 2026-12-01T11:14:17.854266+00:00; no native acceptance implied."
 }
