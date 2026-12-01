@@ -28,6 +28,83 @@ fn selected_role(roles: &[ModelView], choice: &gtk::DropDown) -> ModelRole {
         .map_or(ModelRole::Work, |model| model.role)
 }
 
+pub(super) struct OwnerDiagnosticsControls {
+    panel: gtk::Box,
+    details: gtk::Expander,
+    status: gtk::Label,
+    locate: gtk::Button,
+    result: gtk::Label,
+}
+
+impl OwnerDiagnosticsControls {
+    pub fn attach(parent: &gtk::Box, window: &gtk::Window, state: &Rc<RefCell<State>>) -> Self {
+        let panel = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        panel.set_visible(false);
+        let status = label();
+        panel.append(&status);
+
+        let details = gtk::Expander::new(Some("Previous Eva window"));
+        let actions = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let locate = gtk::Button::with_label("Locate previous window");
+        let result = label();
+        result.set_selectable(true);
+        actions.append(&locate);
+        actions.append(&result);
+        details.set_child(Some(&actions));
+        panel.append(&details);
+        parent.append(&panel);
+
+        let state = Rc::downgrade(state);
+        let window = window.downgrade();
+        let result_label = result.clone();
+        locate.connect_clicked(move |button| {
+            if !window.upgrade().is_some_and(|window| window.is_active()) {
+                return;
+            }
+            let Some(state) = state.upgrade() else { return };
+            let Ok(mut state) = state.try_borrow_mut() else {
+                return;
+            };
+            if state.client.locate_previous_owner().is_ok() {
+                button.set_sensitive(false);
+            }
+            if let Some(view) = state.client.owner_diagnostics() {
+                let text = view.location_text();
+                result_label.set_text(text.as_deref().unwrap_or_default());
+                result_label.set_visible(text.is_some());
+            }
+        });
+
+        Self {
+            panel,
+            details,
+            status,
+            locate,
+            result,
+        }
+    }
+
+    pub fn refresh(&self, view: Option<&host::owner_diagnostics::View>, focused: bool) {
+        self.panel.set_visible(view.is_some());
+        let Some(view) = view else {
+            if self.details.is_expanded() {
+                self.details.set_expanded(false);
+            }
+            return;
+        };
+        if self.status.text().as_str() != view.status() {
+            self.status.set_text(view.status());
+        }
+        self.locate.set_visible(view.locator_available());
+        self.locate.set_sensitive(focused && view.can_locate());
+        let text = view.location_text();
+        if self.result.text().as_str() != text.as_deref().unwrap_or_default() {
+            self.result.set_text(text.as_deref().unwrap_or_default());
+        }
+        self.result.set_visible(text.is_some());
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Composer {
     pub view: gtk::TextView,
@@ -78,6 +155,27 @@ impl Composer {
 
     pub fn set_text(&self, text: &str) {
         self.view.buffer().set_text(text);
+    }
+
+    pub fn can_fill(&self) -> bool {
+        !self.preedit.get() && self.view.buffer().char_count() == 0
+    }
+
+    pub fn enable_when_empty(&self, button: &gtk::Button) {
+        button.set_sensitive(self.can_fill());
+        let changed = button.downgrade();
+        let preedit = self.preedit.clone();
+        self.view.buffer().connect_changed(move |buffer| {
+            if let Some(button) = changed.upgrade() {
+                button.set_sensitive(!preedit.get() && buffer.char_count() == 0);
+            }
+        });
+        let changed = button.downgrade();
+        self.view.connect_preedit_changed(move |view, text| {
+            if let Some(button) = changed.upgrade() {
+                button.set_sensitive(text.is_empty() && view.buffer().char_count() == 0);
+            }
+        });
     }
 
     pub fn on_submit(&self, send: &gtk::Button, submit: impl Fn(&gtk::TextView) + 'static) {
@@ -827,6 +925,12 @@ impl TransferControls {
                 let request = model.borrow_mut().import(context);
                 if let Some(request) = request {
                     code.set_text("");
+                    state.dialogue_retry.begin_import();
+                    if state.dialogue_retry.draft.take().is_some() {
+                        if let Some(input) = state.card_input.upgrade() {
+                            input.buffer().set_text("");
+                        }
+                    }
                     state.client.send(request);
                 }
             });
@@ -853,6 +957,11 @@ impl TransferControls {
         let Some(reply) = state.client.take_conversation_transfer() else {
             return false;
         };
+        if let host::Reply::ConversationTransfer { context, .. } = &reply {
+            if state.current_context.as_ref() == Some(context) {
+                state.dialogue_retry.end_import();
+            }
+        }
         let mut model = self.model.borrow_mut();
         let moved = model.observe(reply, state.current_context.as_ref());
         if self.copy_pending.replace(false) {

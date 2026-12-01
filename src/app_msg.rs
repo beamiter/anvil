@@ -407,6 +407,7 @@ pub(crate) enum AppMsg {
     /// An approved Eva handoff: open the task composer prefilled.
     EvaHandoff(crate::eva_companion::EvaHandoff),
     EvaInspectTask(crate::eva_task_attention::Item),
+    EvaContinueProject(crate::eva_companion::ProjectNavigation),
     /// Self-re-arming drain of native runtime events, worktree creation, and
     /// the diff worker.
     AgentTasksTick,

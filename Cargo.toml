@@ -53,6 +53,7 @@ io-lifetimes = "3"
 env_logger = "0.11"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+gdk4-wayland = "0.11.5"
 jterm_runtime = { version = "0.1.0", features = ["linux-pty"], git = "https://github.com/beamiter/jterm_core.git", rev = "b6838ae6baeb93700ba21f58455ef8c813328ec0" }
 tokio = { version = "1", default-features = false, features = ["sync"] }
 

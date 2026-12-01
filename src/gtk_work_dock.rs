@@ -185,6 +185,12 @@ impl WorkDock {
         self.mode.get() != Layout::Closed
     }
 
+    pub fn uncover_for_terminal_navigation(&self) {
+        if self.mode.get() == Layout::Full {
+            self.close();
+        }
+    }
+
     pub fn close(&self) {
         if let Some(menu) = self.menu.upgrade() {
             menu.set_active(false);

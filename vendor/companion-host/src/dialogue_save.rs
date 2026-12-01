@@ -1,5 +1,6 @@
-//! Volatile capture of one explicit text exchange for the existing memory
-//! review UI. Receiving a reply never sends a memory request or grants consent.
+//! Volatile capture of one explicit text exchange for memory review or editing
+//! a failed message. Receiving a reply never sends a request or grants consent.
+use crate::work_card::{editable_dialogue_failure, DialogueStatus};
 use companion_protocol::{identifier, valid_context, ContextRef, MemoryChange, MemoryScope};
 
 #[derive(Default)]
@@ -9,8 +10,10 @@ pub struct DialogueSave {
 struct Turn {
     id: String,
     context: ContextRef,
+    conversation: Option<String>,
     input: String,
     reply: Option<String>,
+    editable_failure: bool,
 }
 impl DialogueSave {
     pub fn clear(&mut self) {
@@ -26,8 +29,10 @@ impl DialogueSave {
             self.turn = Some(Turn {
                 id: id.into(),
                 context: context.clone(),
+                conversation: None,
                 input: input.into(),
                 reply: None,
+                editable_failure: false,
             });
         }
     }
@@ -39,6 +44,10 @@ impl DialogueSave {
         else {
             return;
         };
+        if !DialogueStatus::from_wire(status).pending() {
+            turn.editable_failure =
+                turn.reply.is_none() && reply.is_none() && editable_dialogue_failure(status);
+        }
         if let Some(reply) = reply.filter(|r| !r.is_empty() && r.len() <= 8192) {
             if matches!(
                 status,
@@ -47,6 +56,35 @@ impl DialogueSave {
                 turn.reply = Some(reply.into());
             }
         }
+    }
+    pub fn editable_failure_input(&self, turn: &str, current: &ContextRef) -> Option<&str> {
+        self.turn
+            .as_ref()
+            .filter(|saved| saved.id == turn && &saved.context == current && saved.editable_failure)
+            .map(|saved| saved.input.as_str())
+    }
+    /// Bind the captured input once, from a confirmed local conversation or
+    /// the coordinator's acknowledgement of this exact turn.
+    pub fn confirm_conversation(&mut self, turn: &str, current: &ContextRef, conversation: &str) {
+        if let Some(saved) = self
+            .turn
+            .as_mut()
+            .filter(|saved| saved.id == turn && &saved.context == current)
+        {
+            saved.conversation.get_or_insert_with(|| conversation.to_owned());
+        }
+    }
+
+    pub fn editable_failure_input_in(
+        &self,
+        turn: &str,
+        current: &ContextRef,
+        conversation: &str,
+    ) -> Option<&str> {
+        if self.turn.as_ref()?.conversation.as_deref() != Some(conversation) {
+            return None;
+        }
+        self.editable_failure_input(turn, current)
     }
     pub fn turn_id(&self) -> Option<&str> {
         self.turn
@@ -110,6 +148,55 @@ mod tests {
             project_id: Some("project".into()),
             revision: 1,
         }
+    }
+
+    #[test]
+    fn retry_uses_only_the_exact_failed_turn_input() {
+        let mut save = DialogueSave::default();
+        let current = context();
+        let mut next = current.clone();
+        next.revision += 1;
+        save.begin("turn", &current, "Original\nquestion");
+        for status in ["waiting_provider", "provider_Cancelled", "provider_Budget"] {
+            save.observe("turn", &current, status, None);
+            assert_eq!(save.editable_failure_input("turn", &current), None);
+        }
+        save.observe("previous", &current, "provider_Timeout", None);
+        save.observe("turn", &next, "provider_Timeout", None);
+        assert_eq!(save.editable_failure_input("turn", &current), None);
+        save.observe("turn", &current, "provider_Timeout", None);
+        assert_eq!(
+            save.editable_failure_input("turn", &current),
+            Some("Original\nquestion")
+        );
+        assert_eq!(save.editable_failure_input("turn", &next), None);
+        assert_eq!(save.editable_failure_input("previous", &current), None);
+        save.begin("next", &current, "Next question");
+        assert_eq!(save.editable_failure_input("turn", &current), None);
+        save.observe("next", &current, "provider_Timeout", Some("Unexpected body"));
+        assert_eq!(save.editable_failure_input("next", &current), None);
+    }
+
+    #[test]
+    fn retry_requires_confirmation_of_the_same_conversation_and_turn() {
+        let mut save = DialogueSave::default();
+        let current = context();
+        let mut stale = current.clone();
+        stale.revision += 1;
+        save.begin("turn", &current, "Exact question");
+        save.observe("turn", &current, "provider_Timeout", None);
+        save.confirm_conversation("earlier-turn", &current, "wrong");
+        save.confirm_conversation("turn", &stale, "wrong");
+        assert_eq!(save.editable_failure_input_in("turn", &current, "wrong"), None);
+        save.confirm_conversation("turn", &current, "first");
+        save.confirm_conversation("turn", &current, "replacement");
+        assert_eq!(
+            save.editable_failure_input_in("turn", &current, "first"),
+            Some("Exact question")
+        );
+        assert_eq!(save.editable_failure_input_in("turn", &current, "replacement"), None);
+        save.clear();
+        assert_eq!(save.editable_failure_input_in("turn", &current, "first"), None);
     }
     #[test]
     fn incomplete_and_unrelated_replies_cannot_be_saved() {

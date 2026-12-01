@@ -11,6 +11,9 @@ mod work_dock;
 mod work_wake;
 #[path = "gtk_latency_trace.rs"]
 mod latency_trace;
+#[cfg(target_os = "linux")]
+#[path = "gtk_wayland_owner.rs"]
+mod wayland_owner;
 // One window-owned shared body. No PTY, output text, history or audio access.
 use crate::eva_task_attention;
 use companion_host::{self as host, atlas, Presence, Rect, Request};
@@ -32,6 +35,59 @@ pub(crate) struct EvaHandoff {
 }
 pub(crate) type HandoffSink = Rc<dyn Fn(EvaHandoff)>;
 pub(crate) type AttentionSink = Rc<dyn Fn(eva_task_attention::Item)>;
+pub(crate) type ProjectNavigationSink = Rc<dyn Fn(ProjectNavigation)>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProjectNavigation {
+    current: host::ContextRef,
+    origin: host::ContextRef,
+}
+
+impl ProjectNavigation {
+    pub(crate) fn pane_id(&self) -> &str {
+        &self.origin.pane_id
+    }
+}
+
+struct ProjectReset {
+    context: host::ContextRef,
+    deadline: Option<Instant>,
+    inspected: bool,
+}
+
+impl ProjectReset {
+    fn new(context: host::ContextRef) -> Self {
+        Self {
+            context,
+            deadline: Some(Instant::now() + Duration::from_secs(5)),
+            inspected: false,
+        }
+    }
+
+    fn inspect_if_due(&mut self, now: Instant) -> Option<host::ContextRef> {
+        if self.deadline.is_none_or(|deadline| now < deadline) {
+            return None;
+        }
+        if self.inspected {
+            self.deadline = None;
+            return None;
+        }
+        self.inspected = true;
+        self.deadline = Some(now + Duration::from_secs(5));
+        Some(self.context.clone())
+    }
+
+    fn status(&self) -> &'static str {
+        if self.deadline.is_none() {
+            "Eva could not confirm the new conversation. Reconnect before sending."
+        } else if self.inspected {
+            "Checking the new conversation…"
+        } else {
+            "Waiting for Eva to confirm the new conversation…"
+        }
+    }
+}
+
 /// What the task UI did with a handoff.
 pub(crate) enum HandoffReport {
     Opened,
@@ -152,11 +208,124 @@ struct SelectionReviewRequest {
     question: &'static str,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct RetryScope {
+    context: host::ContextRef,
+    conversation_id: String,
+}
+
+#[derive(Default)]
+struct DialogueRetry {
+    conversation: Option<RetryScope>,
+    eligible_turn: Option<String>,
+    failed_turn: Option<String>,
+    draft: Option<RetryScope>,
+    resetting: bool,
+    importing: bool,
+    selection_granted: bool,
+}
+
+impl DialogueRetry {
+    fn invalidate_conversation(&mut self) {
+        self.conversation = None;
+        self.clear_turn();
+        self.resetting = false;
+        self.importing = false;
+        self.selection_granted = false;
+        // Keep the draft's binding until the composer clears or stashes it.
+    }
+
+    fn begin_reset(&mut self) {
+        self.clear_turn();
+        self.resetting = true;
+    }
+
+    fn begin_import(&mut self) {
+        self.clear_turn();
+        self.importing = true;
+    }
+
+    fn end_import(&mut self) {
+        self.importing = false;
+    }
+
+    fn submitted(&mut self, turn_id: &str) {
+        self.failed_turn = None;
+        self.eligible_turn = (!self.importing).then(|| turn_id.to_owned());
+    }
+
+    fn clear_turn(&mut self) {
+        self.eligible_turn = None;
+        self.failed_turn = None;
+    }
+
+    fn observe_conversation(
+        &mut self,
+        context: &host::ContextRef,
+        conversation_id: &str,
+        turn_id: Option<&str>,
+        selection_granted: bool,
+    ) -> bool {
+        if self.importing {
+            return false;
+        }
+        let scope = RetryScope {
+            context: context.clone(),
+            conversation_id: conversation_id.to_owned(),
+        };
+        let replaced = self.conversation.as_ref().is_some_and(|previous| previous != &scope);
+        let exact_turn = turn_id.is_some() && turn_id == self.eligible_turn.as_deref();
+        if self.resetting {
+            // A coalesced status can carry the first new turn instead of the
+            // reset acknowledgement. A previously submitted turn was cleared
+            // when reset started and cannot establish the replacement.
+            if turn_id.is_some() && !exact_turn || self.conversation.as_ref() == Some(&scope) {
+                return false;
+            }
+            self.resetting = false;
+        }
+        if replaced && !exact_turn {
+            self.clear_turn();
+        }
+        self.conversation = Some(scope);
+        self.selection_granted = selection_granted;
+        exact_turn
+    }
+
+    fn finished(&mut self, turn_id: &str, editable: bool) {
+        if self.eligible_turn.as_deref() == Some(turn_id) {
+            self.eligible_turn = None;
+            self.failed_turn = editable.then(|| turn_id.to_owned());
+        }
+    }
+
+    fn current_scope(&self, current: Option<&host::ContextRef>) -> Option<&RetryScope> {
+        self.conversation.as_ref().filter(|scope| {
+            !self.resetting && !self.importing && current == Some(&scope.context)
+        })
+    }
+
+    fn failed_input<'a>(
+        &'a self,
+        current: Option<&host::ContextRef>,
+        save: &'a host::DialogueSave,
+    ) -> Option<(&'a RetryScope, &'a str)> {
+        let scope = self.current_scope(current).filter(|_| !self.selection_granted)?;
+        let id = self.failed_turn.as_deref()?;
+        let input = save.editable_failure_input_in(id, &scope.context, &scope.conversation_id)?;
+        Some((scope, input))
+    }
+}
+
 struct State {
     client: host::SharedHost,
     wake: work_wake::WakeSender,
     handoff_sink: Option<HandoffSink>,
     attention_sink: Option<AttentionSink>,
+    project_navigation_sink: Option<ProjectNavigationSink>,
+    project_switch: host::conversation_switch::ProjectConversationSwitch,
+    project_navigation: Option<ProjectNavigation>,
+    project_reset: Option<ProjectReset>,
     attention_rows: Vec<(WorkspaceRow, Option<String>)>,
     attention_revision: u64,
     generation: u64,
@@ -171,6 +340,7 @@ struct State {
     card_selection: gtk::glib::WeakRef<gtk::Button>,
     card_needs_you: gtk::glib::WeakRef<gtk::Expander>,
     dialogue_save: host::DialogueSave,
+    dialogue_retry: DialogueRetry,
     history_rendered: u64,
     voice_text_rendered: u64,
     notices_rendered: u64,
@@ -203,7 +373,7 @@ struct State {
     next_task_scope: Option<String>,
     memory_scopes: Vec<host::MemoryScope>,
     next_memory_scope: Option<String>,
-    assigned_project: Option<(String, Option<String>, String)>,
+    assigned_projects: std::collections::BTreeMap<String, (Option<String>, String)>,
     listed_scope: Option<host::MemoryScope>,
     skin: atlas::Skin,
     motion: atlas::Motion,
@@ -229,6 +399,8 @@ struct State {
     pending_frames: crate::gtk_presentation::PendingFrames<FrameDomain>,
     presentation_retry: crate::gtk_presentation::PresentationRetry,
     frame_sequence: crate::gtk_presentation::FrameSequence<FrameDomain>,
+    #[cfg(target_os = "linux")]
+    wayland_owner: wayland_owner::Registration,
     frame_clock_binding: Option<FrameClockBinding>,
     surface_lease: crate::gtk_presentation::SurfaceLease<gtk::gdk::Surface>,
 }
@@ -277,6 +449,8 @@ fn refresh_frame_clock(state: &Rc<RefCell<State>>, overlay: &gtk::Overlay, body:
     }
     s.pending_frames.clear();
     s.presentation_retry = crate::gtk_presentation::PresentationRetry::default();
+    #[cfg(target_os = "linux")]
+    s.wayland_owner.clear();
     s.frame_clock_binding = None;
     s.geometry.0 = -1;
     s.geometry.1 = -1;
@@ -344,7 +518,7 @@ fn refresh_frame_clock(state: &Rc<RefCell<State>>, overlay: &gtk::Overlay, body:
 
 /// Called exactly once per GUI, never from pane construction or paint.
 pub(crate) fn install(window: &gtk::Window, overlay: &gtk::Overlay, app: &str) {
-    install_with_handoffs(window, overlay, app, None, None)
+    install_with_handoffs(window, overlay, app, None, None, None)
 }
 /// Like `install`, for a window whose app can open its own task composer for
 /// an approved Eva handoff.
@@ -354,6 +528,7 @@ pub(crate) fn install_with_handoffs(
     app: &str,
     handoff_sink: Option<HandoffSink>,
     attention_sink: Option<AttentionSink>,
+    project_navigation_sink: Option<ProjectNavigationSink>,
 ) {
     if !shared_mode_requested() {
         return;
@@ -393,6 +568,10 @@ pub(crate) fn install_with_handoffs(
         },
         handoff_sink,
         attention_sink,
+        project_navigation_sink,
+        project_switch: Default::default(),
+        project_navigation: None,
+        project_reset: None,
         attention_rows: Vec::new(),
         attention_revision: 0,
         generation: 0,
@@ -407,6 +586,7 @@ pub(crate) fn install_with_handoffs(
         card_selection: gtk::glib::WeakRef::new(),
         card_needs_you: gtk::glib::WeakRef::new(),
         dialogue_save: Default::default(),
+        dialogue_retry: Default::default(),
         history_rendered: 0,
         voice_text_rendered: 0,
         notices_rendered: 0,
@@ -439,7 +619,7 @@ pub(crate) fn install_with_handoffs(
         next_task_scope: None,
         memory_scopes: Vec::new(),
         next_memory_scope: None,
-        assigned_project: None,
+        assigned_projects: Default::default(),
         listed_scope: None,
         skin: std::env::var("EVA_COMPANION_SKIN")
             .ok()
@@ -474,6 +654,8 @@ pub(crate) fn install_with_handoffs(
         frame_sequence: crate::gtk_presentation::FrameSequence::default(),
         frame_clock_binding: None,
         surface_lease: crate::gtk_presentation::SurfaceLease::default(),
+        #[cfg(target_os = "linux")]
+        wayland_owner: Default::default(),
     }));
     {
         let weak = Rc::downgrade(&state);
@@ -504,6 +686,7 @@ pub(crate) fn install_with_handoffs(
     status.set_wrap(true);
     status.set_max_width_chars(42);
     controls.append(&status);
+    let owner_diagnostics = work_controls::OwnerDiagnosticsControls::attach(&controls, window, &state);
     let ask_controls = gtk::Box::new(gtk::Orientation::Vertical, 6);
     controls.append(&ask_controls);
     // Proactive notice (negotiated `cognition_notice_v1` only). Its offer is a
@@ -873,6 +1056,69 @@ pub(crate) fn install_with_handoffs(
     }
     ask_controls.append(&cancel);
 
+    let edit_failed = gtk::Button::with_label("Edit and resend");
+    edit_failed.set_visible(false);
+    edit_failed.set_focus_on_click(false);
+    input.enable_when_empty(&edit_failed);
+    {
+        let state = state.clone();
+        let input = input.clone();
+        let dialogue = dialogue.clone();
+        let dock = Rc::downgrade(&dock);
+        edit_failed.connect_clicked(move |_| {
+            if !dock.upgrade().is_some_and(|dock| dock.is_open()) {
+                return;
+            }
+            if !input.can_fill() {
+                dialogue.set_status("Finish or clear the current draft before editing the failed message.");
+                return;
+            }
+            let text = {
+                let mut s = state.borrow_mut();
+                let Some((scope, text)) = s.failed_input_to_edit() else {
+                    return;
+                };
+                let text = text.to_owned();
+                s.dialogue_retry.draft = Some(scope.clone());
+                text
+            };
+            input.set_text(&text);
+            input.view.grab_focus();
+            dialogue.set_status("Edit your message, then choose Send.");
+        });
+    }
+    ask_controls.append(&edit_failed);
+
+    let project_choices = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    let return_project = gtk::Button::with_label("Continue original conversation");
+    let start_project = gtk::Button::with_label("Start conversation in this project");
+    let project_status = gtk::Label::new(None);
+    project_status.set_xalign(0.0);
+    project_status.set_wrap(true);
+    project_status.set_max_width_chars(42);
+    project_choices.append(&return_project);
+    project_choices.append(&start_project);
+    project_choices.append(&project_status);
+    project_choices.set_visible(false);
+    ask_controls.append(&project_choices);
+    {
+        let state = state.clone();
+        let window = window.downgrade();
+        let dock = Rc::downgrade(&dock);
+        return_project.connect_clicked(move |_| {
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            let navigation = state.borrow_mut().begin_project_return(&window);
+            if let Some((sink, request)) = navigation {
+                if let Some(dock) = dock.upgrade() {
+                    dock.uncover_for_terminal_navigation();
+                }
+                sink(request);
+            }
+        });
+    }
+
     let conversation = gtk::Expander::new(Some("Conversation and sources"));
     conversation.set_visible(false);
     let conversation_controls = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -902,6 +1148,35 @@ pub(crate) fn install_with_handoffs(
     source_list.set_child(Some(&source_scroll));
     conversation_controls.append(&source_list);
     let memory_sources = work_controls::MemorySources::attach(&conversation_controls, &state);
+    {
+        let state = state.clone();
+        let input = input.clone();
+        let memory_sources = memory_sources.clone();
+        start_project.connect_clicked(move |_| {
+            let mut s = state.borrow_mut();
+            let Some(context) = s.current_context.clone() else {
+                return;
+            };
+            if !s.client.gate.admits_work_card()
+                || !s.client.gate.conversation_supported()
+                || s.dialogue_retry.current_scope(Some(&context)).is_none()
+                || !s.project_switch.start_here(&context)
+            {
+                return;
+            }
+            s.project_reset = Some(ProjectReset::new(context.clone()));
+            let clear_retry_draft = s.reset_local_conversation();
+            s.client.send(Request::ConversationControl {
+                context,
+                action: host::ConversationAction::New,
+            });
+            drop(s);
+            memory_sources.reset();
+            if clear_retry_draft {
+                input.set_text("");
+            }
+        });
+    }
     for (label, action) in [
         ("New conversation", host::ConversationAction::New),
         ("Pause recent messages", host::ConversationAction::Pause),
@@ -915,6 +1190,7 @@ pub(crate) fn install_with_handoffs(
         let button = gtk::Button::with_label(label);
         let state = state.clone();
         let memory_sources = memory_sources.clone();
+        let input = input.clone();
         button.connect_clicked(move |_| {
             let mut s = state.borrow_mut();
             if let Some(context) = s
@@ -922,15 +1198,21 @@ pub(crate) fn install_with_handoffs(
                 .clone()
                 .filter(|_| s.client.gate.conversation_supported())
             {
+                let mut clear_retry_draft = false;
                 if matches!(
                     action,
                     host::ConversationAction::New | host::ConversationAction::Clear
                 ) {
                     memory_sources.reset();
+                    clear_retry_draft = s.reset_local_conversation();
                 }
                 s.history_source_turn = None;
                 s.client
                     .send(Request::ConversationControl { context, action });
+                drop(s);
+                if clear_retry_draft {
+                    input.set_text("");
+                }
             }
         });
         conversation_controls.append(&button);
@@ -1209,6 +1491,17 @@ pub(crate) fn install_with_handoffs(
             } = &mut *s;
             surface_lease.refresh(&client.gate);
         }
+        #[cfg(target_os = "linux")]
+        {
+            let State { client, frame_clock_binding, surface_lease, wayland_owner, .. } = &mut *s;
+            let native = window.surface().filter(|native| {
+                window.is_mapped()
+                    && overlay.is_mapped()
+                    && frame_clock_binding.as_ref().is_some_and(|binding| binding.domain.surface == *native)
+                    && client.gate.token().is_some_and(|token| surface_lease.can_paint(token, native))
+            });
+            wayland_owner.update(client, native.as_ref(), now);
+        }
         if changed {
             log::debug!(target: "eva_native_host", "GTK state observed frame={} token={:?} retirement={:?} connection={} admission={}", overlay.frame_clock().map(|c| c.frame_counter()).unwrap_or(-1), s.client.gate.token(), s.client.gate.pending_retirement_boundary(), s.client.gate.connection_generation(), s.client.gate.admission_generation());
         }
@@ -1219,6 +1512,7 @@ pub(crate) fn install_with_handoffs(
             log::debug!(target: "eva_native_host", "GTK retirement awaiting native presentation boundary={:?}", s.client.gate.pending_retirement_boundary());
         }
         provider_controls.refresh(&s);
+        owner_diagnostics.refresh(s.client.owner_diagnostics(), window.is_active());
         proactivity.refresh(&s);
         let withdrawn = s.client.work_card_withdrawal_generation();
         if withdrawal_generation != withdrawn {
@@ -1229,6 +1523,8 @@ pub(crate) fn install_with_handoffs(
             s.selection_request = None;
             s.selection_review = None;
             s.dialogue_save.clear();
+            s.dialogue_retry = DialogueRetry::default();
+            s.clear_project_conversations();
             input.set_text("");
             dialogue.clear();
             earlier.set_text("");
@@ -1248,12 +1544,26 @@ pub(crate) fn install_with_handoffs(
         let ready = s.client.gate.admits_work_card();
         if !ready || s.client.gate.admission_generation() != s.admission_generation {
             s.history_source_turn = None;
+            s.dialogue_retry.invalidate_conversation();
         }
-        send.set_sensitive(ready && s.active_turn.is_none());
+        send.set_sensitive(ready && s.active_turn.is_none()
+            && s.project_switch.return_deadline().is_none() && s.project_reset.is_none());
         let has_conversation = s.client.gate.conversation_supported();
         conversation.set_visible(has_conversation);
         grant_selection.set_visible(has_conversation);
         let current = s.current_context.clone();
+        s.project_switch.expire(now);
+        if s.project_switch.return_deadline().is_none() {
+            s.project_navigation = None;
+        }
+        if let Some(context) = s.project_reset.as_mut().and_then(|reset| reset.inspect_if_due(now)) {
+            if ready && has_conversation && current.as_ref() == Some(&context) {
+                s.client.send(Request::ConversationControl {
+                    context,
+                    action: host::ConversationAction::Inspect,
+                });
+            }
+        }
         if rendered_context != current {
             if s.history_source_turn
                 .as_ref()
@@ -1263,7 +1573,8 @@ pub(crate) fn install_with_handoffs(
             }
             if let Some(previous) = rendered_context.take() {
                 let draft = input.text();
-                if !draft.is_empty() {
+                let is_retry_draft = s.dialogue_retry.draft.take().is_some();
+                if !draft.is_empty() && !is_retry_draft {
                     if drafts.len() == 24 {
                         drafts.pop_front();
                     }
@@ -1299,12 +1610,16 @@ pub(crate) fn install_with_handoffs(
             s.history_source_turn = None;
             memory_sources.reset();
             s.dialogue_save.clear();
+            s.dialogue_retry = DialogueRetry::default();
             dialogue.clear();
             earlier.set_text("");
             input.set_text("");
         }
         memory_sources.refresh(&s, now);
-        if has_conversation && dock.is_open() && inspected_context != current {
+        if has_conversation
+            && (dock.is_open() || s.project_switch.return_deadline().is_some())
+            && inspected_context != current
+        {
             inspected_context = current.clone();
             if let Some(context) = current {
                 s.client.send(Request::ConversationControl {
@@ -1325,13 +1640,36 @@ pub(crate) fn install_with_handoffs(
         }) = s.client.take_conversation()
         {
             if s.current_context.as_ref() == Some(&context) {
+                let confirms_turn = s.dialogue_retry.observe_conversation(
+                    &context,
+                    &conversation_id,
+                    turn_id.as_deref(),
+                    selection_expires_in_ms.is_some(),
+                );
+                if let Some(turn_id) = turn_id.as_deref().filter(|_| confirms_turn) {
+                    s.dialogue_save
+                        .confirm_conversation(turn_id, &context, &conversation_id);
+                }
+                if s.dialogue_retry.current_scope(Some(&context)).is_some_and(|scope| {
+                    scope.conversation_id == conversation_id
+                }) {
+                    s.project_switch.acknowledge(&context, &conversation_id);
+                    if s.project_reset.as_ref().is_some_and(|reset| reset.context == context) {
+                        s.project_reset = None;
+                    }
+                }
                 if displayed_conversation.as_ref().is_some_and(|known| known != &conversation_id) {
-                    s.active_turn = None;
-                    s.history_source_turn = None;
+                    if !confirms_turn {
+                        s.active_turn = None;
+                        s.history_source_turn = None;
+                        s.dialogue_save.clear();
+                    }
                     s.pending_displayed = None;
-                    s.dialogue_save.clear();
                     dialogue.clear();
                     earlier.set_text("");
+                    if s.dialogue_retry.draft.take().is_some() {
+                        input.set_text("");
+                    }
                 }
                 displayed_conversation = Some(conversation_id);
                 let project = context.project_id.as_deref().unwrap_or("Current pane");
@@ -1405,13 +1743,20 @@ pub(crate) fn install_with_handoffs(
                     }
                     if let Some(reply) = reply.as_deref() {
                         dialogue.receive(reply);
-                        s.pending_displayed = Some(turn_id);
+                        s.pending_displayed = Some(turn_id.clone());
                     }
                 } else if !status.pending() {
                     earlier.set_text("A reply is available in conversation history.");
                     dialogue.clear();
                 }
                 if !status.pending() {
+                    let editable = in_current_scope
+                        && s.dialogue_retry.current_scope(Some(&context)).is_some_and(|scope| {
+                            s.dialogue_save
+                                .editable_failure_input_in(&turn_id, &context, &scope.conversation_id)
+                                .is_some()
+                        });
+                    s.dialogue_retry.finished(&turn_id, editable);
                     if reply.is_none() {
                         s.history_source_turn = None;
                     }
@@ -1425,6 +1770,17 @@ pub(crate) fn install_with_handoffs(
             clear_source_preview();
         }
         cancel.set_sensitive(s.active_turn.is_some());
+        edit_failed.set_visible(dock.is_open() && s.failed_input_to_edit().is_some());
+        let project_offer = ready && has_conversation && s.project_navigation_sink.is_some()
+            && s.current_context.as_ref().is_some_and(|context| s.project_switch.previous(context).is_some());
+        let project_feedback = s.project_reset.as_ref().map(ProjectReset::status)
+            .or_else(|| s.project_switch.status());
+        return_project.set_visible(project_offer);
+        start_project.set_visible(project_offer);
+        start_project.set_sensitive(s.dialogue_retry.current_scope(s.current_context.as_ref()).is_some());
+        project_status.set_text(project_feedback.unwrap_or(""));
+        project_status.set_visible(project_feedback.is_some());
+        project_choices.set_visible(ready && has_conversation && (project_offer || project_feedback.is_some()));
         if dialogue.latest_is_mapped() && window.is_mapped() {
             if let Some(turn_id) = s.pending_displayed.take() {
                 s.client.send(Request::DialogueDisplayed { turn_id });
@@ -1673,6 +2029,7 @@ pub(crate) fn install_with_handoffs(
             }
             s.current_context = None;
             s.dialogue_save.clear();
+            s.clear_project_conversations();
             if let Some(pane_id) = gtk::prelude::GtkWindowExt::focus(&window)
                 .filter(|focus| focus.is_mapped())
                 .and_then(|focus| native_pane_id(&focus))
@@ -2003,8 +2360,12 @@ pub(crate) fn install_with_handoffs(
         let mut deadline = now + Duration::from_millis(450);
         for near in [
             state.next,
+            #[cfg(target_os = "linux")]
+            state.wayland_owner.retry_at(),
             (state.input_until > now).then_some(state.input_until),
             state.presentation_retry.deadline().filter(|at| *at > now),
+            state.project_switch.return_deadline().filter(|at| *at > now),
+            state.project_reset.as_ref().and_then(|reset| reset.deadline).filter(|at| *at > now),
             (!state.pending_frames.is_empty()).then(|| now + Duration::from_millis(25)),
             state
                 .close
@@ -2117,6 +2478,26 @@ pub(crate) fn set_attention_rows(window: &gtk::Window, rows: Vec<(WorkspaceRow, 
 
 pub(crate) fn attention_current(window: &gtk::Window, item: &eva_task_attention::Item) -> bool {
     registered_state(window).is_some_and(|state| state.borrow().attention_current(item))
+}
+
+pub(crate) fn project_navigation_current(window: &gtk::Window, request: &ProjectNavigation) -> bool {
+    registered_state(window).is_some_and(|state| {
+        let state = state.borrow();
+        state.client.gate.admits_work_card()
+            && state.current_context.as_ref() == Some(&request.current)
+            && state.project_navigation.as_ref() == Some(request)
+            && state.project_switch.return_deadline().is_some_and(|deadline| Instant::now() < deadline)
+            && state.project_origin_available(window, &request.origin)
+    })
+}
+
+pub(crate) fn project_navigation_failed(window: &gtk::Window, request: &ProjectNavigation) {
+    with_state(window, |state| {
+        if state.project_navigation.as_ref() == Some(request) {
+            state.project_switch.unavailable();
+            state.project_navigation = None;
+        }
+    });
 }
 
 impl State {
@@ -2728,7 +3109,7 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
             let mut s=state.borrow_mut();
             let Some(mut context)=s.current_context.clone().filter(|c|uuid::Uuid::parse_str(&c.pane_id).is_ok())else{note.set_text("Focus the intended local terminal pane first, then assign its named project here.");return;};
             if context.task_id.is_some() && context.project_id.as_ref().is_some_and(|old|old!=&id){note.set_text("This pane already has a different project. Switch pane context or use archived management instead of silent reassignment.");return;}
-            s.assigned_project=Some((context.pane_id.clone(),context.task_id.clone(),id.clone()));
+            s.assign_project(&context, id.clone());
             context.project_id=Some(id.clone());
             let context=s.register_context(context);
             note.set_text(&format!("Assigned project {} to pane {} · task {:?}. No directory access; no automatic model retrieval.",id,context.pane_id,context.task_id));
@@ -2751,6 +3132,7 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
                 note.set_text("Discover scopes first. Current context has no registered project.");
                 return;
             };
+            s.assign_project(&context, project.clone());
             context.project_id = Some(project.clone());
             s.register_context(context);
             note.set_text(&format!(
@@ -3426,7 +3808,7 @@ fn has_remote_ancestor(widget: &gtk::Widget) -> bool {
     }
     false
 }
-fn native_pane_id(widget: &gtk::Widget) -> Option<String> {
+pub(crate) fn native_pane_id(widget: &gtk::Widget) -> Option<String> {
     let mut next = Some(widget.clone());
     let mut result = None;
     while let Some(w) = next {
@@ -3531,10 +3913,16 @@ impl State {
     }
 
     fn shell_task_id(&self, pane: &str, window: &gtk::Window) -> Option<String> {
+        if !self.shell_panes.get(pane)?.widget.upgrade()?.is_mapped() {
+            return None;
+        }
+        self.retained_shell_task_id(pane, window)
+    }
+
+    fn retained_shell_task_id(&self, pane: &str, window: &gtk::Window) -> Option<String> {
         let entry = self.shell_panes.get(pane)?;
         let widget = entry.widget.upgrade()?;
-        if !widget.is_mapped()
-            || shell_window(&widget).as_ref() != Some(window)
+        if shell_window(&widget).as_ref() != Some(window)
             || native_pane_id(&widget).as_deref() != Some(pane)
         {
             return None;
@@ -3548,6 +3936,9 @@ impl State {
 
     fn sync_shell_panes(&mut self, window: &gtk::Window) {
         let removed = self.prune_shell_panes(window);
+        for pane in &removed {
+            self.assigned_projects.remove(pane);
+        }
         let pane = gtk::prelude::GtkWindowExt::focus(window)
             .filter(|focus| focus.is_mapped())
             .and_then(|focus| {
@@ -3649,6 +4040,73 @@ impl State {
             cancel();
         }
     }
+    fn failed_input_to_edit(&self) -> Option<(&RetryScope, &str)> {
+        if !self.client.gate.admits_work_card()
+            || self.active_turn.is_some()
+            || self.project_switch.return_deadline().is_some()
+            || self.project_reset.is_some()
+            || self.selection_request.is_some()
+            || self.selection_review.is_some()
+        {
+            return None;
+        }
+        self.dialogue_retry
+            .failed_input(self.current_context.as_ref(), &self.dialogue_save)
+    }
+
+    fn assign_project(&mut self, context: &host::ContextRef, project: String) {
+        if self.assigned_projects.len() >= 128 && !self.assigned_projects.contains_key(&context.pane_id) {
+            self.assigned_projects.pop_first();
+        }
+        self.assigned_projects
+            .insert(context.pane_id.clone(), (context.task_id.clone(), project));
+    }
+
+    fn assigned_project(&self, context: &host::ContextRef) -> Option<&str> {
+        self.assigned_projects
+            .get(&context.pane_id)
+            .filter(|(task, _)| task == &context.task_id)
+            .map(|(_, project)| project.as_str())
+    }
+
+    fn clear_project_conversations(&mut self) {
+        self.project_switch.clear();
+        self.project_navigation = None;
+        self.project_reset = None;
+        self.assigned_projects.clear();
+    }
+
+    fn project_origin_available(&self, window: &gtk::Window, origin: &host::ContextRef) -> bool {
+        origin.host_id == self.client.gate.host_id()
+            && uuid::Uuid::parse_str(&origin.pane_id).is_ok()
+            && origin.project_id.as_deref().is_some()
+            && self.assigned_project(origin) == origin.project_id.as_deref()
+            && self.retained_shell_task_id(&origin.pane_id, window) == origin.task_id
+    }
+
+    fn begin_project_return(&mut self, window: &gtk::Window) -> Option<(ProjectNavigationSink, ProjectNavigation)> {
+        if !self.client.gate.admits_work_card() || !self.client.gate.conversation_supported() {
+            return None;
+        }
+        let sink = self.project_navigation_sink.clone()?;
+        let current = self.current_context.clone()?;
+        let origin = self.project_switch.begin_return(&current)?;
+        self.wake.notify();
+        if !self.project_origin_available(window, &origin) {
+            self.project_switch.unavailable();
+            return None;
+        }
+        let request = ProjectNavigation { current, origin };
+        self.project_navigation = Some(request.clone());
+        Some((sink, request))
+    }
+
+    fn reset_local_conversation(&mut self) -> bool {
+        self.dialogue_retry.begin_reset();
+        self.history_source_turn = None;
+        self.dialogue_retry.draft.take().is_some()
+    }
+
     fn send_dialogue(
         &mut self,
         role: host::provider::ModelRole,
@@ -3661,11 +4119,22 @@ impl State {
         if self.active_turn.is_some() {
             return Err("Wait for the current reply or stop it first.");
         }
+        if self.project_switch.return_deadline().is_some() || self.project_reset.is_some() {
+            return Err("Wait for Eva to confirm the project conversation.");
+        }
         if text.trim().is_empty() {
             return Err("Enter a message for Eva.");
         }
         if text.len() > 8192 {
             return Err("Shorten the message to 8192 bytes.");
+        }
+        if let Some(scope) = self.dialogue_retry.draft.as_ref() {
+            if self.dialogue_retry.current_scope(self.current_context.as_ref()) != Some(scope) {
+                return Err("This draft belongs to an earlier Eva conversation.");
+            }
+            if selection.is_some() || self.dialogue_retry.selection_granted {
+                return Err("Send the edited message without selected material.");
+            }
         }
         if let Some((evidence, reusable)) = selection.as_ref() {
             if self.current_context.as_ref() != Some(&evidence.context) {
@@ -3705,6 +4174,8 @@ impl State {
         self.history_source_turn = Some((turn_id.clone(), context.clone()));
         self.active_turn = Some((turn_id.clone(), context.clone()));
         self.dialogue_save.begin(&turn_id, &context, text);
+        self.dialogue_retry.draft = None;
+        self.dialogue_retry.submitted(&turn_id);
         self.client.send(dialogue);
         Ok(())
     }
@@ -3768,12 +4239,11 @@ impl State {
     }
 
     fn register_context(&mut self, mut context: host::ContextRef) -> host::ContextRef {
-        if let Some((pane, task, project)) = &self.assigned_project {
-            if pane == &context.pane_id && task == &context.task_id {
-                context.project_id = Some(project.clone());
-            } else {
-                self.assigned_project = None;
-            }
+        if self.assigned_projects.get(&context.pane_id).is_some_and(|(task, _)| task != &context.task_id) {
+            self.assigned_projects.remove(&context.pane_id);
+        }
+        if let Some(project) = self.assigned_project(&context) {
+            context.project_id = Some(project.to_owned());
         }
         let changed = self
             .current_context
@@ -3781,6 +4251,8 @@ impl State {
             .is_none_or(|old| !scope_rules::same_origin(old, &context));
         if changed {
             self.invalidate_memory_management();
+            self.dialogue_retry.invalidate_conversation();
+            self.project_reset = None;
             self.selection_request = None;
             self.selection_review = None;
         }
@@ -3800,6 +4272,7 @@ impl State {
             context.revision = self.context_serial;
         }
         self.current_context = Some(context.clone());
+        self.project_switch.observe_context(Some(&context));
         self.wake.notify();
         self.client.send(Request::ContextObserved {
             context: context.clone(),

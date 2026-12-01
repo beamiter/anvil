@@ -1708,12 +1708,17 @@ impl SimpleComponent for AppModel {
         let attention_sink: eva_companion::AttentionSink = std::rc::Rc::new(move |item| {
             attention_sender.input(AppMsg::EvaInspectTask(item));
         });
+        let project_sender = sender.clone();
+        let project_navigation: eva_companion::ProjectNavigationSink = std::rc::Rc::new(move |request| {
+            project_sender.input(AppMsg::EvaContinueProject(request));
+        });
         eva_companion::install_with_handoffs(
             root.upcast_ref(),
             &workspace_body,
             "anvil",
             Some(handoff_sink),
             Some(attention_sink),
+            Some(project_navigation),
         );
         content_paned.set_hexpand(true);
         workspace_shell::observe_layout(
@@ -2496,6 +2501,14 @@ impl SimpleComponent for AppModel {
                         workspace_navigation::Action::Inspect(item.conversation),
                         &sender,
                     );
+                }
+            }
+            AppMsg::EvaContinueProject(request) => {
+                let window = self.window.clone();
+                if !eva_companion::project_navigation_current(window.upcast_ref(), &request)
+                    || !self.focus_eva_project_pane(request.pane_id(), &sender)
+                {
+                    eva_companion::project_navigation_failed(window.upcast_ref(), &request);
                 }
             }
             AppMsg::AgentTasksTick => self.agent_tasks_tick(&sender),
