@@ -22,8 +22,8 @@ companion-host = { version = "0.1.0", path = "vendor/companion-host" }
 companion-process = { version = "0.1.0", path = "vendor/companion-process" }
 eva-character-atlas = { version = "0.1.0", git = "https://github.com/beamiter/jcompanion.git", rev = "9aa569540091524d637a7115b64c587b9177a55b" }
 # Cargo, Nix and Flatpak resolve the same published exact Git revision.
-jterm_core = { version = "0.2.0", git = "https://github.com/beamiter/jterm_core.git", rev = "b6838ae6baeb93700ba21f58455ef8c813328ec0" }
-jterm_gtk_view = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "b6838ae6baeb93700ba21f58455ef8c813328ec0" }
+jterm_core = { version = "0.2.0", git = "https://github.com/beamiter/jterm_core.git", rev = "1637f7761970fce2f066150853e44db6ee2a6629" }
+jterm_gtk_view = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "1637f7761970fce2f066150853e44db6ee2a6629" }
 relm4 = { version = "0.11", features = ["libadwaita", "gnome_46"] }
 log = { version = "0.4", features = ["std"] }
 memchr = "2"
@@ -53,11 +53,11 @@ io-lifetimes = "3"
 env_logger = "0.11"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-jterm_runtime = { version = "0.1.0", features = ["linux-pty"], git = "https://github.com/beamiter/jterm_core.git", rev = "b6838ae6baeb93700ba21f58455ef8c813328ec0" }
+jterm_runtime = { version = "0.1.0", features = ["linux-pty"], git = "https://github.com/beamiter/jterm_core.git", rev = "1637f7761970fce2f066150853e44db6ee2a6629" }
 tokio = { version = "1", default-features = false, features = ["sync"] }
 
 [dev-dependencies]
-jterm_core = { version = "0.2.0", features = ["session-parity-tests"], git = "https://github.com/beamiter/jterm_core.git", rev = "b6838ae6baeb93700ba21f58455ef8c813328ec0" }
+jterm_core = { version = "0.2.0", features = ["session-parity-tests"], git = "https://github.com/beamiter/jterm_core.git", rev = "1637f7761970fce2f066150853e44db6ee2a6629" }
 
 [profile.dev]
 opt-level = 1
