@@ -12,3 +12,7 @@ companion-core = { version = "0.1.0", git = "https://github.com/beamiter/jcompan
 eva-character-atlas = { version = "0.1.0", git = "https://github.com/beamiter/jcompanion.git", rev = "9aa569540091524d637a7115b64c587b9177a55b" }
 uuid = { version = "~1.26.0", features = ["v4"] }
 libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = { version = "~0.31.15", features = ["system"] }
+wayland-scanner = "~0.31.11"

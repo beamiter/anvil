@@ -87,9 +87,7 @@ pub(crate) fn for_row(
     let facts = &row.facts;
     let reason = match row.attention() {
         Some(WorkspaceAttention::Approval) => {
-            if facts.approval_id.is_none() {
-                return None;
-            }
+            facts.approval_id.as_ref()?;
             Reason::Approval
         }
         Some(WorkspaceAttention::Reply) => {

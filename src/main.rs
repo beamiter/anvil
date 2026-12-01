@@ -542,6 +542,8 @@ struct AppModel {
     agent_diff: crate::agent_task::AgentDiffPanel,
     selected_task: Option<crate::agent_task::TaskId>,
     pending_task_creation: Option<crate::agent_task_ui::PendingTaskCreation>,
+    #[cfg(feature = "eva-handoff-recovery")]
+    pending_eva_save: Option<(crate::agent_task::TaskId, crate::agent_task_ui::TaskProjectRequest)>,
     /// Validation cwd pins retained between tab spawn and PaneLaunched so the
     /// child enters the worktree through the validated descriptor.
     pending_validation_pins:
@@ -1706,12 +1708,17 @@ impl SimpleComponent for AppModel {
         let attention_sink: eva_companion::AttentionSink = std::rc::Rc::new(move |item| {
             attention_sender.input(AppMsg::EvaInspectTask(item));
         });
+        let project_sender = sender.clone();
+        let project_navigation: eva_companion::ProjectNavigationSink = std::rc::Rc::new(move |request| {
+            project_sender.input(AppMsg::EvaContinueProject(request));
+        });
         eva_companion::install_with_handoffs(
             root.upcast_ref(),
             &workspace_body,
             "anvil",
             Some(handoff_sink),
             Some(attention_sink),
+            Some(project_navigation),
         );
         content_paned.set_hexpand(true);
         workspace_shell::observe_layout(
@@ -1842,6 +1849,8 @@ impl SimpleComponent for AppModel {
             agent_diff: crate::agent_task::AgentDiffPanel::new(),
             selected_task: None,
             pending_task_creation: None,
+            #[cfg(feature = "eva-handoff-recovery")]
+            pending_eva_save: None,
             pending_validation_pins: std::collections::HashMap::new(),
             agent_tasks_timer_armed: std::cell::Cell::new(false),
             #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
@@ -2492,6 +2501,14 @@ impl SimpleComponent for AppModel {
                         workspace_navigation::Action::Inspect(item.conversation),
                         &sender,
                     );
+                }
+            }
+            AppMsg::EvaContinueProject(request) => {
+                let window = self.window.clone();
+                if !eva_companion::project_navigation_current(window.upcast_ref(), &request)
+                    || !self.focus_eva_project_pane(request.pane_id(), &sender)
+                {
+                    eva_companion::project_navigation_failed(window.upcast_ref(), &request);
                 }
             }
             AppMsg::AgentTasksTick => self.agent_tasks_tick(&sender),

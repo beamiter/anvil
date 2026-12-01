@@ -57,6 +57,8 @@ pub(crate) struct TaskProjectRequest {
     completion: Sender<Result<(), String>>,
     cancelled: Arc<AtomicBool>,
     worktree_cancel: Arc<AtomicBool>,
+    #[cfg(feature = "eva-handoff-recovery")]
+    eva_save_pending: Arc<AtomicBool>,
 }
 
 impl PartialEq for TaskProjectRequest {
@@ -79,12 +81,19 @@ impl TaskProjectRequest {
     pub fn worktree_cancel_flag(&self) -> Arc<AtomicBool> {
         self.worktree_cancel.clone()
     }
+
+    #[cfg(feature = "eva-handoff-recovery")]
+    pub fn mark_eva_save_pending(&self) {
+        self.eva_save_pending.store(true, Ordering::Release);
+    }
 }
 
 struct PendingSubmission {
     completion: Receiver<Result<(), String>>,
     cancelled: Arc<AtomicBool>,
     worktree_cancel: Arc<AtomicBool>,
+    #[cfg(feature = "eva-handoff-recovery")]
+    eva_save_pending: Arc<AtomicBool>,
 }
 
 #[cfg(test)]
@@ -168,17 +177,23 @@ impl Composer {
                 let (completion, receiver) = mpsc::channel();
                 let cancelled = Arc::new(AtomicBool::new(false));
                 let worktree_cancel = Arc::new(AtomicBool::new(false));
+                #[cfg(feature = "eva-handoff-recovery")]
+                let eva_save_pending = Arc::new(AtomicBool::new(false));
                 let request = TaskProjectRequest {
                     draft,
                     identity: uuid::Uuid::new_v4(),
                     completion,
                     cancelled: cancelled.clone(),
                     worktree_cancel: worktree_cancel.clone(),
+                    #[cfg(feature = "eva-handoff-recovery")]
+                    eva_save_pending: eva_save_pending.clone(),
                 };
                 *self.pending.borrow_mut() = Some(PendingSubmission {
                     completion: receiver,
                     cancelled,
                     worktree_cancel,
+                    #[cfg(feature = "eva-handoff-recovery")]
+                    eva_save_pending,
                 });
                 self.set_pending(true);
                 self.error.set_text("Preparing the isolated worktree…");
@@ -231,6 +246,10 @@ impl Composer {
 
     /// The form is going away without a created task: tell the handoff once.
     fn report_abandoned(&self) {
+        #[cfg(feature = "eva-handoff-recovery")]
+        if self.saving_eva_draft() {
+            return;
+        }
         if !self.created.get() && !self.abandon_reported.replace(true) {
             if let Some(abandoned) = self.on_abandoned.as_ref() {
                 abandoned();
@@ -243,6 +262,13 @@ impl Composer {
             pending.cancelled.store(true, Ordering::Release);
             pending.worktree_cancel.store(true, Ordering::Release);
         }
+    }
+
+    #[cfg(feature = "eva-handoff-recovery")]
+    fn saving_eva_draft(&self) -> bool {
+        self.pending.borrow().as_ref().is_some_and(|submission| {
+            submission.eva_save_pending.load(Ordering::Acquire)
+        })
     }
 }
 
@@ -501,6 +527,11 @@ pub(crate) fn show_prefilled(
     let weak = Rc::downgrade(&composer);
     window.connect_close_request(move |_| {
         if let Some(composer) = weak.upgrade() {
+            #[cfg(feature = "eva-handoff-recovery")]
+            if composer.saving_eva_draft() {
+                composer.error.set_text("Waiting for the workspace to confirm the Eva draft.");
+                return gtk::glib::Propagation::Stop;
+            }
             composer.cancel();
             composer.report_abandoned();
         }

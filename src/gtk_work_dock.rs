@@ -65,6 +65,7 @@ pub(super) struct WorkDock {
     last_terminal_focus: gtk::glib::WeakRef<gtk::Widget>,
     input: gtk::glib::WeakRef<gtk::Widget>,
     mode: Cell<Layout>,
+    panel_layout: Cell<Layout>,
     active: Cell<bool>,
     wake: WakeSender,
 }
@@ -97,6 +98,7 @@ impl WorkDock {
         panel.add_css_class("eva-work-surface");
         panel.set_halign(gtk::Align::Fill);
         panel.set_valign(gtk::Align::Fill);
+        panel.set_vexpand(true);
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         header.add_css_class("eva-work-header");
         let title = gtk::Label::new(Some("Eva"));
@@ -125,6 +127,7 @@ impl WorkDock {
             last_terminal_focus: gtk::glib::WeakRef::new(),
             input: gtk::glib::WeakRef::new(),
             mode: Cell::new(Layout::Closed),
+            panel_layout: Cell::new(Layout::Closed),
             active: Cell::new(false),
             wake,
         });
@@ -182,6 +185,12 @@ impl WorkDock {
         self.mode.get() != Layout::Closed
     }
 
+    pub fn uncover_for_terminal_navigation(&self) {
+        if self.mode.get() == Layout::Full {
+            self.close();
+        }
+    }
+
     pub fn close(&self) {
         if let Some(menu) = self.menu.upgrade() {
             menu.set_active(false);
@@ -213,26 +222,29 @@ impl WorkDock {
             .upgrade()
             .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window))
             .filter(|focus| focus.is_ancestor(&self.panel));
-        match previous {
-            Layout::Side => self.side.remove(&self.panel),
-            Layout::Full => self.overlay.remove_overlay(&self.panel),
-            Layout::Closed => (),
+        // A close hides the subtree while keeping its GTK parent. The next
+        // open at the same width can reuse the native widgets and layout.
+        let mounted = self.panel_layout.get();
+        if next != Layout::Closed && next != mounted {
+            match mounted {
+                Layout::Side => self.side.remove(&self.panel),
+                Layout::Full => self.overlay.remove_overlay(&self.panel),
+                Layout::Closed => (),
+            }
+            match next {
+                Layout::Side => self.side.append(&self.panel),
+                Layout::Full => {
+                    self.overlay.add_overlay(&self.panel);
+                    self.overlay.set_measure_overlay(&self.panel, false);
+                    self.overlay.set_clip_overlay(&self.panel, true);
+                }
+                Layout::Closed => unreachable!("only open cards change parents"),
+            }
+            self.panel_layout.set(next);
         }
+        self.panel.set_visible(next != Layout::Closed);
         self.side.set_visible(next == Layout::Side);
         self.row.set_sensitive(next != Layout::Full);
-        match next {
-            Layout::Side => {
-                self.panel.set_vexpand(true);
-                self.side.append(&self.panel);
-            }
-            Layout::Full => {
-                self.panel.set_vexpand(true);
-                self.overlay.add_overlay(&self.panel);
-                self.overlay.set_measure_overlay(&self.panel, false);
-                self.overlay.set_clip_overlay(&self.panel, true);
-            }
-            Layout::Closed => (),
-        }
         let focus = if next == Layout::Closed {
             self.last_terminal_focus.upgrade()
         } else {
@@ -280,5 +292,33 @@ mod tests {
 
         assert_eq!((minimum, natural), (DOCK_WIDTH, DOCK_WIDTH));
         assert!(!dock.side.compute_expand(horizontal));
+    }
+
+    #[test]
+    #[ignore = "requires a native GTK display"]
+    fn closed_card_keeps_native_parent_and_reopens_in_place() {
+        gtk::init().expect("GTK display");
+        let window = gtk::Window::new();
+        let overlay = gtk::Overlay::new();
+        window.set_child(Some(&overlay));
+        let menu = gtk::ToggleButton::new();
+        let controls = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let dock = WorkDock::install(&window, &overlay, &menu, &controls, WakeSender::default());
+
+        menu.set_active(true);
+        dock.refresh(None);
+        assert!(dock.is_open());
+        assert!(dock.panel.is_visible());
+        let parent = dock.panel.parent().expect("open work card parent");
+        dock.close();
+        assert!(!dock.is_open());
+        assert!(!dock.panel.is_visible());
+        assert_eq!(dock.panel.parent().as_ref(), Some(&parent));
+
+        menu.set_active(true);
+        dock.refresh(None);
+        assert!(dock.is_open());
+        assert!(dock.panel.is_visible());
+        assert_eq!(dock.panel.parent(), Some(parent));
     }
 }

@@ -4,19 +4,43 @@ use std::{
     cell::RefCell,
     os::{fd::AsRawFd, unix::net::UnixDatagram},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
 #[derive(Clone, Default)]
-pub(super) struct WakeSender(Option<Arc<UnixDatagram>>);
+pub(super) struct WakeSender(Option<Arc<WakeEdge>>);
+
+struct WakeEdge {
+    socket: UnixDatagram,
+    queued: AtomicBool,
+}
 
 impl WakeSender {
     pub fn notify(&self) {
-        if let Some(socket) = &self.0 {
-            // A full queue already guarantees an imminent main-loop wake.
-            let _ = socket.send(&[1]);
+        let Some(edge) = &self.0 else { return };
+        if !edge.queued.swap(true, Ordering::AcqRel)
+            && edge
+                .socket
+                .send(&[1])
+                .is_err_and(|error| error.kind() != std::io::ErrorKind::WouldBlock)
+        {
+            edge.queued.store(false, Ordering::Release);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn receive(&self, socket: &UnixDatagram) -> std::io::Result<usize> {
+        let received = socket.recv(&mut [0; 1]);
+        if let Some(edge) = &self.0 {
+            // Consume the edge before checking the input state. An event
+            // posted during the step can then queue the next wake.
+            edge.queued.swap(false, Ordering::AcqRel);
+        }
+        received
     }
 }
 
@@ -28,7 +52,13 @@ pub(super) fn channel() -> (WakeSender, Option<UnixDatagram>) {
         Some((send, receive))
     })();
     match pair {
-        Some((send, receive)) => (WakeSender(Some(Arc::new(send))), Some(receive)),
+        Some((socket, receive)) => (
+            WakeSender(Some(Arc::new(WakeEdge {
+                socket,
+                queued: AtomicBool::new(false),
+            }))),
+            Some(receive),
+        ),
         None => (WakeSender::default(), None),
     }
 }
@@ -47,12 +77,7 @@ pub(super) fn install(
     let alarm = Rc::new(RefCell::new(Option::<SourceId>::None));
     let initial = sender.clone();
     crate::pty::unix_fd_add_local(receiver.as_raw_fd(), move || {
-        // Bound draining so motion and input bursts cannot monopolize GTK.
-        for _ in 0..64 {
-            if receiver.recv(&mut [0; 1]).is_err() {
-                break;
-            }
-        }
+        let _ = sender.receive(&receiver);
         if let Some(id) = alarm.borrow_mut().take() {
             id.remove();
         }
@@ -72,6 +97,27 @@ pub(super) fn install(
         true
     });
     initial.notify();
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_burst_queues_one_wake_and_the_next_event_rearms_it() {
+        let (sender, receiver) = channel();
+        let receiver = receiver.unwrap();
+        for _ in 0..128 {
+            sender.notify();
+        }
+        assert_eq!(sender.receive(&receiver).unwrap(), 1);
+        assert_eq!(
+            receiver.recv(&mut [0; 1]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        sender.notify();
+        assert_eq!(receiver.recv(&mut [0; 1]).unwrap(), 1);
+    }
 }
 
 #[cfg(not(target_os = "linux"))]

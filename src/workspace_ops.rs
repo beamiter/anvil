@@ -2201,6 +2201,43 @@ impl AppModel {
         self.select_tab_from_pane(id, sender, self.active_pane_id());
     }
 
+    pub(crate) fn focus_eva_project_pane(
+        &mut self,
+        pane_uuid: &str,
+        sender: &ComponentSender<AppModel>,
+    ) -> bool {
+        let mut matches = self.tabs.iter().flat_map(|tab| &tab.panes).filter_map(|pane| {
+            if pane.cwd_external {
+                return None;
+            }
+            let widget = pane.terminal.term_view()
+                .map(|view| view.widget())
+                .unwrap_or_else(|| pane.terminal.widget());
+            (crate::eva_companion::native_pane_id(&widget).as_deref() == Some(pane_uuid))
+                .then_some(pane.id)
+        });
+        let Some(pane_id) = matches.next().filter(|_| matches.next().is_none()) else {
+            return false;
+        };
+        let Some((tab, pane)) = self.find_pane(pane_id) else {
+            return false;
+        };
+        self.show_terminal_workspace();
+        if tab == self.active {
+            let delta = pane as i32 - self.tabs[tab].active_pane as i32;
+            if delta == 0 {
+                self.tabs[tab].panes[pane].terminal.emit(VteInput::GrabFocus);
+            } else {
+                self.cycle_pane_focus(delta);
+            }
+        } else {
+            let previous_pane = self.active_pane_id();
+            self.tabs[tab].active_pane = pane;
+            self.select_tab_from_pane(self.tabs[tab].id, sender, previous_pane);
+        }
+        true
+    }
+
     /// A removed tab's numeric index can already name the destination. Carry
     /// the former pane identity across removal so search still gets rebound.
     fn select_tab_from_pane(

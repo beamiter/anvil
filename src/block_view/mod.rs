@@ -1707,6 +1707,16 @@ fn failed_block_section_visible(command: &str, exit_code: Option<i32>) -> bool {
     block_is_failure(command, exit_code)
 }
 
+fn eva_failure_source(record: &BlockData) -> Option<(uuid::Uuid, i32)> {
+    // The capture reference is attached to the current PTY's live record.
+    // Restored history has the display status but lacks this reference.
+    let source = record.output_source.as_ref()?;
+    let exit = record.exit_code?;
+    (record.completion_provenance == CompletionProvenanceWire::ShellReported
+        && failed_block_section_visible(&record.cmd, Some(exit)))
+    .then(|| (source.execution_id(), exit))
+}
+
 /// frost's `verified_local_command_cwd` (ember's rule, verbatim). An
 /// execution-authorizing action needs an independently observed local shell
 /// cwd: OSC 7/133 cwd values are self-reported by whatever runs in the PTY, so
@@ -9038,6 +9048,47 @@ impl RenderBackend for BlockBackend {
                     .unwrap_or((None, false, false, None))
             };
             if failed_block_section_visible(&finished_menu_clone.cmd_text, clicked_exit) {
+                if crate::eva_companion::can_review_failed_command(&live_for_copy)
+                    && block_data_for_export
+                        .borrow()
+                        .iter()
+                        .any(|record| record.id == block_id && eva_failure_source(record).is_some())
+                {
+                    let item = make_item("Analyze failure with Eva");
+                    let popover = popover.downgrade();
+                    let pane = live_for_copy.downgrade();
+                    let finished = Rc::downgrade(&finished_blocks_for_menu);
+                    let data = block_data_for_export.clone();
+                    item.connect_clicked(move |_| {
+                        if let Some(popover) = popover.upgrade() {
+                            popover.popdown();
+                        }
+                        let (Some(pane), Some(finished)) = (pane.upgrade(), finished.upgrade())
+                        else {
+                            return;
+                        };
+                        let finished = finished.borrow();
+                        let Some(block) = finished.iter().find(|block| block.id == block_id) else {
+                            return;
+                        };
+                        let data = data.borrow();
+                        let Some(record) = data.iter().find(|record| record.id == block_id) else {
+                            return;
+                        };
+                        let Some((source, exit)) = eva_failure_source(record) else {
+                            return;
+                        };
+                        let excerpt = block.with_stripped_output(|output| {
+                            companion_host::work_card::failed_command_excerpt(
+                                &record.cmd,
+                                exit,
+                                output,
+                            )
+                        });
+                        crate::eva_companion::review_failed_command(&pane, source, excerpt);
+                    });
+                    vbox.append(&item);
+                }
                 {
                     let item = make_item("Fix with Agent");
                     let popover_c = popover.clone();

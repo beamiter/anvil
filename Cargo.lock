@@ -79,6 +79,7 @@ dependencies = [
  "env_logger",
  "eva-character-atlas",
  "fuzzy-matcher",
+ "gdk4-wayland",
  "image",
  "io-lifetimes",
  "jterm_core",
@@ -283,6 +284,8 @@ dependencies = [
  "eva-character-atlas",
  "libc",
  "uuid",
+ "wayland-client",
+ "wayland-scanner",
 ]
 
 [[package]]
