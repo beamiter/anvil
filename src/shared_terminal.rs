@@ -19,6 +19,7 @@ type VimSource = (
 struct ViewControls {
     reattach: gtk::Button,
     style: gtk::CssProvider,
+    clipboard_allowed: Rc<std::cell::Cell<bool>>,
 }
 
 pub(crate) struct SharedTerminal {
@@ -170,6 +171,10 @@ impl SharedTerminal {
         let (widget, view_controls) = if pane.runtime().is_some() {
             let settings = config.borrow();
             pane.set_history_row_limit(settings.terminal_scrollback_lines as usize);
+            Self::refresh_clipboard_policy(&pane, settings.allow_remote_clipboard_write)
+                .unwrap_or_else(|error| {
+                    log::warn!("Shared clipboard authorization rejected: {error}")
+                });
             let (mount, controls) = Self::mount_view_controls(&widget, &pane, &settings);
             Self::register_vim_source(&mount, &widget, &pane);
             (mount, controls)
@@ -405,6 +410,10 @@ impl SharedTerminal {
             )?;
             let settings = config.borrow();
             pane.set_history_row_limit(settings.terminal_scrollback_lines as usize);
+            Self::refresh_clipboard_policy(&pane, settings.allow_remote_clipboard_write)
+                .unwrap_or_else(|error| {
+                    log::warn!("Shared clipboard authorization rejected: {error}")
+                });
             let (mount, controls) = Self::mount_view_controls(&widget, &pane, &settings);
             if !hosted_attachment {
                 Self::register_vim_source(&mount, &widget, &pane);
@@ -595,11 +604,28 @@ impl SharedTerminal {
     }
 
     #[cfg(target_os = "linux")]
+    fn refresh_clipboard_policy(
+        pane: &TerminalPane<OwnedPty>,
+        allowed: bool,
+    ) -> Result<(), String> {
+        if pane.runtime().is_none() || !pane.view_is_attached() {
+            return Ok(());
+        }
+        let ticket = pane.view_attachment()?;
+        pane.set_remote_clipboard_write_for(
+            &ticket,
+            allowed,
+            jterm_core::review_input::is_visual_spoofing_character,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
     fn mount_view_controls(
         terminal: &gtk::Widget,
         pane: &Rc<TerminalPane<OwnedPty>>,
         config: &Config,
     ) -> (gtk::Widget, Option<ViewControls>) {
+        let clipboard_allowed = Rc::new(std::cell::Cell::new(config.allow_remote_clipboard_write));
         let Ok(ticket) = pane.view_attachment() else {
             return (terminal.clone(), None);
         };
@@ -669,6 +695,7 @@ impl SharedTerminal {
         let weak_pane = Rc::downgrade(pane);
         let weak_stack = stack.downgrade();
         let peer = detach.downgrade();
+        let resumed_clipboard_allowed = Rc::clone(&clipboard_allowed);
         reattach.connect_clicked(move |button| {
             let (Some(pane), Some(stack), Some(detach)) =
                 (weak_pane.upgrade(), weak_stack.upgrade(), peer.upgrade())
@@ -679,6 +706,13 @@ impl SharedTerminal {
             match pane.switch_view_attachment(&attachment, true) {
                 Ok(next) => {
                     Self::describe_view_button(&detach, &next);
+                    if let Err(error) = pane.set_remote_clipboard_write_for(
+                        &next,
+                        resumed_clipboard_allowed.get(),
+                        jterm_core::review_input::is_visual_spoofing_character,
+                    ) {
+                        log::warn!("Shared clipboard authorization rejected: {error}");
+                    }
                     ticket.replace(next);
                     stack.set_visible_child_name("attached");
                     detach.set_sensitive(true);
@@ -687,7 +721,14 @@ impl SharedTerminal {
                 Err(error) => button.set_tooltip_text(Some(&error)),
             }
         });
-        (root.upcast(), Some(ViewControls { reattach, style }))
+        (
+            root.upcast(),
+            Some(ViewControls {
+                reattach,
+                style,
+                clipboard_allowed,
+            }),
+        )
     }
 
     #[cfg(target_os = "linux")]
@@ -792,6 +833,18 @@ impl SharedTerminal {
                         #[cfg(target_os = "linux")]
                         if let Some(controls) = &self.view_controls {
                             Self::style_view_controls(&controls.style, &settings);
+                        }
+                    }
+                    VteInput::SyncConfig => {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let allowed = self.config.borrow().allow_remote_clipboard_write;
+                            if let Some(controls) = &self.view_controls {
+                                controls.clipboard_allowed.set(allowed);
+                            }
+                            if let Err(error) = Self::refresh_clipboard_policy(pane, allowed) {
+                                log::warn!("Shared clipboard policy refresh rejected: {error}");
+                            }
                         }
                     }
                     VteInput::Kill => pane.stop(),

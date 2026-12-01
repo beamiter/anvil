@@ -1,11 +1,11 @@
 {
   "repository": "https://github.com/beamiter/jterm_core.git",
-  "revision": "b7154e35ee5b35ee79d29e214ce9cc7e7d67617a",
-  "tree": "209904d2267a755a26ba0acebc8d0cc8b0eecba3",
-  "source_nar_sha256": "sha256-k6MAeKncVM7l3kl67o3mxKgaTin82gs0s9Vs7akZwW8=",
+  "revision": "12644b1b42986a00c6ec238ba8e951278b409da1",
+  "tree": "773ba728936850a4213089a89d15753bde3b91d7",
+  "source_nar_sha256": "sha256-f4VLHvU+b+2PG1yyQUuakLUOOITYZVdXHG1/vUViw64=",
   "source_policy": "Cargo, Nix and Flatpak resolve the published Git revision. The bundled audit archive is historical and is not a production build input.",
   "nar_verification": "Nix recursive hash of the exact Git archive. The same procedure reproduced the prior production hash before hashing this revision.",
-  "local_verification_at": "2026-12-01T02:52:58.419291+00:00",
-  "publication_verified_at": "2026-12-01T02:52:58.419291+00:00",
-  "publication_verification": "https://api.github.com/repos/beamiter/jterm_core/git/commits/b7154e35ee5b35ee79d29e214ce9cc7e7d67617a"
+  "local_verification_at": "2026-12-01T05:13:51.745683+00:00",
+  "publication_verified_at": "2026-12-01T05:13:51.745683+00:00",
+  "publication_verification": "https://api.github.com/repos/beamiter/jterm_core/git/commits/12644b1b42986a00c6ec238ba8e951278b409da1"
 }
