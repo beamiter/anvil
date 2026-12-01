@@ -695,17 +695,17 @@ mod tests {
             tags: Vec::new(),
             shell: None,
             args: vec![
-                crate::workflows::WorkflowArg {
+                jterm_core::workflows::WorkflowArg {
                     name: "service".to_string(),
                     description: String::new(),
                     default: Some("api".to_string()),
                 },
-                crate::workflows::WorkflowArg {
+                jterm_core::workflows::WorkflowArg {
                     name: "env".to_string(),
                     description: String::new(),
                     default: None,
                 },
-                crate::workflows::WorkflowArg {
+                jterm_core::workflows::WorkflowArg {
                     name: "tag".to_string(),
                     description: String::new(),
                     default: Some(String::new()),
