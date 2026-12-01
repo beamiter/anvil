@@ -138,8 +138,14 @@ class SourceContract(unittest.TestCase):
             checker.check(self.root)
 
     def test_historical_bundle_may_differ_from_production(self):
-        receipt = json.loads((self.root / "packaging/jterm-core-origin.json").read_text())
+        path = self.root / "packaging/jterm-core-origin.json"
+        receipt = json.loads(path.read_text())
         revision = checker.check(self.root)
+        historical_revision = "1" * 40 if revision != "1" * 40 else "2" * 40
+        receipt["published_core_commit"] = historical_revision
+        path.write_text(json.dumps(receipt))
+        (self.root / "packaging/jterm-core-revision").write_text(historical_revision + "\n")
+        self.assertEqual(checker.check(self.root), revision)
         self.assertNotEqual(receipt["published_core_commit"], revision)
         self.assertEqual((self.root / "packaging/jterm-core-revision").read_text().strip(), receipt["published_core_commit"])
 
