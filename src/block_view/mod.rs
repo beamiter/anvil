@@ -16552,7 +16552,13 @@ impl TermView {
                     let notches = accumulator.push(dy, unit == gtk::gdk::ScrollUnit::Surface);
                     wheel_accumulator.set(accumulator);
                     let (col, row) = pointer_for_scroll.get();
-                    let bytes = wheel_reports(mouse_mode_for_scroll.get(), notches, col, row);
+                    let bytes = wheel_reports(
+                        mouse_mode_for_scroll.get(),
+                        notches,
+                        col,
+                        row,
+                        controller.current_event_state(),
+                    );
                     if !bytes.is_empty() {
                         // Scrolling the app is acting on it, like a key: the
                         // repaint it asks for must not stay parked behind a

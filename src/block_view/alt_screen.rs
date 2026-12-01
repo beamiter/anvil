@@ -205,11 +205,14 @@ pub(crate) fn wheel_reports(
     notches: i32,
     col: i64,
     row: i64,
+    modifiers: gtk::gdk::ModifierType,
 ) -> Vec<u8> {
     let count = notches
         .unsigned_abs()
         .min(MAX_WHEEL_REPORTS_PER_EVENT as u32);
-    let Some(report) = encode_mouse_wheel(reporting, f64::from(notches.signum()), col, row) else {
+    let Some(report) =
+        encode_mouse_wheel(reporting, f64::from(notches.signum()), col, row, modifiers)
+    else {
         return Vec::new();
     };
     report.repeat(count as usize)
@@ -232,12 +235,22 @@ pub(crate) fn encode_mouse_wheel(
     delta_y: f64,
     col: i64,
     row: i64,
+    modifiers: gtk::gdk::ModifierType,
 ) -> Option<Vec<u8>> {
     if delta_y == 0.0 || !reporting.is_tracking() {
         return None;
     }
     // Buttons per xterm: 64 = wheel up, 65 = wheel down.
-    let button: u32 = if delta_y < 0.0 { 64 } else { 65 };
+    let mut button: u32 = if delta_y < 0.0 { 64 } else { 65 };
+    for (modifier, bit) in [
+        (gtk::gdk::ModifierType::SHIFT_MASK, 4),
+        (gtk::gdk::ModifierType::ALT_MASK, 8),
+        (gtk::gdk::ModifierType::CONTROL_MASK, 16),
+    ] {
+        if modifiers.contains(modifier) {
+            button |= bit;
+        }
+    }
     let c = col.clamp(1, u32::MAX as i64) as u32;
     let r = row.clamp(1, u32::MAX as i64) as u32;
     Some(match reporting.encoding() {
@@ -472,6 +485,7 @@ mod tests {
             -1.0,
             10,
             5,
+            gtk::gdk::ModifierType::empty(),
         )
         .unwrap();
         assert_eq!(seq, b"\x1b[<64;10;5M");
@@ -479,8 +493,14 @@ mod tests {
 
     #[test]
     fn sgr_wheel_down_encodes_button_65() {
-        let seq = encode_mouse_wheel(reporting(MouseMode::Normal, MouseEncoding::Sgr), 1.0, 1, 1)
-            .unwrap();
+        let seq = encode_mouse_wheel(
+            reporting(MouseMode::Normal, MouseEncoding::Sgr),
+            1.0,
+            1,
+            1,
+            gtk::gdk::ModifierType::empty(),
+        )
+        .unwrap();
         assert_eq!(seq, b"\x1b[<65;1;1M");
     }
 
@@ -492,6 +512,7 @@ mod tests {
             -1.0,
             1,
             1,
+            gtk::gdk::ModifierType::empty(),
         )
         .unwrap();
         assert_eq!(seq, vec![0x1b, b'[', b'M', 64 + 32, 1 + 32, 1 + 32]);
@@ -504,6 +525,7 @@ mod tests {
             1.0,
             3,
             4,
+            gtk::gdk::ModifierType::empty(),
         )
         .unwrap();
         assert_eq!(urxvt, b"\x1b[97;3;4M");
@@ -513,6 +535,7 @@ mod tests {
             -1.0,
             300,
             2,
+            gtk::gdk::ModifierType::empty(),
         )
         .unwrap();
         let mut expected = vec![0x1b, b'[', b'M', 96];
@@ -523,11 +546,21 @@ mod tests {
 
     #[test]
     fn none_mode_returns_no_bytes() {
-        assert!(encode_mouse_wheel(MouseReporting::OFF, -1.0, 1, 1).is_none());
+        assert!(encode_mouse_wheel(
+            MouseReporting::OFF,
+            -1.0,
+            1,
+            1,
+            gtk::gdk::ModifierType::empty()
+        )
+        .is_none());
         // An encoding without tracking reports nothing either.
         let encoding_only = reporting(MouseMode::None, MouseEncoding::Sgr);
         assert!(!encoding_only.is_tracking());
-        assert!(encode_mouse_wheel(encoding_only, -1.0, 1, 1).is_none());
+        assert!(
+            encode_mouse_wheel(encoding_only, -1.0, 1, 1, gtk::gdk::ModifierType::empty())
+                .is_none()
+        );
     }
 
     #[test]
@@ -537,7 +570,8 @@ mod tests {
             reporting(MouseMode::AnyEvent, MouseEncoding::Sgr),
             0.0,
             1,
-            1
+            1,
+            gtk::gdk::ModifierType::empty()
         )
         .is_none());
     }
@@ -570,7 +604,7 @@ mod tests {
             (MouseMode::Normal, MouseEncoding::Sgr)
         );
         assert_eq!(
-            encode_mouse_wheel(htop, 1.0, 7, 9).unwrap(),
+            encode_mouse_wheel(htop, 1.0, 7, 9, gtk::gdk::ModifierType::empty()).unwrap(),
             b"\x1b[<65;7;9M"
         );
         // vim 9: the same, then button tracking on top.
@@ -608,7 +642,7 @@ mod tests {
         let urxvt = reporting_after(b"\x1b[?1000h\x1b[?1015h\x1b[?1006h\x1b[?1006l");
         assert_eq!(urxvt.encoding(), MouseEncoding::Urxvt);
         assert_eq!(
-            encode_mouse_wheel(urxvt, 1.0, 3, 4).unwrap(),
+            encode_mouse_wheel(urxvt, 1.0, 3, 4, gtk::gdk::ModifierType::empty()).unwrap(),
             b"\x1b[97;3;4M"
         );
         // SGR outranks urxvt whatever the order they were enabled in.
@@ -621,14 +655,27 @@ mod tests {
     #[test]
     fn one_event_writes_one_report_per_notch_up_to_the_clamp() {
         let sgr = reporting(MouseMode::AnyEvent, MouseEncoding::Sgr);
-        assert_eq!(wheel_reports(sgr, 0, 1, 1), b"");
-        assert_eq!(wheel_reports(sgr, -2, 1, 1), b"\x1b[<64;1;1M\x1b[<64;1;1M");
-        let flung = wheel_reports(sgr, 500, 1, 1);
+        assert_eq!(
+            wheel_reports(sgr, 0, 1, 1, gtk::gdk::ModifierType::empty()),
+            b""
+        );
+        assert_eq!(
+            wheel_reports(sgr, -2, 1, 1, gtk::gdk::ModifierType::empty()),
+            b"\x1b[<64;1;1M\x1b[<64;1;1M"
+        );
+        let flung = wheel_reports(sgr, 500, 1, 1, gtk::gdk::ModifierType::empty());
         assert_eq!(
             flung.len(),
             b"\x1b[<65;1;1M".len() * MAX_WHEEL_REPORTS_PER_EVENT as usize
         );
-        assert!(wheel_reports(MouseReporting::OFF, 3, 1, 1).is_empty());
+        assert!(wheel_reports(
+            MouseReporting::OFF,
+            3,
+            1,
+            1,
+            gtk::gdk::ModifierType::empty()
+        )
+        .is_empty());
     }
 
     #[test]
@@ -976,7 +1023,7 @@ mod reporting_filter_tests {
                     }
                 }
                 assert_eq!(
-                    encode_mouse_wheel(state, 1.0, 7, 9).is_some(),
+                    encode_mouse_wheel(state, 1.0, 7, 9, gtk::gdk::ModifierType::empty()).is_some(),
                     enabled,
                     "stream={stream:?}"
                 );
@@ -1027,4 +1074,32 @@ mod local_preview_tests {
             assert!(local_preview_pointer_allowed(false, mouse));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn wheel_reports_preserve_event_modifiers() {
+    let modifiers = gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::ALT_MASK;
+    let mut state = MouseReporting::OFF;
+    state.apply_decset(1000, true);
+    state.apply_decset(1006, true);
+    assert_eq!(
+        encode_mouse_wheel(state, -1.0, 7, 9, modifiers).unwrap(),
+        b"\x1b[<88;7;9M"
+    );
+    state.apply_decset(1006, false);
+    assert_eq!(
+        encode_mouse_wheel(state, -1.0, 7, 9, modifiers).unwrap(),
+        b"\x1b[Mx')"
+    );
+    state.apply_decset(1005, true);
+    assert_eq!(
+        encode_mouse_wheel(state, 1.0, 7, 9, gtk::gdk::ModifierType::SHIFT_MASK).unwrap(),
+        b"\x1b[Me')"
+    );
+    state.apply_decset(1015, true);
+    assert_eq!(
+        encode_mouse_wheel(state, 1.0, 7, 9, modifiers).unwrap(),
+        b"\x1b[121;7;9M"
+    );
 }
