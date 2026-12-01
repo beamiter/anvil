@@ -144,6 +144,14 @@ fn focused_widget_blocks_body(widget: &gtk::Widget) -> bool {
     )
 }
 
+const SELECTION_QUESTION: &str = "Explain the selected terminal text.";
+
+struct SelectionReviewRequest {
+    context: host::ContextRef,
+    source_event_id: String,
+    question: &'static str,
+}
+
 struct State {
     client: host::SharedHost,
     wake: work_wake::WakeSender,
@@ -155,6 +163,7 @@ struct State {
     last_task: Option<(String, u64, host::TaskStatus)>,
     shell_panes: std::collections::HashMap<String, ShellPane>,
     active_turn: Option<(String, host::ContextRef)>,
+    history_source_turn: Option<(String, host::ContextRef)>,
     card_menu: gtk::glib::WeakRef<gtk::ToggleButton>,
     card_dock: std::rc::Weak<work_dock::WorkDock>,
     terminal_grid: Option<work_dock::Grid>,
@@ -180,11 +189,12 @@ struct State {
     current_context: Option<host::ContextRef>,
     context_serial: u64,
     pending_recall: bool,
-    selection_request: Option<(host::ContextRef, String)>,
+    selection_request: Option<SelectionReviewRequest>,
     selection_review: Option<host::SelectionEvidence>,
     memory_context: Option<host::ContextRef>,
     memory_review: Option<(host::ContextRef, host::MemoryReview)>,
     memory_entry: Option<host::MemoryEntry>,
+    memory_details: gtk::glib::WeakRef<gtk::Label>,
     memory_next: Option<i64>,
     managed_scope: Option<host::MemoryScope>,
     scope_request: Option<(host::ContextRef, host::MemoryScope)>,
@@ -389,6 +399,7 @@ pub(crate) fn install_with_handoffs(
         last_task: None,
         shell_panes: std::collections::HashMap::new(),
         active_turn: None,
+        history_source_turn: None,
         card_menu: gtk::glib::WeakRef::new(),
         card_dock: std::rc::Weak::new(),
         terminal_grid: None,
@@ -419,6 +430,7 @@ pub(crate) fn install_with_handoffs(
         memory_context: None,
         memory_review: None,
         memory_entry: None,
+        memory_details: gtk::glib::WeakRef::new(),
         memory_next: None,
         managed_scope: None,
         scope_request: None,
@@ -707,6 +719,25 @@ pub(crate) fn install_with_handoffs(
         input.view
             .connect_map(move |view| trace.mark(latency_trace::Metric::CardOpened, 1, view));
     }
+    {
+        let state = Rc::downgrade(&state);
+        let dock = Rc::downgrade(&dock);
+        menu.connect_toggled(move |entry| {
+            if !entry.is_active() {
+                return;
+            }
+            let (Some(state), Some(dock)) = (state.upgrade(), dock.upgrade()) else {
+                return;
+            };
+            let grid = match state.try_borrow() {
+                Ok(state) => state.terminal_grid.clone(),
+                Err(_) => return,
+            };
+            // The native toolbar can lay out the card immediately. The
+            // coalesced wake still handles transport and presentation receipts.
+            dock.refresh(grid.as_ref());
+        });
+    }
     let send = gtk::Button::with_label("Send");
     send.set_valign(gtk::Align::Start);
     row.append(&send);
@@ -774,31 +805,13 @@ pub(crate) fn install_with_handoffs(
                 label.set_text("Select up to 4096 bytes in one visible local terminal pane.");
                 return;
             };
-            let context = s
-                .current_context
-                .as_ref()
-                .filter(|context| context.pane_id == pane_id)
-                .cloned()
-                .unwrap_or_else(|| host::ContextRef {
-                    host_id: s.client.gate.host_id().into(),
-                    task_id: s.shell_task_id(&pane_id, &window),
-                    pane_id,
-                    project_id: None,
-                    revision: 0,
-                });
-            let context = s.register_context(context);
-            let source_event_id = uuid::Uuid::new_v4().to_string();
-            s.selection_request = Some((context.clone(), source_event_id.clone()));
-            let captured_at_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
-            s.client.send(Request::ContextAccessRequested {
-                context,
+            s.request_selection_review(
+                &window,
+                pane_id,
                 text,
-                source_event_id,
-                captured_at_ms,
-            });
+                uuid::Uuid::new_v4().to_string(),
+                SELECTION_QUESTION,
+            );
             label.set_text("Preparing the text for your review.");
         });
     }
@@ -819,7 +832,9 @@ pub(crate) fn install_with_handoffs(
             };
             let input_text = input.text();
             let text = if input_text.trim().is_empty() {
-                "Explain the selected terminal text."
+                s.selection_request
+                    .as_ref()
+                    .map_or(SELECTION_QUESTION, |review| review.question)
             } else {
                 input_text.as_str()
             };
@@ -851,6 +866,7 @@ pub(crate) fn install_with_handoffs(
         cancel.connect_clicked(move |_| {
             let mut s = state.borrow_mut();
             if let Some((turn_id, _)) = s.active_turn.clone() {
+                s.history_source_turn = None;
                 s.client.send(Request::DialogueCancel { turn_id });
             }
         });
@@ -865,6 +881,26 @@ pub(crate) fn install_with_handoffs(
     sources.set_max_width_chars(42);
     sources.set_xalign(0.);
     conversation_controls.append(&sources);
+    let source_count = gtk::Label::new(None);
+    source_count.set_xalign(0.);
+    source_count.set_visible(false);
+    conversation_controls.append(&source_count);
+    let source_list = gtk::Expander::new(Some("Earlier exchanges used"));
+    source_list.set_visible(false);
+    let source_text = gtk::Label::new(None);
+    source_text.set_xalign(0.);
+    source_text.set_wrap(true);
+    source_text.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    source_text.set_max_width_chars(42);
+    source_text.set_selectable(true);
+    let source_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .max_content_height(200)
+        .propagate_natural_height(true)
+        .child(&source_text)
+        .build();
+    source_list.set_child(Some(&source_scroll));
+    conversation_controls.append(&source_list);
     let memory_sources = work_controls::MemorySources::attach(&conversation_controls, &state);
     for (label, action) in [
         ("New conversation", host::ConversationAction::New),
@@ -892,6 +928,7 @@ pub(crate) fn install_with_handoffs(
                 ) {
                     memory_sources.reset();
                 }
+                s.history_source_turn = None;
                 s.client
                     .send(Request::ConversationControl { context, action });
             }
@@ -986,7 +1023,7 @@ pub(crate) fn install_with_handoffs(
             let mut s = state.borrow_mut();
             let was_closing = s.close.waiting();
             let repeat = !s.pressed_keys.insert(code);
-            let busy = s.close_work.as_ref().is_some_and(|probe| probe());
+            let busy = was_closing && s.close_work.as_ref().is_some_and(|probe| probe());
             if s.close.should_cancel_for_work(busy) {
                 s.cancel_close();
             }
@@ -1106,6 +1143,18 @@ pub(crate) fn install_with_handoffs(
     let mut inspected_context = None;
     let mut rendered_context: Option<host::ContextRef> = None;
     let mut displayed_conversation: Option<String> = None;
+    let mut displayed_sources = None;
+    let clear_source_preview = {
+        let source_count = source_count.clone();
+        let source_list = source_list.clone();
+        let source_text = source_text.clone();
+        move || {
+            source_count.set_visible(false);
+            source_list.set_visible(false);
+            source_list.set_expanded(false);
+            source_text.set_text("");
+        }
+    };
     let mut drafts = std::collections::VecDeque::new();
     let deadline_state = state.clone();
     let step = move || {
@@ -1175,6 +1224,7 @@ pub(crate) fn install_with_handoffs(
         if withdrawal_generation != withdrawn {
             withdrawal_generation = withdrawn;
             s.active_turn = None;
+            s.history_source_turn = None;
             s.pending_displayed = None;
             s.selection_request = None;
             s.selection_review = None;
@@ -1196,12 +1246,21 @@ pub(crate) fn install_with_handoffs(
             memory_sources.reset();
         }
         let ready = s.client.gate.admits_work_card();
+        if !ready || s.client.gate.admission_generation() != s.admission_generation {
+            s.history_source_turn = None;
+        }
         send.set_sensitive(ready && s.active_turn.is_none());
         let has_conversation = s.client.gate.conversation_supported();
         conversation.set_visible(has_conversation);
         grant_selection.set_visible(has_conversation);
         let current = s.current_context.clone();
         if rendered_context != current {
+            if s.history_source_turn
+                .as_ref()
+                .is_some_and(|(_, origin)| current.as_ref() != Some(origin))
+            {
+                s.history_source_turn = None;
+            }
             if let Some(previous) = rendered_context.take() {
                 let draft = input.text();
                 if !draft.is_empty() {
@@ -1237,6 +1296,7 @@ pub(crate) fn install_with_handoffs(
         }
         if transfer_controls.refresh(&mut s) {
             displayed_conversation = None;
+            s.history_source_turn = None;
             memory_sources.reset();
             s.dialogue_save.clear();
             dialogue.clear();
@@ -1258,13 +1318,16 @@ pub(crate) fn install_with_handoffs(
             conversation_id,
             paused,
             selection_expires_in_ms,
+            turn_id,
             used_turn_ids,
+            used_turns,
             ..
         }) = s.client.take_conversation()
         {
             if s.current_context.as_ref() == Some(&context) {
                 if displayed_conversation.as_ref().is_some_and(|known| known != &conversation_id) {
                     s.active_turn = None;
+                    s.history_source_turn = None;
                     s.pending_displayed = None;
                     s.dialogue_save.clear();
                     dialogue.clear();
@@ -1280,10 +1343,45 @@ pub(crate) fn install_with_handoffs(
                 let details = selection_expires_in_ms.map_or_else(String::new, |ms| {
                     format!("\nSelected text expires in {} min.", ms.div_ceil(60_000))
                 });
-                sources.set_text(&format!(
-                    "{project} · {history}\nRecent messages used: {}{details}",
-                    used_turn_ids.len() * 2
-                ));
+                sources.set_text(&format!("{project} · {history}{details}"));
+                let is_active = s
+                    .history_source_turn
+                    .as_ref()
+                    .is_some_and(|(id, origin)| turn_id.as_ref() == Some(id) && origin == &context);
+                if turn_id.is_none() || is_active {
+                    displayed_sources = None;
+                    clear_source_preview();
+                }
+                if is_active && !paused && !used_turn_ids.is_empty() {
+                    // SharedHost supplies text only after validating the negotiated turn IDs.
+                    let has_sources = !used_turns.is_empty();
+                    if has_sources {
+                        let exchanges = used_turns
+                            .iter()
+                            .enumerate()
+                            .map(|(index, entry)| {
+                                format!(
+                                    "Exchange {}\nYou\n{}\nEva\n{}",
+                                    index + 1,
+                                    entry.user,
+                                    entry.assistant
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n\n");
+                        source_list.set_label(Some(&format!(
+                            "Earlier exchanges used ({})",
+                            used_turns.len()
+                        )));
+                        source_text.set_text(&exchanges);
+                    } else {
+                        source_count
+                            .set_text(&format!("Earlier exchanges used: {}", used_turn_ids.len()));
+                    }
+                    source_count.set_visible(!has_sources);
+                    source_list.set_visible(has_sources);
+                    displayed_sources = turn_id;
+                }
             }
         }
         while let Some(host::Reply::Dialogue {
@@ -1314,9 +1412,17 @@ pub(crate) fn install_with_handoffs(
                     dialogue.clear();
                 }
                 if !status.pending() {
+                    if reply.is_none() {
+                        s.history_source_turn = None;
+                    }
                     s.active_turn = None;
                 }
             }
+        }
+        let expected_source = s.history_source_turn.as_ref().map(|(id, _)| id);
+        if displayed_sources.is_some() && displayed_sources.as_ref() != expected_source {
+            displayed_sources = None;
+            clear_source_preview();
         }
         cancel.set_sensitive(s.active_turn.is_some());
         if dialogue.latest_is_mapped() && window.is_mapped() {
@@ -1427,9 +1533,10 @@ pub(crate) fn install_with_handoffs(
         while let Some(host::Reply::ContextAccessReview { evidence }) =
             s.client.take_context_access()
         {
-            if s.selection_request.as_ref()
-                == Some(&(evidence.context.clone(), evidence.source_event_id.clone()))
-            {
+            if s.selection_request.as_ref().is_some_and(|request| {
+                request.context == evidence.context
+                    && request.source_event_id == evidence.source_event_id
+            }) {
                 let project = evidence
                     .context
                     .project_id
@@ -1492,33 +1599,11 @@ pub(crate) fn install_with_handoffs(
                         memory.scope_approve.set_sensitive(true);
                     }
                 }
-                host::Reply::MemoryList {
-                    context,
-                    scope,
-                    entries,
-                    next_before_id,
-                    paused,
-                } => {
-                    if s.memory_context.as_ref() == Some(&context)
-                        && s.current_context.as_ref() == Some(&context)
-                        && s.listed_scope.as_ref() == Some(&scope)
-                    {
-                        memory.approve.set_sensitive(false);
-                        s.memory_next = next_before_id;
-                        s.memory_entry = entries.into_iter().next();
-                        if let Some(e) = &s.memory_entry {
-                            memory.status.set_text(&format!("Memory {} · {:?} · revision {} · source {} · consent {} · writes paused {}\n{} = {}",e.id,e.scope,e.revision,e.source_event_id,e.consent_status,paused,e.key,e.value));
-                            memory.key.set_text(&e.key);
-                            memory.value.set_text(&e.value);
-                        } else {
-                            memory.status.set_text("No memory entries in this scope.");
-                        }
-                    }
-                }
                 host::Reply::MemoryReview { context, review } => {
                     if s.memory_context.as_ref() == Some(&context)
                         && s.current_context.as_ref() == Some(&context)
                     {
+                        s.clear_memory_details();
                         memory.status.set_text(&format!(
                             "Review exact change · source {} / {}\n{:#?}\nDigest {}",
                             context.host_id, context.pane_id, review.change, review.digest
@@ -1538,10 +1623,41 @@ pub(crate) fn install_with_handoffs(
                     memory
                         .status
                         .set_text(&format!("Memory result: {}", result));
+                    s.clear_memory_details();
                     memory.approve.set_sensitive(false);
                     s.memory_review = None;
                 }
-                _ => {}
+                reply => {
+                    let Some(page) = host::work_card::memory_management_page(reply) else {
+                        continue;
+                    };
+                    if s.memory_context.as_ref() == Some(&page.context)
+                        && s.current_context.as_ref() == Some(&page.context)
+                        && s.listed_scope.as_ref() == Some(&page.scope)
+                    {
+                        memory.approve.set_sensitive(false);
+                        s.memory_next = page.next_before_id;
+                        s.memory_entry = page.entries.into_iter().next().map(|row| {
+                            memory.details.set_text(
+                                &host::work_card::memory_detail_lines(&row).join("\n"),
+                            );
+                            memory.details.set_visible(true);
+                            row.entry
+                        });
+                        if let Some(entry) = &s.memory_entry {
+                            memory.status.set_text(&format!(
+                                "Memory {} · {:?} · revision {} · consent {} · writes paused {}\n{} = {}",
+                                entry.id, entry.scope, entry.revision, entry.consent_status,
+                                page.paused, entry.key, entry.value,
+                            ));
+                            memory.key.set_text(&entry.key);
+                            memory.value.set_text(&entry.value);
+                        } else {
+                            s.clear_memory_details();
+                            memory.status.set_text("No memory entries in this scope.");
+                        }
+                    }
+                }
             }
         }
         let generation = s.client.gate.connection_generation();
@@ -2109,6 +2225,53 @@ pub(crate) fn open_work_card(window: &gtk::Window, entry: WorkCardEntry) {
     });
 }
 
+pub(crate) fn can_review_failed_command(pane: &gtk::Widget) -> bool {
+    pane.is_mapped()
+        && native_pane_id(pane).is_some()
+        && shell_window(pane)
+            .and_then(|window| registered_state(&window))
+            .is_some_and(|state| {
+                state.try_borrow().is_ok_and(|state| {
+                    state.client.gate.admits_work_card() && state.active_turn.is_none()
+                })
+            })
+}
+
+pub(crate) fn review_failed_command(pane: &gtk::Widget, source: uuid::Uuid, text: String) {
+    let pane = pane.downgrade();
+    // The finished block's popover releases its focus grab before the card opens.
+    gtk::glib::idle_add_local_once(move || {
+        let Some(pane) = pane.upgrade().filter(can_review_failed_command) else {
+            return;
+        };
+        let (Some(window), Some(pane_id)) = (shell_window(&pane), native_pane_id(&pane)) else {
+            return;
+        };
+        let Some(state) = registered_state(&window) else {
+            return;
+        };
+        let (menu, dock, grid) = {
+            let mut state = state.borrow_mut();
+            state.request_selection_review(
+                &window,
+                pane_id,
+                text,
+                source.to_string(),
+                host::work_card::FAILED_COMMAND_QUESTION,
+            );
+            (
+                state.card_menu.upgrade(),
+                state.card_dock.upgrade(),
+                state.terminal_grid.clone(),
+            )
+        };
+        if let (Some(menu), Some(dock)) = (menu, dock) {
+            menu.set_active(true);
+            dock.refresh(grid.as_ref());
+        }
+    });
+}
+
 /// Report what the task UI did with an Eva handoff.
 pub(crate) fn report_handoff(window: &gtk::Window, operation_id: &str, report: HandoffReport) {
     with_state(window, |s| match report {
@@ -2508,6 +2671,7 @@ fn safe_edge(
 
 struct MemoryUi {
     status: gtk::Label,
+    details: gtk::Label,
     key: gtk::Entry,
     value: gtk::Entry,
     approve: gtk::Button,
@@ -2529,6 +2693,15 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
     status.set_max_width_chars(42);
     status.set_selectable(true);
     panel.append(&status);
+    let details = gtk::Label::new(None);
+    details.set_xalign(0.0);
+    details.set_wrap(true);
+    details.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    details.set_max_width_chars(42);
+    details.set_selectable(true);
+    details.set_visible(false);
+    panel.append(&details);
+    state.borrow().memory_details.set(Some(&details));
     let scope = gtk::DropDown::from_strings(&[
         "Current selected task",
         "Current pane project (explicit assignment)",
@@ -2724,6 +2897,7 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
             button.set_sensitive(false);
             if !scope_rules::accepts_review(s.current_context.as_ref(),s.scope_request.as_ref(),&context,&scope) {status.set_text("Context changed. Review access again.");return;}
             s.client.send(Request::MemoryScopeApprove{context:context.clone(),review_id,digest});
+            s.clear_memory_details();
             s.managed_scope=Some(scope.clone()); s.memory_review=None; s.memory_entry=None; s.memory_next=None; s.memory_context=Some(context.clone()); s.listed_scope=Some(scope.clone());
             s.client.send(Request::MemoryList{context,scope:scope.clone(),query:String::new(),before_id:None});
             status.set_text(&format!("Managing {:?} only. View/save/edit/delete/clear below target this scope, never the active task.",scope));
@@ -2813,18 +2987,17 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
             let context = memory_context(&mut s, &scope);
             s.memory_review = None;
             s.memory_context = Some(context.clone());
-            let expected_revision = s
+            let existing = s
                 .memory_entry
                 .as_ref()
-                .filter(|e| e.key == key && e.scope == scope)
-                .map(|e| e.revision);
+                .filter(|entry| entry.key == key && entry.scope == scope);
             let change = host::MemoryChange::Put {
                 scope,
                 key,
                 value,
                 source_event_id: uuid::Uuid::new_v4().to_string(),
-                expected_revision,
-                expires_at: None,
+                expected_revision: existing.map(|entry| entry.revision),
+                expires_at: existing.and_then(|entry| entry.expires_at),
             };
             s.client.send(Request::MemoryPropose { context, change });
         });
@@ -2993,6 +3166,7 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
     panel.append(&pause);
     MemoryUi {
         status,
+        details,
         key,
         value,
         approve,
@@ -3528,13 +3702,22 @@ impl State {
             self.client.send(request);
         }
         self.pending_displayed = None;
+        self.history_source_turn = Some((turn_id.clone(), context.clone()));
         self.active_turn = Some((turn_id.clone(), context.clone()));
         self.dialogue_save.begin(&turn_id, &context, text);
         self.client.send(dialogue);
         Ok(())
     }
 
+    fn clear_memory_details(&self) {
+        if let Some(details) = self.memory_details.upgrade().filter(|label| label.is_visible()) {
+            details.set_visible(false);
+            details.set_text("");
+        }
+    }
+
     fn invalidate_memory_management(&mut self) {
+        self.clear_memory_details();
         self.managed_scope = None;
         self.scope_request = None;
         self.scope_review = None;
@@ -3544,6 +3727,46 @@ impl State {
         self.memory_next = None;
         self.listed_scope = None;
     }
+
+    fn request_selection_review(
+        &mut self,
+        window: &gtk::Window,
+        pane_id: String,
+        text: String,
+        source_event_id: String,
+        question: &'static str,
+    ) {
+        let context = self
+            .current_context
+            .as_ref()
+            .filter(|context| context.pane_id == pane_id)
+            .cloned()
+            .unwrap_or_else(|| host::ContextRef {
+                host_id: self.client.gate.host_id().into(),
+                task_id: self.shell_task_id(&pane_id, window),
+                pane_id,
+                project_id: None,
+                revision: 0,
+            });
+        let context = self.register_context(context);
+        self.selection_review = None;
+        self.selection_request = Some(SelectionReviewRequest {
+            context: context.clone(),
+            source_event_id: source_event_id.clone(),
+            question,
+        });
+        let captured_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        self.client.send(Request::ContextAccessRequested {
+            context,
+            text,
+            source_event_id,
+            captured_at_ms,
+        });
+    }
+
     fn register_context(&mut self, mut context: host::ContextRef) -> host::ContextRef {
         if let Some((pane, task, project)) = &self.assigned_project {
             if pane == &context.pane_id && task == &context.task_id {

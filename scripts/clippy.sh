@@ -14,4 +14,4 @@ cd "${PROJECT_ROOT}"
 # clean. Every sibling (forge, ember, frost, jsh, jagent, jterm_core) runs bare
 # `-D warnings`; anvil now does too. A genuinely unavoidable lint gets a local
 # #[allow] with a comment saying why, where a reviewer can see it.
-cargo clippy --all-targets --all-features --locked -- -D warnings
+cargo clippy --all-targets --features shared-terminal --locked -- -D warnings

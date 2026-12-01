@@ -140,10 +140,12 @@ pub struct HostGate {
     proposals_supported: bool,
     delegation_supported: bool,
     conversation_supported: bool,
+    conversation_sources_supported: bool,
     provider_controls_supported: bool,
     proactivity_supported: bool,
     conversation_transfer_supported: bool,
     dialogue_progress_supported: bool,
+    memory_management_metadata_supported: bool,
 }
 impl HostGate {
     pub fn new(host: Host) -> Self {
@@ -182,10 +184,12 @@ impl HostGate {
             proposals_supported: false,
             delegation_supported: false,
             conversation_supported: false,
+            conversation_sources_supported: false,
             provider_controls_supported: false,
             proactivity_supported: false,
             conversation_transfer_supported: false,
             dialogue_progress_supported: false,
+            memory_management_metadata_supported: false,
         }
     }
     /// The current connection negotiated `CognitionDelegationV1`.
@@ -418,9 +422,11 @@ impl HostGate {
         self.proactivity_supported = false;
         self.delegation_supported = false;
         self.conversation_supported = false;
+        self.conversation_sources_supported = false;
         self.provider_controls_supported = false;
         self.conversation_transfer_supported = false;
         self.dialogue_progress_supported = false;
+        self.memory_management_metadata_supported = false;
         self.connection_nonce = None;
         self.admitted = false;
         self.admission_epoch = 0;
@@ -462,10 +468,14 @@ impl HostGate {
                     features.contains(&HostFeature::ProviderControlsV1);
                 self.conversation_supported =
                     features.contains(&HostFeature::ConversationContextV1);
+                self.conversation_sources_supported =
+                    features.contains(&HostFeature::ConversationSourcesV1);
                 self.conversation_transfer_supported =
                     features.contains(&HostFeature::ConversationTransferV1);
                 self.dialogue_progress_supported =
                     features.contains(&HostFeature::DialogueProgressV1);
+                self.memory_management_metadata_supported =
+                    features.contains(&HostFeature::MemoryManagementMetadataV1);
                 self.connection_generation = self.connection_generation.saturating_add(1);
                 self.admission_generation = self.admission_generation.saturating_add(1);
                 self.admitted = false;
@@ -802,7 +812,7 @@ impl<W: Fn()> HostWorker<W> {
                     .join("jcompanion/eva.sock")
             });
         let mut disconnected_notice = false;
-        let mut level = FEATURES.len() - usize::from(!self.delegates)
+        let mut level = FEATURES.len() + 1 - usize::from(!self.delegates)
             + usize::from(self.native_x11_window.is_some());
         while !self.stopped() {
             if self
@@ -836,10 +846,7 @@ impl<W: Fn()> HostWorker<W> {
         level: &mut usize,
         disconnected_notice: &mut bool,
     ) -> io::Result<()> {
-        let mut features = worker_features(*level, self.delegates);
-        if self.native_x11_window.is_some() && *level > features.len() {
-            features.push(HostFeature::X11LossV1);
-        }
+        let features = worker_features(*level, self.delegates, self.native_x11_window.is_some());
         let mut client = companion_client::Client::connect_with_features(
             path,
             session,
@@ -938,7 +945,7 @@ pub struct SharedHost {
     pub provider_card: work_card::ProviderCard,
     handoff_generation: u64,
 }
-const FEATURES: [HostFeature; 11] = [
+const FEATURES: [HostFeature; 12] = [
     HostFeature::WithdrawalResumeV1,
     HostFeature::DialogueHistoryV1,
     HostFeature::VoiceTextV1,
@@ -950,15 +957,18 @@ const FEATURES: [HostFeature; 11] = [
     HostFeature::ConversationTransferV1,
     HostFeature::ProviderControlsV1,
     HostFeature::ProactivityControlsV1,
+    HostFeature::ConversationSourcesV1,
 ];
 /// The first `level` features a modern host asks for. An older coordinator
 /// rejects a longer list as a schema error before admission; the worker then
 /// retries one level shorter and the missing features stay unavailable.
-fn worker_features(level: usize, delegates: bool) -> Vec<HostFeature> {
+fn worker_features(level: usize, delegates: bool, native_x11: bool) -> Vec<HostFeature> {
     FEATURES
         .iter()
         .copied()
         .filter(|feature| delegates || *feature != HostFeature::CognitionDelegationV1)
+        .chain(native_x11.then_some(HostFeature::X11LossV1))
+        .chain([HostFeature::MemoryManagementMetadataV1])
         .take(level.max(1))
         .collect()
 }
@@ -994,7 +1004,13 @@ impl SharedHost {
         native_x11_window: Option<u32>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
-        Self::from_env_with(app, capability, wake, true, native_x11_window.filter(|xid| *xid != 0))
+        Self::from_env_with(
+            app,
+            capability,
+            wake,
+            true,
+            native_x11_window.filter(|xid| *xid != 0),
+        )
     }
     fn from_env_with(
         app: &str,
@@ -1210,8 +1226,24 @@ impl SharedHost {
                     if matches!(r, Reply::DialogueHistoryWithdrawn { .. }) {
                         self.clear_work_card();
                     }
-                    if matches!(r, Reply::ConversationContext { .. }) {
+                    if let Reply::ConversationContext {
+                        turn_id,
+                        used_turn_ids,
+                        used_turns,
+                        ..
+                    } = &mut r
+                    {
                         if self.gate.conversation_supported {
+                            if !self.gate.conversation_sources_supported
+                                || turn_id.is_none()
+                                || used_turn_ids.len() != used_turns.len()
+                                || !used_turn_ids
+                                    .iter()
+                                    .zip(used_turns.iter())
+                                    .all(|(id, source)| id == &source.turn_id)
+                            {
+                                used_turns.clear();
+                            }
                             self.conversation = Some(r);
                         }
                         continue;
@@ -1317,9 +1349,15 @@ impl SharedHost {
                         self.dialogue.push_back(r);
                         continue;
                     }
+                    if matches!(&r, Reply::MemoryListWithMetadata { .. })
+                        && !self.gate.memory_management_metadata_supported
+                    {
+                        continue;
+                    }
                     if matches!(
                         &r,
                         Reply::MemoryList { .. }
+                            | Reply::MemoryListWithMetadata { .. }
                             | Reply::MemoryReview { .. }
                             | Reply::MemoryResult { .. }
                             | Reply::MemoryScopeReview { .. }
@@ -2027,12 +2065,23 @@ mod modern_admission_tests {
             }],
             false
         ));
-        assert_eq!(worker_features(1, false), [HostFeature::WithdrawalResumeV1]);
+        assert_eq!(
+            worker_features(1, false, false),
+            [HostFeature::WithdrawalResumeV1]
+        );
         for delegates in [true, false] {
-            let all = worker_features(FEATURES.len(), delegates);
-            assert_eq!(all.contains(&HostFeature::CognitionDelegationV1), delegates);
-            for level in 1..=all.len() {
-                assert!(valid_host_features(&worker_features(level, delegates)));
+            for native_x11 in [true, false] {
+                let all = worker_features(usize::MAX, delegates, native_x11);
+                assert_eq!(all.contains(&HostFeature::CognitionDelegationV1), delegates);
+                assert_eq!(all.last(), Some(&HostFeature::MemoryManagementMetadataV1));
+                let fallback = worker_features(all.len() - 1, delegates, native_x11);
+                assert_eq!(fallback.contains(&HostFeature::X11LossV1), native_x11);
+                assert_eq!(fallback, all[..all.len() - 1]);
+                for level in 1..=all.len() {
+                    assert!(valid_host_features(&worker_features(
+                        level, delegates, native_x11
+                    )));
+                }
             }
         }
     }

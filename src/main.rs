@@ -542,6 +542,8 @@ struct AppModel {
     agent_diff: crate::agent_task::AgentDiffPanel,
     selected_task: Option<crate::agent_task::TaskId>,
     pending_task_creation: Option<crate::agent_task_ui::PendingTaskCreation>,
+    #[cfg(feature = "eva-handoff-recovery")]
+    pending_eva_save: Option<(crate::agent_task::TaskId, crate::agent_task_ui::TaskProjectRequest)>,
     /// Validation cwd pins retained between tab spawn and PaneLaunched so the
     /// child enters the worktree through the validated descriptor.
     pending_validation_pins:
@@ -1842,6 +1844,8 @@ impl SimpleComponent for AppModel {
             agent_diff: crate::agent_task::AgentDiffPanel::new(),
             selected_task: None,
             pending_task_creation: None,
+            #[cfg(feature = "eva-handoff-recovery")]
+            pending_eva_save: None,
             pending_validation_pins: std::collections::HashMap::new(),
             agent_tasks_timer_armed: std::cell::Cell::new(false),
             #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]

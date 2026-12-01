@@ -3,8 +3,120 @@ pub use crate::provider_card::{
     connection_summary, mode_label, model_label, provider_summary, role_label, ProviderCard,
 };
 
-use companion_protocol::{valid_conversation_transfer_code, ContextRef, Reply, Request};
+use companion_protocol::{
+    valid_conversation_transfer_code, ContextRef, MemoryManagementEntry, MemoryManagementKind,
+    MemoryManagementOrigin, MemoryScope, Reply, Request,
+};
 use std::time::{Duration, Instant};
+
+pub struct MemoryManagementPage {
+    pub context: ContextRef,
+    pub scope: MemoryScope,
+    pub entries: Vec<MemoryManagementEntry>,
+    pub next_before_id: Option<i64>,
+    pub paused: bool,
+}
+
+/// Consume either generation of the same context-scoped management page.
+pub fn memory_management_page(reply: Reply) -> Option<MemoryManagementPage> {
+    let (context, scope, entries, next_before_id, paused) = match reply {
+        Reply::MemoryListWithMetadata {
+            context,
+            scope,
+            entries,
+            next_before_id,
+            paused,
+        } => (context, scope, entries, next_before_id, paused),
+        Reply::MemoryList {
+            context,
+            scope,
+            entries,
+            next_before_id,
+            paused,
+        } => {
+            let entries = entries
+                .into_iter()
+                .map(|entry| MemoryManagementEntry {
+                    entry,
+                    metadata: None,
+                })
+                .collect();
+            (context, scope, entries, next_before_id, paused)
+        }
+        _ => return None,
+    };
+    Some(MemoryManagementPage {
+        context,
+        scope,
+        entries,
+        next_before_id,
+        paused,
+    })
+}
+
+/// Source and age for a reviewed row. Neither is used to grant model access.
+pub fn memory_detail_lines(row: &MemoryManagementEntry) -> Vec<String> {
+    let entry = &row.entry;
+    let render_time = crate::history::local_time;
+    let mut lines = vec![format!("Source · {}", entry.source_event_id)];
+    if let Some(metadata) = &row.metadata {
+        let origin = match metadata.origin {
+            MemoryManagementOrigin::User => "User entry",
+            MemoryManagementOrigin::EvaSuggestion => "Eva suggestion",
+        };
+        let kind = match metadata.kind {
+            MemoryManagementKind::Note => "Note",
+            MemoryManagementKind::Preference => "Preference",
+            MemoryManagementKind::ProjectKnowledge => "Project knowledge",
+            MemoryManagementKind::Experience => "Experience",
+        };
+        lines.push(format!("{origin} · {kind}"));
+        if !metadata.source_refs.is_empty() {
+            lines.push(format!("Evidence · {}", metadata.source_refs.join(", ")));
+        }
+        lines.push(match metadata.updated_at {
+            Some(timestamp) => format!("Last updated · {}", render_time(timestamp)),
+            None => "Last update time unavailable".into(),
+        });
+    } else {
+        lines.push(format!("Recorded · {}", render_time(entry.created_at)));
+    }
+    lines.push(match entry.expires_at {
+        Some(timestamp) => format!("Expires · {}", render_time(timestamp)),
+        None => "No expiration".into(),
+    });
+    lines
+}
+
+pub const FAILED_COMMAND_QUESTION: &str =
+    "Explain why this command failed. Cite the reviewed output, say what is uncertain, and suggest the next step.";
+
+/// Format the exact text that the user will review before sharing a failure.
+pub fn failed_command_excerpt(command: &str, exit: i32, output: &str) -> String {
+    const MAX_BYTES: usize = 4096;
+    const COMMAND_BYTES: usize = 1024;
+    const COMMAND_OMITTED: &str = "\n[Command shortened]";
+    const OUTPUT_OMITTED: &str = "[Earlier output omitted]\n";
+    let mut excerpt = format!("Failed command (exit {exit})\n");
+    excerpt.push_str(&command[..command.floor_char_boundary(COMMAND_BYTES)]);
+    if command.len() > COMMAND_BYTES {
+        excerpt.push_str(COMMAND_OMITTED);
+    }
+    if !output.is_empty() {
+        excerpt.push_str("\n\nOutput:\n");
+        let available = MAX_BYTES - excerpt.len();
+        if output.len() > available {
+            excerpt.push_str(OUTPUT_OMITTED);
+            let first = output.len() - (available - OUTPUT_OMITTED.len());
+            excerpt.push_str(&output[output.ceil_char_boundary(first)..]);
+        } else {
+            excerpt.push_str(output);
+        }
+    }
+    // Native text controls treat embedded NUL as a terminator.
+    excerpt.retain(|character| character != '\0');
+    excerpt
+}
 
 /// Native renderers keep reply prose and display-only fenced code separate.
 pub enum ReplyPart<'a> {
@@ -246,9 +358,99 @@ impl DialogueStatus {
     }
 }
 
+/// These failures allow a fresh, user-edited send under the current conversation.
+pub fn editable_dialogue_failure(status: &str) -> bool {
+    matches!(
+        status,
+        "provider_Timeout"
+            | "provider_Connection"
+            | "provider_Proxy"
+            | "provider_Transport"
+            | "provider_Server"
+            | "provider_RateLimited"
+            | "provider_RateLimit"
+            | "provider_Busy"
+            | "provider_Refused"
+            | "provider_Refusal"
+            | "provider_Incomplete"
+            | "provider_Malformed"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_memory_pages_keep_scope_and_do_not_invent_last_update() {
+        let scope = MemoryScope::Project("repo".into());
+        let entry = companion_protocol::MemoryEntry {
+            id: 1,
+            scope: scope.clone(),
+            key: "checks".into(),
+            value: "fast first".into(),
+            source_event_id: "review-1".into(),
+            consent_status: "confirmed".into(),
+            revision: 2,
+            created_at: 1_700_000_000_000,
+            expires_at: Some(1_700_000_600_000),
+        };
+        let context = ContextRef {
+            host_id: "gtk".into(),
+            pane_id: "pane".into(),
+            task_id: None,
+            project_id: Some("repo".into()),
+            revision: 3,
+        };
+        let page = memory_management_page(Reply::MemoryList {
+            context: context.clone(),
+            scope: scope.clone(),
+            entries: vec![entry.clone()],
+            next_before_id: Some(1),
+            paused: true,
+        })
+        .unwrap();
+        assert_eq!(
+            (page.context, page.scope, page.next_before_id, page.paused),
+            (context, scope, Some(1), true)
+        );
+        let row = &page.entries[0];
+        assert_eq!(row.entry, entry);
+        let legacy = memory_detail_lines(row);
+        assert!(legacy.iter().any(|line| line.starts_with("Recorded · ")));
+        assert!(!legacy.iter().any(|line| line.starts_with("Last updated")));
+        let mut row = row.clone();
+        row.metadata = Some(companion_protocol::MemoryManagementMetadata {
+            kind: MemoryManagementKind::Preference,
+            origin: MemoryManagementOrigin::EvaSuggestion,
+            source_refs: vec!["evt:confirmed".into()],
+            updated_at: Some(1_700_000_300_000),
+        });
+        let details = memory_detail_lines(&row);
+        assert!(details.contains(&"Eva suggestion · Preference".to_owned()));
+        assert!(details.contains(&format!(
+            "Last updated · {}",
+            crate::history::local_time(1_700_000_300_000)
+        )));
+    }
+
+    #[test]
+    fn failed_command_review_preserves_small_output_and_bounds_utf8_tail() {
+        assert_eq!(
+            failed_command_excerpt("build", 2, "ошибка\n"),
+            "Failed command (exit 2)\nbuild\n\nOutput:\nошибка\n"
+        );
+        let command = format!("build {}", "界".repeat(500));
+        let old = "before the error";
+        let output = format!("{old}\n{}终止\n", "文".repeat(2000));
+        let excerpt = failed_command_excerpt(&command, 2, &output);
+        assert!(excerpt.len() <= 4096);
+        assert!(excerpt.starts_with("Failed command (exit 2)\nbuild 界"));
+        assert!(excerpt.contains("[Command shortened]\n\nOutput:\n[Earlier output omitted]\n"));
+        assert!(!excerpt.contains(old));
+        assert!(excerpt.ends_with("终止\n"));
+        assert!(!failed_command_excerpt("set\0up", 1, "oops\0").contains('\0'));
+    }
 
     #[test]
     fn distinguishes_provider_progress_failures_and_terminal_states() {
