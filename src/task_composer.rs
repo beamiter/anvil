@@ -566,6 +566,119 @@ pub(crate) fn show_prefilled(
 mod tests {
     use super::*;
 
+    /// Native composer evidence only: workspace persistence and process restart
+    /// are covered by the family recovery harness, not by this UI test.
+    #[cfg(feature = "eva-handoff-recovery")]
+    #[test]
+    #[ignore = "requires a native GTK display; run under Xvfb"]
+    fn eva_draft_pending_save_requires_its_own_completion() {
+        gtk::init().expect("GTK display");
+        let parent = gtk::Window::new();
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let abandoned = Rc::new(Cell::new(0));
+        let sink = requests.clone();
+        let abandoned_sink = abandoned.clone();
+        show_prefilled(
+            &parent,
+            Some(PathBuf::from("/tmp/eva-recovery-project")),
+            Some("/bin/bash".into()),
+            Some(TaskSeed {
+                title: "Review the crash recovery draft".into(),
+                goal: "Keep the authored goal until its own save is confirmed.".into(),
+                provider: AgentProvider::Codex,
+                eva_operation: Some("op-0123456789abcdef0123456789abcdef".into()),
+                on_abandoned: Some(Rc::new(move || {
+                    abandoned_sink.set(abandoned_sink.get() + 1);
+                })),
+            }),
+            move |request| sink.borrow_mut().push(request),
+        );
+        let form = TEST_COMPOSER.with(|slot| slot.borrow().upgrade()).unwrap();
+        let draft = form.draft().unwrap();
+        form.create();
+        form.create();
+        assert_eq!(requests.borrow().len(), 1, "one submission while pending");
+        let first = requests.borrow()[0].clone();
+        first.mark_eva_save_pending();
+
+        // Closing during the uncertain transaction must not send ComposerClosed
+        // or release the form for another registration.
+        form.window.close();
+        assert!(form.window.is_visible());
+        assert!(!first.cancelled());
+        assert!(!first.worktree_cancel_flag().load(Ordering::Acquire));
+        assert_eq!(abandoned.get(), 0);
+        assert!(form.error.text().contains("confirm the Eva draft"));
+        form.create();
+        assert_eq!(requests.borrow().len(), 1);
+
+        // A failed/uncertain workspace outcome keeps the exact editable draft.
+        first.finish(Err("The workspace did not confirm this draft".into()));
+        form.poll();
+        assert!(form.window.is_visible());
+        assert!(form.title.is_editable());
+        assert!(form.create_button.is_sensitive());
+        assert_eq!(form.draft().unwrap(), draft);
+        assert!(!form.created.get());
+        assert_eq!(abandoned.get(), 0);
+
+        form.create();
+        let retry = requests.borrow()[1].clone();
+        assert_ne!(first, retry);
+        assert_eq!(retry.draft, draft);
+        retry.mark_eva_save_pending();
+        first.finish(Ok(()));
+        form.poll();
+        assert!(
+            form.window.is_visible(),
+            "stale completion cannot settle a retry"
+        );
+        assert!(!form.created.get());
+        assert!(form.saving_eva_draft());
+        assert_eq!(requests.borrow().len(), 2);
+
+        retry.finish(Ok(()));
+        form.poll();
+        assert!(form.created.get());
+        assert!(!form.window.is_visible());
+        assert!(!retry.cancelled());
+        assert_eq!(
+            abandoned.get(),
+            0,
+            "created draft is never reported abandoned"
+        );
+
+        // Before the save boundary, cancellation remains effective and is
+        // reported once, even if the close notification is repeated.
+        let sink = requests.clone();
+        let abandoned_sink = abandoned.clone();
+        show_prefilled(
+            &parent,
+            Some(PathBuf::from("/tmp/eva-recovery-project")),
+            Some("/bin/bash".into()),
+            Some(TaskSeed {
+                title: "Cancel before saving".into(),
+                goal: "Do not register or launch a task after cancellation.".into(),
+                provider: AgentProvider::Codex,
+                eva_operation: Some("op-fedcba9876543210fedcba9876543210".into()),
+                on_abandoned: Some(Rc::new(move || {
+                    abandoned_sink.set(abandoned_sink.get() + 1);
+                })),
+            }),
+            move |request| sink.borrow_mut().push(request),
+        );
+        let cancelled_form = TEST_COMPOSER.with(|slot| slot.borrow().upgrade()).unwrap();
+        cancelled_form.create();
+        let cancelled = requests.borrow().last().unwrap().clone();
+        cancelled_form.window.close();
+        cancelled_form.report_abandoned();
+        assert!(cancelled.cancelled());
+        assert!(cancelled.worktree_cancel_flag().load(Ordering::Acquire));
+        assert_eq!(abandoned.get(), 1);
+        assert!(!cancelled_form.window.is_visible());
+        parent.close();
+    }
+
     #[test]
     fn project_draft_keeps_real_goal_separate_from_terminal_evidence() {
         let draft = TaskProjectDraft {
