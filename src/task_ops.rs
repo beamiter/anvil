@@ -434,9 +434,10 @@ impl AppModel {
         if self.agent_tasks_timer_armed.replace(true) {
             return;
         }
-        let sender = sender.clone();
+        let input = sender.input_sender().clone();
         glib::timeout_add_local_once(interval, move || {
-            sender.input(AppMsg::AgentTasksTick);
+            // Closing the window can drop the component before this timer fires.
+            let _ = input.send(AppMsg::AgentTasksTick);
         });
     }
 
