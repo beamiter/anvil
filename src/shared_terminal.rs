@@ -604,6 +604,67 @@ impl SharedTerminal {
     }
 
     #[cfg(target_os = "linux")]
+    fn install_view_button_description(
+        button: &gtk::Button,
+        pane: &Rc<TerminalPane<OwnedPty>>,
+        attached: bool,
+    ) {
+        // GTK's accessibility context is recreated when a Stack child remaps.
+        // Reassert after mapping, only for the same live view and map turn.
+        let revision = Rc::new(std::cell::Cell::new(0u64));
+        let pending = Rc::new(std::cell::RefCell::new(None::<gtk::glib::SourceId>));
+        let pane = Rc::downgrade(pane);
+        let current = Rc::clone(&revision);
+        let work = Rc::clone(&pending);
+        button.connect_map(move |button| {
+            if let Some(source) = work.borrow_mut().take() {
+                source.remove();
+            }
+            let next = current.get().wrapping_add(1);
+            current.set(next);
+            let Some(owner) = pane.upgrade() else { return };
+            let Ok(ticket) = owner.view_attachment() else {
+                return;
+            };
+            let weak_button = button.downgrade();
+            let weak_pane = pane.clone();
+            let revision = Rc::clone(&current);
+            let pending = Rc::clone(&work);
+            let source = gtk::glib::idle_add_local_once(move || {
+                if revision.get() != next {
+                    return;
+                }
+                pending.borrow_mut().take();
+                let (Some(button), Some(pane)) = (weak_button.upgrade(), weak_pane.upgrade())
+                else {
+                    return;
+                };
+                if button.is_mapped()
+                    && pane.view_is_attached() == attached
+                    && pane
+                        .view_attachment()
+                        .is_ok_and(|current| current == ticket)
+                    && pane
+                        .runtime()
+                        .is_some_and(|owner| owner.child_pid().is_some())
+                {
+                    // The cached value can be unchanged even though the remapped
+                    // AT context lost it. Force notification to that new context.
+                    button.reset_property(gtk::AccessibleProperty::Description);
+                    Self::describe_view_button(&button, &ticket);
+                }
+            });
+            *work.borrow_mut() = Some(source);
+        });
+        button.connect_unmap(move |_| {
+            revision.set(revision.get().wrapping_add(1));
+            if let Some(source) = pending.borrow_mut().take() {
+                source.remove();
+            }
+        });
+    }
+
+    #[cfg(target_os = "linux")]
     fn refresh_clipboard_policy(
         pane: &TerminalPane<OwnedPty>,
         allowed: bool,
@@ -650,6 +711,8 @@ impl SharedTerminal {
         content.set_halign(gtk::Align::Center);
         content.append(&gtk::Label::new(Some("Terminal view detached")));
         let reattach = gtk::Button::with_label("Reattach terminal view");
+        Self::install_view_button_description(&detach, pane, true);
+        Self::install_view_button_description(&reattach, pane, false);
         content.append(&reattach);
         placeholder.append(&content);
         stack.add_named(&placeholder, Some("detached"));
