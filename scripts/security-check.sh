@@ -26,4 +26,4 @@ if ! command -v shellcheck >/dev/null 2>&1; then
     exit 1
 fi
 mapfile -t shell_files < <(find scripts packaging -type f -name '*.sh' -print | sort)
-shellcheck "${shell_files[@]}"
+shellcheck -x -P SCRIPTDIR "${shell_files[@]}"

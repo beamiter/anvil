@@ -2,6 +2,8 @@
 
 新版 Shared Eva 默认启用，由 JWM 随图形会话启动共享协调器。四端只连接同一协调器；设置 `eva_companion_enabled = false` 并重启窗口可关闭。旧本地 Organism 仅在显式关闭 Shared Eva 后使用。
 
+在 Eva 工作卡的记忆管理区为当前终端指定项目后，打开 **Project plans** 可编写和审阅依赖计划。就绪节点可绑定已审阅的建议，收到绑定回执后再批准任务草稿，由工作区队列控制后续启动。通过 **Transfer plan control** 可让同项目的另一已连接窗格认领计划，原任务和验证回执随计划保留。
+
 anvil is an experimental Linux terminal emulator built with Rust, GTK 4,
 libadwaita, Relm4, and VTE. It can behave like a conventional VTE terminal or
 turn completed commands into navigable blocks with their command, output, exit

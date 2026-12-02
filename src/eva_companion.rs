@@ -7,6 +7,8 @@ mod scope_rules;
 mod work_controls;
 #[path = "gtk_work_dock.rs"]
 mod work_dock;
+#[path = "gtk_work_plans.rs"]
+mod work_plans;
 #[path = "gtk_work_wake.rs"]
 mod work_wake;
 #[path = "gtk_latency_trace.rs"]
@@ -319,6 +321,7 @@ impl DialogueRetry {
 
 struct State {
     client: host::SharedHost,
+    plans: host::plan_work_card::PlanWorkCard,
     wake: work_wake::WakeSender,
     handoff_sink: Option<HandoffSink>,
     attention_sink: Option<AttentionSink>,
@@ -552,6 +555,7 @@ pub(crate) fn install_with_handoffs(
     let transport_wake = wake.clone();
     let state = Rc::new(RefCell::new(State {
         wake: wake.clone(),
+        plans: Default::default(),
         // Only a window that can open its task composer asks for handoffs.
         client: if handoff_sink.is_some() {
             host::SharedHost::from_env_delegating(
@@ -724,13 +728,17 @@ pub(crate) fn install_with_handoffs(
     proposal_label.set_xalign(0.);
     proposal_box.append(&proposal_label);
     let proposal_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let proposal_approve = gtk::Button::with_label("Approve");
     for (title, approve) in [("Approve", true), ("Decline", false)] {
-        let button = gtk::Button::with_label(title);
+        let button = if approve { proposal_approve.clone() } else { gtk::Button::with_label(title) };
         let state = state.clone();
         button.connect_clicked(move |_| {
             let mut s = state.borrow_mut();
             if let Some(id) = s.client.proposals.latest().map(|p| p.proposal_id.clone()) {
                 if approve {
+                    if s.plans.manages_proposal(&id) || s.client.proposals.is_plan_bound(&id) {
+                        return;
+                    }
                     s.client.approve_proposal(&id);
                 } else {
                     s.client.decline_proposal(&id);
@@ -765,6 +773,17 @@ pub(crate) fn install_with_handoffs(
     }
     controls.append(&watch_task);
     controls.append(&goals_box);
+    let plan_state = Rc::downgrade(&state);
+    let plan_pane = work_plans::PlanPane::attach(&controls, Rc::new(move |revision, action| {
+        let state = plan_state.upgrade().ok_or("Eva is no longer available.")?;
+        let mut state = state.borrow_mut();
+        let context = state.current_context.clone().filter(|context| context.revision == revision)
+            .ok_or("The project context changed. Refresh its plans.")?;
+        let State { client, plans, wake, .. } = &mut *state;
+        plans.begin(client, context, action)?;
+        wake.notify();
+        Ok(())
+    }));
     controls.append(&proposal_status);
     let management_panel = gtk::Expander::new(Some("Memory and appearance"));
     let management = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -1424,6 +1443,7 @@ pub(crate) fn install_with_handoffs(
     let mut caption_rendered = None;
     let mut inspected_context = None;
     let mut rendered_context: Option<host::ContextRef> = None;
+    let mut rendered_plan_key = None;
     let mut displayed_conversation: Option<String> = None;
     let mut displayed_sources = None;
     let clear_source_preview = {
@@ -1517,6 +1537,7 @@ pub(crate) fn install_with_handoffs(
         let withdrawn = s.client.work_card_withdrawal_generation();
         if withdrawal_generation != withdrawn {
             withdrawal_generation = withdrawn;
+            s.plans = Default::default();
             s.active_turn = None;
             s.history_source_turn = None;
             s.pending_displayed = None;
@@ -2028,6 +2049,7 @@ pub(crate) fn install_with_handoffs(
                 pane.reported = None;
             }
             s.current_context = None;
+            s.plans = Default::default();
             s.dialogue_save.clear();
             s.clear_project_conversations();
             if let Some(pane_id) = gtk::prelude::GtkWindowExt::focus(&window)
@@ -2061,6 +2083,21 @@ pub(crate) fn install_with_handoffs(
             s.blocked = true;
         }
         s.sync_shell_panes(&window);
+        {
+            let State { client, plans, current_context, .. } = &mut *s;
+            plans.drain(client, current_context.as_ref(), now);
+            let key = (client.gate.admits_work_card(), current_context.clone(), plans.deadline(), client.proposals.revision());
+            if changed || rendered_plan_key.as_ref() != Some(&key) {
+                let view = current_context.as_ref().and_then(|context| plans.view(client, context));
+                plan_pane.render(current_context.as_ref(), view);
+                rendered_plan_key = Some(key);
+            }
+            let standalone = client.proposals.latest().is_some_and(|proposal| {
+                !client.proposals.is_plan_bound(&proposal.proposal_id)
+                    && !plans.manages_proposal(&proposal.proposal_id)
+            });
+            proposal_approve.set_sensitive(standalone);
+        }
         if changed {
             s.skin = atlas::Skin::from_key(s.client.gate.skin()).unwrap_or(atlas::Skin::Cat);
             s.motion = match s.client.gate.motion() {
@@ -2366,6 +2403,7 @@ pub(crate) fn install_with_handoffs(
             state.presentation_retry.deadline().filter(|at| *at > now),
             state.project_switch.return_deadline().filter(|at| *at > now),
             state.project_reset.as_ref().and_then(|reset| reset.deadline).filter(|at| *at > now),
+            state.plans.deadline(),
             (!state.pending_frames.is_empty()).then(|| now + Duration::from_millis(25)),
             state
                 .close
@@ -3093,6 +3131,7 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
         .placeholder_text("Named project scope ID (no directory access)")
         .max_length(128)
         .build();
+    project.update_property(&[gtk::accessible::Property::Label("Eva project scope ID")]);
     panel.append(&project);
     let assign = gtk::Button::with_label("Assign named project to current pane context");
     panel.append(&assign);
@@ -4250,6 +4289,7 @@ impl State {
             .as_ref()
             .is_none_or(|old| !scope_rules::same_origin(old, &context));
         if changed {
+            self.plans = Default::default();
             self.invalidate_memory_management();
             self.dialogue_retry.invalidate_conversation();
             self.project_reset = None;
