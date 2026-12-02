@@ -1,4 +1,6 @@
 //! Unix IPC only: no network, model, audio, or autonomous fallback body.
+pub mod plan_selection;
+pub mod plans;
 use companion_protocol::*;
 use std::{
     collections::VecDeque,
@@ -215,6 +217,31 @@ impl Client {
         client.send(Request::HelloWithFeatures { host, features })?;
         Ok(client)
     }
+    /// Connect a same-UID operator with plan review/retirement authority only.
+    pub fn connect_operator(
+        path: impl AsRef<Path>,
+        session: impl Into<String>,
+        source_id: String,
+    ) -> io::Result<Self> {
+        let mut client = Self {
+            pending_control: VecDeque::new(),
+            pending_geometry: None,
+            pending_focus: None,
+            io: Framed::new(connect_checked(path.as_ref())?)?,
+            host: Host {
+                id: source_id,
+                incarnation: 1,
+                surface_id: "operator".into(),
+                retirement: RetirementCapability::None,
+            },
+            session: session.into(),
+            boot: String::new(),
+            seq: 0,
+            connected: true,
+        };
+        client.send(Request::OperatorHello)?;
+        Ok(client)
+    }
     pub fn connect_desktop(
         path: impl AsRef<Path>,
         session: impl Into<String>,
@@ -271,6 +298,7 @@ impl Client {
                     | Request::HelloWithFeatures { .. }
                     | Request::DesktopHello
                     | Request::EvaHello
+                    | Request::OperatorHello
                     | Request::CompositorHello { .. }
                     | Request::Geometry { .. }
                     | Request::Focus { .. }
@@ -354,6 +382,10 @@ impl Client {
                     boot_id,
                     session_id,
                     ..
+                }
+                | Reply::OperatorAccepted {
+                    boot_id,
+                    session_id,
                 } = &r
                 {
                     if *session_id != self.session {

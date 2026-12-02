@@ -6,10 +6,12 @@ license = "MIT"
 publish = false
 
 [dependencies]
-companion-protocol = { version = "0.1.0", git = "https://github.com/beamiter/jcompanion.git", rev = "9aa569540091524d637a7115b64c587b9177a55b" }
-companion-client = { version = "0.1.0", git = "https://github.com/beamiter/jcompanion.git", rev = "9aa569540091524d637a7115b64c587b9177a55b" }
-companion-core = { version = "0.1.0", git = "https://github.com/beamiter/jcompanion.git", rev = "9aa569540091524d637a7115b64c587b9177a55b" }
-eva-character-atlas = { version = "0.1.0", git = "https://github.com/beamiter/jcompanion.git", rev = "9aa569540091524d637a7115b64c587b9177a55b" }
+companion-protocol = { version = "0.1.0", git = "https://github.com/beamiter/jcompanion.git", rev = "400995de94b6eac9badc0ff8c72bca2905668547" }
+companion-client = { version = "0.1.0", git = "https://github.com/beamiter/jcompanion.git", rev = "400995de94b6eac9badc0ff8c72bca2905668547" }
+companion-core = { version = "0.1.0", git = "https://github.com/beamiter/jcompanion.git", rev = "400995de94b6eac9badc0ff8c72bca2905668547" }
+eva-character-atlas = { version = "0.1.0", git = "https://github.com/beamiter/jcompanion.git", rev = "400995de94b6eac9badc0ff8c72bca2905668547" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 uuid = { version = "~1.26.0", features = ["v4"] }
 libc = "0.2"
 

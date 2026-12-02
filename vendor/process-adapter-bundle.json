@@ -1,6 +1,18 @@
 {
   "adapter_source_core_base": "10120c3aa690ff5e1a66ae15f2418b753e2053f1",
   "bundle": "pty-process-v1",
+  "core_pin_revalidation": {
+    "bundled_file_hashes_unchanged": true,
+    "previous_public_core_base": "cf56839b3b53c3ab507df7f7c59304076694e7d7",
+    "scope": "Core source/API inputs listed here are identical between the two revisions. All existing bundled file hashes and original extraction identities are retained. No new frontend runtime validation is claimed.",
+    "unchanged_core_objects": {
+      "crates/jterm_gtk_view/src/pane.rs": "02a9dc0d0aaf821413c2d529e4008a7abb23b91b",
+      "crates/jterm_gtk_view/src/runtime_shell.rs": "4f458b23f18fe8974f597bfa0333156af8d9e6cc",
+      "crates/jterm_runtime": "03efe0edda0d05f25387c4238455fc04777c2759",
+      "src": "82511341b7a0349612f2158394b7c2e40efdc819"
+    },
+    "validated_public_core_base": "5da217bd5da6875c34ee1d262b0c6580124e125b"
+  },
   "core_pin_verification": "The application lock resolves the exact published jterm_core revision named by the legacy public_core_base field. Bundled source origins remain separately recorded.",
   "files_sha256": {
     "src/gtk_process.rs": "2b146882c1f85cecfba95d17398d8dab4926c06a00a6ace3c65219d408d4e440",
@@ -16,20 +28,8 @@
     "src/gtk_process.rs": "Frontend shared-runtime lifecycle integration and explicit historical-oracle cfg isolation; this hash identifies the adapted consumer source, not an unchanged upstream export.",
     "src/gtk_spawn.rs": "Frontend ordinary legacy spawn controller isolated as a historical oracle; original adapter source base retained."
   },
-  "public_core_base": "58843a094fb43c0c5ff322f5d01433280a646cfd",
+  "public_core_base": "a9017fd3bd105906115531186df813d18f16530b",
   "schema": 1,
   "scope": "Versioned process observer and GTK launch ownership. The GTK adapter also tracks child drain in the opt-in shared runtime. The file hashes identify these exact adapter sources.",
-  "version": "0.1.0",
-  "core_pin_revalidation": {
-    "previous_public_core_base": "cf56839b3b53c3ab507df7f7c59304076694e7d7",
-    "validated_public_core_base": "5da217bd5da6875c34ee1d262b0c6580124e125b",
-    "unchanged_core_objects": {
-      "src": "82511341b7a0349612f2158394b7c2e40efdc819",
-      "crates/jterm_runtime": "03efe0edda0d05f25387c4238455fc04777c2759",
-      "crates/jterm_gtk_view/src/runtime_shell.rs": "4f458b23f18fe8974f597bfa0333156af8d9e6cc",
-      "crates/jterm_gtk_view/src/pane.rs": "02a9dc0d0aaf821413c2d529e4008a7abb23b91b"
-    },
-    "bundled_file_hashes_unchanged": true,
-    "scope": "Core source/API inputs listed here are identical between the two revisions. All existing bundled file hashes and original extraction identities are retained. No new frontend runtime validation is claimed."
-  }
+  "version": "0.1.0"
 }

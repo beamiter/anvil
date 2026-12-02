@@ -175,10 +175,10 @@ impl Action {
             Action::ToggleSettings => "Toggle settings panel",
             Action::AsciiOrganismHello => "Say hello to ASCII organism",
             Action::InspectAsciiOrganism => "Inspect ASCII companion",
-            Action::AskEva => "Ask Eva",
-            Action::ExplainWithEva => "Explain selection with Eva",
-            Action::ShowEvaNeedsYou => "Show what Eva needs from you",
-            Action::PauseEvaCloud => "Pause Eva cloud",
+            Action::AskEva => jterm_core::keybindings::EvaAction::Ask.title(),
+            Action::ExplainWithEva => jterm_core::keybindings::EvaAction::ExplainSelection.title(),
+            Action::ShowEvaNeedsYou => jterm_core::keybindings::EvaAction::NeedsYou.title(),
+            Action::PauseEvaCloud => jterm_core::keybindings::EvaAction::PauseCloud.title(),
             Action::ExpandVteCompanion => "Expand VTE neutral companion",
             Action::CollapseVteCompanion => "Collapse VTE neutral companion",
             Action::ReloadConfig => "Reload configuration",
@@ -903,6 +903,22 @@ impl KeybindingMap {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn eva_palette_titles_keep_existing_action_identity() {
+        use jterm_core::keybindings::EvaAction;
+        for (action, shared, key) in [
+            (Action::AskEva, EvaAction::Ask, "ask_eva"),
+            (Action::ExplainWithEva, EvaAction::ExplainSelection, "explain_with_eva"),
+            (Action::ShowEvaNeedsYou, EvaAction::NeedsYou, "show_eva_needs_you"),
+            (Action::PauseEvaCloud, EvaAction::PauseCloud, "pause_eva_cloud"),
+        ] {
+            assert_eq!(action.name(), shared.title());
+            assert_eq!(action.config_key(), Some(key));
+            assert_eq!(Action::from_config_key(key), Some(action));
+            assert!(Action::all_actions().contains(&action));
+        }
+    }
+
     #[test]
     fn inspection_is_discoverable_bindable_and_has_no_default_chord() {
         let action = Action::InspectAsciiOrganism;

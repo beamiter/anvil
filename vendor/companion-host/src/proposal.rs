@@ -9,7 +9,7 @@ use companion_protocol::{
     valid_goal, valid_proposal, CognitionProposal, ContextRef, GoalView, ProposalChange, Reply,
     Request, TaskStatus,
 };
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 pub const MAX_PROPOSALS: usize = 4;
 
@@ -20,6 +20,8 @@ pub struct ProposalBoard {
     context: Option<ContextRef>,
     status: String,
     revision: u64,
+    plan_binding: Option<(String, String)>,
+    consumed_plan_proposals: BTreeSet<String>,
 }
 
 fn status_text(status: &str) -> String {
@@ -51,6 +53,25 @@ impl ProposalBoard {
     pub fn latest(&self) -> Option<&CognitionProposal> {
         self.items.back()
     }
+    pub fn handoff_proposal(&self, id: &str, context: &ContextRef) -> Option<&CognitionProposal> {
+        self.items.iter().find(|proposal| {
+            proposal.proposal_id == id
+                && &proposal.context == context
+                && self.context.as_ref() == Some(context)
+                && matches!(proposal.change, ProposalChange::AgentTask { .. })
+        })
+    }
+    pub fn is_plan_bound(&self, proposal_id: &str) -> bool {
+        self.plan_binding
+            .as_ref()
+            .is_some_and(|(id, _)| id == proposal_id)
+    }
+    pub(crate) fn discard_bound_handoff(&mut self, proposal_id: &str) {
+        if self.is_plan_bound(proposal_id) {
+            self.consume_plan_proposal();
+            self.changed();
+        }
+    }
     pub fn goals(&self) -> &[GoalView] {
         &self.goals
     }
@@ -71,13 +92,20 @@ impl ProposalBoard {
             Reply::CognitionProposal { proposal } => {
                 if valid_proposal(proposal)
                     && self.context.as_ref() == Some(&proposal.context)
+                    && !self.consumed_plan_proposals.contains(&proposal.proposal_id)
                     && !self
                         .items
                         .iter()
                         .any(|p| p.proposal_id == proposal.proposal_id)
                 {
                     if self.items.len() >= MAX_PROPOSALS {
-                        self.items.pop_front();
+                        if let Some(index) = self
+                            .items
+                            .iter()
+                            .position(|item| !self.is_plan_bound(&item.proposal_id))
+                        {
+                            self.items.remove(index);
+                        }
                     }
                     self.items.push_back(proposal.clone());
                     self.changed();
@@ -89,10 +117,56 @@ impl ProposalBoard {
                 status,
             } => {
                 if let Some(id) = proposal_id {
-                    self.items.retain(|p| &p.proposal_id != id);
+                    if self.is_plan_bound(id) {
+                        if matches!(status.as_str(), "declined" | "proposal_stale") {
+                            self.consume_plan_proposal();
+                        }
+                    } else {
+                        self.items.retain(|p| &p.proposal_id != id);
+                    }
                 }
                 self.status = status_text(status);
                 self.changed();
+                true
+            }
+            Reply::PlanSelectionResult {
+                context,
+                proposal_id,
+                proposal_digest,
+                selection_id: Some(selection_id),
+                status,
+                ..
+            } => {
+                if status == "plan_node_selected"
+                    && companion_protocol::identifier(selection_id)
+                    && self
+                        .handoff_proposal(proposal_id, context)
+                        .is_some_and(|proposal| &proposal.digest == proposal_digest)
+                {
+                    self.plan_binding = Some((proposal_id.clone(), selection_id.clone()));
+                    self.changed();
+                }
+                true
+            }
+            Reply::PlanSelectionResult { .. } => true,
+            Reply::PlanApprovalResult {
+                context,
+                selection_id,
+                proposal_id,
+                status,
+            } => {
+                if self.context.as_ref() == Some(context)
+                    && self.plan_binding.as_ref().is_some_and(|(id, selection)| {
+                        selection == selection_id
+                            && proposal_id.as_ref().is_none_or(|proposal| proposal == id)
+                    })
+                {
+                    if matches!(status.as_str(), "handoff_sent" | "proposal_stale") {
+                        self.consume_plan_proposal();
+                    }
+                    self.status = status_text(status);
+                    self.changed();
+                }
                 true
             }
             Reply::Goals { context, goals } => {
@@ -120,19 +194,26 @@ impl ProposalBoard {
         self.context = Some(context.clone());
         self.items.clear();
         self.goals.clear();
+        self.plan_binding = None;
+        self.consumed_plan_proposals.clear();
         self.changed();
     }
 
     pub fn disconnected(&mut self) {
-        if !self.items.is_empty() || !self.goals.is_empty() {
+        if !self.items.is_empty() || !self.goals.is_empty() || self.plan_binding.is_some() {
             self.items.clear();
             self.goals.clear();
+            self.plan_binding = None;
             self.changed();
         }
+        self.consumed_plan_proposals.clear();
     }
 
     /// The approval request for the exact proposal shown; it leaves the list.
     pub fn approve(&mut self, proposal_id: &str) -> Option<Request> {
+        if self.is_plan_bound(proposal_id) {
+            return None;
+        }
         let at = self
             .items
             .iter()
@@ -152,6 +233,9 @@ impl ProposalBoard {
             .iter()
             .position(|p| p.proposal_id == proposal_id)?;
         self.items.remove(at);
+        if self.is_plan_bound(proposal_id) {
+            self.consume_plan_proposal();
+        }
         self.changed();
         Some(Request::CognitionProposalDecline {
             proposal_id: proposal_id.into(),
@@ -161,6 +245,13 @@ impl ProposalBoard {
     pub fn local_status(&mut self, status: &str) {
         self.status = status_text(status);
         self.changed();
+    }
+
+    fn consume_plan_proposal(&mut self) {
+        if let Some((id, _)) = self.plan_binding.take() {
+            self.items.retain(|proposal| proposal.proposal_id != id);
+            self.consumed_plan_proposals.insert(id);
+        }
     }
 }
 
@@ -261,6 +352,60 @@ mod tests {
             expires_at_ms: 1,
             origin: "explicit".into(),
         }
+    }
+
+    #[test]
+    fn bound_handoff_keeps_its_approval_path_and_cannot_revive_after_dispatch() {
+        let context = ctx(3);
+        let Reply::CognitionProposal {
+            proposal: mut selected,
+        } = proposal("task", context.clone())
+        else {
+            unreachable!();
+        };
+        selected.change = ProposalChange::AgentTask {
+            title: "Inspect build".into(),
+            goal: "Inspect the build output.".into(),
+        };
+        let handoff = Reply::CognitionProposal { proposal: selected };
+        let receipt = Reply::PlanSelectionResult {
+            request_id: "request-1".into(),
+            context: context.clone(),
+            plan_id: "plan-1".into(),
+            node_id: "build".into(),
+            proposal_id: "task".into(),
+            proposal_digest: "c".repeat(64),
+            evidence_digest: "e".repeat(64),
+            selection_id: Some("selection-1".into()),
+            status: "plan_node_selected".into(),
+        };
+        let mut board = ProposalBoard::default();
+        board.context_changed(&context);
+        board.observe(&handoff);
+        board.observe(&receipt);
+        assert!(board.is_plan_bound("task"));
+        assert!(board.approve("task").is_none());
+        for index in 0..MAX_PROPOSALS {
+            board.observe(&proposal(&format!("watch-{index}"), context.clone()));
+        }
+        assert!(board.handoff_proposal("task", &context).is_some());
+        assert!(board.approve("watch-3").is_some());
+        for status in ["desktop_locked_or_unknown", "handoff_sent"] {
+            board.observe(&Reply::PlanApprovalResult {
+                context: context.clone(),
+                selection_id: "selection-1".into(),
+                proposal_id: Some("task".into()),
+                status: status.into(),
+            });
+            assert_eq!(
+                board.handoff_proposal("task", &context).is_some(),
+                status != "handoff_sent"
+            );
+        }
+        board.observe(&handoff);
+        board.observe(&receipt);
+        assert!(board.approve("task").is_none());
+        assert!(!board.is_plan_bound("task"));
     }
 
     #[test]

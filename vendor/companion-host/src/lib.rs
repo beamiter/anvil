@@ -6,8 +6,12 @@ pub mod handoff;
 pub mod history;
 pub mod notice;
 pub mod owner_diagnostics;
+mod plan_messages;
 pub mod proposal;
 mod provider_card;
+pub use companion_client::plan_selection;
+pub mod plan_work_card;
+pub use companion_client::plans as plan_review;
 pub mod pty_session;
 pub mod shell_identity;
 pub mod voice_text;
@@ -950,6 +954,7 @@ pub struct SharedHost {
     dialogue: std::collections::VecDeque<Reply>,
     memory: std::collections::VecDeque<Reply>,
     context_access: std::collections::VecDeque<Reply>,
+    plans: plan_messages::PlanMessages,
     conversation: Option<Reply>,
     conversation_transfer: Option<Reply>,
     proactivity: Option<(ContextRef, Option<ProactivityView>)>,
@@ -1096,6 +1101,7 @@ impl SharedHost {
             dialogue: Default::default(),
             memory: Default::default(),
             context_access: Default::default(),
+            plans: Default::default(),
             conversation: None,
             conversation_transfer: None,
             proactivity: None,
@@ -1265,6 +1271,7 @@ impl SharedHost {
                 Ok(WorkerEvent::Reply(mut r)) => {
                     changed = true;
                     if matches!(&r, Reply::HostAccepted { .. }) {
+                        self.plans.disconnected();
                         self.owner_diagnostics = Default::default();
                         #[cfg(target_os = "linux")]
                         {
@@ -1393,6 +1400,32 @@ impl SharedHost {
                         }
                         continue;
                     }
+                    if plan_messages::PlanMessages::is_reply(&r) {
+                        let enabled = self.gate.admits_work_card()
+                            && self.gate.proposals_supported
+                            && self.gate.delegation_supported;
+                        let selection_reply = matches!(
+                            &r,
+                            Reply::PlanSelectionResult { .. } | Reply::PlanApprovalResult { .. }
+                        )
+                        .then(|| r.clone());
+                        match self.plans.observe(r, enabled) {
+                            Ok(true) => {
+                                if let Some(reply) = selection_reply {
+                                    self.proposals.observe(&reply);
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(()) => {
+                                self.gate.disconnect();
+                                self.plans.disconnected();
+                                self.failed = true;
+                                self.stop_worker();
+                                return true;
+                            }
+                        }
+                        continue;
+                    }
                     if matches!(&r, Reply::AgentHandoff { .. }) {
                         if self.gate.delegation_supported {
                             self.handoffs.observe(&r);
@@ -1464,12 +1497,14 @@ impl SharedHost {
                 Ok(WorkerEvent::Disconnected) => {
                     self.gate.disconnect();
                     self.history.disconnected();
+                    self.plans.disconnected();
                     self.clear_work_card();
                     changed = true;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.gate.disconnect();
                     self.history.disconnected();
+                    self.plans.disconnected();
                     self.clear_work_card();
                     self.failed = true;
                     return true;
@@ -1481,6 +1516,7 @@ impl SharedHost {
             self.provider_card.disconnect();
         }
         if !self.gate.admits_work_card() || self.failed {
+            self.plans.withdrawn();
             self.owner_diagnostics.dismiss();
         }
         if !self.gate.history_supported || self.failed {
@@ -1518,6 +1554,7 @@ impl SharedHost {
         self.dialogue.clear();
         self.context_access.clear();
         self.memory.clear();
+        self.plans.withdrawn();
         self.owner_diagnostics.dismiss();
         #[cfg(target_os = "linux")]
         {
@@ -1650,11 +1687,30 @@ impl SharedHost {
     pub fn take_dialogue(&mut self) -> Option<Reply> {
         self.dialogue.pop_front()
     }
+    /// The next plan response for this exact work-card context. PlanResult
+    /// retains its legacy shape; request tags exclude late results on a switch.
+    pub fn take_plan(&mut self) -> Option<Reply> {
+        if !self.gate.admits_work_card()
+            || !self.gate.proposals_supported
+            || !self.gate.delegation_supported
+        {
+            self.plans.withdrawn();
+            return None;
+        }
+        self.plans.take()
+    }
     pub fn take_memory(&mut self) -> Option<Reply> {
         self.memory.pop_front()
     }
     pub fn send(&mut self, request: Request) {
         if self.failed {
+            return;
+        }
+        if self.plans.request(&request).is_err() {
+            self.gate.disconnect();
+            self.plans.disconnected();
+            self.failed = true;
+            self.stop_worker();
             return;
         }
         if !self.gate.modern {
@@ -1663,6 +1719,7 @@ impl SharedHost {
         }
         match request {
             Request::Withdraw => {
+                self.plans.withdrawn();
                 self.gate.begin_withdrawal();
                 self.flush_controls();
             }
@@ -1682,6 +1739,7 @@ impl SharedHost {
                 exclusions,
             }),
             Request::ContextObserved { context } => {
+                self.plans.context_changed(&context);
                 self.notices.context_changed(&context);
                 self.proposals.context_changed(&context);
                 if self.gate.proactivity_supported
@@ -1997,6 +2055,7 @@ mod tests {
             dialogue: Default::default(),
             memory: Default::default(),
             context_access: Default::default(),
+            plans: Default::default(),
             conversation: None,
             conversation_transfer: None,
             proactivity: None,
@@ -2039,6 +2098,104 @@ mod tests {
         ));
     }
     #[test]
+    fn plan_replies_use_the_common_host_queue_and_reset_with_work_card_scope() {
+        let (tx, _requests) = mpsc::sync_channel(64);
+        let (events, rx) = mpsc::sync_channel(64);
+        let mut h = SharedHost {
+            gate: active(),
+            tx,
+            rx,
+            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            control_wake: None,
+            failed: false,
+            metadata: Arc::new(std::sync::Mutex::new([None, None, None])),
+            dialogue: Default::default(),
+            memory: Default::default(),
+            context_access: Default::default(),
+            plans: Default::default(),
+            conversation: None,
+            conversation_transfer: None,
+            proactivity: None,
+            withdrawal_generation: 0,
+            history: Default::default(),
+            voice_text: Default::default(),
+            notices: Default::default(),
+            proposals: Default::default(),
+            handoffs: Default::default(),
+            provider_card: Default::default(),
+            owner_diagnostics: Default::default(),
+            #[cfg(target_os = "linux")]
+            wayland_challenge: None,
+            handoff_generation: 0,
+        };
+        h.gate.modern = true;
+        h.gate.admitted = true;
+        h.gate.connection_nonce = Some("nonce".into());
+        h.gate.proposals_supported = true;
+        h.gate.delegation_supported = true;
+        let context = ContextRef {
+            host_id: "h".into(),
+            pane_id: "pane".into(),
+            task_id: None,
+            project_id: Some("alpha".into()),
+            revision: 7,
+        };
+        h.send(Request::ContextObserved {
+            context: context.clone(),
+        });
+        h.send(Request::PlanCatalog {
+            context: context.clone(),
+        });
+        let catalog = Reply::PlanCatalog {
+            context: context.clone(),
+            plans: vec![],
+        };
+        events.send(WorkerEvent::Reply(catalog.clone())).unwrap();
+        h.poll();
+        assert_eq!(h.take_plan(), Some(catalog));
+        h.send(Request::PlanCreate {
+            context: context.clone(),
+            plan_json: "{}".into(),
+        });
+        let mut other = context.clone();
+        other.project_id = Some("beta".into());
+        other.revision += 1;
+        h.send(Request::ContextObserved {
+            context: other.clone(),
+        });
+        h.send(Request::PlanCreate {
+            context: other.clone(),
+            plan_json: "{}".into(),
+        });
+        events
+            .send(WorkerEvent::Reply(Reply::PlanResult {
+                plan_id: Some("plan-old".into()),
+                status: "plan_saved".into(),
+            }))
+            .unwrap();
+        let fresh = Reply::PlanResult {
+            plan_id: Some("plan-new".into()),
+            status: "plan_saved".into(),
+        };
+        events.send(WorkerEvent::Reply(fresh.clone())).unwrap();
+        h.poll();
+        assert_eq!(h.take_plan(), Some(fresh));
+        assert!(h.take_plan().is_none());
+        h.send(Request::PlanCatalog {
+            context: other.clone(),
+        });
+        events
+            .send(WorkerEvent::Reply(Reply::PlanCatalog {
+                context: other,
+                plans: vec![],
+            }))
+            .unwrap();
+        h.send(Request::Withdraw);
+        h.poll();
+        assert!(h.take_plan().is_none());
+    }
+
+    #[test]
     fn persisted_scope_discovery_is_bounded_and_preserves_review_origin() {
         let (tx, _requests) = mpsc::sync_channel(64);
         let (events, rx) = mpsc::sync_channel(64);
@@ -2053,6 +2210,7 @@ mod tests {
             dialogue: Default::default(),
             memory: Default::default(),
             context_access: Default::default(),
+            plans: Default::default(),
             conversation: None,
             conversation_transfer: None,
             proactivity: None,

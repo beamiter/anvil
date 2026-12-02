@@ -137,6 +137,10 @@ pub enum ConversationAction {
 }
 
 pub fn valid_conversation_transfer_code(code: &str) -> bool {
+    valid_transfer_code(code)
+}
+
+pub fn valid_transfer_code(code: &str) -> bool {
     code.len() == 32
         && code
             .bytes()
@@ -225,7 +229,7 @@ pub enum ProposalChange {
         scope: MemoryScope,
         key: String,
         value: String,
-        /// `note`, `preference`, `project_knowledge` or `experience`.
+        /// `note`, `preference`, `project_knowledge`, `experience` or `procedure`.
         memory_kind: String,
         supersedes: Option<i64>,
         source_refs: Vec<String>,
@@ -299,7 +303,7 @@ pub fn valid_proposal(p: &CognitionProposal) -> bool {
                     && notice_text(value, MAX_PROPOSAL_VALUE)
                     && matches!(
                         memory_kind.as_str(),
-                        "note" | "preference" | "project_knowledge" | "experience"
+                        "note" | "preference" | "project_knowledge" | "experience" | "procedure"
                     )
                     && supersedes.is_none_or(|id| id > 0)
                     && source_refs.len() <= MAX_NOTICE_EVIDENCE
@@ -516,6 +520,7 @@ pub enum MemoryManagementKind {
     Preference,
     ProjectKnowledge,
     Experience,
+    Procedure,
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -690,6 +695,12 @@ pub enum Request {
         context: ContextRef,
         change: MemoryChange,
     },
+    /// User-authored typed memory, still requiring its exact returned review.
+    MemoryProposeTyped {
+        context: ContextRef,
+        change: MemoryChange,
+        kind: MemoryManagementKind,
+    },
     MemoryApprove {
         context: ContextRef,
         review_id: u64,
@@ -799,6 +810,71 @@ pub enum Request {
     GoalList {
         context: ContextRef,
     },
+    /// Explicitly save a dependency plan for the current project and host.
+    PlanCreate {
+        context: ContextRef,
+        plan_json: String,
+    },
+    /// Scoped metadata for the current desktop work-card context.
+    PlanCatalog {
+        context: ContextRef,
+    },
+    PlanRead {
+        context: ContextRef,
+        plan_id: String,
+    },
+    /// Explicit detailed evidence review for clients adopting proof pagination.
+    PlanReview {
+        context: ContextRef,
+        plan_id: String,
+    },
+    /// Bounded proof for the unchanged observed read-only evidence digest.
+    PlanProofRead {
+        context: ContextRef,
+        plan_id: String,
+        digest: String,
+        offset: u32,
+    },
+    /// Retire this exact reviewed plan and release only settled owner proof.
+    PlanRetire {
+        context: ContextRef,
+        plan_id: String,
+        digest: String,
+    },
+    /// Explicit one-use control transfer to an authenticated current pane.
+    PlanTransferExport {
+        context: ContextRef,
+        plan_id: String,
+        evidence_digest: String,
+        receiver: ContextRef,
+    },
+    PlanTransferClaim {
+        context: ContextRef,
+        code: String,
+    },
+    /// Bind this exact reviewed handoff proposal to a ready node on approval.
+    PlanSelect {
+        context: ContextRef,
+        plan_id: String,
+        node_id: String,
+        proposal_id: String,
+        digest: String,
+    },
+    /// Stage a selection for the exact observed plan and task proposal.
+    PlanSelectReviewed {
+        request_id: String,
+        context: ContextRef,
+        plan_id: String,
+        node_id: String,
+        proposal_id: String,
+        proposal_digest: String,
+        evidence_digest: String,
+    },
+    /// Explicitly approve a selection acknowledged by the coordinator.
+    PlanApproveSelected {
+        context: ContextRef,
+        selection_id: String,
+    },
     /// What happened to a handoff this host received (negotiated `CognitionDelegationV1`).
     AgentHandoffReceipt {
         operation_id: String,
@@ -812,6 +888,8 @@ pub enum Request {
         state: AgentTaskState,
         validation: AgentValidation,
     },
+    /// Same-UID local plan review/retirement, with no host or device authority.
+    OperatorHello,
     EvaHello,
     Audio {
         turn_id: String,
@@ -902,9 +980,133 @@ pub enum Request {
     },
     Resync,
 }
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PlanNodeCounts {
+    pub ready: u32,
+    pub blocked: u32,
+    pub in_flight: u32,
+    pub completed: u32,
+    pub failed: u32,
+    pub cancelled: u32,
+    pub unknown: u32,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PlanCatalogEntry {
+    pub plan_id: String,
+    pub label: String,
+    pub origin: ContextRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<ContextRef>,
+    pub node_count: u32,
+    pub state: String,
+    pub counts: Option<PlanNodeCounts>,
+    pub retirable: bool,
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PlanReceiptView {
+    pub executor: String,
+    pub reference: String,
+    pub verified: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PlanOperationProof {
+    pub origin: ContextRef,
+    pub task_id: Option<String>,
+    pub owner_state: String,
+    pub report_revision: u64,
+    pub receipt: Option<PlanReceiptView>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PlanNodeView {
+    pub node_id: String,
+    pub operation_id: Option<String>,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<PlanOperationProof>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reply {
+    OperatorAccepted {
+        boot_id: String,
+        session_id: String,
+    },
+    PlanCatalog {
+        context: ContextRef,
+        plans: Vec<PlanCatalogEntry>,
+    },
+    PlanCatalogResult {
+        context: ContextRef,
+        status: String,
+    },
+    PlanProofPage {
+        plan_id: String,
+        context: ContextRef,
+        digest: String,
+        offset: u32,
+        nodes: Vec<PlanNodeView>,
+        next_offset: Option<u32>,
+    },
+    PlanTransferOffer {
+        context: ContextRef,
+        plan_id: String,
+        receiver: ContextRef,
+        code: Option<String>,
+        expires_in_ms: u64,
+        status: String,
+    },
+    PlanTransferResult {
+        context: ContextRef,
+        code: String,
+        plan_id: Option<String>,
+        status: String,
+    },
+    PlanControlTransferred {
+        context: ContextRef,
+        plan_id: String,
+        receiver: ContextRef,
+    },
+    PlanSelectionResult {
+        request_id: String,
+        context: ContextRef,
+        plan_id: String,
+        node_id: String,
+        proposal_id: String,
+        proposal_digest: String,
+        evidence_digest: String,
+        selection_id: Option<String>,
+        status: String,
+    },
+    PlanApprovalResult {
+        context: ContextRef,
+        selection_id: String,
+        proposal_id: Option<String>,
+        status: String,
+    },
+    PlanResult {
+        plan_id: Option<String>,
+        status: String,
+    },
+    PlanView {
+        plan_id: String,
+        context: ContextRef,
+        plan_json: String,
+        nodes: Vec<PlanNodeView>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence_digest: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retirement_digest: Option<String>,
+    },
+
     X11LossEnroll {
         offer: x11_loss::X11Enrollment,
     },
@@ -1047,6 +1249,11 @@ pub enum Reply {
     },
     MemoryReview {
         context: ContextRef,
+        review: MemoryReview,
+    },
+    MemoryTypedReview {
+        context: ContextRef,
+        kind: MemoryManagementKind,
         review: MemoryReview,
     },
     MemoryResult {
@@ -1238,7 +1445,15 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
     if let Some(body) = value.get("body").and_then(|v| v.as_object()) {
         if matches!(
             body.get("type").and_then(|v| v.as_str()),
-            Some("recall" | "resync" | "eva_hello" | "desktop_hello" | "withdraw" | "resume")
+            Some(
+                "recall"
+                    | "resync"
+                    | "eva_hello"
+                    | "operator_hello"
+                    | "desktop_hello"
+                    | "withdraw"
+                    | "resume"
+            )
         ) && body.len() != 1
         {
             return Err("unknown_fields".into());
@@ -1387,6 +1602,92 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
         Request::CognitionProposalDecline { proposal_id } if !identifier(proposal_id) => {
             return Err("invalid_proposal".into())
         }
+        Request::PlanCreate { context, plan_json }
+            if !valid_context(context) || plan_json.len() > 16 * 1024 =>
+        {
+            return Err("invalid_plan_request".into());
+        }
+        Request::PlanCatalog { context } if !valid_context(context) => {
+            return Err("invalid_plan_catalog".into());
+        }
+        Request::PlanRead { context, plan_id } | Request::PlanReview { context, plan_id }
+            if !valid_context(context) || !identifier(plan_id) =>
+        {
+            return Err("invalid_plan_request".into());
+        }
+        Request::PlanProofRead {
+            context,
+            plan_id,
+            digest,
+            offset,
+        } if !valid_context(context)
+            || !identifier(plan_id)
+            || !digest_hex(digest)
+            || *offset >= 32 =>
+        {
+            return Err("invalid_plan_proof_request".into());
+        }
+        Request::PlanRetire {
+            context,
+            plan_id,
+            digest,
+        } if !valid_context(context) || !identifier(plan_id) || !digest_hex(digest) => {
+            return Err("invalid_plan_retirement".into());
+        }
+        Request::PlanSelect {
+            context,
+            plan_id,
+            node_id,
+            proposal_id,
+            digest,
+        }
+        | Request::PlanSelectReviewed {
+            context,
+            plan_id,
+            node_id,
+            proposal_id,
+            proposal_digest: digest,
+            ..
+        } if !identifier(proposal_id)
+            || !digest_hex(digest)
+            || !valid_context(context)
+            || !identifier(plan_id)
+            || node_id.trim().is_empty()
+            || node_id.len() > 192
+            || node_id.chars().any(char::is_control) =>
+        {
+            return Err("invalid_plan_request".into());
+        }
+        Request::PlanTransferExport {
+            context,
+            plan_id,
+            evidence_digest,
+            receiver,
+        } if !valid_context(context)
+            || !valid_context(receiver)
+            || !identifier(plan_id)
+            || !digest_hex(evidence_digest) =>
+        {
+            return Err("invalid_plan_transfer".into());
+        }
+        Request::PlanTransferClaim { context, code }
+            if !valid_context(context) || !valid_transfer_code(code) =>
+        {
+            return Err("invalid_plan_transfer".into());
+        }
+        Request::PlanSelectReviewed {
+            request_id,
+            evidence_digest,
+            ..
+        } if !identifier(request_id) || !digest_hex(evidence_digest) => {
+            return Err("invalid_plan_selection_review".into());
+        }
+        Request::PlanApproveSelected {
+            context,
+            selection_id,
+        } if !valid_context(context) || !identifier(selection_id) => {
+            return Err("invalid_plan_approval".into());
+        }
         Request::WatchTask { context } | Request::GoalList { context }
             if !valid_context(context) =>
         {
@@ -1495,28 +1796,35 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
         {
             return Err("invalid_memory_query".into())
         }
+        Request::MemoryProposeTyped { change, .. }
+            if !matches!(change, MemoryChange::Put { .. }) =>
+        {
+            return Err("typed_memory_requires_put".into());
+        }
         Request::MemoryPropose { context, change }
-            if !valid_context(context)
-                || match change {
-                    MemoryChange::Put {
-                        scope,
-                        key,
-                        value,
-                        source_event_id,
-                        ..
-                    } => {
-                        !valid_scope(scope)
-                            || !identifier(key)
-                            || !identifier(source_event_id)
-                            || value.is_empty()
-                            || value.len() > 8192
-                    }
-                    MemoryChange::Delete {
-                        id,
-                        expected_revision,
-                    } => *id <= 0 || *expected_revision == 0,
-                    MemoryChange::Clear { scope } => !valid_scope(scope),
-                } =>
+        | Request::MemoryProposeTyped {
+            context, change, ..
+        } if !valid_context(context)
+            || match change {
+                MemoryChange::Put {
+                    scope,
+                    key,
+                    value,
+                    source_event_id,
+                    ..
+                } => {
+                    !valid_scope(scope)
+                        || !identifier(key)
+                        || !identifier(source_event_id)
+                        || value.is_empty()
+                        || value.len() > 8192
+                }
+                MemoryChange::Delete {
+                    id,
+                    expected_revision,
+                } => *id <= 0 || *expected_revision == 0,
+                MemoryChange::Clear { scope } => !valid_scope(scope),
+            } =>
         {
             return Err("invalid_memory_change".into())
         }
@@ -1630,6 +1938,76 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reviewed_plan_selection_requires_both_digests_and_a_separate_confirmation() {
+        let wire = |body: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({
+                "protocol_version": 1, "event_id": "selection", "source_id": "host",
+                "source_seq": 1, "boot_id": "boot", "session_id": "session", "body": body,
+            }))
+            .unwrap()
+        };
+        let context = serde_json::json!({"host_id":"host","pane_id":"pane","task_id":null,
+            "project_id":"project","revision":7});
+        let binding = serde_json::json!({"type":"plan_select_reviewed", "request_id":"review-1",
+            "context":context, "plan_id":"plan-1", "node_id":"build", "proposal_id":"proposal-1",
+            "proposal_digest":"a".repeat(64), "evidence_digest":"b".repeat(64)});
+        assert!(matches!(
+            decode(&wire(binding.clone())).unwrap().body,
+            Request::PlanSelectReviewed { .. }
+        ));
+        for field in ["request_id", "proposal_digest", "evidence_digest"] {
+            let mut invalid = binding.clone();
+            invalid[field] = serde_json::json!("bad value");
+            assert!(decode(&wire(invalid)).is_err());
+        }
+        let mut confirm = serde_json::json!({"type":"plan_approve_selected", "context":context,
+            "selection_id":"selection-1"});
+        assert!(matches!(
+            decode(&wire(confirm.clone())).unwrap().body,
+            Request::PlanApproveSelected { .. }
+        ));
+        confirm["proposal_id"] = serde_json::json!("proposal-1");
+        assert!(decode(&wire(confirm)).is_err());
+    }
+
+    #[test]
+    fn procedural_memory_review_is_explicit_and_put_only() {
+        let wire = |body: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({
+                "protocol_version": 1, "event_id": "event", "source_id": "h", "source_seq": 1,
+                "boot_id": "b", "session_id": "s", "body": body,
+            }))
+            .unwrap()
+        };
+        let context = serde_json::json!({"host_id":"h","pane_id":"p","task_id":null,
+            "project_id":"a","revision":1});
+        let mut request = serde_json::json!({"type":"memory_propose_typed", "context":context,
+            "kind":"procedure", "change":{"operation":"put", "scope":{"kind":"project","id":"a"},
+                "key":"build-method", "value":"Review the build report before packaging", "source_event_id":"user-review",
+                "expected_revision":null,"expires_at":null}});
+        assert!(matches!(
+            decode(&wire(request.clone())).unwrap().body,
+            Request::MemoryProposeTyped {
+                kind: MemoryManagementKind::Procedure,
+                ..
+            }
+        ));
+        let mut legacy = request.clone();
+        legacy["type"] = serde_json::json!("memory_propose");
+        legacy.as_object_mut().unwrap().remove("kind");
+        assert!(decode(&wire(legacy)).is_ok());
+        request["change"] =
+            serde_json::json!({"operation":"clear","scope":{"kind":"project","id":"a"}});
+        assert_eq!(
+            decode(&wire(request.clone())).unwrap_err(),
+            "typed_memory_requires_put"
+        );
+        request["kind"] = serde_json::json!("unrecognized-kind");
+        assert!(decode(&wire(request)).is_err());
+    }
+
     #[test]
     fn reject_unknown_duplicate_and_oversize() {
         let s = r#"{"protocol_version":1,"event_id":"x","source_id":"h","source_seq":1,"boot_id":"b","session_id":"s","body":{"type":"recall"}}"#;

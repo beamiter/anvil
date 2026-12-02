@@ -13,6 +13,12 @@ except ModuleNotFoundError:
 def check_split_core_pin(root, cargo, manifest):
     for field in ('public_core_base', 'adapter_source_core_base', 'frontend_core_revision'):
         assert re.fullmatch(r'[0-9a-f]{40}', manifest[field]), field
+    if (root/'src-tauri/Cargo.toml').is_file():
+        import subprocess
+        import sys
+        subprocess.run([sys.executable, str(root/'scripts/check-core-pin.py')], check=True)
+        assert cargo['dependencies']['jterm_core']['rev'] == manifest['frontend_core_revision']
+        return
     revision = manifest['frontend_core_revision']
     core_url = 'https://github.com/beamiter/jterm_core.git'
     for table in ('dependencies', 'dev-dependencies'):

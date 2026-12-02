@@ -69,6 +69,7 @@ pub fn memory_detail_lines(row: &MemoryManagementEntry) -> Vec<String> {
             MemoryManagementKind::Preference => "Preference",
             MemoryManagementKind::ProjectKnowledge => "Project knowledge",
             MemoryManagementKind::Experience => "Experience",
+            MemoryManagementKind::Procedure => "Procedure",
         };
         lines.push(format!("{origin} · {kind}"));
         if !metadata.source_refs.is_empty() {

@@ -7,6 +7,8 @@ description = "GUI-owned Eva host transport and presentation gate"
 
 [dependencies]
 libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 companion-protocol.workspace = true
 companion-client.workspace = true
 companion-core.workspace = true
