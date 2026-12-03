@@ -838,3 +838,207 @@ window.anvil-font-sync toastoverlay toast button:hover {
   background:#24385c;
   color:#ffffff;
 }
+
+/* Right-side Local / Remote File Preview Panel */
+.workspace-inspector .local-preview {
+  background:#0f1825;
+  color:#cdd8ea;
+}
+.workspace-inspector .local-preview-header {
+  padding-bottom:4px;
+  border-bottom:1px solid #24334a;
+}
+.workspace-inspector label.local-preview-filename {
+  font-size:12px;
+  font-weight:700;
+  color:#eef4ff;
+}
+.workspace-inspector label.local-preview-source-pill {
+  font-size:8px;
+  font-weight:600;
+  padding:2px 6px;
+  border-radius:999px;
+  background:#1d2f4d;
+  border:1px solid #35507d;
+  color:#a8c5ff;
+}
+.workspace-inspector label.local-preview-path {
+  font-family:"DejaVu Sans Mono",monospace;
+  font-size:9px;
+  color:#8da0bd;
+}
+.workspace-inspector .local-preview-meta {
+  margin-top:1px;
+}
+.workspace-inspector label.local-preview-chip {
+  font-size:8.5px;
+  font-weight:600;
+  padding:1px 6px;
+  border-radius:999px;
+  background:#172438;
+  border:1px solid #2d3e59;
+  color:#a9bbd6;
+}
+.workspace-inspector label.local-preview-chip-accent {
+  background:#1c2d4a;
+  border-color:#44649c;
+  color:#9dc0ff;
+}
+.workspace-inspector label.local-preview-status {
+  font-size:9px;
+  color:#8a9db8;
+}
+.workspace-inspector label.local-preview-banner {
+  padding:6px 8px;
+  border-radius:7px;
+  font-size:9.5px;
+  background:#17263d;
+  border:1px solid #31486b;
+  color:#cad9f0;
+}
+.workspace-inspector label.local-preview-banner-error {
+  background:#2d1a24;
+  border:1px solid #75384c;
+  color:#ffb4c4;
+}
+.workspace-inspector .local-preview button,
+.workspace-inspector .local-preview togglebutton {
+  min-height:24px;
+  min-width:22px;
+  padding:2px 7px;
+  border-radius:6px;
+  border:1px solid #2f405c;
+  background:#172438;
+  color:#c9d6eb;
+  font-size:9.5px;
+  box-shadow:none;
+}
+.workspace-inspector .local-preview button label,
+.workspace-inspector .local-preview togglebutton label {
+  font-size:9.5px;
+  color:inherit;
+}
+.workspace-inspector .local-preview button:not(:disabled):hover,
+.workspace-inspector .local-preview togglebutton:not(:disabled):hover {
+  background:#223554;
+  border-color:#4a6ba3;
+  color:#f2f6ff;
+}
+.workspace-inspector .local-preview togglebutton:checked {
+  background:#283d6f;
+  border-color:#5c7ef0;
+  color:#ffffff;
+}
+.workspace-inspector .local-preview button.local-preview-copied {
+  background:#193b2f;
+  border-color:#49b383;
+  color:#9ef2c8;
+}
+.workspace-inspector .local-preview button:disabled,
+.workspace-inspector .local-preview togglebutton:disabled {
+  opacity:0.45;
+  color:#6c7d97;
+}
+.workspace-inspector .local-preview entry {
+  min-height:24px;
+  padding:2px 7px;
+  border-radius:6px;
+  border:1px solid #2f405c;
+  background:#0a121f;
+  color:#e4ecf8;
+  caret-color:#e4ecf8;
+  font-size:10px;
+}
+.workspace-inspector .local-preview entry:focus-within {
+  border-color:#5c7ef0;
+  box-shadow:0 0 0 2px rgba(92,126,240,0.22);
+}
+.workspace-inspector .local-preview checkbutton {
+  color:#b6c6df;
+  font-size:9.5px;
+}
+.workspace-inspector .local-preview dropdown > button {
+  min-height:24px;
+  padding:2px 7px;
+  border-radius:6px;
+  border:1px solid #2f405c;
+  background:#172438;
+  color:#d6e1f2;
+}
+.workspace-inspector .local-preview-approval {
+  padding:10px;
+  border-radius:8px;
+  background:#1b2433;
+  border:1px solid #594b2d;
+}
+.workspace-inspector .local-preview-code-frame {
+  border:1px solid #27374f;
+  border-radius:8px;
+  background:#0a111d;
+}
+.workspace-inspector textview.local-preview-gutter,
+.workspace-inspector textview.local-preview-gutter text {
+  background:#0e1726;
+  color:#617594;
+  font-family:"DejaVu Sans Mono",monospace;
+  font-size:10.5px;
+}
+.workspace-inspector textview.local-preview-gutter {
+  border-right:1px solid #202f46;
+}
+.workspace-inspector textview.local-preview-textview,
+.workspace-inspector textview.local-preview-textview text {
+  background:#0a111d;
+  color:#d7e2f2;
+  caret-color:#8faeff;
+  font-family:"DejaVu Sans Mono",monospace;
+  font-size:10.5px;
+}
+.workspace-inspector .local-preview-markdown {
+  padding:10px 12px;
+  border-radius:8px;
+  border:1px solid #27374f;
+  background:#0b1320;
+}
+.workspace-inspector label.local-preview-md-h1 { font-size:15px; font-weight:700; color:#f2f6ff; }
+.workspace-inspector label.local-preview-md-h2 { font-size:13px; font-weight:700; color:#e6effd; }
+.workspace-inspector label.local-preview-md-h3 { font-size:11.5px; font-weight:700; color:#d8e5f8; }
+.workspace-inspector label.local-preview-md-body { font-size:10.5px; color:#c8d6ea; }
+.workspace-inspector label.local-preview-md-quote {
+  padding:5px 8px;
+  border-left:3px solid #5c7ef0;
+  background:#132033;
+  color:#a8bad4;
+  font-size:10px;
+}
+.workspace-inspector .local-preview-md-code {
+  padding:8px 10px;
+  border-radius:6px;
+  border:1px solid #283a54;
+  background:#070d17;
+}
+.workspace-inspector label.local-preview-md-code-lang {
+  font-size:8px;
+  font-weight:600;
+  color:#7f96b8;
+}
+.workspace-inspector label.local-preview-md-code-text {
+  font-family:"DejaVu Sans Mono",monospace;
+  font-size:10px;
+  color:#c8dcfa;
+}
+.workspace-inspector .local-preview-image-scroll {
+  border:1px solid #27374f;
+  border-radius:8px;
+  background:#090f19;
+}
+.workspace-inspector .local-preview-image-scroll.local-preview-checkerboard {
+  background-color:#1a2330;
+  background-image:
+    linear-gradient(45deg,#253244 25%,transparent 25%),
+    linear-gradient(-45deg,#253244 25%,transparent 25%),
+    linear-gradient(45deg,transparent 75%,#253244 75%),
+    linear-gradient(-45deg,transparent 75%,#253244 75%);
+  background-size:16px 16px;
+  background-position:0 0,0 8px,8px -8px,-8px 0;
+}

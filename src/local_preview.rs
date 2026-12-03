@@ -5,6 +5,9 @@ use crate::local_preview_content::{
     LocatedContent as LoadedPreview,
 };
 use crate::preview_navigation::{match_background, ImageZoom, Occurrence, SourceMatches};
+use crate::preview_syntax::{
+    format_byte_size, parse_markdown_blocks, tokenize_line, Language, MdBlock, TokenKind,
+};
 use crate::{local_preview_file, local_reference};
 use gtk4::prelude::*;
 use jterm_core::link::SourceLocation;
@@ -272,7 +275,9 @@ struct PreviewPanel {
     remote: Option<RemoteSource>,
     root: gtk4::Box,
     focus_origin: gtk4::glib::WeakRef<gtk4::Widget>,
+    filename: gtk4::Label,
     path: gtk4::Label,
+    meta: gtk4::Box,
     approval: gtk4::ScrolledWindow,
     disclosure: gtk4::Label,
     directory: gtk4::Entry,
@@ -282,6 +287,8 @@ struct PreviewPanel {
     read_status: gtk4::Label,
     tools: gtk4::FlowBox,
     reload: gtk4::Button,
+    wrap_toggle: gtk4::ToggleButton,
+    markdown_toggle: gtk4::ToggleButton,
     copy_path: gtk4::Button,
     copy_text: gtk4::Button,
     copy_line: gtk4::Button,
@@ -295,11 +302,16 @@ struct PreviewPanel {
     find_previous: gtk4::Button,
     find_next: gtk4::Button,
     matches: RefCell<SourceMatches>,
+    zoom_bar: gtk4::Box,
     zoom: gtk4::DropDown,
+    checker_toggle: gtk4::ToggleButton,
     texture: RefCell<Option<gtk4::gdk::Texture>>,
     body: gtk4::Stack,
+    gutter: gtk4::TextView,
     text: gtk4::TextView,
+    markdown_box: gtk4::Box,
     highlight: gtk4::TextTag,
+    syntax_tags: [gtk4::TextTag; 7],
     match_tag: gtk4::TextTag,
     active_match_tag: gtk4::TextTag,
     picture: gtk4::Picture,
@@ -308,6 +320,7 @@ struct PreviewPanel {
     active: Cell<bool>,
     loaded: Cell<bool>,
     loading: Cell<bool>,
+    is_markdown: Cell<bool>,
     seek: Cell<Option<(usize, Option<usize>)>>,
     pending_scroll: RefCell<Option<gtk4::TickCallbackId>>,
 }
@@ -323,6 +336,34 @@ fn match_tag(active: bool) -> gtk4::TextTag {
         .background_rgba(&gtk4::gdk::RGBA::new(red, green, blue, 1.0))
         .foreground_rgba(&gtk4::gdk::RGBA::new(0.14, 0.09, 0.03, 1.0))
         .build()
+}
+
+fn syntax_tag(kind: TokenKind) -> gtk4::TextTag {
+    let [r, g, b] = kind.rgb().map(|c| f32::from(c) / 255.0);
+    gtk4::TextTag::builder()
+        .foreground_rgba(&gtk4::gdk::RGBA::new(r, g, b, 1.0))
+        .build()
+}
+
+fn flash_copied(button: &gtk4::Button, original: &'static str) {
+    button.set_label("Copied ✓");
+    button.add_css_class("local-preview-copied");
+    let weak = button.downgrade();
+    gtk4::glib::timeout_add_local_once(Duration::from_millis(1200), move || {
+        if let Some(button) = weak.upgrade() {
+            button.set_label(original);
+            button.remove_css_class("local-preview-copied");
+        }
+    });
+}
+
+fn build_meta_chip(text: &str, accent: bool) -> gtk4::Label {
+    let chip = gtk4::Label::new(Some(text));
+    chip.add_css_class("local-preview-chip");
+    if accent {
+        chip.add_css_class("local-preview-chip-accent");
+    }
+    chip
 }
 
 fn wrapped_label(text: &str) -> gtk4::Label {
@@ -382,39 +423,56 @@ impl PreviewPanel {
     ) -> Rc<Self> {
         let from_terminal = target.is_terminal_reference();
         let path = &target.path;
-        let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        let root = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        root.add_css_class("local-preview");
         root.set_margin_top(8);
         root.set_margin_bottom(8);
         root.set_margin_start(8);
         root.set_margin_end(8);
 
-        let heading = gtk4::Label::builder()
+        let filename = gtk4::Label::builder()
             .label(
-                remote
-                    .as_ref()
-                    .map(|source| format!("Remote file preview · {}", source.host.name))
-                    .as_deref()
-                    .unwrap_or("Local file preview"),
+                path.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Preview"),
             )
             .xalign(0.0)
             .hexpand(true)
             .ellipsize(gtk4::pango::EllipsizeMode::End)
             .build();
-        heading.add_css_class("heading");
-        let close = gtk4::Button::with_label("Close");
+        filename.add_css_class("local-preview-filename");
+        let source_pill = gtk4::Label::new(Some(
+            remote
+                .as_ref()
+                .map(|source| format!("Remote · {}", source.host.name))
+                .as_deref()
+                .unwrap_or("Local"),
+        ));
+        source_pill.add_css_class("local-preview-source-pill");
+        source_pill.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        source_pill.set_max_width_chars(16);
+        let close = gtk4::Button::with_label("×");
+        close.set_tooltip_text(Some("Close preview (Esc)"));
         let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        header.append(&heading);
+        header.add_css_class("local-preview-header");
+        header.append(&filename);
+        header.append(&source_pill);
         header.append(&close);
         let path_label = gtk4::Label::builder()
             .xalign(0.0)
             .ellipsize(gtk4::pango::EllipsizeMode::Middle)
             .selectable(true)
             .build();
+        path_label.add_css_class("local-preview-path");
+        let meta = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        meta.add_css_class("local-preview-meta");
+        meta.set_visible(false);
 
         let relative = !path.is_absolute();
         let approval = scroll_body();
         approval.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
         let prompt = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        prompt.add_css_class("local-preview-approval");
         prompt.append(&wrapped_label(
             "Confirm that the terminal reference belongs to this computer before reading.",
         ));
@@ -441,21 +499,30 @@ impl PreviewPanel {
 
         let tools = gtk4::FlowBox::builder()
             .min_children_per_line(1)
-            .max_children_per_line(3)
+            .max_children_per_line(5)
             .column_spacing(4)
             .row_spacing(4)
             .selection_mode(gtk4::SelectionMode::None)
             .build();
         let reload = gtk4::Button::with_label("Reload");
+        reload.set_tooltip_text(Some("Reload file (Ctrl+R)"));
+        let wrap_toggle = gtk4::ToggleButton::with_label("Wrap");
+        wrap_toggle.set_tooltip_text(Some("Toggle soft line wrapping"));
+        wrap_toggle.set_visible(false);
+        let markdown_toggle = gtk4::ToggleButton::with_label("Rendered");
+        markdown_toggle.set_tooltip_text(Some("Toggle inert rendered Markdown view"));
+        markdown_toggle.set_visible(false);
         let copy_path = gtk4::Button::with_label("Copy path");
         let copy_text = gtk4::Button::with_label("Copy text");
         copy_text.set_visible(false);
         let copy_line = gtk4::Button::with_label("Copy line");
-        copy_line.set_tooltip_text(Some("Copy the highlighted line without its line number"));
+        copy_line.set_tooltip_text(Some("Copy the selected line without its line number"));
         copy_line.set_visible(false);
         copy_line.set_sensitive(false);
         copy_path.set_sensitive(false);
         tools.append(&reload);
+        tools.append(&wrap_toggle);
+        tools.append(&markdown_toggle);
         tools.append(&copy_path);
         tools.append(&copy_text);
         tools.append(&copy_line);
@@ -463,36 +530,39 @@ impl PreviewPanel {
 
         let source_tools = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
         let line = gtk4::Entry::builder()
-            .placeholder_text("Line")
-            .tooltip_text("One-based source line")
+            .placeholder_text("Line #")
+            .tooltip_text("One-based source line (Ctrl+G)")
             .input_purpose(gtk4::InputPurpose::Digits)
             .max_length(10)
             .width_chars(4)
             .hexpand(true)
             .build();
-        let jump = gtk4::Button::with_label("Go to line");
+        let jump = gtk4::Button::with_label("Go");
+        jump.set_tooltip_text(Some("Jump to line"));
         source_tools.append(&line);
         source_tools.append(&jump);
         let find = gtk4::ToggleButton::with_label("Find");
+        find.set_tooltip_text(Some("Find in file (Ctrl+F)"));
         source_tools.append(&find);
         source_tools.set_visible(false);
 
         let find_query = gtk4::Entry::builder()
-            .placeholder_text("Find text")
-            .tooltip_text("Search for literal text in this file")
+            .placeholder_text("Find in file…")
+            .tooltip_text("Search literal text (Enter: next, Shift+Enter: prev, Esc: close)")
             .width_chars(1)
             .max_length(256)
             .hexpand(true)
             .build();
         let find_previous = gtk4::Button::with_label("Prev");
-        find_previous.set_tooltip_text(Some("Previous match"));
+        find_previous.set_tooltip_text(Some("Previous match (Shift+F3)"));
         let find_next = gtk4::Button::with_label("Next");
-        find_next.set_tooltip_text(Some("Next match"));
-        let match_case = gtk4::CheckButton::with_label("Match case");
+        find_next.set_tooltip_text(Some("Next match (F3)"));
+        let match_case = gtk4::CheckButton::with_label("Aa");
+        match_case.set_tooltip_text(Some("Match case"));
         match_case.set_active(true);
         let search_row = gtk4::FlowBox::builder()
             .min_children_per_line(1)
-            .max_children_per_line(3)
+            .max_children_per_line(4)
             .column_spacing(4)
             .row_spacing(4)
             .selection_mode(gtk4::SelectionMode::None)
@@ -507,63 +577,132 @@ impl PreviewPanel {
         find_tools.append(&search_row);
         find_tools.append(&find_count);
         find_tools.set_visible(false);
+
+        let zoom_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        let zoom_out = gtk4::Button::with_label("−");
+        zoom_out.set_tooltip_text(Some("Zoom out"));
         let zoom_labels = ImageZoom::OPTIONS.map(|zoom| zoom.to_string());
         let zoom = gtk4::DropDown::from_strings(&zoom_labels.each_ref().map(String::as_str));
         zoom.set_tooltip_text(Some("Image zoom"));
-        zoom.set_halign(gtk4::Align::Start);
-        zoom.set_visible(false);
+        zoom.set_hexpand(true);
+        let zoom_in = gtk4::Button::with_label("+");
+        zoom_in.set_tooltip_text(Some("Zoom in"));
+        let checker_toggle = gtk4::ToggleButton::with_label("Grid");
+        checker_toggle.set_tooltip_text(Some("Toggle transparency checkerboard"));
+        checker_toggle.set_active(true);
+        zoom_bar.append(&zoom_out);
+        zoom_bar.append(&zoom);
+        zoom_bar.append(&zoom_in);
+        zoom_bar.append(&checker_toggle);
+        zoom_bar.set_visible(false);
+
         let status = wrapped_label("");
-        status.add_css_class("dim-label");
+        status.add_css_class("local-preview-status");
         status.set_visible(false);
         let read_status = wrapped_label("");
+        read_status.add_css_class("local-preview-banner");
         read_status.set_visible(false);
+
+        let gutter = gtk4::TextView::builder()
+            .editable(false)
+            .cursor_visible(false)
+            .can_focus(false)
+            .monospace(true)
+            .justification(gtk4::Justification::Right)
+            .wrap_mode(gtk4::WrapMode::None)
+            .left_margin(6)
+            .right_margin(6)
+            .top_margin(6)
+            .bottom_margin(6)
+            .build();
+        gutter.add_css_class("local-preview-gutter");
+        let gutter_scroll = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .vscrollbar_policy(gtk4::PolicyType::External)
+            .vexpand(true)
+            .child(&gutter)
+            .build();
 
         let text = gtk4::TextView::builder()
             .editable(false)
             .cursor_visible(false)
             .monospace(true)
             .wrap_mode(gtk4::WrapMode::None)
-            .left_margin(6)
-            .right_margin(6)
+            .left_margin(8)
+            .right_margin(8)
+            .top_margin(6)
+            .bottom_margin(6)
             .build();
+        text.add_css_class("local-preview-textview");
         let highlight = gtk4::TextTag::builder()
-            .underline(gtk4::pango::Underline::Single)
+            .paragraph_background_rgba(&gtk4::gdk::RGBA::new(0.24, 0.36, 0.62, 0.34))
             .build();
+        let syntax_tags = TokenKind::ALL.map(syntax_tag);
         let table = text.buffer().tag_table();
         let active_match_tag = match_tag(true);
         let match_tag = match_tag(false);
-        for tag in [&highlight, &match_tag, &active_match_tag] {
+        // Add highlight and syntax tags before match tags so search matches always take precedence.
+        table.add(&highlight);
+        for tag in &syntax_tags {
             table.add(tag);
         }
+        table.add(&match_tag);
+        table.add(&active_match_tag);
+
         let source_scroll = scroll_body();
         source_scroll.set_child(Some(&text));
+        // Keep line-number gutter synchronized with source_scroll's vertical adjustment.
+        let gutter_vadj = gutter_scroll.vadjustment();
+        source_scroll
+            .vadjustment()
+            .connect_value_changed(move |adj| {
+                gutter_vadj.set_value(adj.value());
+            });
+        let source_frame = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        source_frame.add_css_class("local-preview-code-frame");
+        source_frame.set_vexpand(true);
+        source_frame.append(&gutter_scroll);
+        source_frame.append(&source_scroll);
+
+        let markdown_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        markdown_box.add_css_class("local-preview-markdown");
+        let markdown_scroll = scroll_body();
+        markdown_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+        markdown_scroll.set_child(Some(&markdown_box));
+
         let picture = gtk4::Picture::builder()
             .can_shrink(true)
             .content_fit(gtk4::ContentFit::ScaleDown)
             .build();
         let image_scroll = scroll_body();
+        image_scroll.add_css_class("local-preview-image-scroll");
+        image_scroll.add_css_class("local-preview-checkerboard");
         image_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Never);
         image_scroll.set_child(Some(&picture));
         let body = gtk4::Stack::builder().vexpand(true).visible(false).build();
-        body.add_named(&source_scroll, Some("source"));
+        body.add_named(&source_frame, Some("source"));
+        body.add_named(&markdown_scroll, Some("markdown"));
         body.add_named(&image_scroll, Some("image"));
 
         root.append(&header);
         root.append(&path_label);
+        root.append(&meta);
         root.append(&status);
         root.append(&read_status);
         root.append(&approval);
         root.append(&tools);
         root.append(&source_tools);
         root.append(&find_tools);
-        root.append(&zoom);
+        root.append(&zoom_bar);
         root.append(&body);
 
         let panel = Rc::new(Self {
             remote,
             root,
             focus_origin: gtk4::glib::WeakRef::new(),
+            filename,
             path: path_label,
+            meta,
             approval,
             disclosure,
             directory,
@@ -573,6 +712,8 @@ impl PreviewPanel {
             read_status,
             tools,
             reload,
+            wrap_toggle,
+            markdown_toggle,
             copy_path,
             copy_text,
             copy_line,
@@ -586,11 +727,16 @@ impl PreviewPanel {
             find_previous,
             find_next,
             matches: RefCell::new(SourceMatches::default()),
+            zoom_bar,
             zoom,
+            checker_toggle,
             texture: RefCell::new(None),
             body,
+            gutter,
             text,
+            markdown_box,
             highlight,
+            syntax_tags,
             match_tag,
             active_match_tag,
             picture,
@@ -599,6 +745,7 @@ impl PreviewPanel {
             active: Cell::new(true),
             loaded: Cell::new(false),
             loading: Cell::new(false),
+            is_markdown: Cell::new(false),
             seek: Cell::new(None),
             pending_scroll: RefCell::new(None),
         });
@@ -682,9 +829,58 @@ impl PreviewPanel {
         keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
         let escape_pressed = Rc::new(Cell::new(false));
         let esc = escape_pressed.clone();
-        keys.connect_key_pressed(move |_, key, _, _| {
+        let weak_press = weak.clone();
+        keys.connect_key_pressed(move |_, key, _, mods| {
+            let ctrl = mods.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
+            let shift = mods.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
+            if ctrl {
+                if let Some(panel) = weak_press.upgrade() {
+                    if matches!(key, gtk4::gdk::Key::f | gtk4::gdk::Key::F)
+                        && panel.source_tools.is_visible()
+                    {
+                        if panel.markdown_toggle.is_active() {
+                            panel.markdown_toggle.set_active(false);
+                        }
+                        panel.find.set_active(true);
+                        panel.find_query.grab_focus();
+                        panel.find_query.select_region(0, -1);
+                        return gtk4::glib::Propagation::Stop;
+                    }
+                    if matches!(key, gtk4::gdk::Key::g | gtk4::gdk::Key::G)
+                        && panel.source_tools.is_visible()
+                    {
+                        if panel.markdown_toggle.is_active() {
+                            panel.markdown_toggle.set_active(false);
+                        }
+                        panel.line.grab_focus();
+                        panel.line.select_region(0, -1);
+                        return gtk4::glib::Propagation::Stop;
+                    }
+                    if matches!(key, gtk4::gdk::Key::r | gtk4::gdk::Key::R)
+                        && panel.reload.is_sensitive()
+                    {
+                        panel.read();
+                        return gtk4::glib::Propagation::Stop;
+                    }
+                }
+            }
+            if key == gtk4::gdk::Key::F3 {
+                if let Some(panel) = weak_press.upgrade() {
+                    if panel.find_tools.is_visible() {
+                        panel.find_step(shift);
+                        return gtk4::glib::Propagation::Stop;
+                    }
+                }
+            }
             if key != gtk4::gdk::Key::Escape {
                 return gtk4::glib::Propagation::Proceed;
+            }
+            if let Some(panel) = weak_press.upgrade() {
+                if panel.find.is_active() {
+                    panel.find.set_active(false);
+                    panel.text.grab_focus();
+                    return gtk4::glib::Propagation::Stop;
+                }
             }
             esc.set(true);
             gtk4::glib::Propagation::Stop
@@ -704,6 +900,114 @@ impl PreviewPanel {
             });
         });
         panel.root.add_controller(keys);
+        // Support Shift+Enter in find_query to step backwards.
+        let find_keys = gtk4::EventControllerKey::new();
+        let weak_find = Rc::downgrade(&panel);
+        find_keys.connect_key_pressed(move |_, key, _, mods| {
+            if matches!(key, gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter)
+                && mods.contains(gtk4::gdk::ModifierType::SHIFT_MASK)
+            {
+                if let Some(panel) = weak_find.upgrade() {
+                    panel.find_step(true);
+                    return gtk4::glib::Propagation::Stop;
+                }
+            }
+            gtk4::glib::Propagation::Proceed
+        });
+        panel.find_query.add_controller(find_keys);
+        // Click any line in the TextView to select & highlight it for Copy line.
+        let text_click = gtk4::GestureClick::new();
+        let weak_click = Rc::downgrade(&panel);
+        text_click.connect_released(move |_, n_press, x, y| {
+            if n_press != 1 {
+                return;
+            }
+            let Some(panel) = weak_click.upgrade() else {
+                return;
+            };
+            if !panel.source_tools.is_visible() {
+                return;
+            }
+            let (_, by) = panel
+                .text
+                .window_to_buffer_coords(gtk4::TextWindowType::Widget, x as i32, y as i32);
+            let (iter, _) = panel.text.line_at_y(by);
+            let target_line = (iter.line() + 1).max(1) as usize;
+            panel.jump_to(target_line, None, false);
+        });
+        panel.text.add_controller(text_click);
+
+        let weak = Rc::downgrade(&panel);
+        let gutter_scroll_ref = gutter_scroll.clone();
+        panel.wrap_toggle.connect_toggled(move |toggle| {
+            if let Some(panel) = weak.upgrade() {
+                let wrap = toggle.is_active();
+                panel.text.set_wrap_mode(if wrap {
+                    gtk4::WrapMode::WordChar
+                } else {
+                    gtk4::WrapMode::None
+                });
+                gutter_scroll_ref.set_visible(!wrap);
+            }
+        });
+        let weak = Rc::downgrade(&panel);
+        panel.markdown_toggle.connect_toggled(move |toggle| {
+            if let Some(panel) = weak.upgrade() {
+                if !panel.is_markdown.get() {
+                    return;
+                }
+                let rendered = toggle.is_active();
+                if rendered {
+                    panel.rebuild_markdown_view();
+                    panel.body.set_visible_child_name("markdown");
+                    panel.source_tools.set_visible(false);
+                    panel.find_tools.set_visible(false);
+                    panel.wrap_toggle.set_visible(false);
+                } else {
+                    panel.body.set_visible_child_name("source");
+                    let has_source = panel.text.buffer().char_count() > 0;
+                    panel.source_tools.set_visible(has_source);
+                    panel
+                        .find_tools
+                        .set_visible(has_source && panel.find.is_active());
+                    panel.wrap_toggle.set_visible(has_source);
+                }
+            }
+        });
+        let weak = Rc::downgrade(&panel);
+        zoom_out.connect_clicked(move |_| {
+            if let Some(panel) = weak.upgrade() {
+                let current = ImageZoom::OPTIONS
+                    .get(panel.zoom.selected() as usize)
+                    .copied()
+                    .unwrap_or_default();
+                panel.zoom.set_selected(current.zoom_out().index() as u32);
+            }
+        });
+        let weak = Rc::downgrade(&panel);
+        zoom_in.connect_clicked(move |_| {
+            if let Some(panel) = weak.upgrade() {
+                let current = ImageZoom::OPTIONS
+                    .get(panel.zoom.selected() as usize)
+                    .copied()
+                    .unwrap_or_default();
+                panel.zoom.set_selected(current.zoom_in().index() as u32);
+            }
+        });
+        let weak = Rc::downgrade(&panel);
+        panel.checker_toggle.connect_toggled(move |toggle| {
+            if let Some(panel) = weak.upgrade() {
+                if toggle.is_active() {
+                    panel
+                        .image_scroll
+                        .add_css_class("local-preview-checkerboard");
+                } else {
+                    panel
+                        .image_scroll
+                        .remove_css_class("local-preview-checkerboard");
+                }
+            }
+        });
         if from_terminal {
             panel.focus_on_first_map(relative);
         }
@@ -774,13 +1078,14 @@ impl PreviewPanel {
         panel.copy_path.connect_clicked(move |button| {
             if let Some(panel) = weak.upgrade().filter(|panel| panel.loaded.get()) {
                 button.clipboard().set_text(panel.path.text().as_str());
+                flash_copied(button, "Copy path");
             }
         });
         let weak = Rc::downgrade(&panel);
         panel.copy_text.connect_clicked(move |button| {
             if let Some(panel) = weak
                 .upgrade()
-                .filter(|panel| panel.source_tools.is_visible())
+                .filter(|panel| panel.loaded.get() && panel.text.buffer().char_count() > 0)
             {
                 let buffer = panel.text.buffer();
                 button.clipboard().set_text(
@@ -788,6 +1093,7 @@ impl PreviewPanel {
                         .text(&buffer.start_iter(), &buffer.end_iter(), true)
                         .as_str(),
                 );
+                flash_copied(button, "Copy text");
             }
         });
         let weak = Rc::downgrade(&panel);
@@ -797,6 +1103,7 @@ impl PreviewPanel {
                 .and_then(|panel| panel.selected_source_line())
             {
                 button.clipboard().set_text(&line);
+                flash_copied(button, "Copy line");
             }
         });
         let weak = Rc::downgrade(&panel);
@@ -816,8 +1123,139 @@ impl PreviewPanel {
 
     fn show_path(&self, path: &Path) {
         let value = display_path(path);
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&value);
+        self.filename.set_text(name);
+        self.filename.set_tooltip_text(Some(&value));
         self.path.set_text(&value);
         self.path.set_tooltip_text(Some(&value));
+    }
+
+    fn set_meta_chips(&self, chips: &[(&str, bool)]) {
+        while let Some(child) = self.meta.first_child() {
+            self.meta.remove(&child);
+        }
+        for (text, accent) in chips {
+            self.meta.append(&build_meta_chip(text, *accent));
+        }
+        self.meta.set_visible(!chips.is_empty());
+    }
+
+    fn apply_syntax_highlighting(&self, source: &str, lang: Language) {
+        let buffer = self.text.buffer();
+        let (start, end) = buffer.bounds();
+        for tag in &self.syntax_tags {
+            buffer.remove_tag(tag, &start, &end);
+        }
+        if matches!(lang, Language::Plain) || source.len() > 300_000 {
+            return;
+        }
+        let mut in_block = false;
+        for (row, line) in source.split('\n').enumerate() {
+            for token in tokenize_line(line, lang, &mut in_block) {
+                let tag_idx = match token.kind {
+                    TokenKind::Keyword => 0,
+                    TokenKind::Type => 1,
+                    TokenKind::String => 2,
+                    TokenKind::Number => 3,
+                    TokenKind::Comment => 4,
+                    TokenKind::Meta => 5,
+                    TokenKind::Deleted => 6,
+                };
+                if let (Some(s), Some(e)) = (
+                    buffer.iter_at_line_index(row as i32, token.range.start as i32),
+                    buffer.iter_at_line_index(row as i32, token.range.end as i32),
+                ) {
+                    buffer.apply_tag(&self.syntax_tags[tag_idx], &s, &e);
+                }
+            }
+        }
+    }
+
+    fn update_gutter_numbers(&self, line_count: i32) {
+        let count = line_count.max(1) as usize;
+        let width = count.to_string().len().max(2);
+        let mut buf = String::with_capacity(count * (width + 1));
+        for n in 1..=count {
+            if n > 1 {
+                buf.push('\n');
+            }
+            use std::fmt::Write;
+            let _ = write!(&mut buf, "{n:>width$}");
+        }
+        self.gutter.buffer().set_text(&buf);
+    }
+
+    fn rebuild_markdown_view(&self) {
+        while let Some(child) = self.markdown_box.first_child() {
+            self.markdown_box.remove(&child);
+        }
+        let buffer = self.text.buffer();
+        let (start, end) = buffer.bounds();
+        let source = buffer.text(&start, &end, true);
+        for block in parse_markdown_blocks(source.as_str()) {
+            match block {
+                MdBlock::Heading { level, text } => {
+                    let lbl = wrapped_label(&text);
+                    lbl.set_selectable(true);
+                    lbl.add_css_class(match level {
+                        1 => "local-preview-md-h1",
+                        2 => "local-preview-md-h2",
+                        _ => "local-preview-md-h3",
+                    });
+                    self.markdown_box.append(&lbl);
+                }
+                MdBlock::Paragraph(text) => {
+                    let lbl = wrapped_label(&text);
+                    lbl.set_selectable(true);
+                    lbl.add_css_class("local-preview-md-body");
+                    self.markdown_box.append(&lbl);
+                }
+                MdBlock::Bullet(text) => {
+                    let lbl = wrapped_label(&format!("•  {text}"));
+                    lbl.set_selectable(true);
+                    lbl.set_margin_start(8);
+                    lbl.add_css_class("local-preview-md-body");
+                    self.markdown_box.append(&lbl);
+                }
+                MdBlock::Ordered { marker, text } => {
+                    let lbl = wrapped_label(&format!("{marker}  {text}"));
+                    lbl.set_selectable(true);
+                    lbl.set_margin_start(8);
+                    lbl.add_css_class("local-preview-md-body");
+                    self.markdown_box.append(&lbl);
+                }
+                MdBlock::Quote(text) => {
+                    let lbl = wrapped_label(&text);
+                    lbl.set_selectable(true);
+                    lbl.add_css_class("local-preview-md-quote");
+                    self.markdown_box.append(&lbl);
+                }
+                MdBlock::Code { lang, code } => {
+                    let card = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+                    card.add_css_class("local-preview-md-code");
+                    if !lang.is_empty() {
+                        let lang_lbl = gtk4::Label::builder()
+                            .label(&lang)
+                            .xalign(0.0)
+                            .build();
+                        lang_lbl.add_css_class("local-preview-md-code-lang");
+                        card.append(&lang_lbl);
+                    }
+                    let code_lbl = wrapped_label(&code);
+                    code_lbl.set_selectable(true);
+                    code_lbl.add_css_class("local-preview-md-code-text");
+                    card.append(&code_lbl);
+                    self.markdown_box.append(&card);
+                }
+                MdBlock::Rule => {
+                    let sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
+                    self.markdown_box.append(&sep);
+                }
+            }
+        }
     }
 
     fn show_status(&self, value: &str) {
@@ -826,8 +1264,18 @@ impl PreviewPanel {
     }
 
     fn show_read_status(&self, value: &str) {
+        self.show_read_banner(value, false);
+    }
+
+    fn show_read_banner(&self, value: &str, is_error: bool) {
         self.read_status.set_text(value);
         self.read_status.set_visible(!value.is_empty());
+        if is_error {
+            self.read_status.add_css_class("local-preview-banner-error");
+        } else {
+            self.read_status
+                .remove_css_class("local-preview-banner-error");
+        }
     }
 
     fn selected_line(&self) -> Option<usize> {
@@ -1091,12 +1539,13 @@ impl PreviewPanel {
                     _ => error.to_string(),
                 };
                 if self.loaded.get() {
-                    self.show_read_status(&format!(
-                        "Reload failed. Showing the last preview.\n{description}"
-                    ));
+                    self.show_read_banner(
+                        &format!("Reload failed. Showing the last preview.\n{description}"),
+                        true,
+                    );
                 } else {
                     self.reload.set_label("Retry");
-                    self.show_read_status(&description);
+                    self.show_read_banner(&description, true);
                 }
                 return;
             }
@@ -1109,13 +1558,21 @@ impl PreviewPanel {
         self.show_read_status("");
         self.reload.set_label("Reload");
         self.show_path(&preview.path);
+        let lang = Language::detect(&preview.path);
+        let lang_label = lang.label(&preview.path);
+        let ext_upper = preview
+            .path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_uppercase())
+            .unwrap_or_else(|| "IMAGE".into());
         self.loaded.set(true);
         self.copy_path.set_sensitive(true);
         self.target.replace(Some(ReadTarget::exact(preview.path)));
         self.body.set_visible(true);
         match preview.content {
             PreviewContent::Text(source) => {
-                let same_kind = previous.as_deref() == Some("source");
+                let same_kind = matches!(previous.as_deref(), Some("source" | "markdown"));
                 let buffer = self.text.buffer();
                 let (start, end) = buffer.bounds();
                 let changed = !same_kind || buffer.text(&start, &end, true).as_str() != source;
@@ -1127,25 +1584,47 @@ impl PreviewPanel {
                 } else {
                     None
                 };
-                self.body.set_visible_child_name("source");
-                self.zoom.set_visible(false);
+                self.is_markdown.set(lang.is_markdown());
+                self.markdown_toggle
+                    .set_visible(lang.is_markdown() && !source.is_empty());
+                if !lang.is_markdown() {
+                    self.markdown_toggle.set_active(false);
+                }
+                let showing_md = self.markdown_toggle.is_active() && lang.is_markdown();
+                self.body.set_visible_child_name(if showing_md {
+                    "markdown"
+                } else {
+                    "source"
+                });
+                self.zoom_bar.set_visible(false);
                 self.texture.replace(None);
                 self.picture.set_paintable(None::<&gtk4::gdk::Texture>);
                 self.copy_text.set_visible(!source.is_empty());
                 self.copy_line.set_visible(!source.is_empty());
                 self.copy_line.set_sensitive(false);
-                self.source_tools.set_visible(!source.is_empty());
-                self.find_tools
-                    .set_visible(!source.is_empty() && self.find.is_active());
+                self.wrap_toggle.set_visible(!source.is_empty() && !showing_md);
+                self.source_tools.set_visible(!source.is_empty() && !showing_md);
+                self.find_tools.set_visible(
+                    !source.is_empty() && !showing_md && self.find.is_active(),
+                );
+                let byte_size = format_byte_size(source.len());
                 if changed {
                     self.cancel_scroll();
                     buffer.set_text(&source);
+                    self.apply_syntax_highlighting(&source, lang);
+                    self.update_gutter_numbers(buffer.line_count());
+                    if showing_md {
+                        self.rebuild_markdown_view();
+                    }
                 }
+                self.set_meta_chips(&[(lang_label, true), (&byte_size, false)]);
                 let target = preview
                     .location
                     .map(|location| (location.line, location.column))
                     .or(self.seek.get());
                 if source.is_empty() {
+                    self.seek.set(None);
+                    self.line.set_text("");
                     self.show_status("Empty file");
                 } else if let Some((line, column)) = target {
                     self.jump_to(line, column, !same_kind);
@@ -1162,14 +1641,21 @@ impl PreviewPanel {
                 self.update_matches();
             }
             PreviewContent::Image(image) => {
+                self.is_markdown.set(false);
+                self.markdown_toggle.set_active(false);
+                self.markdown_toggle.set_visible(false);
+                self.wrap_toggle.set_visible(false);
                 self.body.set_visible_child_name("image");
                 self.cancel_scroll();
                 self.text.buffer().set_text("");
+                self.gutter.buffer().set_text("");
                 self.copy_text.set_visible(false);
                 self.copy_line.set_visible(false);
                 self.source_tools.set_visible(false);
                 self.find_tools.set_visible(false);
                 self.update_matches();
+                let dims = format!("{} × {} px", image.width, image.height);
+                self.set_meta_chips(&[(&ext_upper, true), (&dims, false)]);
                 let bytes = gtk4::glib::Bytes::from_owned(image.pixels);
                 let texture = gtk4::gdk::MemoryTexture::new(
                     image.width as i32,
@@ -1179,7 +1665,7 @@ impl PreviewPanel {
                     image.width as usize * 4,
                 );
                 self.texture.replace(Some(texture.upcast()));
-                self.zoom.set_visible(true);
+                self.zoom_bar.set_visible(true);
                 self.resize_image(previous.as_deref() != Some("image"));
                 self.show_status(&format!("{} × {} pixels", image.width, image.height));
             }
@@ -1219,10 +1705,14 @@ impl PreviewPanel {
         if let Some(start) = buffer.iter_at_line((line - 1) as i32) {
             buffer.remove_tag(&self.highlight, &buffer.start_iter(), &buffer.end_iter());
             let mut end = start;
-            if !start.ends_line() {
+            if !end.ends_line() {
                 end.forward_to_line_end();
-                buffer.apply_tag(&self.highlight, &start, &end);
             }
+            // Include the line terminator when present so even empty lines receive the full-line tint.
+            if !end.is_end() {
+                end.forward_char();
+            }
+            buffer.apply_tag(&self.highlight, &start, &end);
             if reveal {
                 self.scroll_to_line(start.line(), HorizontalTarget::Offset(0.0), None);
             }
