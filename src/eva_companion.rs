@@ -3338,6 +3338,8 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
         "Nothing is saved until you review and approve the exact change.",
     ));
     status.set_wrap(true);
+    status.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    status.set_halign(gtk::Align::Start);
     status.set_max_width_chars(42);
     status.set_selectable(true);
     panel.append(&status);
