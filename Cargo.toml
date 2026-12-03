@@ -20,10 +20,10 @@ shared-terminal = []
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 companion-host = { version = "0.1.0", path = "vendor/companion-host" }
 companion-process = { version = "0.1.0", path = "vendor/companion-process" }
-eva-character-atlas = { version = "0.1.0", git = "https://github.com/beamiter/jcompanion.git", rev = "08b1c2b9fffd82c06976736cd55288c97aa925c9" }
+eva-character-atlas = { version = "0.1.0", git = "https://github.com/beamiter/jcompanion.git", rev = "f730cec5e31b3da34f4e67f81746b1904fc28502" }
 # Cargo, Nix and Flatpak resolve the same published exact Git revision.
-jterm_core = { version = "0.2.0", git = "https://github.com/beamiter/jterm_core.git", rev = "c07364bc8c5904ccc23c60576216797507b33258" }
-jterm_gtk_view = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "c07364bc8c5904ccc23c60576216797507b33258" }
+jterm_core = { version = "0.2.0", git = "https://github.com/beamiter/jterm_core.git", rev = "a1f3486bdf02704ac315aeb0fe3711215f0c2d0b" }
+jterm_gtk_view = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "a1f3486bdf02704ac315aeb0fe3711215f0c2d0b" }
 relm4 = { version = "0.11", features = ["libadwaita", "gnome_46"] }
 log = { version = "0.4", features = ["std"] }
 memchr = "2"
@@ -54,11 +54,11 @@ env_logger = "0.11"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gdk4-wayland = "0.11.5"
-jterm_runtime = { version = "0.1.0", features = ["linux-pty"], git = "https://github.com/beamiter/jterm_core.git", rev = "c07364bc8c5904ccc23c60576216797507b33258" }
+jterm_runtime = { version = "0.1.0", features = ["linux-pty"], git = "https://github.com/beamiter/jterm_core.git", rev = "a1f3486bdf02704ac315aeb0fe3711215f0c2d0b" }
 tokio = { version = "1", default-features = false, features = ["sync"] }
 
 [dev-dependencies]
-jterm_core = { version = "0.2.0", features = ["session-parity-tests"], git = "https://github.com/beamiter/jterm_core.git", rev = "c07364bc8c5904ccc23c60576216797507b33258" }
+jterm_core = { version = "0.2.0", features = ["session-parity-tests"], git = "https://github.com/beamiter/jterm_core.git", rev = "a1f3486bdf02704ac315aeb0fe3711215f0c2d0b" }
 
 [profile.dev]
 opt-level = 1
