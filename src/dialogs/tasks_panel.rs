@@ -14,6 +14,10 @@ use relm4::adw::prelude::*;
 use relm4::gtk;
 use relm4::prelude::*;
 
+#[path = "tasks_panel_repair.rs"]
+mod repair_controls;
+use repair_controls::{RepairControls, RepairSync};
+
 #[path = "task_filters.rs"]
 mod task_filters;
 use task_filters::{TaskFilters, STATES};
@@ -119,6 +123,7 @@ pub(crate) struct TaskDetailSync {
     pub(crate) can_follow_up: bool,
     pub(crate) follow_up_hint: String,
     pub(crate) diff: Option<DiffSync>,
+    pub(crate) repair: Option<RepairSync>,
 }
 
 #[derive(Clone, Debug)]
@@ -358,6 +363,7 @@ impl Drop for SelectionGuard {
 
 pub(crate) struct TasksPanelModel {
     sync: TasksPanelSync,
+    repair: RepairControls,
     unfiltered_sync: TasksPanelSync,
     dashboard_query: String,
     dashboard_view: crate::agent_task::DashboardView,
@@ -983,6 +989,11 @@ impl Component for TasksPanelModel {
                                 set_visible: false,
                             },
 
+                            #[name(repair_mount)]
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Vertical,
+                            },
+
                             gtk::Box {
                                 set_orientation: gtk::Orientation::Horizontal,
                                 set_spacing: 0,
@@ -1194,6 +1205,7 @@ impl Component for TasksPanelModel {
         let page_guard = Rc::new(Cell::new(false));
         let model = Self {
             sync: TasksPanelSync::default(),
+            repair: RepairControls::new(),
             unfiltered_sync: TasksPanelSync::default(),
             dashboard_query: String::new(),
             dashboard_view: crate::agent_task::DashboardView::All,
@@ -1224,6 +1236,11 @@ impl Component for TasksPanelModel {
             page_guard: page_guard.clone(),
         };
         let widgets: TasksPanelModelWidgets = view_output!();
+        widgets.repair_mount.append(&model.repair.root);
+        let repair_sender = sender.clone();
+        model.repair.connect_action(move |action| {
+            let _ = repair_sender.output(TasksPanelOutput::Action(action));
+        });
         crate::composer_geometry::install(
             &widgets.follow_up_entry,
             &widgets.follow_up_scroll,
@@ -1884,6 +1901,10 @@ impl TasksPanelModel {
         self.sync_task_list(widgets);
 
         let detail = self.sync.detail.as_deref();
+        self.repair.sync(
+            detail.map(|detail| detail.id),
+            detail.and_then(|detail| detail.repair.as_ref()),
+        );
         if self.history_task != detail.map(|detail| detail.id) {
             self.history_task = detail.map(|detail| detail.id);
             self.history_ordinal = None;
@@ -2300,6 +2321,7 @@ mod tests {
             })
             .collect();
         let detail = TaskDetailSync {
+            repair: None,
             id: selected,
             provider: crate::agent_task::AgentProvider::Codex,
             archived: false,

@@ -395,6 +395,7 @@ mod tests {
             current: None,
             validation: None,
             validation_current: false,
+            can_review_repair: false,
             validation_status: "Failed".into(),
             validation_output: "exact captured output".into(),
             validation_output_truncated: false,

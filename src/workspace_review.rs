@@ -684,6 +684,7 @@ mod tests {
                 current: None,
                 validation: None,
                 validation_current: false,
+                can_review_repair: false,
                 validation_status: "Not run".into(),
                 validation_output: String::new(),
                 validation_output_truncated: false,
