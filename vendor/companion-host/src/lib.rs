@@ -872,6 +872,9 @@ impl<W: Fn()> HostWorker<W> {
         level: &mut usize,
         disconnected_notice: &mut bool,
     ) -> io::Result<()> {
+        if self.stopped() {
+            return Ok(());
+        }
         let features = worker_features(*level, self.delegates, self.native_x11_window.is_some());
         let mut client = companion_client::Client::connect_with_features(
             path,
@@ -897,6 +900,9 @@ impl<W: Fn()> HostWorker<W> {
             }
             if *level > 1 && predates_features(&replies, accepted) {
                 *level -= 1;
+            }
+            if self.stopped() {
+                return Ok(());
             }
             let accepted_native_window = !accepted && replies.iter().any(|reply| {
                 matches!(reply, Reply::HostAccepted { features, .. } if features.contains(&HostFeature::X11LossV1))
@@ -927,16 +933,29 @@ impl<W: Fn()> HostWorker<W> {
     }
 
     fn flush(&self, client: &mut companion_client::Client) -> io::Result<()> {
+        self.flush_pending(|request| client.send(request))
+    }
+
+    fn flush_pending(&self, mut send: impl FnMut(Request) -> io::Result<()>) -> io::Result<()> {
+        if self.stopped() {
+            return Ok(());
+        }
         let [focus, geometry, input] = self
             .metadata
             .lock()
             .map(|mut latest| std::mem::take(&mut *latest))
             .map_err(|_| io::Error::other("metadata lock poisoned"))?;
         for request in [geometry, focus, input].into_iter().flatten() {
-            client.send(request)?;
+            if self.stopped() {
+                return Ok(());
+            }
+            send(request)?;
         }
         for request in self.requests.try_iter().take(WORKER_QUEUE_CAPACITY) {
-            client.send(request)?;
+            if self.stopped() {
+                return Ok(());
+            }
+            send(request)?;
         }
         Ok(())
     }
@@ -1022,6 +1041,44 @@ fn predates_features(replies: &[Reply], accepted: bool) -> bool {
                 if reason == "invalid_schema" || reason == "invalid_host_features")
         })
 }
+
+/// Resolves one opted-in host startup when its frontend can identify the
+/// actual mapped native drawing window. `None` starts an ordinary host.
+/// Dropping an unresolved startup cancels it without opening a connection.
+pub struct NativeX11Startup(mpsc::SyncSender<Option<u32>>);
+
+impl NativeX11Startup {
+    pub fn resolve(self, mapped_window: Option<u32>) -> bool {
+        self.0
+            .try_send(mapped_window.filter(|xid| *xid != 0))
+            .is_ok()
+    }
+}
+
+enum NativeX11Window {
+    Resolved(Option<u32>),
+    Pending(mpsc::Receiver<Option<u32>>),
+}
+
+impl NativeX11Window {
+    fn wait(self, stop: &std::sync::atomic::AtomicBool) -> Result<Option<u32>, ()> {
+        let receiver = match self {
+            Self::Resolved(window) => return Ok(window),
+            Self::Pending(receiver) => receiver,
+        };
+        loop {
+            if stop.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(());
+            }
+            match receiver.recv_timeout(Duration::from_millis(50)) {
+                Ok(window) => return Ok(window),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(()),
+            }
+        }
+    }
+}
+
 impl SharedHost {
     /// A host without an agent task composer: negotiates everything except
     /// `CognitionDelegationV1`, so it never receives handoffs.
@@ -1030,7 +1087,13 @@ impl SharedHost {
         capability: RetirementCapability,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
-        Self::from_env_with(app, capability, wake, false, None)
+        Self::from_env_with(
+            app,
+            capability,
+            wake,
+            false,
+            NativeX11Window::Resolved(None),
+        )
     }
     /// A host that can open its own task composer for an approved handoff.
     pub fn from_env_delegating(
@@ -1038,7 +1101,7 @@ impl SharedHost {
         capability: RetirementCapability,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
-        Self::from_env_with(app, capability, wake, true, None)
+        Self::from_env_with(app, capability, wake, true, NativeX11Window::Resolved(None))
     }
     /// Opt in using only the pinned, native drawing window of this host.
     pub fn from_env_delegating_with_x11(
@@ -1052,15 +1115,32 @@ impl SharedHost {
             capability,
             wake,
             true,
-            native_x11_window.filter(|xid| *xid != 0),
+            NativeX11Window::Resolved(native_x11_window.filter(|xid| *xid != 0)),
         )
+    }
+    /// Opted-in frontends that start hidden may wait for native mapping before
+    /// negotiating X11 loss. Only the worker waits; the GUI remains responsive.
+    pub fn from_env_delegating_pending_x11(
+        app: &str,
+        capability: RetirementCapability,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> (Self, NativeX11Startup) {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let host = Self::from_env_with(
+            app,
+            capability,
+            wake,
+            true,
+            NativeX11Window::Pending(receiver),
+        );
+        (host, NativeX11Startup(sender))
     }
     fn from_env_with(
         app: &str,
         capability: RetirementCapability,
         wake: impl Fn() + Send + Sync + 'static,
         delegates: bool,
-        native_x11_window: Option<u32>,
+        native_x11_window: NativeX11Window,
     ) -> Self {
         let host = Host {
             id: format!("{app}-{}", uuid::Uuid::new_v4()),
@@ -1074,7 +1154,7 @@ impl SharedHost {
         let control_wake = ControlWake::new().ok().map(Arc::new);
         let metadata = Arc::new(std::sync::Mutex::new([None, None, None]));
         let spawned = control_wake.as_ref().cloned().is_some_and(|control| {
-            let worker = HostWorker {
+            let mut worker = HostWorker {
                 control,
                 requests,
                 events,
@@ -1083,11 +1163,16 @@ impl SharedHost {
                 host: host.clone(),
                 wake,
                 delegates,
-                native_x11_window,
+                native_x11_window: None,
             };
             std::thread::Builder::new()
                 .name(format!("{app}-eva-ipc"))
-                .spawn(move || worker.run())
+                .spawn(move || {
+                    if let Ok(window) = native_x11_window.wait(&worker.stop) {
+                        worker.native_x11_window = window;
+                        worker.run();
+                    }
+                })
                 .is_ok()
         });
         Self {
@@ -1812,6 +1897,32 @@ impl SharedHost {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
         self.notify_worker();
     }
+    fn fail_terminal(&mut self) -> bool {
+        if self.failed {
+            return false;
+        }
+        self.failed = true;
+        self.stop_worker();
+        self.gate.disconnect();
+        self.history.disconnected();
+        self.voice_text.disconnected();
+        self.notices.disconnected();
+        self.proposals.disconnected();
+        self.handoffs.disconnected();
+        self.plans.disconnected();
+        self.provider_card.disconnect();
+        self.clear_work_card();
+        if let Ok(mut metadata) = self.metadata.lock() {
+            *metadata = [None, None, None];
+        }
+        true
+    }
+    /// Permanently stop a host whose pinned native drawing surface was lost.
+    /// The old body fence remains unresolved: this does not acknowledge a
+    /// retirement, replace the native XID, or permit a later re-admission.
+    pub fn abandon_native_surface(&mut self) -> bool {
+        self.fail_terminal()
+    }
     pub fn frame_presented(&mut self, serial: u64) {
         if let Some(request) = self.gate.frame_presented(serial) {
             self.send(request)
@@ -2313,6 +2424,187 @@ mod tests {
 #[cfg(test)]
 mod modern_admission_tests {
     use super::*;
+    #[test]
+    fn native_x11_startup_waits_for_the_mapped_window() {
+        let (sender, pending) = mpsc::sync_channel(1);
+        let (started, waiting) = mpsc::sync_channel(0);
+        let (finished, observed) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            finished
+                .send(NativeX11Window::Pending(pending).wait(&stop))
+                .unwrap();
+        });
+        waiting.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(matches!(
+            observed.recv_timeout(Duration::from_millis(60)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert!(NativeX11Startup(sender).resolve(Some(42)));
+        assert_eq!(
+            observed.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Ok(Some(42))
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn native_x11_startup_distinguishes_ordinary_and_cancelled_windows() {
+        use std::sync::atomic::AtomicBool;
+        let (sender, pending) = mpsc::sync_channel(1);
+        assert!(NativeX11Startup(sender).resolve(Some(0)));
+        assert_eq!(
+            NativeX11Window::Pending(pending).wait(&AtomicBool::new(false)),
+            Ok(None)
+        );
+        let (sender, pending) = mpsc::sync_channel(1);
+        drop(NativeX11Startup(sender));
+        assert_eq!(
+            NativeX11Window::Pending(pending).wait(&AtomicBool::new(false)),
+            Err(())
+        );
+        let (sender, pending) = mpsc::sync_channel(1);
+        assert!(NativeX11Startup(sender).resolve(Some(42)));
+        assert_eq!(
+            NativeX11Window::Pending(pending).wait(&AtomicBool::new(true)),
+            Err(())
+        );
+    }
+    fn unthreaded_native_host() -> (
+        SharedHost,
+        mpsc::Receiver<Request>,
+        mpsc::SyncSender<WorkerEvent>,
+    ) {
+        let (tx, requests) = mpsc::sync_channel(64);
+        let (events, rx) = mpsc::sync_channel(64);
+        let host = SharedHost {
+            gate: active(),
+            tx,
+            rx,
+            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            control_wake: None,
+            failed: false,
+            metadata: Arc::new(std::sync::Mutex::new([None, None, None])),
+            dialogue: Default::default(),
+            memory: Default::default(),
+            context_access: Default::default(),
+            plans: Default::default(),
+            conversation: None,
+            conversation_transfer: None,
+            proactivity: None,
+            withdrawal_generation: 0,
+            history: Default::default(),
+            voice_text: Default::default(),
+            notices: Default::default(),
+            proposals: Default::default(),
+            handoffs: Default::default(),
+            provider_card: Default::default(),
+            owner_diagnostics: Default::default(),
+            #[cfg(target_os = "linux")]
+            wayland_challenge: None,
+            handoff_generation: 0,
+        };
+        (host, requests, events)
+    }
+    #[test]
+    fn native_surface_stop_is_terminal_and_preserves_retirement_fence() {
+        let (mut h, requests, events) = unthreaded_native_host();
+        h.gate.body_submitted(9);
+        let held = h.gate.possible_body_token().cloned();
+        assert!(held.is_some());
+        h.send(Request::MemoryPause { paused: true });
+        h.send(Request::Focus { focused: true });
+        h.memory.push_back(Reply::MemoryScopes {
+            scopes: vec![],
+            next_after: None,
+        });
+        assert!(h.abandon_native_surface());
+        assert!(!h.abandon_native_surface());
+        assert!(h.failed && h.stop.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!h.gate.admits_work_card());
+        assert_eq!(h.gate.possible_body_token(), held.as_ref());
+        assert!(!h.gate.retirement_accepted(held.as_ref().unwrap()));
+        assert!(h.metadata.lock().unwrap().iter().all(Option::is_none));
+        assert!(h.take_memory().is_none());
+        events
+            .try_send(WorkerEvent::Reply(accepted("stale-rebind", "new-boot")))
+            .unwrap();
+        events
+            .try_send(WorkerEvent::Reply(Reply::Grant {
+                token: token(2),
+                revision: 2,
+            }))
+            .unwrap();
+        assert!(!h.poll());
+        assert!(!h.gate.admits_work_card() && h.gate.token().is_none());
+        assert_eq!(h.gate.possible_body_token(), held.as_ref());
+        h.send(Request::Recall);
+        h.send(Request::MemoryPause { paused: false });
+        let queued: Vec<_> = requests.try_iter().collect();
+        assert_eq!(queued.len(), 1);
+        assert!(matches!(queued[0], Request::MemoryPause { paused: true }));
+        // In particular, stopping the native source fabricated no Retired frame.
+    }
+    fn queued_native_worker() -> (HostWorker<impl Fn()>, Arc<std::sync::atomic::AtomicBool>) {
+        let (mut h, requests, events) = unthreaded_native_host();
+        h.send(Request::Focus { focused: true });
+        h.send(Request::Input {
+            active: true,
+            selecting: false,
+        });
+        h.send(Request::MemoryPause { paused: true });
+        let stop = h.stop.clone();
+        // Keep the unthreaded fixture alive without running its Drop stop path.
+        let worker = HostWorker {
+            control: Arc::new(ControlWake::new().unwrap()),
+            requests,
+            events,
+            stop: stop.clone(),
+            metadata: h.metadata.clone(),
+            host: host(),
+            wake: || {},
+            delegates: true,
+            native_x11_window: Some(77),
+        };
+        h.stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        drop(h);
+        (worker, stop)
+    }
+    #[test]
+    fn native_surface_stop_before_flush_sends_no_pending_controls() {
+        let (worker, stop) = queued_native_worker();
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let mut sent = Vec::new();
+        worker
+            .flush_pending(|request| {
+                sent.push(request);
+                Ok(())
+            })
+            .unwrap();
+        assert!(sent.is_empty());
+    }
+    #[test]
+    fn native_surface_stop_during_flush_stops_before_the_next_write() {
+        let (worker, stop) = queued_native_worker();
+        let mut sent = Vec::new();
+        worker
+            .flush_pending(|request| {
+                sent.push(request);
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(matches!(
+            sent[0],
+            Request::HostMetadata {
+                metadata: HostMetadata::Focus { .. },
+                ..
+            }
+        ));
+    }
+
     fn host() -> Host {
         Host {
             id: "h".into(),

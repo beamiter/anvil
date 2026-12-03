@@ -71,7 +71,9 @@ impl DialogueSave {
             .as_mut()
             .filter(|saved| saved.id == turn && &saved.context == current)
         {
-            saved.conversation.get_or_insert_with(|| conversation.to_owned());
+            saved
+                .conversation
+                .get_or_insert_with(|| conversation.to_owned());
         }
     }
 
@@ -173,7 +175,12 @@ mod tests {
         assert_eq!(save.editable_failure_input("previous", &current), None);
         save.begin("next", &current, "Next question");
         assert_eq!(save.editable_failure_input("turn", &current), None);
-        save.observe("next", &current, "provider_Timeout", Some("Unexpected body"));
+        save.observe(
+            "next",
+            &current,
+            "provider_Timeout",
+            Some("Unexpected body"),
+        );
         assert_eq!(save.editable_failure_input("next", &current), None);
     }
 
@@ -187,16 +194,25 @@ mod tests {
         save.observe("turn", &current, "provider_Timeout", None);
         save.confirm_conversation("earlier-turn", &current, "wrong");
         save.confirm_conversation("turn", &stale, "wrong");
-        assert_eq!(save.editable_failure_input_in("turn", &current, "wrong"), None);
+        assert_eq!(
+            save.editable_failure_input_in("turn", &current, "wrong"),
+            None
+        );
         save.confirm_conversation("turn", &current, "first");
         save.confirm_conversation("turn", &current, "replacement");
         assert_eq!(
             save.editable_failure_input_in("turn", &current, "first"),
             Some("Exact question")
         );
-        assert_eq!(save.editable_failure_input_in("turn", &current, "replacement"), None);
+        assert_eq!(
+            save.editable_failure_input_in("turn", &current, "replacement"),
+            None
+        );
         save.clear();
-        assert_eq!(save.editable_failure_input_in("turn", &current, "first"), None);
+        assert_eq!(
+            save.editable_failure_input_in("turn", &current, "first"),
+            None
+        );
     }
     #[test]
     fn incomplete_and_unrelated_replies_cannot_be_saved() {

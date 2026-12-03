@@ -11,6 +11,7 @@ use crate::agent_task::{
 pub(crate) struct TaskAnnouncementSnapshot {
     pub(crate) id: TaskId,
     pub(crate) status: TaskStatus,
+    pub(crate) interrupted: bool,
     pub(crate) terminal: Option<String>,
     pub(crate) validation_attempt: u64,
     pub(crate) validation_status: TaskValidationStatus,
@@ -139,6 +140,9 @@ impl TaskAnnouncements {
                     Some("Ready for review")
                 }
                 TaskStatus::Completed => Some("Task completed"),
+                TaskStatus::Failed if snapshot.interrupted => {
+                    Some("Result unconfirmed; open Tasks to inspect saved activity")
+                }
                 TaskStatus::Failed => Some("Task failed; open Tasks for details"),
                 TaskStatus::Cancelled => Some("Task cancelled"),
                 _ => None,
@@ -233,6 +237,7 @@ mod tests {
         state.observe(tasks.tasks().iter().map(|task| TaskAnnouncementSnapshot {
             id: task.id,
             status: task.status,
+            interrupted: false,
             terminal: task.terminal_session_id.clone(),
             validation_attempt: task.validation.attempt,
             validation_status: task.validation.status,
@@ -477,6 +482,7 @@ mod tests {
         let snapshot = |attempt, status| TaskAnnouncementSnapshot {
             id,
             status: TaskStatus::ReadyForReview,
+            interrupted: false,
             terminal: None,
             validation_attempt: attempt,
             validation_status: status,
@@ -512,6 +518,7 @@ mod tests {
         let snapshot = |id, status, terminal: &str| TaskAnnouncementSnapshot {
             id,
             status,
+            interrupted: false,
             terminal: Some(terminal.into()),
             validation_attempt: 0,
             validation_status: TaskValidationStatus::NotRun,
@@ -552,6 +559,7 @@ mod reviewer_regressions {
         state.observe(tasks.tasks().iter().map(|t| TaskAnnouncementSnapshot {
             id: t.id,
             status: t.status,
+            interrupted: false,
             terminal: t.terminal_session_id.clone(),
             validation_attempt: t.validation.attempt,
             validation_status: t.validation.status,
@@ -663,3 +671,40 @@ mod reviewer_regressions {
 #[cfg(test)]
 #[path = "task_announcements_native.rs"]
 mod native_tests;
+
+#[cfg(test)]
+mod interrupted_outcome_tests {
+    use super::*;
+    #[test]
+    fn interrupted_outcome_toast_preserves_ordinary_failure() {
+        let id = TaskId::new();
+        let snapshot = |status, interrupted| TaskAnnouncementSnapshot {
+            id,
+            status,
+            interrupted,
+            terminal: None,
+            validation_attempt: 0,
+            validation_status: TaskValidationStatus::NotRun,
+        };
+        let mut known = TaskAnnouncements::default();
+        known.observe([snapshot(TaskStatus::Working, false)]);
+        let ordinary = known.observe([snapshot(TaskStatus::Failed, false)]);
+        assert!(ordinary
+            .iter()
+            .any(|(_, s)| s == "Task failed; open Tasks for details"));
+        let mut unknown = TaskAnnouncements::default();
+        unknown.observe([snapshot(TaskStatus::Working, false)]);
+        let uncertain = unknown.observe([snapshot(TaskStatus::Failed, true)]);
+        assert!(uncertain
+            .iter()
+            .any(|(_, s)| s == "Result unconfirmed; open Tasks to inspect saved activity"));
+        assert!(!uncertain.iter().any(|(_, s)| s.contains("failed")));
+        let mut validation = snapshot(TaskStatus::Failed, true);
+        validation.validation_status = TaskValidationStatus::Failed;
+        validation.validation_attempt = 1;
+        assert_eq!(
+            unknown.observe([validation]),
+            vec![(id, "Validation #1 failed".into())]
+        );
+    }
+}

@@ -142,9 +142,28 @@ pub(crate) enum TaskPanelAction {
     Close,
 }
 
+pub(crate) const INTERRUPTED_TASK_REVIEW: &str =
+    "Inspect saved activity and worktree changes before deciding how to continue.";
+
 /// Read-only details use the shared bounded projection and contain no inferred history.
-pub(crate) fn task_inspector_text(task: &crate::agent_task::AgentTask) -> String {
-    let inspector = crate::agent_task::TaskInspector::from_task(task);
+pub(crate) fn task_inspector_text(
+    task: &crate::agent_task::AgentTask,
+    interrupted: bool,
+) -> String {
+    let mut inspector = crate::agent_task::TaskInspector::from_task(task);
+    if interrupted {
+        for field in &mut inspector.fields {
+            match field.label {
+                "State" => {
+                    field.value = jterm_core::agent_workspace::WorkspaceAttention::Interrupted
+                        .label()
+                        .into();
+                }
+                "Next step" => field.value = INTERRUPTED_TASK_REVIEW.into(),
+                _ => {}
+            }
+        }
+    }
     let mut text = inspector
         .fields
         .into_iter()
@@ -401,6 +420,7 @@ pub(crate) struct TaskRowSnapshot {
     pub(crate) title: String,
     pub(crate) provider: AgentProvider,
     pub(crate) status: crate::agent_task::TaskStatus,
+    pub(crate) interrupted: bool,
     pub(crate) runtime_kind: crate::agent_task::TaskRuntimeKind,
     pub(crate) branch: String,
     pub(crate) has_agent_terminal: bool,
@@ -443,12 +463,17 @@ pub(crate) fn order_task_rows(rows: &mut [TaskRowSnapshot], updated_at_ms: impl 
 /// One-line status summary for a row, bounded for display.
 pub(crate) fn row_status_line(row: &TaskRowSnapshot) -> String {
     // A pending approval or question outranks background preparation.
-    let base = if row.native_preparing
+    let base = if row.interrupted {
+        jterm_core::agent_workspace::WorkspaceAttention::Interrupted
+            .label()
+            .to_string()
+    } else if row.native_preparing
         && !matches!(
             row.status,
             crate::agent_task::TaskStatus::WaitingForApproval
                 | crate::agent_task::TaskStatus::WaitingForHuman
-        ) {
+        )
+    {
         format!("Preparing native {}", row.provider.display_name())
     } else {
         row.status.label().to_string()
@@ -504,12 +529,18 @@ const MAX_NATIVE_STREAM_PANE_BYTES: usize =
 /// Its reserved budget is part of the same total as the two text buffers.
 pub(crate) fn render_stream_status(
     snapshot: &crate::agent_task::CodexAppServerViewSnapshot,
+    interrupted: bool,
 ) -> String {
     let turn = snapshot.displayed_turn_ordinal.map_or_else(
         || "latest turn".to_string(),
         |ordinal| format!("turn {ordinal}"),
     );
-    let mut status = format!("phase: {} · {turn}", phase_label(snapshot.phase));
+    let phase = if interrupted {
+        "Result unconfirmed"
+    } else {
+        phase_label(snapshot.phase)
+    };
+    let mut status = format!("phase: {phase} · {turn}");
     if let Some(error) = &snapshot.last_error {
         status.push_str("\nLatest error (preview): ");
         status.push_str(&jterm_core::review_input::safe_inline_display(error, 512));
@@ -720,9 +751,15 @@ pub(crate) fn render_stream_history(
 
 pub(crate) fn render_stream_text(
     snapshot: &crate::agent_task::CodexAppServerViewSnapshot,
+    interrupted: bool,
 ) -> String {
     let mut out = StreamDisplay::default();
-    out.push_str(&format!("phase: {}", phase_label(snapshot.phase)));
+    let phase = if interrupted {
+        "Result unconfirmed"
+    } else {
+        phase_label(snapshot.phase)
+    };
+    out.push_str(&format!("phase: {phase}"));
     if snapshot.dropped_updates > 0 {
         out.push_str(&format!(
             "\n({} updates lost to the live-turn retention budget)",
@@ -840,6 +877,42 @@ pub(crate) fn approval_summary(approval: &crate::agent_task::CodexAppServerAppro
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn interrupted_outcome_projection_preserves_ordinary_failure() {
+        use crate::agent_task::{CodexAppServerPhase, TaskStatus};
+        let mut failed = row(TaskStatus::Failed, true);
+        assert_eq!(row_status_line(&failed), "Failed");
+        failed.interrupted = true;
+        assert_eq!(row_status_line(&failed), "Result unconfirmed");
+        let mut manager = crate::agent_task::TaskManager::new();
+        let id = manager
+            .create(crate::agent_task::NewTask {
+                title: "Interrupted fixture".into(),
+                provider: AgentProvider::Codex,
+                repo_root: "/fixture".into(),
+                worktree_path: "/fixture/worktree".into(),
+                branch: "anvil/fixture".into(),
+                base_commit: "a".repeat(40),
+                source_context: None,
+            })
+            .unwrap();
+        let mut task = manager.get(id).unwrap().clone();
+        task.status = TaskStatus::Failed;
+        assert!(task_inspector_text(&task, false).contains("State\nFailed"));
+        let inspector = task_inspector_text(&task, true);
+        assert!(
+            inspector.contains("State\nResult unconfirmed")
+                && inspector.contains(INTERRUPTED_TASK_REVIEW)
+        );
+        let mut snapshot = stream_snapshot();
+        snapshot.phase = CodexAppServerPhase::Failed;
+        assert!(render_stream_status(&snapshot, false).starts_with("phase: failed"));
+        assert!(render_stream_status(&snapshot, true).starts_with("phase: Result unconfirmed"));
+        assert!(render_stream_text(&snapshot, false).starts_with("phase: failed"));
+        assert!(render_stream_text(&snapshot, true).starts_with("phase: Result unconfirmed"));
+        assert_eq!(task.status, TaskStatus::Failed);
+    }
+
     #[test]
     fn task_reason_prefers_current_requests_then_validation_and_drops_stale_detail() {
         use crate::agent_task::{TaskStatus as S, TaskValidationStatus as V};
@@ -1069,6 +1142,7 @@ mod tests {
             title: "task".to_string(),
             provider: AgentProvider::Codex,
             status,
+            interrupted: false,
             runtime_kind: crate::agent_task::TaskRuntimeKind::Unassigned,
             branch: "anvil/task".to_string(),
             has_agent_terminal: false,
@@ -1222,7 +1296,10 @@ mod tests {
 
     #[test]
     fn stream_render_empty_snapshot_is_just_phase() {
-        assert_eq!(render_stream_text(&stream_snapshot()), "phase: created");
+        assert_eq!(
+            render_stream_text(&stream_snapshot(), false),
+            "phase: created"
+        );
     }
 
     #[test]
@@ -1242,7 +1319,7 @@ mod tests {
                 output: "one\ntwo\tthree".to_string(),
                 output_truncated: false,
             });
-        let rendered = render_stream_text(&snapshot);
+        let rendered = render_stream_text(&snapshot, false);
         assert!(rendered.contains("\nerror: first\nsecond"), "{rendered:?}");
         assert!(render_stream_history(&snapshot, None).contains("\n> please\ncontinue"));
         assert!(rendered.contains("\n> adjust\nthis"));
@@ -1254,7 +1331,7 @@ mod tests {
     fn stream_render_neutralizes_controls_and_visual_spoofing() {
         let mut snapshot = stream_snapshot();
         snapshot.agent_text = "left\u{1b}\u{202e}\u{200b}\u{00a0}\rright".to_string();
-        let rendered = render_stream_text(&snapshot);
+        let rendered = render_stream_text(&snapshot, false);
         assert!(rendered.contains("left"));
         assert!(rendered.contains("right"));
         for unsafe_char in ['\u{1b}', '\u{202e}', '\u{200b}', '\u{00a0}', '\r'] {
@@ -1280,7 +1357,7 @@ mod tests {
         snapshot.dropped_turns = 2;
         snapshot.agent_text = "latest".to_string();
         snapshot.agent_text_truncated = true;
-        let rendered = render_stream_text(&snapshot);
+        let rendered = render_stream_text(&snapshot, false);
         assert!(
             rendered.len() <= MAX_NATIVE_STREAM_DISPLAY_BYTES,
             "{} bytes",
@@ -1299,7 +1376,7 @@ mod tests {
                     "x".repeat(MAX_NATIVE_STREAM_DISPLAY_BYTES - 32 + edge),
                     scalar.to_string().repeat(40)
                 );
-                let rendered = render_stream_text(&snapshot);
+                let rendered = render_stream_text(&snapshot, false);
                 assert!(
                     rendered.len() <= MAX_NATIVE_STREAM_DISPLAY_BYTES,
                     "{scalar:?}/{edge}: {} bytes",
@@ -1325,7 +1402,7 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .into();
-        let current = render_stream_text(&snapshot);
+        let current = render_stream_text(&snapshot, false);
         assert!(current.contains("phase: created"));
         assert!(current.contains("latest error"));
         assert!(current.contains("turn 101 (latest)"));
@@ -1335,7 +1412,7 @@ mod tests {
             assert!(history.contains(&format!("history-{ordinal} ")));
             assert!(history.contains("item display truncated"));
             assert!(
-                render_stream_status(&snapshot).len() + current.len() + history.len()
+                render_stream_status(&snapshot, false).len() + current.len() + history.len()
                     <= MAX_NATIVE_STREAM_DISPLAY_BYTES
             );
         }
@@ -1373,7 +1450,7 @@ mod tests {
         }
         snapshot.turn_history = vec![turn].into();
         snapshot.dropped_turns = usize::MAX;
-        let current = render_stream_text(&snapshot);
+        let current = render_stream_text(&snapshot, false);
         let history = render_stream_history(&snapshot, None);
         assert!(current.contains("turn 2 (latest)"));
         assert!(current.starts_with("phase: created"));
@@ -1381,7 +1458,7 @@ mod tests {
         assert!(current.ends_with("(stream display truncated)"));
         assert!(history.ends_with("(stream display truncated)"));
         assert!(
-            render_stream_status(&snapshot).len() + current.len() + history.len()
+            render_stream_status(&snapshot, false).len() + current.len() + history.len()
                 <= MAX_NATIVE_STREAM_DISPLAY_BYTES
         );
         assert!(history.contains("retained-history budget"));
@@ -1396,7 +1473,7 @@ mod tests {
     fn stream_live_dropped_updates_always_have_a_retention_notice() {
         let mut snapshot = stream_snapshot();
         snapshot.dropped_updates = 19;
-        assert!(render_stream_text(&snapshot)
+        assert!(render_stream_text(&snapshot, false)
             .contains("19 updates lost to the live-turn retention budget"));
     }
 
@@ -1432,7 +1509,7 @@ mod tests {
         turn.dropped_updates = 456;
         turn.agent_text_truncated = true;
         snapshot.turn_history = vec![turn].into();
-        let current = render_stream_text(&snapshot);
+        let current = render_stream_text(&snapshot, false);
         let history = render_stream_history(&snapshot, None);
         assert!(current.contains("123 updates lost to the live-turn retention budget"));
         assert!(history.contains("456 updates lost to the live-turn retention budget"));
@@ -1442,7 +1519,7 @@ mod tests {
             current.contains("item display truncated")
                 && history.contains("item display truncated")
         );
-        let status = render_stream_status(&snapshot);
+        let status = render_stream_status(&snapshot, false);
         assert!(status.starts_with("phase: running · turn 99"));
         assert!(status.contains("Latest error (preview): LATEST"));
         assert!(status.len() <= MAX_NATIVE_STREAM_STATUS_BYTES);
@@ -1487,7 +1564,7 @@ mod tests {
     fn stream_empty_current_turn_keeps_its_heading() {
         let mut snapshot = stream_snapshot();
         snapshot.displayed_turn_ordinal = Some(7);
-        assert!(render_stream_text(&snapshot).contains("turn 7 (latest)"));
+        assert!(render_stream_text(&snapshot, false).contains("turn 7 (latest)"));
     }
 
     #[test]
@@ -1503,7 +1580,7 @@ mod tests {
                 output: format!("first\n{}", "界".repeat(MAX_NATIVE_ITEM_DISPLAY_BYTES)),
                 output_truncated: true,
             });
-        let rendered = render_stream_text(&snapshot);
+        let rendered = render_stream_text(&snapshot, false);
         assert!(rendered.contains("\nfirst\n"));
         assert!(rendered.len() < MAX_NATIVE_ITEM_DISPLAY_BYTES + 256);
         assert!(rendered.contains("item display truncated"));

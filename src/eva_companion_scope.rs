@@ -6,6 +6,14 @@ pub fn same_origin(a: &ContextRef, b: &ContextRef) -> bool {
         && a.task_id == b.task_id
         && a.project_id == b.project_id
 }
+
+pub fn may_resume_after_reconnect(
+    retained_pane: &str,
+    focused_pane: Option<&str>,
+    window_active: bool,
+) -> bool {
+    !window_active || focused_pane.is_none_or(|pane| pane == retained_pane)
+}
 pub fn accepts_review(
     current: Option<&ContextRef>,
     requested: Option<&(ContextRef, MemoryScope)>,
@@ -25,6 +33,19 @@ mod tests {
             project_id: None,
             revision: 3,
         }
+    }
+    #[test]
+    fn reconnect_keeps_last_scope_in_background_but_defers_to_active_pane_choice() {
+        assert!(may_resume_after_reconnect("pane-a", None, false));
+        assert!(may_resume_after_reconnect("pane-a", Some("pane-b"), false));
+        assert!(may_resume_after_reconnect("pane-a", None, true));
+        assert!(may_resume_after_reconnect("pane-a", Some("pane-a"), true));
+        assert!(!may_resume_after_reconnect("pane-a", Some("pane-b"), true));
+        assert!(!may_resume_after_reconnect(
+            "pane-a",
+            Some("remote-unavailable"),
+            true
+        ));
     }
     #[test]
     fn archived_management_never_requires_adopting_target() {

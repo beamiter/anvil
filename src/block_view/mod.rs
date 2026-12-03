@@ -5392,7 +5392,7 @@ fn project_finished_card(
         let source = &proof.document.archive;
         if proof.clipped || archive.text != source.text {
             if !archive.text.is_empty() {
-                archive.file_reference_blockers = vec![0..archive.text.len()];
+                archive.file_reference_blockers = std::iter::once(0..archive.text.len()).collect();
             }
             return projection;
         }
@@ -5407,7 +5407,7 @@ fn project_finished_card(
         }
         // The core history format accepts at most 512 reference blockers.
         if archive.file_reference_blockers.len() > 512 {
-            archive.file_reference_blockers = vec![0..archive.text.len()];
+            archive.file_reference_blockers = std::iter::once(0..archive.text.len()).collect();
         }
     }
     projection
@@ -6925,6 +6925,7 @@ impl ReaderCtx {
         #[cfg(anvil_shared_terminal)]
         if let Some(output) = &self.terminal_output {
             output.apply(bytes);
+            #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             return;
         }
         #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
@@ -9685,7 +9686,6 @@ impl RenderBackend for BlockBackend {
             blocks::ActiveSurface::Shared(_terminal) => {
                 self.layout_active_surface();
                 self.pty_winsize.kick_settle();
-                return;
             }
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             blocks::ActiveSurface::Legacy(_) => {
@@ -10104,7 +10104,6 @@ impl RenderBackend for BlockBackend {
             #[cfg(anvil_shared_terminal)]
             blocks::ActiveSurface::Shared(terminal) => {
                 args.ready.set(terminal.cursor().is_some());
-                return;
             }
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             blocks::ActiveSurface::Legacy(_) => {
@@ -10117,7 +10116,7 @@ impl RenderBackend for BlockBackend {
         match &self.surface {
             #[cfg(anvil_shared_terminal)]
             blocks::ActiveSurface::Shared(terminal) => {
-                return (terminal.cursor_position(), terminal.row_count());
+                (terminal.cursor_position(), terminal.row_count())
             }
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             blocks::ActiveSurface::Legacy(_) => {
@@ -10137,9 +10136,7 @@ impl RenderBackend for BlockBackend {
         // renders blank. Rebase onto the visible grid, exactly as Unified does.
         match &self.surface {
             #[cfg(anvil_shared_terminal)]
-            blocks::ActiveSurface::Shared(terminal) => {
-                return terminal.cursor_position();
-            }
+            blocks::ActiveSurface::Shared(terminal) => terminal.cursor_position(),
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             blocks::ActiveSurface::Legacy(_) => {
                 let (col, row) = self.legacy_surface().cursor_position();
@@ -10159,9 +10156,7 @@ impl RenderBackend for BlockBackend {
         let _ = query;
         match &self.surface {
             #[cfg(anvil_shared_terminal)]
-            blocks::ActiveSurface::Shared(_terminal) => {
-                return true;
-            }
+            blocks::ActiveSurface::Shared(_terminal) => true,
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             blocks::ActiveSurface::Legacy(_) => vte_answers_query_natively(query),
         }
@@ -10171,7 +10166,7 @@ impl RenderBackend for BlockBackend {
         match &self.surface {
             #[cfg(anvil_shared_terminal)]
             blocks::ActiveSurface::Shared(terminal) => {
-                return terminal.prompt_anchor(provisional, recorded_rows);
+                terminal.prompt_anchor(provisional, recorded_rows)
             }
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             blocks::ActiveSurface::Legacy(_) => {
@@ -10199,9 +10194,7 @@ impl RenderBackend for BlockBackend {
     fn live_column_count(&self) -> i64 {
         match &self.surface {
             #[cfg(anvil_shared_terminal)]
-            blocks::ActiveSurface::Shared(terminal) => {
-                return i64::from(terminal.grid_size().0);
-            }
+            blocks::ActiveSurface::Shared(terminal) => i64::from(terminal.grid_size().0),
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             blocks::ActiveSurface::Legacy(_) => self.legacy_surface().column_count(),
         }
@@ -10217,7 +10210,7 @@ impl RenderBackend for BlockBackend {
         match &self.surface {
             #[cfg(anvil_shared_terminal)]
             blocks::ActiveSurface::Shared(terminal) => {
-                return terminal.capture((start_col, start_row), (end_col, end_row));
+                terminal.capture((start_col, start_row), (end_col, end_row))
             }
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             blocks::ActiveSurface::Legacy(_) => self
@@ -10810,9 +10803,7 @@ impl UnifiedBackend {
     fn kitty_cursor(&self) -> (i64, i64) {
         match &self.surface {
             #[cfg(anvil_shared_terminal)]
-            UnifiedSurface::Shared(terminal) => {
-                return terminal.kitty_cursor().unwrap_or((-1, -1));
-            }
+            UnifiedSurface::Shared(terminal) => terminal.kitty_cursor().unwrap_or((-1, -1)),
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             UnifiedSurface::Legacy(legacy) => legacy.vte.cursor_position(),
         }
@@ -10826,11 +10817,9 @@ impl UnifiedBackend {
     ) -> Option<PendingUnifiedImage> {
         match &self.surface {
             #[cfg(anvil_shared_terminal)]
-            UnifiedSurface::Shared(terminal) => {
-                return terminal
-                    .prepare_inline_image(texture, encoded_source_bytes, requested?)
-                    .map(PendingUnifiedImage::Shared);
-            }
+            UnifiedSurface::Shared(terminal) => terminal
+                .prepare_inline_image(texture, encoded_source_bytes, requested?)
+                .map(PendingUnifiedImage::Shared),
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             UnifiedSurface::Legacy(legacy) => legacy
                 .image_layer
@@ -10849,7 +10838,6 @@ impl UnifiedBackend {
             #[cfg(anvil_shared_terminal)]
             UnifiedSurface::Shared(terminal) => {
                 terminal.output().apply(bytes);
-                return;
             }
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             UnifiedSurface::Legacy(_legacy) => {
@@ -10881,7 +10869,6 @@ impl UnifiedBackend {
                 transcript.begin_output(Some(record.id));
                 self.apply_terminal_effect(&output);
                 transcript.end_output(Some(record.id), _max_zones);
-                return;
             }
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             UnifiedSurface::Legacy(_) => {
@@ -10932,7 +10919,6 @@ impl RenderBackend for UnifiedBackend {
                     zone_id,
                     self.config_for_cb.borrow().max_visible_blocks as usize,
                 );
-                return;
             }
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             UnifiedSurface::Legacy(_) => {
@@ -10981,7 +10967,6 @@ impl RenderBackend for UnifiedBackend {
                 let transcript = terminal.transcript().expect("Unified transcript");
 
                 transcript.begin_output(zone_id);
-                return;
             }
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             UnifiedSurface::Legacy(_) => {
@@ -11051,7 +11036,6 @@ impl RenderBackend for UnifiedBackend {
             UnifiedSurface::Shared(_terminal) => {
                 self.layout_active_surface();
                 self.pty_winsize.kick_settle();
-                return;
             }
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             UnifiedSurface::Legacy(_) => {
@@ -11088,7 +11072,7 @@ impl RenderBackend for UnifiedBackend {
             UnifiedSurface::Shared(terminal) => {
                 let transcript = terminal.transcript().expect("Unified transcript");
 
-                return transcript.reveal_zone(block_id);
+                transcript.reveal_zone(block_id)
             }
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             UnifiedSurface::Legacy(_) => {
@@ -11118,7 +11102,7 @@ impl RenderBackend for UnifiedBackend {
             UnifiedSurface::Shared(terminal) => {
                 let transcript = terminal.transcript().expect("Unified transcript");
 
-                return transcript.zone_scroll_row(block_id).is_some();
+                transcript.zone_scroll_row(block_id).is_some()
             }
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             UnifiedSurface::Legacy(_) => {
@@ -11137,7 +11121,7 @@ impl RenderBackend for UnifiedBackend {
             UnifiedSurface::Shared(terminal) => {
                 let transcript = terminal.transcript().expect("Unified transcript");
 
-                return transcript.zone_scroll_row(block_id).map(|row| row as f64);
+                transcript.zone_scroll_row(block_id).map(|row| row as f64)
             }
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             UnifiedSurface::Legacy(_) => self
@@ -11155,14 +11139,12 @@ impl RenderBackend for UnifiedBackend {
         let _ = (max_bytes, deadline_exhausted);
         match &self.surface {
             #[cfg(anvil_shared_terminal)]
-            UnifiedSurface::Shared(_) => {
-                return BackendSearchBatch {
-                    surfaces: Vec::new(),
-                    incomplete: false,
-                    #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
-                    native_fallback: None,
-                };
-            }
+            UnifiedSurface::Shared(_) => BackendSearchBatch {
+                surfaces: Vec::new(),
+                incomplete: false,
+                #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
+                native_fallback: None,
+            },
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             UnifiedSurface::Legacy(_) => {
                 let native_fallback = || BackendNativeSearchFallback {
@@ -11351,7 +11333,7 @@ impl RenderBackend for UnifiedBackend {
                 adjustment.set_value(
                     (adjustment.value() + f64::from(lines)).clamp(adjustment.lower(), bottom),
                 );
-                return true;
+                true
             }
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             UnifiedSurface::Legacy(_) => {
@@ -11563,7 +11545,6 @@ impl RenderBackend for UnifiedBackend {
             #[cfg(anvil_shared_terminal)]
             UnifiedSurface::Shared(terminal) => {
                 args.ready.set(terminal.cursor().is_some());
-                return;
             }
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             UnifiedSurface::Legacy(_legacy) => {
@@ -11575,9 +11556,7 @@ impl RenderBackend for UnifiedBackend {
     fn cursor_and_rows(&self) -> ((i64, i64), i64) {
         match &self.surface {
             #[cfg(anvil_shared_terminal)]
-            UnifiedSurface::Shared(terminal) => {
-                return (terminal.cursor_position(), terminal.row_count());
-            }
+            UnifiedSurface::Shared(terminal) => (terminal.cursor_position(), terminal.row_count()),
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             UnifiedSurface::Legacy(legacy) => {
                 (legacy.vte.cursor_position(), legacy.vte.row_count())
@@ -11588,9 +11567,7 @@ impl RenderBackend for UnifiedBackend {
     fn cursor_position_report(&self) -> (i64, i64) {
         match &self.surface {
             #[cfg(anvil_shared_terminal)]
-            UnifiedSurface::Shared(terminal) => {
-                return terminal.cursor_position();
-            }
+            UnifiedSurface::Shared(terminal) => terminal.cursor_position(),
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             UnifiedSurface::Legacy(legacy) => {
                 let (col, row) = legacy.vte.cursor_position();
@@ -11641,9 +11618,7 @@ impl RenderBackend for UnifiedBackend {
     fn grid_cols(&self) -> i64 {
         match &self.surface {
             #[cfg(anvil_shared_terminal)]
-            UnifiedSurface::Shared(terminal) => {
-                return i64::from(terminal.grid_size().0).max(20);
-            }
+            UnifiedSurface::Shared(terminal) => i64::from(terminal.grid_size().0).max(20),
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             UnifiedSurface::Legacy(legacy) => legacy.vte.column_count().max(20),
         }
@@ -11652,9 +11627,7 @@ impl RenderBackend for UnifiedBackend {
     fn live_column_count(&self) -> i64 {
         match &self.surface {
             #[cfg(anvil_shared_terminal)]
-            UnifiedSurface::Shared(terminal) => {
-                return i64::from(terminal.grid_size().0);
-            }
+            UnifiedSurface::Shared(terminal) => i64::from(terminal.grid_size().0),
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             UnifiedSurface::Legacy(legacy) => legacy.vte.column_count(),
         }
@@ -11670,7 +11643,7 @@ impl RenderBackend for UnifiedBackend {
         match &self.surface {
             #[cfg(anvil_shared_terminal)]
             UnifiedSurface::Shared(terminal) => {
-                return terminal.capture((start_col, start_row), (end_col, end_row));
+                terminal.capture((start_col, start_row), (end_col, end_row))
             }
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             UnifiedSurface::Legacy(legacy) => legacy
@@ -14375,6 +14348,7 @@ impl TermView {
                             fit_finished_outputs(terminal.cell_metrics().3.max(1));
                         }
                     }
+                    #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
                     return;
                 }
                 #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]

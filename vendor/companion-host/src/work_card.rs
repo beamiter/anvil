@@ -285,6 +285,10 @@ impl DialogueStatus {
             "selection_review_required" => {
                 (NeedsYou, "Review the selected text again before sending.")
             }
+            "memory_paused" => (
+                NeedsYou,
+                "Memory is paused. Clear memory sources to continue without memory, or resume memory and send again.",
+            ),
             "provider_RoleUnavailable" => (NeedsYou, "That model choice is unavailable."),
             "provider_CredentialMissing" => (Offline, "No cloud credential is configured."),
             "provider_CredentialUnsafe" => (
@@ -451,6 +455,22 @@ mod tests {
         assert!(!excerpt.contains(old));
         assert!(excerpt.ends_with("终止\n"));
         assert!(!failed_command_excerpt("set\0up", 1, "oops\0").contains('\0'));
+    }
+
+    #[test]
+    fn paused_memory_explains_both_explicit_user_options_without_staying_pending() {
+        let paused = DialogueStatus::from_wire("memory_paused");
+        assert_eq!(paused.state, DialogueState::NeedsYou);
+        assert_eq!(paused.text, "Memory is paused. Clear memory sources to continue without memory, or resume memory and send again.");
+        assert!(!paused.pending());
+        assert_eq!(
+            DialogueStatus::from_wire("provider_Disabled").state,
+            DialogueState::Offline
+        );
+        assert_eq!(
+            DialogueStatus::from_wire("unexpected_internal_code").state,
+            DialogueState::Unavailable
+        );
     }
 
     #[test]

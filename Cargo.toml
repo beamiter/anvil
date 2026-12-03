@@ -12,7 +12,7 @@ categories = ["command-line-utilities", "development-tools"]
 
 [features]
 eva-handoff-recovery = []
-default = ["shared-terminal"]
+default = ["shared-terminal", "eva-handoff-recovery"]
 shared-terminal = []
 
 [dependencies]

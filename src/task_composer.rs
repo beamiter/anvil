@@ -266,9 +266,10 @@ impl Composer {
 
     #[cfg(feature = "eva-handoff-recovery")]
     fn saving_eva_draft(&self) -> bool {
-        self.pending.borrow().as_ref().is_some_and(|submission| {
-            submission.eva_save_pending.load(Ordering::Acquire)
-        })
+        self.pending
+            .borrow()
+            .as_ref()
+            .is_some_and(|submission| submission.eva_save_pending.load(Ordering::Acquire))
     }
 }
 
@@ -529,7 +530,9 @@ pub(crate) fn show_prefilled(
         if let Some(composer) = weak.upgrade() {
             #[cfg(feature = "eva-handoff-recovery")]
             if composer.saving_eva_draft() {
-                composer.error.set_text("Waiting for the workspace to confirm the Eva draft.");
+                composer
+                    .error
+                    .set_text("Waiting for the workspace to confirm the Eva draft.");
                 return gtk::glib::Propagation::Stop;
             }
             composer.cancel();

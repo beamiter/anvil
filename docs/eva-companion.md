@@ -38,6 +38,8 @@ The memory panel can discover registered task IDs, project IDs and owner-host ID
 
 For the current task, an explicitly clicked button can use its discovered registered project identity. Otherwise focus the intended **local terminal pane**, enter a named project scope ID, and explicitly assign it. Native pane identities are per-widget random UUIDs, not paths or terminal contents. No directory access or automatic memory retrieval occurs. Switching panes/tasks/projects, reconnecting, or dismissing management invalidates pending consent and memory review state. Named pane assignment is session-local and cleared on a context switch; it is not an inferred working directory. Changing an explicitly named pane project increments context revision and invalidates prior approvals. Registered task ownership/project bindings are never silently replaced. Selection approval remains separate, exact-source-bound and one-use.
 
+After a transport disconnect, Anvil can restore the card's selected scope on fresh admission, including while another window is active. Restoration requires the same mapped local pane in the same window, the same shell task and the original explicit project assignment. A different terminal chosen in the active window takes priority. Anvil publishes a fresh context revision. Pending reviews, approvals and conversation state still require fresh requests, and a withdrawal on a live connection invalidates the remembered scope.
+
 Discovery metadata and offscreen tests do not establish live GUI or IPC validation. Remote panes cannot be assigned via this control.
 
 ## Reproducible dependency release

@@ -45,7 +45,11 @@ impl Registration {
             self.clear();
             return;
         };
-        if self.guest.as_ref().is_some_and(|guest| guest.surface != *surface) {
+        if self
+            .guest
+            .as_ref()
+            .is_some_and(|guest| guest.surface != *surface)
+        {
             self.clear();
         }
         if self.retry_at.is_some_and(|retry_at| now < retry_at) {
@@ -60,15 +64,22 @@ impl Registration {
             let Ok(display) = surface.display().downcast::<WaylandDisplay>() else {
                 return;
             };
-            let Some(raw_display) = display.wl_display_raw().filter(|_| !display.is_closed()) else {
+            let Some(raw_display) = display.wl_display_raw().filter(|_| !display.is_closed())
+            else {
                 return;
             };
             // The GTK main loop owns and reads this display; the retained GTK
             // objects outlive this queue, which is dropped on unmap.
             let registration = unsafe { GuestRegistration::new(raw_display) };
-            self.guest = Some(Guest { registration, surface: surface.clone(), _display: display });
+            self.guest = Some(Guest {
+                registration,
+                surface: surface.clone(),
+                _display: display,
+            });
         }
-        let Some(guest) = self.guest.as_mut() else { return };
+        let Some(guest) = self.guest.as_mut() else {
+            return;
+        };
         if !guest.registration.poll_pending() {
             self.clear();
             return;

@@ -2716,9 +2716,7 @@ impl NativeBuffer {
         let update = move |now: f64| {
             let mut poll = poll.borrow_mut();
             let (subscribed, font_generation, render_revision_floor, old_status) = &mut *poll;
-            let Some(terminal) = weak_terminal.upgrade() else {
-                return None;
-            };
+            let terminal = weak_terminal.upgrade()?;
             let wanted = enabled.is_active();
             let input = session.input_snapshot();
             let frame = input.frame.clone();

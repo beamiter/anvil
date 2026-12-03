@@ -2206,16 +2206,22 @@ impl AppModel {
         pane_uuid: &str,
         sender: &ComponentSender<AppModel>,
     ) -> bool {
-        let mut matches = self.tabs.iter().flat_map(|tab| &tab.panes).filter_map(|pane| {
-            if pane.cwd_external {
-                return None;
-            }
-            let widget = pane.terminal.term_view()
-                .map(|view| view.widget())
-                .unwrap_or_else(|| pane.terminal.widget());
-            (crate::eva_companion::native_pane_id(&widget).as_deref() == Some(pane_uuid))
-                .then_some(pane.id)
-        });
+        let mut matches = self
+            .tabs
+            .iter()
+            .flat_map(|tab| &tab.panes)
+            .filter_map(|pane| {
+                if pane.cwd_external {
+                    return None;
+                }
+                let widget = pane
+                    .terminal
+                    .term_view()
+                    .map(|view| view.widget())
+                    .unwrap_or_else(|| pane.terminal.widget());
+                (crate::eva_companion::native_pane_id(&widget).as_deref() == Some(pane_uuid))
+                    .then_some(pane.id)
+            });
         let Some(pane_id) = matches.next().filter(|_| matches.next().is_none()) else {
             return false;
         };
@@ -2226,7 +2232,9 @@ impl AppModel {
         if tab == self.active {
             let delta = pane as i32 - self.tabs[tab].active_pane as i32;
             if delta == 0 {
-                self.tabs[tab].panes[pane].terminal.emit(VteInput::GrabFocus);
+                self.tabs[tab].panes[pane]
+                    .terminal
+                    .emit(VteInput::GrabFocus);
             } else {
                 self.cycle_pane_focus(delta);
             }

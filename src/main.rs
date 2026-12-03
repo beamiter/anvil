@@ -367,6 +367,8 @@ fn organism_focus_transfer_required(
     hides_previous || previous_pane != next_pane
 }
 
+type PreviewTreeFileHandler = Box<dyn Fn(std::path::PathBuf, Option<local_preview::RemoteSource>)>;
+
 // `file_tree_store: gtk::TreeStore` uses the GTK4 TreeStore family deprecated in
 // 4.10; it stays functional and a ColumnView rewrite is out of scope.
 #[allow(deprecated)]
@@ -530,7 +532,7 @@ struct AppModel {
     /// Right-side stack holding the AI Chats panel and the agent Tasks panel;
     /// it is the `ai_paned` end child, so both share the persisted width.
     side_stack: gtk::Stack,
-    preview_tree_file: Option<Box<dyn Fn(std::path::PathBuf, Option<local_preview::RemoteSource>)>>,
+    preview_tree_file: Option<PreviewTreeFileHandler>,
     tasks_panel: Controller<dialogs::tasks_panel::TasksPanelModel>,
     tasks_panel_visible: std::cell::Cell<bool>,
     /// Native Codex agent task domain: the reducer, the app-server runtime,
@@ -543,7 +545,10 @@ struct AppModel {
     selected_task: Option<crate::agent_task::TaskId>,
     pending_task_creation: Option<crate::agent_task_ui::PendingTaskCreation>,
     #[cfg(feature = "eva-handoff-recovery")]
-    pending_eva_save: Option<(crate::agent_task::TaskId, crate::agent_task_ui::TaskProjectRequest)>,
+    pending_eva_save: Option<(
+        crate::agent_task::TaskId,
+        crate::agent_task_ui::TaskProjectRequest,
+    )>,
     /// Validation cwd pins retained between tab spawn and PaneLaunched so the
     /// child enters the worktree through the validated descriptor.
     pending_validation_pins:
@@ -1709,9 +1714,10 @@ impl SimpleComponent for AppModel {
             attention_sender.input(AppMsg::EvaInspectTask(item));
         });
         let project_sender = sender.clone();
-        let project_navigation: eva_companion::ProjectNavigationSink = std::rc::Rc::new(move |request| {
-            project_sender.input(AppMsg::EvaContinueProject(request));
-        });
+        let project_navigation: eva_companion::ProjectNavigationSink =
+            std::rc::Rc::new(move |request| {
+                project_sender.input(AppMsg::EvaContinueProject(request));
+            });
         eva_companion::install_with_handoffs(
             root.upcast_ref(),
             &workspace_body,
@@ -3100,7 +3106,7 @@ impl SimpleComponent for AppModel {
                         ) {
                             Ok(host) => host,
                             Err(error) => {
-                                self.show_toast(&error.to_string());
+                                self.show_toast(error.to_string());
                                 return;
                             }
                         };

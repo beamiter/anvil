@@ -7981,6 +7981,7 @@ impl ActiveBlock {
         #[cfg(anvil_shared_terminal)]
         if let Some(terminal) = self.shared_terminal() {
             terminal.output().reset_prompt(preserve_scrollback);
+            #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             return;
         }
         #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]

@@ -183,6 +183,12 @@ const ARCHIVE_BLOCKED: &str =
     "Stop the Agent and wait for any running validation before hiding this task.";
 
 impl AppModel {
+    fn task_interrupted(&self, id: TaskId) -> bool {
+        self.agent_runtime.workspace_row(id).is_some_and(|row| {
+            row.attention() == Some(jterm_core::agent_workspace::WorkspaceAttention::Interrupted)
+        })
+    }
+
     fn task_provider_name(&self, task_id: TaskId) -> &'static str {
         self.task_manager
             .get(task_id)
@@ -202,6 +208,13 @@ impl AppModel {
     ) {
         use crate::task_announcements::TaskAnnouncementSnapshot;
         use relm4::gtk::prelude::Cast;
+        let interrupted_tasks: std::collections::HashSet<_> = self
+            .task_manager
+            .tasks()
+            .iter()
+            .filter(|task| self.task_interrupted(task.id))
+            .map(|task| task.id)
+            .collect();
         let snapshots = self
             .task_manager
             .tasks()
@@ -209,6 +222,7 @@ impl AppModel {
             .map(|task| TaskAnnouncementSnapshot {
                 id: task.id,
                 status: task.status,
+                interrupted: interrupted_tasks.contains(&task.id),
                 terminal: task.terminal_session_id.clone(),
                 validation_attempt: task.validation.attempt,
                 validation_status: task.validation.status,
@@ -240,6 +254,7 @@ impl AppModel {
             crate::eva_companion::report_agent_tasks(
                 self.window.upcast_ref(),
                 self.task_manager.tasks(),
+                |id| self.task_interrupted(id),
             );
         }
         self.refresh_workspace_task_overview();
@@ -293,15 +308,20 @@ impl AppModel {
     pub(crate) fn install_workspace_task_wake(&mut self, sender: &ComponentSender<AppModel>) {
         let hint = jterm_core::agent_workspace::native_catalog_hint_path().ok();
         let sender = sender.input_sender().clone();
-        let (watch, wake) = jterm_gtk_view::WorkspaceChangeWatch::watch(hint.as_deref(), move |changed| {
-            let _ = sender.send(AppMsg::WorkspaceTasksReady(changed));
-        });
+        let (watch, wake) =
+            jterm_gtk_view::WorkspaceChangeWatch::watch(hint.as_deref(), move |changed| {
+                let _ = sender.send(AppMsg::WorkspaceTasksReady(changed));
+            });
         self.agent_runtime.set_hosted_reply_wake(wake);
         self.workspace_task_watch = Some(watch);
     }
 
     #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
-    pub(crate) fn workspace_tasks_ready(&mut self, changed: bool, sender: &ComponentSender<AppModel>) {
+    pub(crate) fn workspace_tasks_ready(
+        &mut self,
+        changed: bool,
+        sender: &ComponentSender<AppModel>,
+    ) {
         if changed {
             self.agent_runtime.invalidate_hosted_catalog();
         }
@@ -333,9 +353,16 @@ impl AppModel {
             let report = self.agent_runtime.poll(&mut self.task_manager, policy);
             #[cfg(feature = "eva-handoff-recovery")]
             for outcome in self.agent_runtime.take_eva_draft_outcomes() {
-                if self.pending_eva_save.as_ref().is_some_and(|(id, _)| *id == outcome.task_id) {
+                if self
+                    .pending_eva_save
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == outcome.task_id)
+                {
                     let (_, request) = self.pending_eva_save.take().expect("matched Eva draft");
-                    self.finish_task_registration(Some(request), outcome.result.map(|()| outcome.task_id));
+                    self.finish_task_registration(
+                        Some(request),
+                        outcome.result.map(|()| outcome.task_id),
+                    );
                 }
             }
             #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
@@ -745,10 +772,13 @@ impl AppModel {
                 Ok(()) => {
                     // Keep it selected so the restored task is easy to find.
                     self.selected_task = Some(task_id);
-                    let state = self
-                        .task_manager
-                        .get(task_id)
-                        .map_or("restored", |task| task.status.label());
+                    let state = if self.task_interrupted(task_id) {
+                        "Result unconfirmed"
+                    } else {
+                        self.task_manager
+                            .get(task_id)
+                            .map_or("restored", |task| task.status.label())
+                    };
                     self.show_toast(format!("Task restored · {state}"));
                 }
                 Err(error) => self.show_toast(error.to_string()),
@@ -913,8 +943,10 @@ impl AppModel {
         sender: &ComponentSender<AppModel>,
     ) {
         #[cfg(feature = "eva-handoff-recovery")]
-        if self.pending_eva_save.is_some() || (request.draft.eva_operation.is_some()
-            && !request.draft.provider.supports_native_driver()) {
+        if self.pending_eva_save.is_some()
+            || (request.draft.eva_operation.is_some()
+                && !request.draft.provider.supports_native_driver())
+        {
             let message = if self.pending_eva_save.is_some() {
                 "Another Eva task is being saved."
             } else {
@@ -1058,13 +1090,20 @@ impl AppModel {
         };
         #[cfg(feature = "eva-handoff-recovery")]
         if let Some((request, operation)) = project_request.as_ref().and_then(|request| {
-            request.draft.eva_operation.as_deref().map(|operation| (request, operation))
+            request
+                .draft
+                .eva_operation
+                .as_deref()
+                .map(|operation| (request, operation))
         }) {
             use relm4::gtk::prelude::*;
-            let binding = crate::eva_companion::handoff_binding(self.window.upcast_ref(), operation);
+            let binding =
+                crate::eva_companion::handoff_binding(self.window.upcast_ref(), operation);
             let saved = match (binding, prepared.brief) {
-                (Some(binding), Some(brief)) => self.agent_runtime
-                    .save_eva_draft(new_task, brief, binding).map_err(|error| error.to_string()),
+                (Some(binding), Some(brief)) => self
+                    .agent_runtime
+                    .save_eva_draft(new_task, brief, binding)
+                    .map_err(|error| error.to_string()),
                 _ => Err("The Eva handoff is no longer available. Reopen it from Eva.".into()),
             };
             match saved {
@@ -1529,6 +1568,8 @@ impl AppModel {
                     .tasks()
                     .iter()
                     .find(|t| Some(t.id) == self.selected_task),
+                self.selected_task
+                    .is_some_and(|id| self.task_interrupted(id)),
             );
         }
         self.refresh_workspace_task_overview();
@@ -1559,6 +1600,7 @@ impl AppModel {
                 title: task.title.clone(),
                 provider: task.provider,
                 status: task.status,
+                interrupted: self.task_interrupted(task.id),
                 runtime_kind: task.runtime_kind,
                 branch: task.branch.clone(),
                 has_agent_terminal: task
@@ -1730,11 +1772,13 @@ impl AppModel {
                     .task_manager
                     .native_terminal_fallback_eligible(task_id)
                     .is_ok();
+        let interrupted = self.task_interrupted(task_id);
         let mut status_line = row_status_line(&TaskRowSnapshot {
             id: task.id,
             title: task.title.clone(),
             provider: task.provider,
             status: task.status,
+            interrupted,
             runtime_kind: task.runtime_kind,
             branch: task.branch.clone(),
             has_agent_terminal: task.terminal_session_id.is_some(),
@@ -1814,7 +1858,7 @@ impl AppModel {
                 text: self.agent_diff.state().text.clone(),
             });
 
-        let mut inspector = agent_task_ui::task_inspector_text(task);
+        let mut inspector = agent_task_ui::task_inspector_text(task, interrupted);
         if let Some(history) = validation_history_preview(
             None,
             self.agent_runtime.hosted_validation_snapshot(task_id),
@@ -1843,18 +1887,27 @@ impl AppModel {
             can_restore: archived && task.archived_from.is_some(),
             title: task.title.clone(),
             status_line,
+            interrupted,
             branch: task.branch.clone(),
             inspector,
             validation_status: task.validation.status,
-            guidance: crate::agent_task::TaskGuidance::from_task(
-                task,
-                crate::agent_task::DashboardActivity {
-                    has_agent_terminal: can_focus_terminal,
-                    has_validation_terminal: can_focus_validation,
-                    has_active_agent_stream: has_stream,
-                    native_preparing,
-                },
-            ),
+            guidance: if interrupted {
+                crate::agent_task::TaskGuidance {
+                    title: "Review the unconfirmed result",
+                    detail: agent_task_ui::INTERRUPTED_TASK_REVIEW,
+                    reason: None,
+                }
+            } else {
+                crate::agent_task::TaskGuidance::from_task(
+                    task,
+                    crate::agent_task::DashboardActivity {
+                        has_agent_terminal: can_focus_terminal,
+                        has_validation_terminal: can_focus_validation,
+                        has_active_agent_stream: has_stream,
+                        native_preparing,
+                    },
+                )
+            },
             native_label: if self.agent_runtime.can_resume_codex(task_id) {
                 "Resume native".into()
             } else {

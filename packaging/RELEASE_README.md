@@ -79,3 +79,20 @@ the packager's PATH. It is not proof of the prebuilt binary's source revision or
 build compiler. The binary is copied as supplied, not inspected for provenance.
 With an explicit TARGET, packaging without an available compiler records
 `rustc=unknown` and emits a warning. The existing five metadata keys are retained.
+
+## Durable Eva handoff build profile
+
+Normal Cargo defaults include `shared-terminal` and `eva-handoff-recovery`.
+The ordinary source installer, `make build`, `make package`, `make run`, and
+tagged release builds therefore retain Eva operation-to-task associations and
+wait for Workspace Save acknowledgement. This does not enable the Agent Tasks
+setting, approve a request, start a Provider, or change owner/admission policy.
+
+The explicit legacy compatibility profile is
+`cargo build --no-default-features --features shared-terminal --locked`; its
+in-memory Eva draft path does not provide restart-safe handoff acknowledgement.
+Default production and explicit compatibility profiles require separate adapter
+tests. Prebuilt `--binary` installation and `package-release.sh` do not rebuild
+or certify input features: retain the actual Cargo artifact receipt. Nix-built
+binaries require their Nix runtime closure; portable archives require a system
+GTK toolchain.

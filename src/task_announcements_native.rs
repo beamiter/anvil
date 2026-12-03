@@ -49,6 +49,7 @@ impl Fixture {
                 .map(|task| TaskAnnouncementSnapshot {
                     id: task.id,
                     status: task.status,
+                    interrupted: false,
                     terminal: task.terminal_session_id.clone(),
                     validation_attempt: task.validation.attempt,
                     validation_status: task.validation.status,
