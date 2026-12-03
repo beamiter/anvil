@@ -1008,6 +1008,7 @@ mod tests {
         let pid = runtime.child_pid().unwrap();
         assert!(pane.pty().is_none(), "no frontend-owned PTY fallback");
         let window = gtk::Window::new();
+        window.set_default_size(640, 480);
         window.set_child(Some(&terminal.widget));
         window.present();
         let wait = |predicate: &dyn Fn() -> bool| {
