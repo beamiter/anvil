@@ -65,6 +65,7 @@ type ActionCallback = Rc<RefCell<Box<dyn Fn(TaskPanelAction)>>>;
 pub(crate) struct RepairControls {
     pub root: gtk::Expander,
     source: gtk::DropDown,
+    source_label: gtk::Label,
     review: gtk::Button,
     inspect_pending: gtk::Button,
     text: gtk::TextView,
@@ -87,7 +88,14 @@ impl RepairControls {
         root.set_visible(false);
         let body = gtk::Box::new(gtk::Orientation::Vertical, 6);
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        let source = gtk::DropDown::from_strings(&[]);
+        let source = gtk::DropDown::from_strings(&["Choose an accepted repair task"]);
+        let source_label = gtk::Label::new(Some("Accepted repair task"));
+        source_label.set_xalign(0.0);
+        source_label.set_mnemonic_widget(Some(&source));
+        source.update_relation(&[gtk::accessible::Relation::LabelledBy(&[
+            source_label.upcast_ref()
+        ])]);
+        body.append(&source_label);
         source.set_hexpand(true);
         source.set_tooltip_text(Some("Choose an accepted repair task"));
         source.update_property(&[gtk::accessible::Property::Label("Accepted repair task")]);
@@ -126,6 +134,7 @@ impl RepairControls {
         let controls = Self {
             root,
             source,
+            source_label,
             review,
             inspect_pending,
             text,
@@ -154,7 +163,7 @@ impl RepairControls {
                 .state
                 .borrow()
                 .candidates
-                .get(source.selected() as usize)
+                .get(source.selected().wrapping_sub(1) as usize)
                 .map(|(id, _)| *id);
             {
                 let mut state = c.state.borrow_mut();
@@ -282,7 +291,9 @@ impl RepairControls {
         };
         if changed {
             self.synchronizing.set(true);
-            let labels: Vec<&str> = candidates.iter().map(|(_, label)| label.as_str()).collect();
+            let labels: Vec<&str> = std::iter::once("Choose an accepted repair task")
+                .chain(candidates.iter().map(|(_, label)| label.as_str()))
+                .collect();
             self.source.set_model(Some(&gtk::StringList::new(&labels)));
             let position = source
                 .and_then(|id| {
@@ -290,8 +301,8 @@ impl RepairControls {
                         .iter()
                         .position(|(candidate, _)| *candidate == id)
                 })
-                .map(|i| i as u32)
-                .unwrap_or(gtk::INVALID_LIST_POSITION);
+                .map(|i| i as u32 + 1)
+                .unwrap_or(0);
             self.source.set_selected(position);
             self.synchronizing.set(false);
         }
@@ -400,6 +411,7 @@ impl RepairControls {
                 ""
             }));
         self.source.set_visible(!pending);
+        self.source_label.set_visible(!pending);
         self.review.set_visible(!pending);
         self.source.set_sensitive(!busy);
         self.review.set_sensitive(
@@ -483,10 +495,18 @@ mod tests {
             error: None,
         };
         controls.sync(Some(target), Some(&view));
-        assert_eq!(controls.source.selected(), gtk::INVALID_LIST_POSITION);
+        assert_eq!(controls.source.selected(), 0);
+        let selected = controls
+            .source
+            .selected_item()
+            .unwrap()
+            .downcast::<gtk::StringObject>()
+            .unwrap();
+        assert_eq!(selected.string(), "Choose an accepted repair task");
+        assert_eq!(controls.source_label.label(), "Accepted repair task");
         assert!(!controls.review.is_sensitive());
         assert!(actions.borrow().is_empty());
-        controls.source.set_selected(0);
+        controls.source.set_selected(1);
         assert!(controls.review.is_sensitive());
         controls.review.emit_clicked();
         assert!(
@@ -506,10 +526,10 @@ mod tests {
             TaskPanelAction::ApplyRepair(_, _, token) => token.clone(),
             _ => panic!("apply action missing"),
         };
-        controls.source.set_selected(gtk::INVALID_LIST_POSITION);
+        controls.source.set_selected(0);
         assert!(!queued.claim());
         assert!(!controls.consent.is_active());
-        controls.source.set_selected(0);
+        controls.source.set_selected(1);
         controls.sync(Some(target), Some(&view));
         controls.consent.set_active(true);
         view.review.as_mut().unwrap().digest = "b".repeat(64);
