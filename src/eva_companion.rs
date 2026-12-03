@@ -379,6 +379,12 @@ struct State {
     selection_review: Option<host::SelectionEvidence>,
     memory_context: Option<host::ContextRef>,
     memory_review: Option<(host::ContextRef, host::MemoryReview)>,
+    memory_typed_request: Option<(
+        host::ContextRef,
+        host::MemoryChange,
+        host::MemoryManagementKind,
+    )>,
+    memory_entry_kind: Option<host::MemoryManagementKind>,
     memory_entry: Option<host::MemoryEntry>,
     memory_details: gtk::glib::WeakRef<gtk::Label>,
     memory_next: Option<i64>,
@@ -683,6 +689,8 @@ fn install_bound(
         selection_review: None,
         memory_context: None,
         memory_review: None,
+        memory_typed_request: None,
+        memory_entry_kind: None,
         memory_entry: None,
         memory_details: gtk::glib::WeakRef::new(),
         memory_next: None,
@@ -2176,6 +2184,7 @@ fn install_bound(
                 host::Reply::MemoryReview { context, review } => {
                     if s.memory_context.as_ref() == Some(&context)
                         && s.current_context.as_ref() == Some(&context)
+                        && s.memory_typed_request.is_none()
                     {
                         s.clear_memory_details();
                         memory.status.set_text(&format!(
@@ -2183,6 +2192,33 @@ fn install_bound(
                             context.host_id,
                             context.pane_id,
                             host::work_card::memory_review_text(&review),
+                            review.digest
+                        ));
+                        s.memory_review = Some((context, review));
+                        memory.approve.set_sensitive(true);
+                    }
+                }
+                host::Reply::MemoryTypedReview {
+                    context,
+                    kind,
+                    review,
+                } => {
+                    if s.current_context.as_ref() == Some(&context)
+                        && s.memory_context.as_ref() == Some(&context)
+                        && scope_rules::accepts_typed_memory_review(
+                            s.current_context.as_ref(),
+                            s.memory_typed_request.as_ref(),
+                            &context,
+                            kind,
+                            &review,
+                        )
+                    {
+                        s.clear_memory_details();
+                        memory.status.set_text(&format!(
+                            "Review exact change · source {} / {}\n{}\nDigest {}",
+                            context.host_id,
+                            context.pane_id,
+                            host::work_card::typed_memory_review_text(kind, &review),
                             review.digest
                         ));
                         s.memory_review = Some((context, review));
@@ -2203,6 +2239,7 @@ fn install_bound(
                     s.clear_memory_details();
                     memory.approve.set_sensitive(false);
                     s.memory_review = None;
+                    s.memory_typed_request = None;
                 }
                 reply => {
                     let Some(page) = host::work_card::memory_management_page(reply) else {
@@ -2214,7 +2251,16 @@ fn install_bound(
                     {
                         memory.approve.set_sensitive(false);
                         s.memory_next = page.next_before_id;
+                        s.memory_entry_kind = None;
                         s.memory_entry = page.entries.into_iter().next().map(|row| {
+                            s.memory_entry_kind =
+                                row.metadata.as_ref().map(|metadata| metadata.kind);
+                            memory.kind.set_selected(
+                                MEMORY_KINDS
+                                    .iter()
+                                    .position(|kind| Some(*kind) == s.memory_entry_kind)
+                                    .unwrap_or(0) as u32,
+                            );
                             memory
                                 .details
                                 .set_text(&host::work_card::memory_detail_lines(&row).join("\n"));
@@ -2286,6 +2332,7 @@ fn install_bound(
             }
             s.invalidate_memory_management();
             s.memory_review = None;
+            s.memory_typed_request = None;
             s.selection_request = None;
             s.selection_review = None;
             selection_details.set_visible(false);
@@ -3116,6 +3163,7 @@ pub(crate) fn observe_task(
                             };
                             s.register_context(context);
                             s.memory_review = None;
+                            s.memory_typed_request = None;
                             s.memory_context = None;
                         }
                         s.client.send(Request::TaskObservation {
@@ -3391,11 +3439,20 @@ fn safe_edge(
     None
 }
 
+const MEMORY_KINDS: [host::MemoryManagementKind; 5] = [
+    host::MemoryManagementKind::Note,
+    host::MemoryManagementKind::Preference,
+    host::MemoryManagementKind::ProjectKnowledge,
+    host::MemoryManagementKind::Experience,
+    host::MemoryManagementKind::Procedure,
+];
+
 struct MemoryUi {
     status: gtk::Label,
     details: gtk::Label,
     key: gtk::Entry,
     value: gtk::Entry,
+    kind: gtk::DropDown,
     approve: gtk::Button,
     discovered: gtk::DropDown,
     persisted: gtk::DropDown,
@@ -3624,7 +3681,7 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
             if !scope_rules::accepts_review(s.current_context.as_ref(),s.scope_request.as_ref(),&context,&scope) {status.set_text("Context changed. Review access again.");return;}
             s.client.send(Request::MemoryScopeApprove{context:context.clone(),review_id,digest});
             s.clear_memory_details();
-            s.managed_scope=Some(scope.clone()); s.memory_review=None; s.memory_entry=None; s.memory_next=None; s.memory_context=Some(context.clone()); s.listed_scope=Some(scope.clone());
+            s.managed_scope=Some(scope.clone()); s.memory_review=None;s.memory_typed_request=None; s.memory_entry=None; s.memory_next=None; s.memory_context=Some(context.clone()); s.listed_scope=Some(scope.clone());
             s.client.send(Request::MemoryList{context,scope:scope.clone(),query:String::new(),before_id:None});
             status.set_text(&format!("Managing {:?} only. View/save/edit/delete/clear below target this scope, never the active task.",scope));
         });
@@ -3652,12 +3709,17 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
         .placeholder_text("Memory key, e.g. prefer_quiet")
         .max_length(128)
         .build();
+    key.update_property(&[gtk::accessible::Property::Label("Memory key")]);
     panel.append(&key);
     let value = gtk::Entry::builder()
         .placeholder_text("Memory value / edited value")
         .max_length(8192)
         .build();
+    value.update_property(&[gtk::accessible::Property::Label("Memory value")]);
     panel.append(&value);
+    let kind = gtk::DropDown::from_strings(&MEMORY_KINDS.map(host::work_card::memory_kind_label));
+    kind.update_property(&[gtk::accessible::Property::Label("Memory kind")]);
+    panel.append(&kind);
     let selected_scope: Rc<dyn Fn() -> Option<host::MemoryScope>> = {
         let scope = scope.clone();
         let state = state.clone();
@@ -3732,6 +3794,7 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
             };
             let context = memory_context(&mut s, &scope);
             s.memory_review = None;
+            s.memory_typed_request = None;
             s.memory_context = Some(context.clone());
             s.client.send(Request::MemoryPropose { context, change });
         });
@@ -3742,7 +3805,7 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
         let state = state.clone();
         let get = selected_scope.clone();
         let status = status.clone();
-        button.connect_clicked(move |_|{let Some(scope)=get()else{status.set_text("Select a real task, assign a named project to this pane, or explicitly choose Global.");return;};let mut s=state.borrow_mut();let context=memory_context(&mut s,&scope);s.memory_review=None;s.memory_context=Some(context.clone());s.listed_scope=Some(scope.clone());let before_id=if next{s.memory_next}else{None};s.client.send(Request::MemoryList{context,scope,query:String::new(),before_id});});
+        button.connect_clicked(move |_|{let Some(scope)=get()else{status.set_text("Select a real task, assign a named project to this pane, or explicitly choose Global.");return;};let mut s=state.borrow_mut();let context=memory_context(&mut s,&scope);s.memory_review=None;s.memory_typed_request=None;s.memory_context=Some(context.clone());s.listed_scope=Some(scope.clone());let before_id=if next{s.memory_next}else{None};s.client.send(Request::MemoryList{context,scope,query:String::new(),before_id});});
         panel.append(&button);
     }
     let propose = gtk::Button::with_label("Review save / edit");
@@ -3751,6 +3814,7 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
         let get = selected_scope.clone();
         let key = key.clone();
         let value = value.clone();
+        let kind = kind.clone();
         let status = status.clone();
         propose.connect_clicked(move |_| {
             let Some(scope) = get() else {
@@ -3766,11 +3830,23 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
             let mut s = state.borrow_mut();
             let context = memory_context(&mut s, &scope);
             s.memory_review = None;
+            s.memory_typed_request = None;
             s.memory_context = Some(context.clone());
             let existing = s
                 .memory_entry
                 .as_ref()
                 .filter(|entry| entry.key == key && entry.scope == scope);
+            let Some(kind) = MEMORY_KINDS.get(kind.selected() as usize).copied() else {
+                return;
+            };
+            let typed = kind != host::MemoryManagementKind::Note
+                || (existing.is_some()
+                    && s.memory_entry_kind
+                        .is_some_and(|kind| kind != host::MemoryManagementKind::Note));
+            if typed && !s.client.gate.memory_typed_supported() {
+                status.set_text("Update the Eva coordinator to review this memory kind.");
+                return;
+            }
             let change = host::MemoryChange::Put {
                 scope,
                 key,
@@ -3779,7 +3855,16 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
                 expected_revision: existing.map(|entry| entry.revision),
                 expires_at: existing.and_then(|entry| entry.expires_at),
             };
-            s.client.send(Request::MemoryPropose { context, change });
+            if typed {
+                s.memory_typed_request = Some((context.clone(), change.clone(), kind));
+                s.client.send(Request::MemoryProposeTyped {
+                    context,
+                    change,
+                    kind,
+                });
+            } else {
+                s.client.send(Request::MemoryPropose { context, change });
+            }
         });
     }
     panel.append(&propose);
@@ -3804,6 +3889,7 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
             match s.dialogue_save.proposal(&turn, &context, scope) {
                 Ok(change) => {
                     s.memory_review = None;
+                    s.memory_typed_request = None;
                     s.memory_context = Some(context.clone());
                     s.client.send(Request::MemoryPropose { context, change });
                     status.set_text(
@@ -3841,6 +3927,7 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
                 return;
             };
             s.memory_review = None;
+            s.memory_typed_request = None;
             s.memory_context = Some(context.clone());
             if let Err(reason) = s.client.request_voice_text_review(&context, scope) {
                 voice_status.set_text(reason);
@@ -3892,6 +3979,7 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
                 }
             };
             s.memory_review = None;
+            s.memory_typed_request = None;
             s.memory_context = Some(context.clone());
             s.client.send(Request::MemoryPropose { context, change });
         });
@@ -3906,6 +3994,7 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
             if let Some((context, review)) = s.memory_review.clone() {
                 if s.current_context.as_ref() != Some(&context) {
                     s.memory_review = None;
+                    s.memory_typed_request = None;
                     button.set_sensitive(false);
                     return;
                 }
@@ -3925,6 +4014,7 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
         let approve = approve.clone();
         cancel.connect_clicked(move |_| {
             let mut s = state.borrow_mut();
+            s.memory_typed_request = None;
             if let Some((_, review)) = s.memory_review.take() {
                 s.client.send(Request::MemoryCancel {
                     review_id: review.id,
@@ -3949,6 +4039,7 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
         details,
         key,
         value,
+        kind,
         approve,
         discovered,
         persisted,
@@ -4647,6 +4738,7 @@ impl State {
         self.scope_request = None;
         self.scope_review = None;
         self.memory_review = None;
+        self.memory_typed_request = None;
         self.memory_context = None;
         self.memory_entry = None;
         self.memory_next = None;

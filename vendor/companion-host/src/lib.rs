@@ -156,6 +156,7 @@ pub struct HostGate {
     dialogue_progress_supported: bool,
     memory_management_metadata_supported: bool,
     memory_confidence_supported: bool,
+    memory_typed_supported: bool,
     workspace_context_supported: bool,
     owner_diagnostics_supported: bool,
     #[cfg(target_os = "linux")]
@@ -205,6 +206,7 @@ impl HostGate {
             dialogue_progress_supported: false,
             memory_management_metadata_supported: false,
             memory_confidence_supported: false,
+            memory_typed_supported: false,
             workspace_context_supported: false,
             owner_diagnostics_supported: false,
             #[cfg(target_os = "linux")]
@@ -246,6 +248,10 @@ impl HostGate {
     /// Whether the current connection can review confidence assessments.
     pub fn memory_confidence_supported(&self) -> bool {
         self.memory_confidence_supported
+    }
+    /// Whether the current coordinator supports reviewed typed memory edits.
+    pub fn memory_typed_supported(&self) -> bool {
+        self.memory_typed_supported
     }
     pub fn workspace_context_supported(&self) -> bool {
         self.workspace_context_supported
@@ -454,6 +460,7 @@ impl HostGate {
         self.dialogue_progress_supported = false;
         self.memory_management_metadata_supported = false;
         self.memory_confidence_supported = false;
+        self.memory_typed_supported = false;
         self.workspace_context_supported = false;
         self.owner_diagnostics_supported = false;
         #[cfg(target_os = "linux")]
@@ -511,6 +518,7 @@ impl HostGate {
                     features.contains(&HostFeature::MemoryManagementMetadataV1);
                 self.memory_confidence_supported =
                     features.contains(&HostFeature::MemoryConfidenceV1);
+                self.memory_typed_supported = features.contains(&HostFeature::MemoryTypedV1);
                 self.workspace_context_supported =
                     features.contains(&HostFeature::WorkspaceContextV1);
                 self.owner_diagnostics_supported =
@@ -1040,6 +1048,7 @@ const COMMON_EXTENSIONS: &[HostFeature] = &[
     HostFeature::WaylandOwnerLocationV1,
     HostFeature::MemoryConfidenceV1,
     HostFeature::WorkspaceContextV1,
+    HostFeature::MemoryTypedV1,
 ];
 /// The first `level` features a modern host asks for. An older coordinator
 /// rejects a longer list as a schema error before admission; the worker then
@@ -1587,6 +1596,17 @@ impl SharedHost {
                             return true;
                         }
                     }
+                    if matches!(&r, Reply::MemoryTypedReview { review, .. }
+                        if !self.gate.memory_typed_supported()
+                            || !matches!(review.change, MemoryChange::Put { .. }))
+                    {
+                        self.gate.disconnect();
+                        self.gate.status =
+                            "Invalid typed memory review; reconnect and review again".into();
+                        self.failed = true;
+                        self.stop_worker();
+                        return true;
+                    }
                     if matches!(&r, Reply::MemoryListWithMetadata { .. })
                         && !self.gate.memory_management_metadata_supported
                     {
@@ -1597,6 +1617,7 @@ impl SharedHost {
                         Reply::MemoryList { .. }
                             | Reply::MemoryListWithMetadata { .. }
                             | Reply::MemoryReview { .. }
+                            | Reply::MemoryTypedReview { .. }
                             | Reply::MemoryResult { .. }
                             | Reply::MemoryScopeReview { .. }
                             | Reply::TaskScopes { .. }
@@ -1827,7 +1848,10 @@ impl SharedHost {
         self.memory.pop_front()
     }
     pub fn send(&mut self, request: Request) {
-        if self.failed {
+        if self.failed
+            || (matches!(request, Request::MemoryProposeTyped { .. })
+                && !self.gate.memory_typed_supported())
+        {
             return;
         }
         if self.plans.request(&request).is_err() {
@@ -2607,6 +2631,74 @@ mod modern_admission_tests {
     }
 
     #[test]
+    fn typed_memory_review_routes_only_negotiated_puts() {
+        for (negotiated, put) in [(true, true), (false, true), (true, false)] {
+            let (mut host, requests, events) = unthreaded_native_host();
+            host.gate.memory_typed_supported = negotiated;
+            let context = ContextRef {
+                host_id: "test".into(),
+                pane_id: "pane".into(),
+                task_id: None,
+                project_id: Some("project".into()),
+                revision: 1,
+            };
+            let scope = MemoryScope::Project("project".into());
+            let change = MemoryChange::Put {
+                scope: scope.clone(),
+                key: "build".into(),
+                value: "cargo test --locked".into(),
+                source_event_id: "verified".into(),
+                expected_revision: None,
+                expires_at: None,
+            };
+            let kind = MemoryManagementKind::Procedure;
+            host.send(Request::MemoryProposeTyped {
+                context: context.clone(),
+                change: change.clone(),
+                kind,
+            });
+            assert_eq!(requests.try_recv().is_ok(), negotiated);
+            events
+                .try_send(WorkerEvent::Reply(Reply::MemoryTypedReview {
+                    context: context.clone(),
+                    kind,
+                    review: MemoryReview {
+                        id: 1,
+                        digest: "digest".into(),
+                        generation: 1,
+                        change: if put {
+                            change
+                        } else {
+                            MemoryChange::Clear { scope }
+                        },
+                        target: None,
+                    },
+                }))
+                .unwrap();
+            assert!(host.poll());
+            if negotiated && put {
+                let Some(Reply::MemoryTypedReview {
+                    context: received,
+                    kind: received_kind,
+                    review,
+                }) = host.take_memory()
+                else {
+                    panic!("typed review was not delivered");
+                };
+                assert_eq!(received, context);
+                assert_eq!(received_kind, kind);
+                let text = work_card::typed_memory_review_text(kind, &review);
+                assert!(text.contains("Memory kind · Procedure"));
+                assert!(text.contains("build = cargo test --locked"));
+                assert!(!host.failed);
+            } else {
+                assert!(host.take_memory().is_none());
+                assert!(host.failed);
+            }
+        }
+    }
+
+    #[test]
     fn native_surface_stop_is_terminal_and_preserves_retirement_fence() {
         let (mut h, requests, events) = unthreaded_native_host();
         h.gate.body_submitted(9);
@@ -2746,6 +2838,23 @@ mod modern_admission_tests {
         assert!(!gate.memory_confidence_supported());
         gate.receive(accepted("n3", "boot"));
         assert!(!gate.memory_confidence_supported());
+    }
+
+    #[test]
+    fn typed_memory_controls_require_current_connection_negotiation() {
+        let mut gate = HostGate::new_modern(host());
+        let mut extended = accepted("typed", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut extended {
+            *features = worker_features(usize::MAX, false, false);
+            let legacy = &features[..features.len() - 1];
+            assert!(valid_host_features(legacy));
+            assert!(!legacy.contains(&HostFeature::MemoryTypedV1));
+        }
+        gate.receive(extended);
+        assert!(gate.memory_typed_supported());
+        gate.disconnect();
+        gate.receive(accepted("legacy", "boot"));
+        assert!(!gate.memory_typed_supported());
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! Pure management authority guards, shared by native callbacks and offscreen tests.
-use super::host::{ContextRef, MemoryScope};
+use super::host::{ContextRef, MemoryChange, MemoryManagementKind, MemoryReview, MemoryScope};
 pub fn same_origin(a: &ContextRef, b: &ContextRef) -> bool {
     a.host_id == b.host_id
         && a.pane_id == b.pane_id
@@ -22,6 +22,18 @@ pub fn accepts_review(
 ) -> bool {
     current == Some(origin) && requested.is_some_and(|(c, s)| c == origin && s == scope)
 }
+pub fn accepts_typed_memory_review(
+    current: Option<&ContextRef>,
+    requested: Option<&(ContextRef, MemoryChange, MemoryManagementKind)>,
+    origin: &ContextRef,
+    kind: MemoryManagementKind,
+    review: &MemoryReview,
+) -> bool {
+    current == Some(origin)
+        && requested.is_some_and(|(context, change, expected_kind)| {
+            context == origin && change == &review.change && *expected_kind == kind
+        })
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -33,6 +45,75 @@ mod tests {
             project_id: None,
             revision: 3,
         }
+    }
+    #[test]
+    fn typed_memory_receipt_requires_the_exact_requested_kind_change_and_context() {
+        let c = context();
+        let kind = MemoryManagementKind::ProjectKnowledge;
+        let change = MemoryChange::Put {
+            scope: MemoryScope::Project("project".into()),
+            key: "architecture".into(),
+            value: "Reviewed project decision".into(),
+            source_event_id: "user-review".into(),
+            expected_revision: Some(3),
+            expires_at: None,
+        };
+        let pending = (c.clone(), change.clone(), kind);
+        let mut review = MemoryReview {
+            id: 1,
+            digest: "a".repeat(64),
+            generation: 1,
+            change,
+            target: None,
+        };
+        assert!(accepts_typed_memory_review(
+            Some(&c),
+            Some(&pending),
+            &c,
+            kind,
+            &review
+        ));
+        assert!(!accepts_typed_memory_review(
+            Some(&c),
+            Some(&pending),
+            &c,
+            MemoryManagementKind::Procedure,
+            &review
+        ));
+        assert!(!accepts_typed_memory_review(
+            Some(&c),
+            None,
+            &c,
+            kind,
+            &review
+        ));
+        let mut changed = c.clone();
+        changed.revision += 1;
+        assert!(!accepts_typed_memory_review(
+            Some(&changed),
+            Some(&pending),
+            &c,
+            kind,
+            &review
+        ));
+        if let MemoryChange::Put {
+            scope,
+            value,
+            expected_revision,
+            ..
+        } = &mut review.change
+        {
+            *scope = MemoryScope::Project("other-project".into());
+            *value = "Different body".into();
+            *expected_revision = None;
+        }
+        assert!(!accepts_typed_memory_review(
+            Some(&c),
+            Some(&pending),
+            &c,
+            kind,
+            &review
+        ));
     }
     #[test]
     fn reconnect_keeps_last_scope_in_background_but_defers_to_active_pane_choice() {

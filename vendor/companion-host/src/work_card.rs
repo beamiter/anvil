@@ -64,13 +64,7 @@ pub fn memory_detail_lines(row: &MemoryManagementEntry) -> Vec<String> {
             MemoryManagementOrigin::User => "User entry",
             MemoryManagementOrigin::EvaSuggestion => "Eva suggestion",
         };
-        let kind = match metadata.kind {
-            MemoryManagementKind::Note => "Note",
-            MemoryManagementKind::Preference => "Preference",
-            MemoryManagementKind::ProjectKnowledge => "Project knowledge",
-            MemoryManagementKind::Experience => "Experience",
-            MemoryManagementKind::Procedure => "Procedure",
-        };
+        let kind = memory_kind_label(metadata.kind);
         lines.push(format!("{origin} · {kind}"));
         if !metadata.source_refs.is_empty() {
             lines.push(format!("Evidence · {}", metadata.source_refs.join(", ")));
@@ -103,6 +97,24 @@ pub fn memory_detail_lines(row: &MemoryManagementEntry) -> Vec<String> {
         None => "No expiration".into(),
     });
     lines
+}
+
+pub fn memory_kind_label(kind: MemoryManagementKind) -> &'static str {
+    match kind {
+        MemoryManagementKind::Note => "Note",
+        MemoryManagementKind::Preference => "Preference",
+        MemoryManagementKind::ProjectKnowledge => "Project knowledge",
+        MemoryManagementKind::Experience => "Experience",
+        MemoryManagementKind::Procedure => "Procedure",
+    }
+}
+
+pub fn typed_memory_review_text(kind: MemoryManagementKind, review: &MemoryReview) -> String {
+    format!(
+        "Memory kind · {}\n{}",
+        memory_kind_label(kind),
+        memory_review_text(review)
+    )
 }
 
 /// Parse the same explicit assessment inputs in each native memory panel.

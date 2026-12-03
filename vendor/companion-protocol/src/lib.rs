@@ -78,6 +78,9 @@ pub enum HostFeature {
     MemoryConfidenceV1,
     /// One-use reviewed project material packets with typed source revisions.
     WorkspaceContextV1,
+    /// Native authors can request and display an exact typed memory review.
+    /// Requires memory management metadata so edits can retain the saved kind.
+    MemoryTypedV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
@@ -103,7 +106,9 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
     if features.contains(&WaylandOwnerLocationV1) && !features.contains(&OwnerDiagnosticsV1) {
         return false;
     }
-    if features.contains(&MemoryConfidenceV1) && !features.contains(&MemoryManagementMetadataV1) {
+    if (features.contains(&MemoryConfidenceV1) || features.contains(&MemoryTypedV1))
+        && !features.contains(&MemoryManagementMetadataV1)
+    {
         return false;
     }
     let mut remaining = &features[required.len()..];
@@ -121,6 +126,7 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         WaylandOwnerLocationV1,
         MemoryConfidenceV1,
         WorkspaceContextV1,
+        MemoryTypedV1,
     ] {
         if remaining.first() == Some(&optional) {
             remaining = &remaining[1..];
@@ -2176,6 +2182,24 @@ mod tests {
             serde_json::to_value(&metadata).unwrap()["confidence"]["permille"],
             750
         );
+    }
+
+    #[test]
+    fn typed_memory_feature_requires_ordered_management_metadata() {
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            MemoryTypedV1,
+        ];
+        assert!(!valid_host_features(&features));
+        features.insert(5, MemoryManagementMetadataV1);
+        assert!(valid_host_features(&features));
+        features.push(WorkspaceContextV1);
+        assert!(!valid_host_features(&features));
     }
 
     #[test]
