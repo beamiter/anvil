@@ -4,8 +4,8 @@ pub use crate::provider_card::{
 };
 
 use companion_protocol::{
-    valid_conversation_transfer_code, ContextRef, MemoryManagementEntry, MemoryManagementKind,
-    MemoryManagementOrigin, MemoryScope, Reply, Request,
+    valid_conversation_transfer_code, ContextRef, MemoryChange, MemoryEntry, MemoryManagementEntry,
+    MemoryManagementKind, MemoryManagementOrigin, MemoryReview, MemoryScope, Reply, Request,
 };
 use std::time::{Duration, Instant};
 
@@ -75,6 +75,22 @@ pub fn memory_detail_lines(row: &MemoryManagementEntry) -> Vec<String> {
         if !metadata.source_refs.is_empty() {
             lines.push(format!("Evidence · {}", metadata.source_refs.join(", ")));
         }
+        if let Some(confidence) = &metadata.confidence {
+            lines.push(format!(
+                "Assessed confidence · {}/1000 · {}",
+                confidence.permille,
+                render_time(confidence.assessed_at)
+            ));
+            if let Some(effective) = confidence.effective_permille {
+                lines.push(format!("Current confidence · {effective}/1000"));
+            }
+            if let Some(half_life) = confidence.half_life_ms {
+                lines.push(format!(
+                    "Confidence half-life · {}",
+                    confidence_half_life_text(half_life)
+                ));
+            }
+        }
         lines.push(match metadata.updated_at {
             Some(timestamp) => format!("Last updated · {}", render_time(timestamp)),
             None => "Last update time unavailable".into(),
@@ -87,6 +103,153 @@ pub fn memory_detail_lines(row: &MemoryManagementEntry) -> Vec<String> {
         None => "No expiration".into(),
     });
     lines
+}
+
+/// Parse the same explicit assessment inputs in each native memory panel.
+/// Empty assessment and half-life fields request removal of the assessment.
+pub fn memory_confidence_change(
+    entry: &MemoryEntry,
+    assessment: &str,
+    half_life_days: &str,
+) -> Result<MemoryChange, &'static str> {
+    let assessment = assessment.trim();
+    let half_life_days = half_life_days.trim();
+    let confidence_permille = if assessment.is_empty() {
+        None
+    } else {
+        Some(
+            assessment
+                .parse::<u16>()
+                .ok()
+                .filter(|value| *value <= 1000)
+                .ok_or("Enter an integer confidence from 0 to 1000, or leave it empty to clear.")?,
+        )
+    };
+    let half_life_ms = if half_life_days.is_empty() {
+        None
+    } else {
+        if confidence_permille.is_none() {
+            return Err("Clear the half-life when clearing a confidence assessment.");
+        }
+        Some(
+            half_life_days
+                .parse::<u64>()
+                .ok()
+                .filter(|days| *days > 0)
+                .and_then(|days| days.checked_mul(86_400_000))
+                .filter(|millis| *millis <= i64::MAX as u64)
+                .ok_or("Enter a positive whole number of half-life days, or leave it empty.")?,
+        )
+    };
+    if entry.id <= 0 || entry.revision == 0 {
+        return Err("Reload this memory before assessing its confidence.");
+    }
+    Ok(MemoryChange::SetConfidence {
+        id: entry.id,
+        expected_revision: entry.revision,
+        confidence_permille,
+        half_life_ms,
+    })
+}
+
+/// Confidence approval requires the exact body and revision named by the change.
+pub fn valid_memory_confidence_review(review: &MemoryReview) -> bool {
+    let MemoryChange::SetConfidence {
+        id,
+        expected_revision,
+        confidence_permille,
+        half_life_ms,
+    } = &review.change
+    else {
+        return true;
+    };
+    *id > 0
+        && *expected_revision > 0
+        && confidence_permille.is_none_or(|score| score <= 1000)
+        && half_life_ms.is_none_or(|millis| millis > 0 && millis <= i64::MAX as u64)
+        && (half_life_ms.is_none() || confidence_permille.is_some())
+        && review
+            .target
+            .as_ref()
+            .is_some_and(|target| target.id == *id && target.revision == *expected_revision)
+}
+
+fn memory_scope_text(scope: &MemoryScope) -> String {
+    match scope {
+        MemoryScope::Global => "Global".into(),
+        MemoryScope::Project(id) => format!("Project {id}"),
+        MemoryScope::Task(id) => format!("Task {id}"),
+    }
+}
+
+fn confidence_half_life_text(millis: u64) -> String {
+    if millis == 86_400_000 {
+        "1 day".into()
+    } else if millis.is_multiple_of(86_400_000) {
+        format!("{} days", millis / 86_400_000)
+    } else {
+        format!("{millis} milliseconds")
+    }
+}
+
+/// Present the authored change and the coordinator's exact reviewed body.
+pub fn memory_review_text(review: &MemoryReview) -> String {
+    let mut text = match &review.change {
+        MemoryChange::SetConfidence {
+            confidence_permille,
+            half_life_ms,
+            ..
+        } => {
+            let mut text = match confidence_permille {
+                Some(score) => format!("Set assessed confidence to {score}/1000"),
+                None => "Clear the confidence assessment".into(),
+            };
+            text.push_str(&match half_life_ms {
+                Some(millis) => format!(
+                    "\nConfidence half-life · {}",
+                    confidence_half_life_text(*millis)
+                ),
+                None => "\nConfidence half-life · none".into(),
+            });
+            text
+        }
+        MemoryChange::Put {
+            scope,
+            key,
+            value,
+            source_event_id,
+            expected_revision,
+            expires_at,
+        } => {
+            format!(
+                "Save memory in {}\n{key} = {value}\nSource {source_event_id}\nExpected revision {}\nExpiration {}",
+                memory_scope_text(scope),
+                expected_revision.map_or_else(|| "new entry".into(), |revision| revision.to_string()),
+                expires_at.map_or_else(|| "none".into(), crate::history::local_time),
+            )
+        }
+        MemoryChange::Delete {
+            id,
+            expected_revision,
+        } => {
+            format!("Delete memory {id} · revision {expected_revision}")
+        }
+        MemoryChange::Clear { scope } => {
+            format!("Clear all memories in {}", memory_scope_text(scope))
+        }
+    };
+    if let Some(target) = &review.target {
+        text.push_str(&format!(
+            "\nMemory {} · {} · revision {}\n{} = {}\nSource {}",
+            target.id,
+            memory_scope_text(&target.scope),
+            target.revision,
+            target.key,
+            target.value,
+            target.source_event_id
+        ));
+    }
+    text
 }
 
 pub const FAILED_COMMAND_QUESTION: &str =
@@ -386,6 +549,107 @@ pub fn editable_dialogue_failure(status: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn confidence_entry() -> MemoryEntry {
+        MemoryEntry {
+            id: 12,
+            revision: 3,
+            scope: MemoryScope::Project("project".into()),
+            key: "build".into(),
+            value: "cargo test".into(),
+            source_event_id: "verified".into(),
+            consent_status: "confirmed".into(),
+            created_at: 1,
+            expires_at: None,
+        }
+    }
+
+    #[test]
+    fn confidence_input_retains_revision_and_validates_decay_bounds() {
+        let entry = confidence_entry();
+        assert_eq!(
+            memory_confidence_change(&entry, " 750 ", "30").unwrap(),
+            MemoryChange::SetConfidence {
+                id: 12,
+                expected_revision: 3,
+                confidence_permille: Some(750),
+                half_life_ms: Some(2_592_000_000),
+            }
+        );
+        assert!(matches!(
+            memory_confidence_change(&entry, "", "").unwrap(),
+            MemoryChange::SetConfidence {
+                confidence_permille: None,
+                half_life_ms: None,
+                ..
+            }
+        ));
+        for (score, days) in [
+            ("1001", ""),
+            ("-1", ""),
+            ("0.5", ""),
+            ("", "30"),
+            ("750", "0"),
+            ("750", "-1"),
+            ("750", "0.5"),
+            ("750", "18446744073709551615"),
+            ("750", "106751991168"),
+        ] {
+            assert!(
+                memory_confidence_change(&entry, score, days).is_err(),
+                "{score}/{days}"
+            );
+        }
+        assert!(memory_confidence_change(&entry, "0", "").is_ok());
+        assert!(memory_confidence_change(&entry, "1000", "").is_ok());
+    }
+
+    #[test]
+    fn confidence_review_shows_the_coordinator_bound_body_and_provenance() {
+        let entry = confidence_entry();
+        let review = MemoryReview {
+            id: 1,
+            digest: "digest".into(),
+            generation: 1,
+            change: memory_confidence_change(&entry, "750", "30").unwrap(),
+            target: Some(entry),
+        };
+        let text = memory_review_text(&review);
+        assert!(valid_memory_confidence_review(&review));
+        for expected in [
+            "750",
+            "Confidence half-life · 30 days",
+            "Project project",
+            "revision 3",
+            "build = cargo test",
+            "Source verified",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn confidence_review_rejects_missing_or_different_target_and_describes_clear() {
+        let entry = confidence_entry();
+        let mut review = MemoryReview {
+            id: 1,
+            digest: "digest".into(),
+            generation: 1,
+            change: memory_confidence_change(&entry, "", "").unwrap(),
+            target: None,
+        };
+        assert!(!valid_memory_confidence_review(&review));
+        review.target = Some(entry);
+        assert!(valid_memory_confidence_review(&review));
+        let text = memory_review_text(&review);
+        assert!(text.starts_with("Clear the confidence assessment"));
+        assert!(text.contains("Confidence half-life · none"));
+        review.target.as_mut().unwrap().revision += 1;
+        assert!(!valid_memory_confidence_review(&review));
+        review.target.as_mut().unwrap().revision -= 1;
+        review.target.as_mut().unwrap().id += 1;
+        assert!(!valid_memory_confidence_review(&review));
+    }
+
     #[test]
     fn legacy_memory_pages_keep_scope_and_do_not_invent_last_update() {
         let scope = MemoryScope::Project("repo".into());
@@ -430,8 +694,20 @@ mod tests {
             origin: MemoryManagementOrigin::EvaSuggestion,
             source_refs: vec!["evt:confirmed".into()],
             updated_at: Some(1_700_000_300_000),
+            confidence: None,
+        });
+        row.metadata.as_mut().unwrap().confidence = Some(companion_protocol::MemoryConfidence {
+            permille: 750,
+            assessed_at: 1_700_000_300_000,
+            half_life_ms: Some(86_400_000),
+            effective_permille: Some(375),
         });
         let details = memory_detail_lines(&row);
+        assert!(details
+            .iter()
+            .any(|line| line.starts_with("Assessed confidence · 750/1000")));
+        assert!(details.contains(&"Current confidence · 375/1000".to_owned()));
+        assert!(details.contains(&"Confidence half-life · 1 day".to_owned()));
         assert!(details.contains(&"Eva suggestion · Preference".to_owned()));
         assert!(details.contains(&format!(
             "Last updated · {}",

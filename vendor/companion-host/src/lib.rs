@@ -154,6 +154,7 @@ pub struct HostGate {
     conversation_transfer_supported: bool,
     dialogue_progress_supported: bool,
     memory_management_metadata_supported: bool,
+    memory_confidence_supported: bool,
     owner_diagnostics_supported: bool,
     #[cfg(target_os = "linux")]
     wayland_owner_supported: bool,
@@ -201,6 +202,7 @@ impl HostGate {
             conversation_transfer_supported: false,
             dialogue_progress_supported: false,
             memory_management_metadata_supported: false,
+            memory_confidence_supported: false,
             owner_diagnostics_supported: false,
             #[cfg(target_os = "linux")]
             wayland_owner_supported: false,
@@ -237,6 +239,10 @@ impl HostGate {
     /// The current connection negotiated `DialogueHistoryV1`.
     pub fn history_supported(&self) -> bool {
         self.history_supported
+    }
+    /// Whether the current connection can review confidence assessments.
+    pub fn memory_confidence_supported(&self) -> bool {
+        self.memory_confidence_supported
     }
     pub fn withdrawal_accepted(&self) -> bool {
         if self.modern {
@@ -441,6 +447,7 @@ impl HostGate {
         self.conversation_transfer_supported = false;
         self.dialogue_progress_supported = false;
         self.memory_management_metadata_supported = false;
+        self.memory_confidence_supported = false;
         self.owner_diagnostics_supported = false;
         #[cfg(target_os = "linux")]
         {
@@ -495,6 +502,8 @@ impl HostGate {
                     features.contains(&HostFeature::DialogueProgressV1);
                 self.memory_management_metadata_supported =
                     features.contains(&HostFeature::MemoryManagementMetadataV1);
+                self.memory_confidence_supported =
+                    features.contains(&HostFeature::MemoryConfidenceV1);
                 self.owner_diagnostics_supported =
                     features.contains(&HostFeature::OwnerDiagnosticsV1);
                 #[cfg(target_os = "linux")]
@@ -1020,6 +1029,7 @@ const COMMON_EXTENSIONS: &[HostFeature] = &[
     HostFeature::OwnerDiagnosticsV1,
     #[cfg(target_os = "linux")]
     HostFeature::WaylandOwnerLocationV1,
+    HostFeature::MemoryConfidenceV1,
 ];
 /// The first `level` features a modern host asks for. An older coordinator
 /// rejects a longer list as a schema error before admission; the worker then
@@ -1547,6 +1557,20 @@ impl SharedHost {
                         }
                         self.dialogue.push_back(r);
                         continue;
+                    }
+                    if let Reply::MemoryReview { review, .. } = &r {
+                        if matches!(review.change, MemoryChange::SetConfidence { .. })
+                            && (!self.gate.memory_confidence_supported()
+                                || !work_card::valid_memory_confidence_review(review))
+                        {
+                            self.gate.disconnect();
+                            self.gate.status =
+                                "Invalid memory confidence review; reconnect and review again"
+                                    .into();
+                            self.failed = true;
+                            self.stop_worker();
+                            return true;
+                        }
                     }
                     if matches!(&r, Reply::MemoryListWithMetadata { .. })
                         && !self.gate.memory_management_metadata_supported
@@ -2508,6 +2532,66 @@ mod modern_admission_tests {
         (host, requests, events)
     }
     #[test]
+    fn confidence_reviews_require_negotiation_and_exact_body_before_reaching_ui() {
+        let entry = MemoryEntry {
+            id: 12,
+            revision: 3,
+            scope: MemoryScope::Global,
+            key: "build".into(),
+            value: "cargo test".into(),
+            source_event_id: "verified".into(),
+            consent_status: "confirmed".into(),
+            created_at: 1,
+            expires_at: None,
+        };
+        for (negotiated, target, valid) in [
+            (true, Some(entry.clone()), true),
+            (false, Some(entry.clone()), false),
+            (true, None, false),
+            (
+                true,
+                Some(MemoryEntry {
+                    revision: 4,
+                    ..entry.clone()
+                }),
+                false,
+            ),
+            (
+                true,
+                Some(MemoryEntry {
+                    id: 13,
+                    ..entry.clone()
+                }),
+                false,
+            ),
+        ] {
+            let (mut host, _requests, events) = unthreaded_native_host();
+            host.gate.memory_confidence_supported = negotiated;
+            events
+                .try_send(WorkerEvent::Reply(Reply::MemoryReview {
+                    context: ContextRef {
+                        host_id: "test".into(),
+                        pane_id: "pane".into(),
+                        task_id: None,
+                        project_id: None,
+                        revision: 1,
+                    },
+                    review: MemoryReview {
+                        id: 1,
+                        digest: "digest".into(),
+                        generation: 1,
+                        change: work_card::memory_confidence_change(&entry, "750", "30").unwrap(),
+                        target,
+                    },
+                }))
+                .unwrap();
+            assert!(host.poll());
+            assert_eq!(host.take_memory().is_some(), valid);
+            assert_eq!(host.failed, !valid);
+        }
+    }
+
+    #[test]
     fn native_surface_stop_is_terminal_and_preserves_retirement_fence() {
         let (mut h, requests, events) = unthreaded_native_host();
         h.gate.body_submitted(9);
@@ -2632,6 +2716,23 @@ mod modern_admission_tests {
             connection_nonce: nonce.into(),
         }
     }
+    #[test]
+    fn confidence_controls_require_current_connection_negotiation() {
+        let mut gate = HostGate::new_modern(host());
+        gate.receive(accepted("n1", "boot"));
+        assert!(!gate.memory_confidence_supported());
+        let mut extended = accepted("n2", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut extended {
+            *features = worker_features(usize::MAX, false, false);
+        }
+        gate.receive(extended);
+        assert!(gate.memory_confidence_supported());
+        gate.disconnect();
+        assert!(!gate.memory_confidence_supported());
+        gate.receive(accepted("n3", "boot"));
+        assert!(!gate.memory_confidence_supported());
+    }
+
     #[test]
     fn history_is_available_only_on_a_connection_that_negotiated_it() {
         let mut gate = HostGate::new_modern(host());

@@ -1243,7 +1243,7 @@ mod tests {
                 "resize must not invent command truncation"
             );
         }
-        let terminal = {
+        let surface = {
             let blocks = view.finished_blocks.borrow();
             assert_eq!(blocks.len(), expected_count, "command became a real card");
             let block = blocks.last().expect("completed output card");
@@ -1252,30 +1252,50 @@ mod tests {
                 80,
                 "the complete output is retained in the record"
             );
-            block.output_vte_for_test().clone()
+            block.output_surface()
         };
         wait_for("long output is scrollable inside its mapped card", || {
-            terminal.is_mapped()
-                && terminal.vadjustment().is_some_and(|adjustment| {
+            let adjustment = match &surface {
+                super::super::text_surface::TerminalTextSurface::Native(terminal) => {
+                    terminal.vadjustment()
+                }
+                #[cfg(anvil_shared_terminal)]
+                super::super::text_surface::TerminalTextSurface::Document(view) => {
+                    view.vadjustment()
+                }
+            };
+            surface.widget().is_mapped()
+                && adjustment.is_some_and(|adjustment| {
                     adjustment.upper() - adjustment.lower() > adjustment.page_size()
                 })
         });
         wait_for(
-            "all long-output rows survive in native VTE scrollback",
-            || {
-                let stream = gtk::gio::MemoryOutputStream::new_resizable();
-                terminal
-                    .write_contents_sync(
-                        &stream,
-                        vte4::WriteFlags::Default,
-                        gtk::gio::Cancellable::NONE,
-                    )
-                    .expect("VTE writes its complete buffer");
-                stream.close(gtk::gio::Cancellable::NONE).expect("close");
-                String::from_utf8_lossy(&stream.steal_as_bytes())
-                    .matches("history output")
-                    .count()
-                    == 80
+            "all long-output rows survive in the mounted output surface",
+            || match &surface {
+                super::super::text_surface::TerminalTextSurface::Native(terminal) => {
+                    let stream = gtk::gio::MemoryOutputStream::new_resizable();
+                    terminal
+                        .write_contents_sync(
+                            &stream,
+                            vte4::WriteFlags::Default,
+                            gtk::gio::Cancellable::NONE,
+                        )
+                        .expect("VTE writes its complete buffer");
+                    stream.close(gtk::gio::Cancellable::NONE).expect("close");
+                    String::from_utf8_lossy(&stream.steal_as_bytes())
+                        .matches("history output")
+                        .count()
+                        == 80
+                }
+                #[cfg(anvil_shared_terminal)]
+                super::super::text_surface::TerminalTextSurface::Document(_) => {
+                    surface
+                        .document_text()
+                        .unwrap()
+                        .matches("history output")
+                        .count()
+                        == 80
+                }
             },
         );
     }
@@ -1649,8 +1669,8 @@ mod tests {
             .live_clip()
             .compute_bounds(&view.root)
             .unwrap();
-        press_capture(
-            &view.root,
+        view.cross_selection.begin_drag_for_test(
+            view.root.upcast_ref(),
             f64::from(bounds.x()) + 20.0,
             f64::from(bounds.y()) + 10.0,
         );
@@ -2038,10 +2058,10 @@ mod tests {
         assert!(view.selection_feed_hold.try_buffer(&next_start));
         view.selection_feed_hold.end_drag(true);
         let stop_bounds = stop.compute_bounds(&view.root).unwrap();
-        // GTK visits the ancestor's selection observer before the button's
+        // GTK visits the ancestor's pointer observer before the button's
         // capture gesture. It must not replay the held new command too early.
-        press_capture(
-            &view.root,
+        view.cross_selection.begin_drag_for_test(
+            view.root.upcast_ref(),
             f64::from(stop_bounds.x()) + hit.0,
             f64::from(stop_bounds.y()) + hit.1,
         );

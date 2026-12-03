@@ -66,21 +66,7 @@ impl ReviewedPlan {
     pub fn render(&self) -> String {
         let value = serde_json::json!({"plan_id": self.plan_id, "context": self.context,
             "plan": self.graph, "nodes": self.nodes, "retirement_digest": self.digest, "evidence_digest": self.evidence_digest});
-        let text = serde_json::to_string_pretty(&value).expect("serializable plan review");
-        let mut output = String::new();
-        for character in text.chars() {
-            let escaped = character.escape_debug().to_string();
-            if escaped.starts_with("\\u{") {
-                use std::fmt::Write;
-                let mut units = [0; 2];
-                for unit in character.encode_utf16(&mut units) {
-                    write!(&mut output, "\\u{unit:04x}").expect("string write");
-                }
-            } else {
-                output.push(character);
-            }
-        }
-        output
+        crate::terminal_safe_json(&value)
     }
 }
 

@@ -34,12 +34,12 @@
               # then run `nix flake check --no-write-lock-file` and copy `got:`.
               # Full revisions beside the hashes make a stale repin conspicuous.
               outputHashes = {
-                # git+https://github.com/beamiter/jterm_core.git?rev=f05a4e51859eda9b40c27833166e474898f79e30#f05a4e51859eda9b40c27833166e474898f79e30
-                "jterm_core-0.2.0" = "sha256-7O6JGeRPbnCCl6OUacfA2MIb3/SOKG41k7/U4jRJ3vQ=";
-                # git+https://github.com/beamiter/jagent.git?rev=6d4b1b180314a775affe957b167fba3c2a0b80f8#6d4b1b180314a775affe957b167fba3c2a0b80f8
-                "jagent-0.7.0" = "sha256-e2457UbK9EKXQ2c2pkX9PvOAyhJq9mXD4un7zn+Bl/I=";
-                # git+https://github.com/beamiter/jcompanion.git?rev=f730cec5e31b3da34f4e67f81746b1904fc28502#f730cec5e31b3da34f4e67f81746b1904fc28502
-                "companion-core-0.1.0" = "sha256-FmMbVh+MfqcniEplt3me5W4/5MDUii+eE+Gh269df4w=";
+                # git+https://github.com/beamiter/jterm_core.git?rev=cf3d4cd4b8311281b13ff271c3c79f7fd0f850b5#cf3d4cd4b8311281b13ff271c3c79f7fd0f850b5
+                "jterm_core-0.2.0" = "sha256-rYvvwU3525K/2yTz+zESCkB0142YiTarkbV8HRXCvDM=";
+                # git+https://github.com/beamiter/jagent.git?rev=b6ecae39a901f4836543541b0147a15a76ecbc4e#b6ecae39a901f4836543541b0147a15a76ecbc4e
+                "jagent-0.7.0" = "sha256-f+WxFhzuaeQHADgqNX4EAgaijuUPh1JUAosE5PxZuNw=";
+                # git+https://github.com/beamiter/jcompanion.git?rev=240fe5ac33f34d86906e40ad5baa64fc2a9d90d9#240fe5ac33f34d86906e40ad5baa64fc2a9d90d9
+                "companion-core-0.1.0" = "sha256-sTVjiphhh9MFqHk/SHhVndk0ppUyt7jWwnZ7eJckCQ8=";
               };
             };
             strictDeps = true;

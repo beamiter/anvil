@@ -72,6 +72,8 @@ pub enum HostFeature {
     OwnerDiagnosticsV1,
     /// Register the actual native Wayland toplevel for later location lookup.
     WaylandOwnerLocationV1,
+    /// Explicit reviewed confidence changes and optional management metadata.
+    MemoryConfidenceV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
@@ -97,6 +99,9 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
     if features.contains(&WaylandOwnerLocationV1) && !features.contains(&OwnerDiagnosticsV1) {
         return false;
     }
+    if features.contains(&MemoryConfidenceV1) && !features.contains(&MemoryManagementMetadataV1) {
+        return false;
+    }
     let mut remaining = &features[required.len()..];
     for optional in [
         CognitionDelegationV1,
@@ -110,6 +115,7 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         MemoryManagementMetadataV1,
         OwnerDiagnosticsV1,
         WaylandOwnerLocationV1,
+        MemoryConfidenceV1,
     ] {
         if remaining.first() == Some(&optional) {
             remaining = &remaining[1..];
@@ -496,6 +502,13 @@ pub enum MemoryChange {
         id: i64,
         expected_revision: u64,
     },
+    SetConfidence {
+        id: i64,
+        expected_revision: u64,
+        confidence_permille: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        half_life_ms: Option<u64>,
+    },
     Clear {
         scope: MemoryScope,
     },
@@ -537,6 +550,20 @@ pub struct MemoryManagementMetadata {
     pub source_refs: Vec<String>,
     /// Unix milliseconds, absent when the edit predates timestamp tracking.
     pub updated_at: Option<u64>,
+    /// User-assessed confidence, emitted only with `MemoryConfidenceV1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<MemoryConfidence>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryConfidence {
+    pub permille: u16,
+    /// Unix milliseconds of the explicit user assessment.
+    pub assessed_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub half_life_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_permille: Option<u16>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -552,6 +579,9 @@ pub struct MemoryReview {
     pub digest: String,
     pub change: MemoryChange,
     pub generation: u64,
+    /// Exact reviewed body for a confidence change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<MemoryEntry>,
 }
 pub fn valid_scope(s: &MemoryScope) -> bool {
     match s {
@@ -1823,6 +1853,18 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
                     id,
                     expected_revision,
                 } => *id <= 0 || *expected_revision == 0,
+                MemoryChange::SetConfidence {
+                    id,
+                    expected_revision,
+                    confidence_permille,
+                    half_life_ms,
+                } => {
+                    *id <= 0
+                        || *expected_revision == 0
+                        || confidence_permille.is_some_and(|value| value > 1000)
+                        || half_life_ms.is_some_and(|value| value == 0 || value > i64::MAX as u64)
+                        || (half_life_ms.is_some() && confidence_permille.is_none())
+                }
                 MemoryChange::Clear { scope } => !valid_scope(scope),
             } =>
         {
@@ -1938,6 +1980,96 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn half_life_is_optional_reviewed_data_with_signed_storage_bounds() {
+        let plain = MemoryChange::SetConfidence {
+            id: 1,
+            expected_revision: 1,
+            confidence_permille: Some(750),
+            half_life_ms: None,
+        };
+        assert!(serde_json::to_value(plain)
+            .unwrap()
+            .get("half_life_ms")
+            .is_none());
+        for (score, half_life, valid) in [
+            (serde_json::json!(900), serde_json::json!(0), false),
+            (serde_json::json!(900), serde_json::json!(1), true),
+            (serde_json::json!(900), serde_json::json!(i64::MAX), true),
+            (
+                serde_json::json!(900),
+                serde_json::json!(i64::MAX as u64 + 1),
+                false,
+            ),
+            (serde_json::Value::Null, serde_json::json!(100), false),
+        ] {
+            let wire =
+                serde_json::to_vec(&serde_json::json!({"protocol_version":1,"event_id":"decay",
+                "source_id":"host","source_seq":1,"boot_id":"boot","session_id":"session",
+                "body":{"type":"memory_propose","context":{"host_id":"host","pane_id":"pane",
+                    "task_id":null,"project_id":null,"revision":1},
+                    "change":{"operation":"set_confidence","id":1,"expected_revision":1,
+                        "confidence_permille":score,"half_life_ms":half_life}}}))
+                .unwrap();
+            assert_eq!(decode(&wire).is_ok(), valid);
+        }
+    }
+
+    #[test]
+    fn confidence_uses_existing_review_and_explicit_metadata_negotiation() {
+        let mut features = vec![
+            HostFeature::WithdrawalResumeV1,
+            HostFeature::DialogueHistoryV1,
+            HostFeature::VoiceTextV1,
+            HostFeature::CognitionNoticeV1,
+            HostFeature::CognitionProposalV1,
+        ];
+        features.push(HostFeature::MemoryConfidenceV1);
+        assert!(!valid_host_features(&features));
+        features.insert(5, HostFeature::MemoryManagementMetadataV1);
+        assert!(valid_host_features(&features));
+        features.push(HostFeature::MemoryConfidenceV1);
+        assert!(!valid_host_features(&features));
+        for score in [
+            serde_json::Value::Null,
+            serde_json::json!(0),
+            serde_json::json!(1000),
+            serde_json::json!(1001),
+        ] {
+            let wire = serde_json::to_vec(&serde_json::json!({"protocol_version":1,
+            "event_id":"confidence", "source_id":"host", "source_seq":1,
+            "boot_id":"boot", "session_id":"session", "body":{
+                "type":"memory_propose", "context":{"host_id":"host","pane_id":"pane",
+                    "task_id":null,"project_id":null,"revision":1},
+                "change":{"operation":"set_confidence","id":1,"expected_revision":1,
+                    "confidence_permille":score}
+            }}))
+            .unwrap();
+            assert_eq!(decode(&wire).is_ok(), score != serde_json::json!(1001));
+        }
+        let mut metadata = MemoryManagementMetadata {
+            kind: MemoryManagementKind::Note,
+            origin: MemoryManagementOrigin::User,
+            source_refs: vec![],
+            updated_at: Some(10),
+            confidence: None,
+        };
+        assert!(serde_json::to_value(&metadata)
+            .unwrap()
+            .get("confidence")
+            .is_none());
+        metadata.confidence = Some(MemoryConfidence {
+            permille: 750,
+            assessed_at: 20,
+            half_life_ms: None,
+            effective_permille: None,
+        });
+        assert_eq!(
+            serde_json::to_value(&metadata).unwrap()["confidence"]["permille"],
+            750
+        );
+    }
 
     #[test]
     fn reviewed_plan_selection_requires_both_digests_and_a_separate_confirmation() {

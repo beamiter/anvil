@@ -267,6 +267,25 @@ impl CrossSelection {
         this
     }
 
+    #[cfg(test)]
+    pub(super) fn begin_drag_for_test(&self, root: &gtk::Widget, x: f64, y: f64) {
+        // GDK pointer events come from the display backend. Forward fixture
+        // coordinates to the same handler after checking its installed owner.
+        let controllers = root.observe_controllers();
+        assert!(
+            (0..controllers.n_items()).any(|index| {
+                controllers
+                    .item(index)
+                    .and_downcast::<gtk::EventControllerLegacy>()
+                    .is_some_and(|controller| {
+                        controller.propagation_phase() == gtk::PropagationPhase::Capture
+                    })
+            }),
+            "cross-selection capture observer must be installed"
+        );
+        self.begin_drag(root, x, y, false);
+    }
+
     fn track_drag(self: &Rc<Self>, root: &gtk::Widget, event: &gtk::gdk::Event) -> bool {
         use gtk::gdk::{ButtonEvent, EventType, ModifierType, TouchEvent, BUTTON_PRIMARY};
 
@@ -2163,8 +2182,8 @@ mod tests {
         assert!(!native.contains("visible needle"));
         active.unselect_all();
 
-        // Exercise the installed controller's cancellation path, not only
-        // the endpoint helper: an evicted VTE must release a parked live feed.
+        // The capture controller forwards motion to drag_to. An evicted VTE
+        // must release a parked live feed through that same cancellation path.
         let evicted = vte4::Terminal::new();
         *cross.start_vte.borrow_mut() = Some(evicted.upcast_ref::<gtk::Widget>().downgrade());
         cross.claimed.set(true);
@@ -2183,9 +2202,10 @@ mod tests {
         let controllers = scroll.observe_controllers();
         let drag = (0..controllers.n_items())
             .filter_map(|index| controllers.item(index))
-            .find_map(|controller| controller.downcast::<gtk::GestureDrag>().ok())
+            .find_map(|controller| controller.downcast::<gtk::EventControllerLegacy>().ok())
             .expect("cross-selection drag controller is installed");
-        drag.emit_by_name::<()>("drag-update", &[&0.0_f64, &0.0_f64]);
+        assert_eq!(drag.propagation_phase(), gtk::PropagationPhase::Capture);
+        assert!(!cross.drag_to(scroll.upcast_ref(), 0.0, 0.0, false));
         pump();
         assert!(cross.start_vte.borrow().is_none());
         assert!(!cross.claimed.get());

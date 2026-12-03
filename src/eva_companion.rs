@@ -2132,8 +2132,11 @@ fn install_bound(
                     {
                         s.clear_memory_details();
                         memory.status.set_text(&format!(
-                            "Review exact change · source {} / {}\n{:#?}\nDigest {}",
-                            context.host_id, context.pane_id, review.change, review.digest
+                            "Review exact change · source {} / {}\n{}\nDigest {}",
+                            context.host_id,
+                            context.pane_id,
+                            host::work_card::memory_review_text(&review),
+                            review.digest
                         ));
                         s.memory_review = Some((context, review));
                         memory.approve.set_sensitive(true);
@@ -3603,6 +3606,60 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
             }
         })
     };
+
+    let confidence = gtk::Entry::builder()
+        .placeholder_text("Confidence 0–1000 (empty clears)")
+        .max_length(4)
+        .build();
+    confidence.update_property(&[gtk::accessible::Property::Label(
+        "Memory confidence from 0 to 1000",
+    )]);
+    panel.append(&confidence);
+    let half_life = gtk::Entry::builder()
+        .placeholder_text("Confidence half-life in days (optional)")
+        .max_length(12)
+        .build();
+    half_life.update_property(&[gtk::accessible::Property::Label(
+        "Confidence half-life in days",
+    )]);
+    panel.append(&half_life);
+    let assess = gtk::Button::with_label("Review confidence of shown entry");
+    panel.append(&assess);
+    {
+        let state = state.clone();
+        let get = selected_scope.clone();
+        let status = status.clone();
+        assess.connect_clicked(move |_| {
+            let Some(scope) = get() else {
+                status.set_text("Choose the memory scope and view its entry first.");
+                return;
+            };
+            let mut s = state.borrow_mut();
+            if !s.client.gate.memory_confidence_supported() {
+                status.set_text("This coordinator does not support memory confidence reviews.");
+                return;
+            }
+            let Some(entry) = s.memory_entry.as_ref().filter(|entry| entry.scope == scope) else {
+                status.set_text("View the entry in this scope before assessing it.");
+                return;
+            };
+            let change = match host::work_card::memory_confidence_change(
+                entry,
+                &confidence.text(),
+                &half_life.text(),
+            ) {
+                Ok(change) => change,
+                Err(reason) => {
+                    status.set_text(reason);
+                    return;
+                }
+            };
+            let context = memory_context(&mut s, &scope);
+            s.memory_review = None;
+            s.memory_context = Some(context.clone());
+            s.client.send(Request::MemoryPropose { context, change });
+        });
+    }
 
     for (label, next) in [("View memory", false), ("Next memory entry", true)] {
         let button = gtk::Button::with_label(label);
