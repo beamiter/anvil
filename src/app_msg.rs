@@ -22,6 +22,7 @@ pub(crate) enum AppMsg {
     NextTab,
     PrevTab,
     ToggleSidebar,
+    ToggleSidebarFiles,
     AgentWorkspaceVisible(bool),
     ToggleInspector,
     FocusShell,
