@@ -46,6 +46,7 @@ pub(crate) struct ContextSurface {
     status: gtk::Label,
     save: gtk::Button,
     reload: gtk::Button,
+    review_eva: gtk::Button,
     add: gtk::Button,
     conflict: gtk::Box,
     preview: gtk::Button,
@@ -118,6 +119,41 @@ impl ContextSurface {
         let state = editor.clone();
         reload.connect_clicked(move |_| state.borrow_mut().reload());
         controls.append(&reload);
+        let review_eva = gtk::Button::with_label("Review saved materials with Eva");
+        {
+            let editor = editor.clone();
+            review_eva.connect_clicked(move |button| {
+                let source = {
+                    let editor = editor.borrow();
+                    if editor.dirty() || editor.conflicted() || editor.loading() || editor.saving()
+                    {
+                        return;
+                    }
+                    editor
+                        .draft()
+                        .filter(|draft| draft.revision > 0)
+                        .map(|draft| (draft.conversation.clone(), draft.revision))
+                };
+                let Some((id, revision)) = source else { return };
+                let Some(window) = button.root().and_downcast::<gtk::Window>() else {
+                    return;
+                };
+                let selected = editor.clone();
+                let original = id.clone();
+                let valid: Rc<dyn Fn() -> bool> = Rc::new(move || {
+                    let editor = selected.borrow();
+                    !editor.dirty()
+                        && !editor.conflicted()
+                        && !editor.loading()
+                        && !editor.saving()
+                        && editor.draft().is_some_and(|draft| {
+                            draft.conversation == original && draft.revision == revision
+                        })
+                });
+                crate::eva_companion::review_workspace_materials(&window, id, revision, valid);
+            });
+        }
+        controls.append(&review_eva);
         body.append(&controls);
         let conflict = gtk::Box::new(gtk::Orientation::Vertical, 6);
         conflict.append(&label("Another window saved a newer revision. Your edits are retained. Choose a draft before saving."));
@@ -252,6 +288,7 @@ impl ContextSurface {
             status,
             save,
             reload,
+            review_eva,
             add,
             conflict,
             preview,
@@ -390,6 +427,15 @@ impl ContextSurface {
         );
         self.reload
             .set_sensitive(!state.loading() && !state.saving());
+        self.review_eva.set_sensitive(
+            valid
+                && !state.dirty()
+                && !state.conflicted()
+                && !state.loading()
+                && !state.saving()
+                && !state.building()
+                && state.draft().is_some_and(|draft| draft.revision > 0),
+        );
         self.add.set_sensitive(
             available
                 && state
@@ -593,6 +639,45 @@ fn target_provider(selected: u32) -> &'static str {
 mod tests {
     use super::*;
     use jterm_core::agent_workspace::ConversationId;
+
+    #[test]
+    #[ignore = "requires an isolated native GTK display"]
+    fn eva_review_requires_a_saved_clean_context_revision() {
+        gtk::init().expect("GTK display");
+        let surface = ContextSurface::new(Rc::new(|_| {}));
+        let id = ConversationId("jterm:task:fixture".into());
+        let mut context = WorkspaceContext::empty(id.clone());
+        *surface.editor.borrow_mut() = ContextEditor::with_pending_context_for_test(id.clone());
+        surface
+            .editor
+            .borrow_mut()
+            .complete_context_for_test(context.clone());
+        surface.render();
+        assert!(
+            !surface.review_eva.is_sensitive(),
+            "an unsaved packet has no review authority"
+        );
+        context.revision = 1;
+        surface.editor.borrow_mut().stage_context_read_for_test(id);
+        surface
+            .editor
+            .borrow_mut()
+            .complete_context_for_test(context);
+        surface.render();
+        assert!(
+            surface.review_eva.is_sensitive(),
+            "a current saved packet is reviewable"
+        );
+        surface
+            .editor
+            .borrow_mut()
+            .set_field(ContextField::Goal, "Unsaved edit".into());
+        surface.render();
+        assert!(
+            !surface.review_eva.is_sensitive(),
+            "local edits require a save before review"
+        );
+    }
 
     fn material(id: &str) -> WorkspaceMaterial {
         WorkspaceMaterial {

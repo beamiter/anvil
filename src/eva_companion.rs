@@ -12,6 +12,8 @@ mod wayland_owner;
 mod work_controls;
 #[path = "gtk_work_dock.rs"]
 mod work_dock;
+#[path = "gtk_work_materials.rs"]
+mod work_materials;
 #[path = "gtk_work_plans.rs"]
 mod work_plans;
 #[path = "gtk_work_wake.rs"]
@@ -330,6 +332,7 @@ struct State {
     client: host::SharedHost,
     x11_owner: x11_owner::Pin,
     plans: host::plan_work_card::PlanWorkCard,
+    materials: work_materials::Materials,
     wake: work_wake::WakeSender,
     handoff_sink: Option<HandoffSink>,
     attention_sink: Option<AttentionSink>,
@@ -343,6 +346,7 @@ struct State {
     last_task: Option<(String, u64, host::TaskStatus)>,
     shell_panes: std::collections::HashMap<String, ShellPane>,
     active_turn: Option<(String, host::ContextRef)>,
+    materials_turn: Option<String>,
     history_source_turn: Option<(String, host::ContextRef)>,
     card_menu: gtk::glib::WeakRef<gtk::ToggleButton>,
     card_dock: std::rc::Weak<work_dock::WorkDock>,
@@ -609,6 +613,7 @@ fn install_bound(
     let state = Rc::new(RefCell::new(State {
         wake: wake.clone(),
         plans: Default::default(),
+        materials: Default::default(),
         // Only a window that can open its task composer asks for handoffs.
         client: if handoff_sink.is_some() {
             if let Some(window_xid) = native_x11_window {
@@ -645,6 +650,7 @@ fn install_bound(
         last_task: None,
         shell_panes: std::collections::HashMap::new(),
         active_turn: None,
+        materials_turn: None,
         history_source_turn: None,
         card_menu: gtk::glib::WeakRef::new(),
         card_dock: std::rc::Weak::new(),
@@ -980,6 +986,7 @@ fn install_bound(
     }
     management.append(&contrast);
     let dialogue = work_controls::ReplyView::attach(&ask_controls, wake.clone());
+    let materials_pane = work_materials::Pane::attach(&ask_controls, &state);
     let earlier = gtk::Label::new(None);
     earlier.set_wrap(true);
     earlier.set_max_width_chars(42);
@@ -1007,6 +1014,14 @@ fn install_bound(
         let dock = Rc::downgrade(&dock);
         menu.connect_toggled(move |entry| {
             if !entry.is_active() {
+                if let Some(state) = state.upgrade() {
+                    if let Ok(mut state) = state.try_borrow_mut() {
+                        let State {
+                            materials, client, ..
+                        } = &mut *state;
+                        materials.clear(client);
+                    }
+                }
                 return;
             }
             let (Some(state), Some(dock)) = (state.upgrade(), dock.upgrade()) else {
@@ -1649,6 +1664,12 @@ fn install_bound(
                 // A withdrawal on a live connection is not a transport restart.
                 s.reconnect_card_context = None;
             }
+            {
+                let State {
+                    materials, client, ..
+                } = &mut *s;
+                materials.clear(client);
+            }
             s.plans = Default::default();
             s.active_turn = None;
             s.history_source_turn = None;
@@ -1689,6 +1710,26 @@ fn install_bound(
         conversation.set_visible(has_conversation);
         grant_selection.set_visible(has_conversation);
         let current = s.current_context.clone();
+        {
+            let busy = s.active_turn.is_some()
+                || s.project_switch.return_deadline().is_some()
+                || s.project_reset.is_some();
+            let wake = s.wake.clone();
+            let State {
+                client, materials, ..
+            } = &mut *s;
+            if let Some(sent) = materials.poll(client, current.as_ref(), busy, wake) {
+                s.pending_displayed = None;
+                s.history_source_turn = Some((sent.id.clone(), sent.context.clone()));
+                s.materials_turn = Some(sent.id.clone());
+                s.active_turn = Some((sent.id.clone(), sent.context.clone()));
+                s.dialogue_save.begin(&sent.id, &sent.context, &sent.text);
+                s.dialogue_retry.draft = None;
+                s.dialogue_retry.submitted(&sent.id);
+                dialogue.set_status(host::work_card::DialogueStatus::PREPARING.text);
+            }
+            materials_pane.render(&s.materials, current.as_ref(), busy);
+        }
         s.project_switch.expire(now);
         if s.project_switch.return_deadline().is_none() {
             s.project_navigation = None;
@@ -1898,7 +1939,8 @@ fn install_bound(
                     dialogue.clear();
                 }
                 if !status.pending() {
-                    let editable = in_current_scope
+                    let editable = s.materials_turn.as_ref() != Some(&turn_id)
+                        && in_current_scope
                         && s.dialogue_retry
                             .current_scope(Some(&context))
                             .is_some_and(|scope| {
@@ -2057,9 +2099,14 @@ fn install_bound(
             }
         }
 
-        while let Some(host::Reply::ContextAccessReview { evidence }) =
-            s.client.take_context_access()
-        {
+        while let Some(reply) = s.client.take_context_access() {
+            let host::Reply::ContextAccessReview { evidence } = reply else {
+                let State {
+                    client, materials, ..
+                } = &mut *s;
+                materials.receive(client, reply);
+                continue;
+            };
             if s.selection_request.as_ref().is_some_and(|request| {
                 request.context == evidence.context
                     && request.source_event_id == evidence.source_event_id
@@ -2607,6 +2654,7 @@ fn install_bound(
                 .and_then(|reset| reset.deadline)
                 .filter(|at| *at > now),
             state.plans.deadline(),
+            state.materials.deadline(),
             (!state.pending_frames.is_empty()).then(|| now + Duration::from_millis(25)),
             state
                 .close
@@ -2846,6 +2894,32 @@ pub(crate) fn open_work_card(window: &gtk::Window, entry: WorkCardEntry) {
             }
         });
     });
+}
+
+pub(crate) fn review_workspace_materials(
+    window: &gtk::Window,
+    id: jterm_core::agent_workspace::ConversationId,
+    revision: u64,
+    selected: Rc<dyn Fn() -> bool>,
+) {
+    with_state(window, |state| {
+        let Some(context) = state.current_context.clone() else {
+            return;
+        };
+        if state.active_turn.is_some()
+            || state.project_reset.is_some()
+            || state.project_switch.return_deadline().is_some()
+        {
+            state.materials.status = "Wait for the current Eva reply or project change.".into();
+            return;
+        }
+        let wake = state.wake.clone();
+        let State {
+            materials, client, ..
+        } = state;
+        materials.begin(client, context, id, revision, selected, wake);
+    });
+    open_work_card(window, WorkCardEntry::Ask);
 }
 
 pub(crate) fn can_review_failed_command(pane: &gtk::Widget) -> bool {
@@ -3377,8 +3451,8 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
             let id=project.text().trim().to_owned();
             if !host::valid_scope(&host::MemoryScope::Project(id.clone())) { note.set_text("Enter a valid nonempty project identifier (maximum 128 bytes)."); return; }
             let mut s=state.borrow_mut();
-            let Some(mut context)=s.current_context.clone().filter(|c|uuid::Uuid::parse_str(&c.pane_id).is_ok())else{note.set_text("Focus the intended local terminal pane first, then assign its named project here.");return;};
-            if context.task_id.is_some() && context.project_id.as_ref().is_some_and(|old|old!=&id){note.set_text("This pane already has a different project. Switch pane context or use archived management instead of silent reassignment.");return;}
+            let Some(mut context)=s.current_context.clone().filter(|c|uuid::Uuid::parse_str(&c.pane_id).is_ok() || (c.pane_id=="task-card" && c.task_id.as_ref().is_some_and(|id|uuid::Uuid::parse_str(id).is_ok())))else{note.set_text("Select the intended task or focus its local terminal pane, then assign its named project here.");return;};
+            if context.task_id.is_some() && context.project_id.as_ref().is_some_and(|old|old!=&id){note.set_text("This context already has a different project. Switch context or use archived management instead of silent reassignment.");return;}
             s.assign_project(&context, id.clone());
             context.project_id=Some(id.clone());
             let context=s.register_context(context);
@@ -4471,6 +4545,7 @@ impl State {
     }
 
     fn reset_local_conversation(&mut self) -> bool {
+        self.materials.clear(&mut self.client);
         self.dialogue_retry.begin_reset();
         self.history_source_turn = None;
         self.dialogue_retry.draft.take().is_some()
@@ -4543,6 +4618,8 @@ impl State {
             };
             self.client.send(request);
         }
+        self.materials.clear(&mut self.client);
+        self.materials_turn = None;
         self.pending_displayed = None;
         self.history_source_turn = Some((turn_id.clone(), context.clone()));
         self.active_turn = Some((turn_id.clone(), context.clone()));
@@ -4632,6 +4709,7 @@ impl State {
             .as_ref()
             .is_none_or(|old| !scope_rules::same_origin(old, &context));
         if changed {
+            self.materials.clear(&mut self.client);
             self.plans = Default::default();
             self.invalidate_memory_management();
             self.dialogue_retry.invalidate_conversation();

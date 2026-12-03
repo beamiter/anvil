@@ -66,3 +66,11 @@ request its confidence review. Leave both fields empty to clear the assessment.
 The review includes the exact memory body, revision, source and assessment.
 Approve that displayed change separately. The source details show the original
 assessment and the coordinator's decayed value when available.
+
+In a saved native task's Context page, choose **Review saved materials with Eva**.
+Assign the task's saved Workspace Mission as the current pane's Eva project first.
+The review shows the complete saved fields and selected materials, with source
+revisions and excerpt coverage. Enter a question and choose **Send reviewed
+materials**. Cancel dismisses the packet. A changed task selection, packet,
+project membership, source revision or Eva context requires a fresh review.
+The materials are included for that question only.

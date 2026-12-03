@@ -18,6 +18,7 @@ pub mod voice_text;
 #[cfg(target_os = "linux")]
 pub mod wayland_owner;
 pub mod work_card;
+pub mod workspace_review;
 pub use companion_core::geometry::{choose, Placement};
 pub use companion_protocol::*;
 pub use dialogue_save::DialogueSave;
@@ -155,6 +156,7 @@ pub struct HostGate {
     dialogue_progress_supported: bool,
     memory_management_metadata_supported: bool,
     memory_confidence_supported: bool,
+    workspace_context_supported: bool,
     owner_diagnostics_supported: bool,
     #[cfg(target_os = "linux")]
     wayland_owner_supported: bool,
@@ -203,6 +205,7 @@ impl HostGate {
             dialogue_progress_supported: false,
             memory_management_metadata_supported: false,
             memory_confidence_supported: false,
+            workspace_context_supported: false,
             owner_diagnostics_supported: false,
             #[cfg(target_os = "linux")]
             wayland_owner_supported: false,
@@ -243,6 +246,9 @@ impl HostGate {
     /// Whether the current connection can review confidence assessments.
     pub fn memory_confidence_supported(&self) -> bool {
         self.memory_confidence_supported
+    }
+    pub fn workspace_context_supported(&self) -> bool {
+        self.workspace_context_supported
     }
     pub fn withdrawal_accepted(&self) -> bool {
         if self.modern {
@@ -448,6 +454,7 @@ impl HostGate {
         self.dialogue_progress_supported = false;
         self.memory_management_metadata_supported = false;
         self.memory_confidence_supported = false;
+        self.workspace_context_supported = false;
         self.owner_diagnostics_supported = false;
         #[cfg(target_os = "linux")]
         {
@@ -504,6 +511,8 @@ impl HostGate {
                     features.contains(&HostFeature::MemoryManagementMetadataV1);
                 self.memory_confidence_supported =
                     features.contains(&HostFeature::MemoryConfidenceV1);
+                self.workspace_context_supported =
+                    features.contains(&HostFeature::WorkspaceContextV1);
                 self.owner_diagnostics_supported =
                     features.contains(&HostFeature::OwnerDiagnosticsV1);
                 #[cfg(target_os = "linux")]
@@ -1030,6 +1039,7 @@ const COMMON_EXTENSIONS: &[HostFeature] = &[
     #[cfg(target_os = "linux")]
     HostFeature::WaylandOwnerLocationV1,
     HostFeature::MemoryConfidenceV1,
+    HostFeature::WorkspaceContextV1,
 ];
 /// The first `level` features a modern host asks for. An older coordinator
 /// rejects a longer list as a schema error before admission; the worker then
@@ -1538,7 +1548,12 @@ impl SharedHost {
                         }
                         continue;
                     }
-                    if matches!(&r, Reply::ContextAccessReview { .. }) {
+                    if matches!(
+                        &r,
+                        Reply::ContextAccessReview { .. }
+                            | Reply::WorkspaceContextReview { .. }
+                            | Reply::WorkspaceContextProgress { .. }
+                    ) {
                         if self.context_access.len() >= 8 {
                             self.gate.disconnect();
                             self.failed = true;

@@ -1,5 +1,7 @@
 //! Bounded, content-free coordination protocol. Same-UID peers are not a security boundary.
+pub mod workspace;
 use serde::{Deserialize, Serialize};
+pub use workspace::*;
 pub mod history;
 pub mod proactivity;
 pub mod provider;
@@ -74,6 +76,8 @@ pub enum HostFeature {
     WaylandOwnerLocationV1,
     /// Explicit reviewed confidence changes and optional management metadata.
     MemoryConfidenceV1,
+    /// One-use reviewed project material packets with typed source revisions.
+    WorkspaceContextV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
@@ -116,6 +120,7 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         OwnerDiagnosticsV1,
         WaylandOwnerLocationV1,
         MemoryConfidenceV1,
+        WorkspaceContextV1,
     ] {
         if remaining.first() == Some(&optional) {
             remaining = &remaining[1..];
@@ -701,6 +706,36 @@ pub enum Request {
     ContextObserved {
         context: ContextRef,
     },
+    WorkspaceContextBegin {
+        context: ContextRef,
+        packet_id: String,
+        conversation: String,
+        revision: u64,
+        bytes: usize,
+        digest: String,
+    },
+    WorkspaceContextChunk {
+        context: ContextRef,
+        packet_id: String,
+        index: u32,
+        text: String,
+    },
+    WorkspaceContextReview {
+        context: ContextRef,
+        packet_id: String,
+    },
+    WorkspaceContextCancel {
+        context: ContextRef,
+        packet_id: String,
+    },
+    DialogueStartWorkspace {
+        turn_id: String,
+        context: ContextRef,
+        text: String,
+        packet_id: String,
+        review_id: String,
+        digest: String,
+    },
     ContextAccessRequested {
         context: ContextRef,
         text: String,
@@ -1259,6 +1294,22 @@ pub enum Reply {
         session_id: String,
         granted: bool,
     },
+    WorkspaceContextProgress {
+        context: ContextRef,
+        packet_id: String,
+        next_index: u32,
+        received_bytes: usize,
+    },
+    WorkspaceContextReview {
+        context: ContextRef,
+        packet_id: String,
+        conversation: String,
+        revision: u64,
+        review_id: String,
+        digest: String,
+        material_count: usize,
+        text_bytes: usize,
+    },
     ContextAccessReview {
         evidence: SelectionEvidence,
     },
@@ -1801,6 +1852,62 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
             if scopes.len() > 3 || scopes.iter().any(|s| !valid_scope(s)) =>
         {
             return Err("invalid_memory_scopes".into())
+        }
+        Request::WorkspaceContextBegin {
+            context,
+            packet_id,
+            conversation,
+            revision,
+            bytes,
+            digest,
+        } if !valid_context(context)
+            || context.project_id.is_none()
+            || !identifier(packet_id)
+            || !workspace_conversation_id(conversation)
+            || *revision == 0
+            || *bytes == 0
+            || *bytes > MAX_WORKSPACE_UPLOAD
+            || digest.len() != 64
+            || !digest.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            return Err("invalid_workspace_context_upload".into());
+        }
+        Request::WorkspaceContextChunk {
+            context,
+            packet_id,
+            text,
+            index,
+        } if !valid_context(context)
+            || !identifier(packet_id)
+            || text.is_empty()
+            || text.len() > MAX_WORKSPACE_CHUNK
+            || *index >= MAX_WORKSPACE_UPLOAD as u32 =>
+        {
+            return Err("invalid_workspace_context_chunk".into());
+        }
+        Request::WorkspaceContextReview { context, packet_id }
+        | Request::WorkspaceContextCancel { context, packet_id }
+            if !valid_context(context) || !identifier(packet_id) =>
+        {
+            return Err("invalid_workspace_context_review".into());
+        }
+        Request::DialogueStartWorkspace {
+            turn_id,
+            context,
+            text,
+            packet_id,
+            review_id,
+            digest,
+        } if !valid_context(context)
+            || !identifier(turn_id)
+            || text.trim().is_empty()
+            || text.len() > 8192
+            || !identifier(packet_id)
+            || !identifier(review_id)
+            || digest.len() != 64
+            || !digest.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            return Err("invalid_workspace_context_submit".into());
         }
         Request::ContextAccessRequested {
             context,
