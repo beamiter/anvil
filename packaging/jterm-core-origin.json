@@ -1,13 +1,13 @@
 {
-  "published_core_commit": "a1f3486bdf02704ac315aeb0fe3711215f0c2d0b",
-  "published_core_tree": "1a75fc1a6abfcd897a5e47f75c22d36eee1dc675",
-  "archive_sha256": "9119e5c27cec9bcb372bdce8f3b30507ce9e38febaad06269c236f75679e5c39",
-  "archive_members": 795,
-  "archive_files": 721,
+  "published_core_commit": "f05a4e51859eda9b40c27833166e474898f79e30",
+  "published_core_tree": "9510f0c197e69b307d515b4aafc8b76d34f062e8",
+  "archive_sha256": "6f5f2c15fbff91e39e5b463875b0d6df8c0bf633431319a3de6a5e7a0407b3d3",
+  "archive_members": 797,
+  "archive_files": 723,
   "scope": "Cargo files, README.md, src/, runtime/, scripts/, tests/, assets/ and crates/ when present, exported from immutable committed blobs; docs and CI excluded.",
   "verification": "git archive exports committed blobs and executable modes; archive timestamps and owner IDs normalized.",
   "usage": "Audit export only; production Cargo, Nix and Flatpak use the published Git pin.",
-  "source_nar_sha256": "sha256-FwhNaT9wh0TtfG/fiEoZ7InWbcmVnNFU+aRLUrTKP4M=",
+  "source_nar_sha256": "sha256-7O6JGeRPbnCCl6OUacfA2MIb3/SOKG41k7/U4jRJ3vQ=",
   "publication_claimed": false,
-  "publication_boundary": "Exact local Git source verified at 2026-12-03T04:41:05.883869+00:00; public publication was not performed or claimed. Legacy published_core_* keys name the audit source identity only."
+  "publication_boundary": "Exact local Git source verified at 2026-12-03T07:00:40.756434+00:00; public publication was not performed or claimed. Legacy published_core_* keys name the audit source identity only."
 }

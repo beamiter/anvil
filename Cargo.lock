@@ -1147,7 +1147,7 @@ dependencies = [
 [[package]]
 name = "jterm_core"
 version = "0.2.0"
-source = "git+https://github.com/beamiter/jterm_core.git?rev=a1f3486bdf02704ac315aeb0fe3711215f0c2d0b#a1f3486bdf02704ac315aeb0fe3711215f0c2d0b"
+source = "git+https://github.com/beamiter/jterm_core.git?rev=f05a4e51859eda9b40c27833166e474898f79e30#f05a4e51859eda9b40c27833166e474898f79e30"
 dependencies = [
  "companion-client",
  "companion-core",
@@ -1183,7 +1183,7 @@ dependencies = [
 [[package]]
 name = "jterm_engine"
 version = "0.1.0"
-source = "git+https://github.com/beamiter/jterm_core.git?rev=a1f3486bdf02704ac315aeb0fe3711215f0c2d0b#a1f3486bdf02704ac315aeb0fe3711215f0c2d0b"
+source = "git+https://github.com/beamiter/jterm_core.git?rev=f05a4e51859eda9b40c27833166e474898f79e30#f05a4e51859eda9b40c27833166e474898f79e30"
 dependencies = [
  "smallvec",
  "unicode-normalization",
@@ -1194,7 +1194,7 @@ dependencies = [
 [[package]]
 name = "jterm_gtk_view"
 version = "0.1.0"
-source = "git+https://github.com/beamiter/jterm_core.git?rev=a1f3486bdf02704ac315aeb0fe3711215f0c2d0b#a1f3486bdf02704ac315aeb0fe3711215f0c2d0b"
+source = "git+https://github.com/beamiter/jterm_core.git?rev=f05a4e51859eda9b40c27833166e474898f79e30#f05a4e51859eda9b40c27833166e474898f79e30"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -1211,7 +1211,7 @@ dependencies = [
 [[package]]
 name = "jterm_protocol"
 version = "0.1.0"
-source = "git+https://github.com/beamiter/jterm_core.git?rev=a1f3486bdf02704ac315aeb0fe3711215f0c2d0b#a1f3486bdf02704ac315aeb0fe3711215f0c2d0b"
+source = "git+https://github.com/beamiter/jterm_core.git?rev=f05a4e51859eda9b40c27833166e474898f79e30#f05a4e51859eda9b40c27833166e474898f79e30"
 dependencies = [
  "jterm_engine",
  "serde",
@@ -1220,7 +1220,7 @@ dependencies = [
 [[package]]
 name = "jterm_remote_client"
 version = "0.1.0"
-source = "git+https://github.com/beamiter/jterm_core.git?rev=a1f3486bdf02704ac315aeb0fe3711215f0c2d0b#a1f3486bdf02704ac315aeb0fe3711215f0c2d0b"
+source = "git+https://github.com/beamiter/jterm_core.git?rev=f05a4e51859eda9b40c27833166e474898f79e30#f05a4e51859eda9b40c27833166e474898f79e30"
 dependencies = [
  "serde",
  "serde_json",
@@ -1229,7 +1229,7 @@ dependencies = [
 [[package]]
 name = "jterm_runtime"
 version = "0.1.0"
-source = "git+https://github.com/beamiter/jterm_core.git?rev=a1f3486bdf02704ac315aeb0fe3711215f0c2d0b#a1f3486bdf02704ac315aeb0fe3711215f0c2d0b"
+source = "git+https://github.com/beamiter/jterm_core.git?rev=f05a4e51859eda9b40c27833166e474898f79e30#f05a4e51859eda9b40c27833166e474898f79e30"
 dependencies = [
  "crossbeam-channel",
  "jterm_engine",
@@ -1441,7 +1441,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 [[package]]
 name = "organism_contracts"
 version = "0.1.0"
-source = "git+https://github.com/beamiter/jterm_core.git?rev=a1f3486bdf02704ac315aeb0fe3711215f0c2d0b#a1f3486bdf02704ac315aeb0fe3711215f0c2d0b"
+source = "git+https://github.com/beamiter/jterm_core.git?rev=f05a4e51859eda9b40c27833166e474898f79e30#f05a4e51859eda9b40c27833166e474898f79e30"
 dependencies = [
  "serde",
  "serde_json",
