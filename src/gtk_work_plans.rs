@@ -61,6 +61,9 @@ struct Controls {
     review: gtk::Button,
     status: gtk::Label,
     graph: gtk::Label,
+    repair_actions: gtk::Box,
+    repair_buttons: RefCell<Vec<gtk::Button>>,
+    repair_signature: RefCell<String>,
     target: Picker,
     suggestion: Picker,
     suggestion_text: gtk::Label,
@@ -156,6 +159,7 @@ mod tests {
             loaded: true,
             pending: false,
             preparation_supported: false,
+            repair_supported: false,
             status: String::new(),
             saved_plan: None,
             review: None,
@@ -445,6 +449,114 @@ mod tests {
         pane.render(None, None);
         c.prepare.emit_clicked();
         assert_eq!(actions.borrow().len(), 1);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn repair_buttons_require_exact_review_scope_and_explicit_user_action() {
+        gtk::init().expect("GTK display");
+        let parent = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let observed = actions.clone();
+        let pane = PlanPane::attach(
+            &parent,
+            Rc::new(move |revision, action| {
+                observed.borrow_mut().push((revision, action));
+                Ok(())
+            }),
+        );
+        let scope = ContextRef {
+            host_id: "host".into(),
+            pane_id: "pane".into(),
+            project_id: Some("project".into()),
+            task_id: None,
+            revision: 7,
+        };
+        let node = companion_host::PlanNodeView {
+            node_id: "verify".into(),
+            operation_id: Some("operation".into()),
+            state: "failed".into(),
+            proof: Some(companion_host::PlanOperationProof {
+                origin: scope.clone(),
+                task_id: Some("task".into()),
+                owner_state: "failed".into(),
+                report_revision: 3,
+                receipt: Some(companion_host::PlanReceiptView {
+                    executor: "host".into(),
+                    reference: "task".into(),
+                    verified: false,
+                }),
+            }),
+        };
+        let mut current = view(None);
+        current.repair_supported = true;
+        current.rows = vec![PlanCatalogEntry {
+            plan_id: "plan".into(),
+            label: "Plan".into(),
+            origin: scope.clone(),
+            control: None,
+            node_count: 1,
+            state: "failed".into(),
+            counts: None,
+            retirable: false,
+            detail: None,
+        }];
+        current.review = Some(Review {
+            plan_id: "plan".into(),
+            graph: serde_json::json!({"tasks":[{"id":"verify","role":"testing","description":"Untrusted intended verification","dependencies":[]}]}),
+            nodes: vec![node],
+            prepared_goal_checks: vec![],
+            retirement_digest: None,
+        });
+        pane.render(Some(&scope), Some(current.clone()));
+        let c = &pane.0;
+        select(&c.list, "plan");
+        assert_eq!(c.repair_buttons.borrow().len(), 1);
+        assert!(actions.borrow().is_empty());
+        assert!(!c.approve.is_sensitive());
+        let old = c.repair_buttons.borrow()[0].clone();
+        assert_eq!(old.label().unwrap().as_str(), "Prepare repair proposal");
+        old.emit_clicked();
+        assert!(
+            matches!(&actions.borrow()[0],(7,Action::ProposeRepair{plan_id,node_id}) if plan_id=="plan" && node_id=="verify")
+        );
+        current.pending = true;
+        pane.render(Some(&scope), Some(current.clone()));
+        assert!(!old.is_sensitive());
+        old.emit_clicked();
+        assert_eq!(actions.borrow().len(), 1);
+        current.pending = false;
+        current.review.as_mut().unwrap().nodes[0]
+            .proof
+            .as_mut()
+            .unwrap()
+            .report_revision += 1;
+        pane.render(Some(&scope), Some(current.clone()));
+        old.emit_clicked();
+        assert_eq!(
+            actions.borrow().len(),
+            1,
+            "detached old proof cannot request a fresh repair"
+        );
+        let fresh = c.repair_buttons.borrow()[0].clone();
+        fresh.emit_clicked();
+        assert_eq!(actions.borrow().len(), 2);
+        current.repair_supported = false;
+        pane.render(Some(&scope), Some(current.clone()));
+        fresh.emit_clicked();
+        assert_eq!(actions.borrow().len(), 2);
+        assert!(c.repair_buttons.borrow().is_empty());
+        current.repair_supported = true;
+        current.review.as_mut().unwrap().nodes[0].state = "completed".into();
+        pane.render(Some(&scope), Some(current.clone()));
+        assert!(c.repair_buttons.borrow().is_empty());
+        let revised = ContextRef {
+            revision: 8,
+            ..scope
+        };
+        pane.render(Some(&revised), None);
+        fresh.emit_clicked();
+        assert_eq!(actions.borrow().len(), 2);
     }
 
     fn contents(controls: &Controls) -> String {
@@ -1016,6 +1128,9 @@ impl PlanPane {
             review: gtk::Button::with_label("Review plan"),
             status: label(),
             graph: label(),
+            repair_actions: gtk::Box::new(gtk::Orientation::Vertical, 4),
+            repair_buttons: RefCell::new(Vec::new()),
+            repair_signature: RefCell::new(String::new()),
             target: picker("Ready plan node"),
             suggestion: picker("Eva task suggestion"),
             suggestion_text: label(),
@@ -1110,6 +1225,7 @@ impl PlanPane {
         body.append(&browse);
         body.append(&controls.status);
         body.append(&controls.graph);
+        body.append(&controls.repair_actions);
         body.append(&controls.target.widget);
         body.append(&controls.suggestion.widget);
         body.append(&controls.suggestion_text);
@@ -1671,6 +1787,7 @@ impl PlanPane {
                 &view.rows,
                 view.loaded,
                 view.pending,
+                (view.preparation_supported, view.repair_supported),
                 &view.status,
                 &view.saved_plan,
                 &view.review,
@@ -1954,7 +2071,7 @@ impl Controls {
             .find(|proposal| proposal.proposal_id == choice)
     }
 
-    fn render_review(&self) {
+    fn render_review(self: &Rc<Self>) {
         let view = self.view.borrow();
         let review = self.selected_review(view.as_ref());
         let nodes: Vec<_> = review
@@ -2035,7 +2152,89 @@ impl Controls {
             self.graph.set_text(&graph);
         }
         drop(view);
+        self.render_repair_actions();
         self.update_buttons();
+    }
+
+    fn repair_identity(&self) -> String {
+        let view = self.view.borrow();
+        serde_json::to_string(&(
+            self.scope.borrow().as_ref(),
+            view.as_ref().is_some_and(|v| v.repair_supported),
+            self.selected_review(view.as_ref()),
+        ))
+        .expect("reviewed repair identity")
+    }
+
+    fn render_repair_actions(self: &Rc<Self>) {
+        let identity = Rc::new(self.repair_identity());
+        if *self.repair_signature.borrow() == *identity {
+            return;
+        }
+        *self.repair_signature.borrow_mut() = (*identity).clone();
+        self.repair_buttons.borrow_mut().clear();
+        while let Some(child) = self.repair_actions.first_child() {
+            self.repair_actions.remove(&child);
+        }
+        let Some(scope) = self.scope.borrow().clone() else {
+            return;
+        };
+        let view = self.view.borrow();
+        let Some(view) = view.as_ref().filter(|v| v.repair_supported) else {
+            return;
+        };
+        let Some(review) = self.selected_review(Some(view)) else {
+            return;
+        };
+        for node in review
+            .nodes
+            .iter()
+            .filter(|node| review.can_propose_repair(node))
+        {
+            let button = gtk::Button::with_label("Prepare repair proposal");
+            button.set_tooltip_text(Some(&format!(
+                "Reviewed failed verification: {}",
+                node.node_id
+            )));
+            let line = row();
+            line.append(&gtk::Label::new(Some(&node.node_id)));
+            line.append(&button);
+            let weak = Rc::downgrade(self);
+            let expected_scope = scope.clone();
+            let expected_identity = identity.clone();
+            let plan_id = review.plan_id.clone();
+            let node_id = node.node_id.clone();
+            button.connect_clicked(move |_| {
+                let Some(c) = weak.upgrade() else {
+                    return;
+                };
+                if c.scope.borrow().as_ref() != Some(&expected_scope)
+                    || c.repair_identity() != *expected_identity
+                {
+                    return;
+                }
+                let valid = {
+                    let view = c.view.borrow();
+                    view.as_ref()
+                        .filter(|v| v.repair_supported && !v.pending)
+                        .and_then(|v| c.selected_review(Some(v)))
+                        .filter(|r| r.plan_id == plan_id)
+                        .is_some_and(|r| {
+                            r.nodes
+                                .iter()
+                                .any(|n| n.node_id == node_id && r.can_propose_repair(n))
+                        })
+                };
+                if valid {
+                    c.dispatch(Action::ProposeRepair {
+                        plan_id: plan_id.clone(),
+                        node_id: node_id.clone(),
+                    });
+                }
+            });
+            self.repair_buttons.borrow_mut().push(button);
+            self.repair_actions.append(&line);
+        }
     }
 
     fn update_buttons(&self) {
@@ -2077,6 +2276,10 @@ impl Controls {
         let view = self.view.borrow();
         let view = view.as_ref();
         let busy = view.is_none_or(|view| view.pending);
+        for button in self.repair_buttons.borrow().iter() {
+            button.set_sensitive(!busy && view.is_some_and(|v| v.repair_supported));
+        }
+
         let reports = view.and_then(|view| view.retained_reports.as_ref());
         self.load_reports.set_sensitive(!busy && reports.is_some());
         self.report_list

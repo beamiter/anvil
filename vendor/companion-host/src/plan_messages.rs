@@ -317,7 +317,10 @@ impl PlanMessages {
                 (context, Expected::Claim(code.clone()))
             }
             Request::PlanCreate { context, .. } => (context, Expected::Create),
-            Request::PlanRetire {
+            Request::PlanRepairPropose {
+                context, plan_id, ..
+            }
+            | Request::PlanRetire {
                 context, plan_id, ..
             }
             | Request::PlanSelect {
@@ -1736,5 +1739,54 @@ mod tests {
             )
             .unwrap();
         assert!(queue.take().is_none());
+    }
+    #[test]
+    fn repair_result_is_bound_to_original_work_card_generation() {
+        let mut queue = PlanMessages::default();
+        let source = context("source");
+        queue.context_changed(&source);
+        let request = Request::PlanRepairPropose {
+            context: source.clone(),
+            plan_id: "plan".into(),
+            node_id: "verify".into(),
+            evidence_digest: "a".repeat(64),
+        };
+        queue.request(&request).unwrap();
+        queue.context_changed(&context("destination"));
+        assert!(!queue
+            .observe(
+                Reply::PlanResult {
+                    plan_id: Some("plan".into()),
+                    status: "plan_repair_proposed".into()
+                },
+                true
+            )
+            .unwrap());
+        assert!(queue.take().is_none());
+        queue.context_changed(&source);
+        queue.request(&request).unwrap();
+        assert!(queue
+            .observe(
+                Reply::PlanResult {
+                    plan_id: Some("plan".into()),
+                    status: "plan_repair_proposed".into()
+                },
+                true
+            )
+            .unwrap());
+        assert!(
+            matches!(queue.take(),Some(Reply::PlanResult { status, .. }) if status=="plan_repair_proposed")
+        );
+        queue.request(&request).unwrap();
+        queue.disconnected();
+        assert!(!queue
+            .observe(
+                Reply::PlanResult {
+                    plan_id: Some("plan".into()),
+                    status: "plan_repair_proposed".into()
+                },
+                true
+            )
+            .unwrap());
     }
 }

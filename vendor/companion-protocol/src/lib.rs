@@ -83,6 +83,8 @@ pub enum HostFeature {
     /// Native authors can request and display an exact typed memory review.
     /// Requires memory management metadata so edits can retain the saved kind.
     MemoryTypedV1,
+    /// Explicit plan repair proposals from authenticated failed verification. Requires delegation.
+    PlanRepairV1,
     /// Bounded excerpts from older exchanges with explicit source IDs.
     /// Requires conversation sources and context.
     ConversationCompactionV1,
@@ -127,7 +129,8 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
     if !features.starts_with(&required) {
         return false;
     }
-    if (features.contains(&PlanRecoveryV1)
+    if (features.contains(&PlanRepairV1)
+        || features.contains(&PlanRecoveryV1)
         || features.contains(&PlanNodePreparationV1)
         || features.contains(&PlanPreparedGoalEvidenceV1))
         && !features.contains(&CognitionDelegationV1)
@@ -192,6 +195,7 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         MemoryConfidenceV1,
         WorkspaceContextV1,
         MemoryTypedV1,
+        PlanRepairV1,
         ConversationCompactionV1,
         AgentTaskProgressV1,
         ProjectNoticesV1,
@@ -1139,6 +1143,14 @@ pub enum Request {
     PlanTransferClaim {
         context: ContextRef,
         code: String,
+    },
+    /// Explicitly prepare a repair proposal from this exact reviewed plan proof.
+    /// Preparation grants no handoff, Provider call, or task execution authority.
+    PlanRepairPropose {
+        context: ContextRef,
+        plan_id: String,
+        node_id: String,
+        evidence_digest: String,
     },
     /// Prepare review data for one exact ready node. This is not approval.
     PlanPrepareNode {
@@ -2178,6 +2190,20 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
             || !digest_hex(evidence_digest) =>
         {
             return Err("invalid_plan_node_preparation".into());
+        }
+        Request::PlanRepairPropose {
+            context,
+            plan_id,
+            node_id,
+            evidence_digest,
+        } if !valid_context(context)
+            || !identifier(plan_id)
+            || !digest_hex(evidence_digest)
+            || node_id.trim().is_empty()
+            || node_id.len() > 192
+            || node_id.chars().any(char::is_control) =>
+        {
+            return Err("invalid_plan_repair_request".into());
         }
         Request::PlanSelect {
             context,
@@ -3994,5 +4020,73 @@ mod host_feature_tests {
         let mut unknown = serde_json::to_value(prepared).unwrap();
         unknown["operation_id"] = serde_json::json!("not-a-handoff-yet");
         assert!(serde_json::from_value::<PreparedPlanNode>(unknown).is_err());
+    }
+}
+
+#[cfg(test)]
+mod reviewed_repair_tests {
+    use super::*;
+    #[test]
+    fn plan_repair_feature_requires_delegation_and_stays_last() {
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            MemoryManagementMetadataV1,
+            MemoryTypedV1,
+            PlanRepairV1,
+        ];
+        assert!(!valid_host_features(&features));
+        features.insert(5, CognitionDelegationV1);
+        assert!(valid_host_features(&features));
+        let n = features.len();
+        features.swap(n - 2, n - 1);
+        assert!(!valid_host_features(&features));
+        features.swap(n - 2, n - 1);
+        features.pop();
+        assert!(valid_host_features(&features));
+    }
+
+    #[test]
+    fn plan_repair_proposal_is_bounded_explicit_and_not_an_approval() {
+        let wire = |body: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({
+                "protocol_version":1, "event_id":"repair", "source_id":"host", "source_seq":1,
+                "boot_id":"boot", "session_id":"session", "body":body
+            }))
+            .unwrap()
+        };
+        let request = serde_json::json!({"type":"plan_repair_propose",
+            "context":{"host_id":"host","pane_id":"pane","task_id":null,"project_id":"project","revision":7},
+            "plan_id":"plan-1", "node_id":"verify", "evidence_digest":"a".repeat(64)});
+        let decoded = decode(&wire(request.clone())).unwrap();
+        assert!(matches!(decoded.body, Request::PlanRepairPropose { .. }));
+        assert_eq!(serde_json::to_value(decoded.body).unwrap(), request);
+        for (field, value) in [
+            ("plan_id", serde_json::json!("foreign plan")),
+            ("node_id", serde_json::json!(" ")),
+            ("node_id", serde_json::json!("v".repeat(193))),
+            ("node_id", serde_json::json!("verify\nother")),
+            ("evidence_digest", serde_json::json!("a".repeat(63))),
+            ("evidence_digest", serde_json::json!("z".repeat(64))),
+        ] {
+            let mut invalid = request.clone();
+            invalid[field] = value;
+            assert!(decode(&wire(invalid)).is_err());
+        }
+        let mut invalid = request.clone();
+        invalid["context"]["host_id"] = serde_json::json!("foreign host");
+        assert!(decode(&wire(invalid)).is_err());
+        for field in ["goal", "approval", "operation_id", "proposal_id"] {
+            let mut invalid = request.clone();
+            invalid[field] = serde_json::json!("not granted");
+            assert!(decode(&wire(invalid)).is_err());
+        }
+        let mut oversized = request.clone();
+        oversized["node_id"] = serde_json::json!("v".repeat(192));
+        assert!(decode(&wire(oversized)).is_ok());
     }
 }

@@ -168,6 +168,7 @@ pub struct HostGate {
     memory_management_metadata_supported: bool,
     memory_confidence_supported: bool,
     memory_typed_supported: bool,
+    plan_repair_supported: bool,
     plan_node_preparation_supported: bool,
     plan_prepared_goal_evidence_supported: bool,
     workspace_context_supported: bool,
@@ -230,6 +231,7 @@ impl HostGate {
             memory_management_metadata_supported: false,
             memory_confidence_supported: false,
             memory_typed_supported: false,
+            plan_repair_supported: false,
             plan_node_preparation_supported: false,
             plan_prepared_goal_evidence_supported: false,
             workspace_context_supported: false,
@@ -299,6 +301,9 @@ impl HostGate {
     /// Explicit ready-node preparation on this negotiated connection.
     pub fn plan_prepared_goal_evidence_supported(&self) -> bool {
         self.plan_prepared_goal_evidence_supported
+    }
+    pub fn plan_repair_supported(&self) -> bool {
+        self.plan_repair_supported
     }
     pub fn plan_node_preparation_supported(&self) -> bool {
         self.plan_node_preparation_supported
@@ -503,6 +508,7 @@ impl HostGate {
         self.proposals_supported = false;
         self.proactivity_supported = false;
         self.delegation_supported = false;
+        self.plan_repair_supported = false;
         self.plan_node_preparation_supported = false;
         self.plan_prepared_goal_evidence_supported = false;
         self.agent_task_progress_supported = false;
@@ -599,6 +605,7 @@ impl HostGate {
                 self.memory_confidence_supported =
                     features.contains(&HostFeature::MemoryConfidenceV1);
                 self.memory_typed_supported = features.contains(&HostFeature::MemoryTypedV1);
+                self.plan_repair_supported = features.contains(&HostFeature::PlanRepairV1);
                 self.plan_node_preparation_supported =
                     features.contains(&HostFeature::PlanNodePreparationV1);
                 self.plan_prepared_goal_evidence_supported =
@@ -1151,6 +1158,7 @@ fn worker_features(level: usize, delegates: bool, native_x11: bool) -> Vec<HostF
         .filter(|feature| delegates || *feature != HostFeature::CognitionDelegationV1)
         .chain(native_x11.then_some(HostFeature::X11LossV1))
         .chain(COMMON_EXTENSIONS.iter().copied())
+        .chain(delegates.then_some(HostFeature::PlanRepairV1))
         .chain(std::iter::once(HostFeature::ConversationCompactionV1))
         .chain(delegates.then_some(HostFeature::AgentTaskProgressV1))
         .chain(std::iter::once(HostFeature::ProjectNoticesV1))
@@ -2061,6 +2069,11 @@ impl SharedHost {
                 && !self.gate.agent_task_progress_supported())
             || (matches!(request, Request::MemoryProposeTyped { .. })
                 && !self.gate.memory_typed_supported())
+        {
+            return;
+        }
+        if matches!(&request, Request::PlanRepairPropose { .. })
+            && !self.gate.plan_repair_supported()
         {
             return;
         }
@@ -3034,6 +3047,43 @@ mod modern_admission_tests {
         }
     }
     #[test]
+    fn plan_repair_old_coordinator_fallback_preserves_all_previous_features() {
+        let latest = worker_features(usize::MAX, true, true);
+        let all = worker_features(latest.len() - 12, true, true);
+        assert_eq!(all.last(), Some(&HostFeature::PlanRepairV1));
+        for reason in ["invalid_schema", "invalid_host_features"] {
+            assert!(predates_features(
+                &[Reply::Rejected {
+                    reason: reason.into()
+                }],
+                false
+            ));
+        }
+        let legacy = worker_features(all.len() - 1, true, true);
+        assert_eq!(legacy, &all[..all.len() - 1]);
+        assert!(legacy.contains(&HostFeature::CognitionDelegationV1));
+        assert_eq!(legacy.last(), Some(&HostFeature::MemoryTypedV1));
+        assert!(valid_host_features(&legacy));
+        let mut gate = HostGate::new_modern(host());
+        let mut accepted_all = accepted("new", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut accepted_all {
+            *features = all;
+        }
+        gate.receive(accepted_all);
+        assert!(gate.plan_repair_supported());
+        gate.disconnect();
+        assert!(!gate.plan_repair_supported());
+        let mut accepted_old = accepted("old", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut accepted_old {
+            *features = legacy;
+        }
+        gate.receive(accepted_old);
+        assert!(!gate.plan_repair_supported());
+        assert!(gate.memory_typed_supported() && gate.delegation_supported());
+        assert!(!worker_features(usize::MAX, false, true).contains(&HostFeature::PlanRepairV1));
+    }
+
+    #[test]
     fn prepared_goal_evidence_negotiation_appends_and_resets_without_changing_old_tail() {
         let latest = worker_features(usize::MAX, true, false);
         assert_eq!(
@@ -3370,7 +3420,13 @@ mod modern_admission_tests {
                 let all = worker_features(usize::MAX, delegates, native_x11);
                 assert_eq!(all.contains(&HostFeature::CognitionDelegationV1), delegates);
                 let without_progress = &all[..all.len() - 2 - 9 * usize::from(delegates)];
-                assert!(without_progress[..without_progress.len() - 1].ends_with(COMMON_EXTENSIONS));
+                let common =
+                    &without_progress[..without_progress.len() - 1 - usize::from(delegates)];
+                assert!(common.ends_with(COMMON_EXTENSIONS));
+                assert_eq!(
+                    without_progress.contains(&HostFeature::PlanRepairV1),
+                    delegates
+                );
                 assert_eq!(
                     without_progress.last(),
                     Some(&HostFeature::ConversationCompactionV1)
