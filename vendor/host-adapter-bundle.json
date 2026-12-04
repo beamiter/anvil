@@ -24,7 +24,7 @@
     "vendor/companion-host/src/dialogue_save.rs": "a2dc9a3deffa52667f0d28bc323a1f889b031ce28cb093a39c69d4fc62c8dd37",
     "vendor/companion-host/src/handoff.rs": "2dce5318152f989e0e1159e8194e4520ff17dc1302922af7e33b4a7743ad5bc7",
     "vendor/companion-host/src/history.rs": "f55aaf31ed9edbc5f90a093fdee902e4b721d43061e03f31db336dcfa70fd49b",
-    "vendor/companion-host/src/lib.rs": "fcaf2ff376a2adb978f26420ef924fb8069ab327ce1288378c23d23ea9c409f3",
+    "vendor/companion-host/src/lib.rs": "75048f4f2e01cb1635f96c39399b9598296647e02a60ae92540a27467265199c",
     "vendor/companion-host/src/notice.rs": "b4cd883f02e73711a185bfc97f5f047876e97d4b2fa792dde606c4f9b6c3ce7a",
     "vendor/companion-host/src/owner_diagnostics.rs": "6ff6c68bbdcd5692829c8343f293ff16fc6ef732c0368a72e65baae6497a3ac8",
     "vendor/companion-host/src/plan_messages.rs": "8b4b81135f7996d41f8f5aea3b5f4e665adacbc51919ca113a93ecaaf7436499",

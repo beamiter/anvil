@@ -933,11 +933,17 @@ impl<W: Fn()> HostWorker<W> {
         let mut level =
             worker_features(usize::MAX, self.delegates, self.native_x11_window.is_some()).len();
         while !self.stopped() {
+            let attempted_level = level;
             if self
                 .connected(&path, &session, &mut level, &mut disconnected_notice)
                 .is_ok()
             {
                 break;
+            }
+            if level < attempted_level {
+                // The daemon explicitly rejected this newer feature prefix.
+                // Each retry shortens it, so negotiate without transport backoff.
+                continue;
             }
             if !disconnected_notice {
                 // If delivery fails, terminate and let the GUI observe channel closure.
@@ -990,9 +996,7 @@ impl<W: Fn()> HostWorker<W> {
                 client.wait_for_activity(self.control.0.as_fd())?;
                 continue;
             }
-            if *level > 1 && predates_features(&replies, accepted) {
-                *level -= 1;
-            }
+            let try_older_features = *level > 1 && predates_features(&replies, accepted);
             if self.stopped() {
                 return Ok(());
             }
@@ -1014,6 +1018,9 @@ impl<W: Fn()> HostWorker<W> {
             *disconnected_notice = false;
             (self.wake)();
             if reconnect {
+                if try_older_features {
+                    *level -= 1;
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::ConnectionAborted,
                     "daemon rejected session; reconnect required",
