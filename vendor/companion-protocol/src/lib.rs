@@ -89,6 +89,8 @@ pub enum HostFeature {
     AgentTaskProgressV1,
     /// Local observations addressed to the current project. Requires proactivity controls.
     ProjectNoticesV1,
+    /// Authenticated terminal process observations. Requires proactivity controls.
+    TerminalHostNoticesV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
@@ -120,7 +122,9 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
     {
         return false;
     }
-    if features.contains(&ProjectNoticesV1) && !features.contains(&ProactivityControlsV1) {
+    if (features.contains(&ProjectNoticesV1) || features.contains(&TerminalHostNoticesV1))
+        && !features.contains(&ProactivityControlsV1)
+    {
         return false;
     }
     if features.contains(&WaylandOwnerLocationV1) && !features.contains(&OwnerDiagnosticsV1) {
@@ -150,6 +154,7 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         ConversationCompactionV1,
         AgentTaskProgressV1,
         ProjectNoticesV1,
+        TerminalHostNoticesV1,
     ] {
         if remaining.first() == Some(&optional) {
             remaining = &remaining[1..];
@@ -397,9 +402,12 @@ pub fn valid_notice(n: &Notice) -> bool {
             && n.mode == "report_status"
             && n.offer.is_none()
     });
+    let observed_host = n.task_ref.strip_prefix("host:").is_some_and(identifier)
+        && n.mode == "report_status"
+        && n.offer.is_none();
     identifier(&n.notice_id)
         && valid_context(&n.context)
-        && (task_ref_ok(&n.task_ref) || scoped_project)
+        && (task_ref_ok(&n.task_ref) || scoped_project || observed_host)
         && identifier(&n.mode)
         && notice_text(&n.text, MAX_NOTICE_TEXT)
         && notice_text(&n.explanation, MAX_NOTICE_EXPLANATION)
@@ -2414,6 +2422,46 @@ mod host_feature_tests {
             offer: Some("交给 Agent 检查".into()),
         }
     }
+    #[test]
+    fn terminal_host_notice_references_are_bounded_and_observation_only() {
+        let mut terminal = notice();
+        terminal.task_ref = "host:previous-terminal".into();
+        terminal.offer = None;
+        assert!(valid_notice(&terminal));
+        for reference in [
+            "host:".to_owned(),
+            "host:foreign terminal".to_owned(),
+            format!("host:{}", "h".repeat(129)),
+        ] {
+            terminal.task_ref = reference;
+            assert!(!valid_notice(&terminal));
+        }
+        terminal.task_ref = "host:previous-terminal".into();
+        terminal.offer = Some("Restart".into());
+        assert!(!valid_notice(&terminal));
+        terminal.offer = None;
+        terminal.mode = "offer_help".into();
+        assert!(!valid_notice(&terminal));
+    }
+
+    #[test]
+    fn terminal_host_notice_feature_requires_proactivity_and_preserves_order() {
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            TerminalHostNoticesV1,
+        ];
+        assert!(!valid_host_features(&features));
+        features.insert(5, ProactivityControlsV1);
+        assert!(valid_host_features(&features));
+        features.push(ProjectNoticesV1);
+        assert!(!valid_host_features(&features));
+    }
+
     #[test]
     fn project_notices_require_the_current_project_and_observation_only_mode() {
         let mut project = notice();
