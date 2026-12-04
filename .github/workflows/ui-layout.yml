@@ -40,7 +40,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install --no-install-recommends --yes \
             pkg-config libgtk-4-dev libadwaita-1-dev libvte-2.91-gtk4-dev \
-            dbus-x11 xauth xvfb fonts-dejavu-core
+            dbus-x11 xauth xdotool xvfb fonts-dejavu-core
 
       - name: Install Rust toolchain
         run: |
@@ -73,6 +73,7 @@ jobs:
         run: |
           set -euo pipefail
           tests=(
+            workspace_shell::tests::navigation_drawer_keeps_widgets_state_and_consumes_only_unhandled_escape
             pty::tests::live_display_recorder_uses_owned_child_teardown
             block_view::chat::tests::block_input_rows_keep_four_editable_lines_with_a_two_line_prompt
             block_view::chat_layout_tests::chat_bubbles_keep_alignment_through_resize_and_font_changes
