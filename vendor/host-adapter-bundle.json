@@ -31,7 +31,7 @@
     "vendor/companion-host/src/plan_work_card.rs": "4fad93d8b80e11fa18100ae3df504006d53f160c47c78e92f4230481ad9b6cc5",
     "vendor/companion-host/src/proposal.rs": "a2bb3560b2a0d6584ffac20e47791b70a65d65aba093860e6fb51335d9468f9d",
     "vendor/companion-host/src/provider_card.rs": "b374d71014172639cf4418b24600159002f113042d605ae447068c66dc6f7701",
-    "vendor/companion-host/src/pty_session.rs": "34ef861a92c1afe27059f491664802f932b996306f09d5a04e91db94b8661a2f",
+    "vendor/companion-host/src/pty_session.rs": "268969144c489596e42fd33ec6c7f9c5e2dc52900fffadb927b883a1f2c86957",
     "vendor/companion-host/src/shell_identity.rs": "19c9d4aaba33215546398bd8b3319bc3c625bdd896cffd444928b5d3fe85e116",
     "vendor/companion-host/src/voice_text.rs": "d20266a40437aeab448a915e4d974bc2bab5d3c2ace272608e3b0dee0e2e84cf",
     "vendor/companion-host/src/wayland_owner.rs": "7b6fd41824d40eb7e4aca5ee64aadd52093a64e3671650425ee34b16c80325e5",
@@ -50,13 +50,13 @@
     "vendor/companion-protocol/src/x11_loss.rs": "2dce7f184a9b8439d188b50d4e76972dcabadfa1fb175fce7a523d99f2e6b1cf",
     "vendor/companion-protocol/upstream-Cargo.toml": "89c06787e200d75685facc835f0bb000186549b1b35eb62768d876e10eea6428"
   },
-  "public_companion_base": "240fe5ac33f34d86906e40ad5baa64fc2a9d90d9",
-  "public_core_base": "46e5b4ca4bae0fe796a73b2e3834742ccfe703ee",
-  "schema": 1,
-  "scope": "Exact versioned host/protocol/client source overlay with GTK frame identity and negotiated withdrawal resumption. Public core/atlas/jterm_core pins stay immutable. This is local reviewable source, not a published Git revision or installation.",
-  "version": "0.1.0",
   "plan_validation_notices_source": {
     "repository": "https://github.com/beamiter/jcompanion.git",
     "revision": "3f7b02b7b33e46d9aed3d8db93fbf9f0be3701d3"
-  }
+  },
+  "public_companion_base": "240fe5ac33f34d86906e40ad5baa64fc2a9d90d9",
+  "public_core_base": "2305de8b168272228ecd1882fb851f2f236e365e",
+  "schema": 1,
+  "scope": "Exact versioned host/protocol/client source overlay with GTK frame identity and negotiated withdrawal resumption. Public core/atlas/jterm_core pins stay immutable. This is local reviewable source, not a published Git revision or installation.",
+  "version": "0.1.0"
 }

@@ -144,7 +144,13 @@ mod linux {
             }
             let state = match read_process(root, pid) {
                 Ok(state) => state,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                // A retained /proc stat descriptor can return ESRCH after its member is reaped.
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound
+                        || error.raw_os_error() == Some(libc::ESRCH) =>
+                {
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
             if state.live && state.session == session.pid {
@@ -358,6 +364,51 @@ mod linux {
                 (77, 77, 900, true)
             );
             assert!(parse("77 (truncated) S 1").is_none());
+        }
+
+        #[test]
+        fn reaped_proc_stat_is_ignored_for_members_but_rejects_the_anchor() {
+            let mut child = Owned(Command::new("/bin/sleep").arg("30").spawn().unwrap());
+            let pid = child.0.id() as i32;
+            let stat = File::open(format!("/proc/{pid}/stat")).unwrap();
+            child.0.kill().unwrap();
+            child.0.wait().unwrap();
+
+            let leader = if pid == 77 { 78 } else { 77 };
+            let root =
+                std::env::temp_dir().join(format!("eva-pty-reaped-stat-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(root.join(leader.to_string())).unwrap();
+            std::fs::create_dir(root.join(pid.to_string())).unwrap();
+            let leader_stat = root.join(leader.to_string()).join("stat");
+            std::fs::write(
+                &leader_stat,
+                format!(
+                    "{leader} (leader) S 1 {leader} {leader} {} 900",
+                    "0 ".repeat(15)
+                ),
+            )
+            .unwrap();
+            let retained = format!("/proc/self/fd/{}", stat.as_raw_fd());
+            let member_stat = root.join(pid.to_string()).join("stat");
+            std::os::unix::fs::symlink(&retained, &member_stat).unwrap();
+            let error = File::open(&member_stat)
+                .unwrap()
+                .read_to_string(&mut String::new())
+                .unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::ESRCH));
+            let identity = PtySession {
+                pid: leader,
+                start: Some(900),
+            };
+            assert!(members(&identity, &root, false).unwrap().is_empty());
+
+            std::fs::remove_file(&leader_stat).unwrap();
+            std::os::unix::fs::symlink(&retained, &leader_stat).unwrap();
+            assert_eq!(
+                members(&identity, &root, false).unwrap_err().raw_os_error(),
+                Some(libc::ESRCH)
+            );
+            std::fs::remove_dir_all(root).unwrap();
         }
 
         #[test]
