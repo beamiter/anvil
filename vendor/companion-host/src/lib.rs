@@ -149,6 +149,7 @@ pub struct HostGate {
     proposals_supported: bool,
     delegation_supported: bool,
     agent_task_progress_supported: bool,
+    project_notices_supported: bool,
     conversation_supported: bool,
     conversation_sources_supported: bool,
     conversation_compaction_supported: bool,
@@ -201,6 +202,7 @@ impl HostGate {
             proposals_supported: false,
             delegation_supported: false,
             agent_task_progress_supported: false,
+            project_notices_supported: false,
             conversation_supported: false,
             conversation_sources_supported: false,
             conversation_compaction_supported: false,
@@ -461,6 +463,7 @@ impl HostGate {
         self.proactivity_supported = false;
         self.delegation_supported = false;
         self.agent_task_progress_supported = false;
+        self.project_notices_supported = false;
         self.conversation_supported = false;
         self.conversation_sources_supported = false;
         self.conversation_compaction_supported = false;
@@ -515,6 +518,7 @@ impl HostGate {
                 self.delegation_supported = features.contains(&HostFeature::CognitionDelegationV1);
                 self.agent_task_progress_supported =
                     features.contains(&HostFeature::AgentTaskProgressV1);
+                self.project_notices_supported = features.contains(&HostFeature::ProjectNoticesV1);
                 self.provider_controls_supported =
                     features.contains(&HostFeature::ProviderControlsV1);
                 self.conversation_supported =
@@ -1075,6 +1079,7 @@ fn worker_features(level: usize, delegates: bool, native_x11: bool) -> Vec<HostF
         .chain(COMMON_EXTENSIONS.iter().copied())
         .chain(std::iter::once(HostFeature::ConversationCompactionV1))
         .chain(delegates.then_some(HostFeature::AgentTaskProgressV1))
+        .chain(std::iter::once(HostFeature::ProjectNoticesV1))
         .take(level.max(1))
         .collect()
 }
@@ -1559,6 +1564,8 @@ impl SharedHost {
                         if self.gate.notices_supported
                             && (!matches!(&r, Reply::CognitionNoticeRevoked { .. })
                                 || self.gate.proactivity_supported)
+                            && (!matches!(&r, Reply::CognitionNotice { notice } if notice.task_ref.starts_with("project:"))
+                                || self.gate.project_notices_supported)
                         {
                             self.notices.observe(&r);
                         }
@@ -2876,6 +2883,28 @@ mod modern_admission_tests {
         }
     }
     #[test]
+    fn project_notices_are_opted_in_per_connection_and_fallback_preserves_prior_capabilities() {
+        let mut gate = HostGate::new_modern(host());
+        gate.receive(accepted("legacy", "boot"));
+        assert!(!gate.project_notices_supported);
+        let all = worker_features(usize::MAX, true, true);
+        assert_eq!(all.last(), Some(&HostFeature::ProjectNoticesV1));
+        let fallback = worker_features(all.len() - 1, true, true);
+        assert_eq!(fallback.last(), Some(&HostFeature::AgentTaskProgressV1));
+        assert!(valid_host_features(&fallback));
+        let mut modern = accepted("modern", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut modern {
+            *features = all;
+        }
+        gate.receive(modern);
+        assert!(gate.project_notices_supported);
+        gate.disconnect();
+        assert!(!gate.project_notices_supported);
+        gate.receive(accepted("reconnected-legacy", "boot"));
+        assert!(!gate.project_notices_supported);
+    }
+
+    #[test]
     fn confidence_controls_require_current_connection_negotiation() {
         let mut gate = HostGate::new_modern(host());
         gate.receive(accepted("n1", "boot"));
@@ -2898,7 +2927,7 @@ mod modern_admission_tests {
         let mut extended = accepted("typed", "boot");
         if let Reply::HostAccepted { features, .. } = &mut extended {
             *features = worker_features(usize::MAX, false, false);
-            let legacy = &features[..features.len() - 2];
+            let legacy = &features[..features.len() - 3];
             assert!(valid_host_features(legacy));
             assert!(!legacy.contains(&HostFeature::MemoryTypedV1));
         }
@@ -2951,7 +2980,7 @@ mod modern_admission_tests {
             for native_x11 in [true, false] {
                 let all = worker_features(usize::MAX, delegates, native_x11);
                 assert_eq!(all.contains(&HostFeature::CognitionDelegationV1), delegates);
-                let without_progress = &all[..all.len() - usize::from(delegates)];
+                let without_progress = &all[..all.len() - 1 - usize::from(delegates)];
                 assert!(without_progress[..without_progress.len() - 1].ends_with(COMMON_EXTENSIONS));
                 assert_eq!(
                     without_progress.last(),

@@ -183,6 +183,23 @@ mod tests {
     }
 
     #[test]
+    fn project_observations_follow_the_exact_project_and_withdraw_on_switch() {
+        let origin = context(Some("alpha"), "p", 1);
+        let mut project = notice("project-observation", origin.clone());
+        if let Reply::CognitionNotice { notice } = &mut project {
+            notice.task_ref = "project:alpha".into();
+        }
+        let mut board = NoticeBoard::default();
+        board.context_changed(&origin);
+        board.observe(&project);
+        assert_eq!(board.notices().count(), 1);
+        board.context_changed(&context(Some("foreign"), "other-pane", 2));
+        assert!(board.is_empty());
+        board.observe(&project);
+        assert!(board.is_empty());
+    }
+
+    #[test]
     fn notices_stay_with_their_project_and_clear_on_change_or_withdrawal() {
         let mut b = NoticeBoard::default();
         // Unknown context: nothing is shown.
