@@ -15,7 +15,7 @@
         "type": "git",
         "url": "https://github.com/beamiter/jterm_core",
         "commit": "46e5b4ca4bae0fe796a73b2e3834742ccfe703ee",
-        "dest": "flatpak-cargo/git/jterm_core-7544df5"
+        "dest": "flatpak-cargo/git/jterm_core-46e5b4c"
     },
     {
         "type": "archive",
@@ -1413,7 +1413,7 @@
     {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-7544df5/.\" \"cargo/vendor/jterm_core\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-46e5b4c/.\" \"cargo/vendor/jterm_core\""
         ]
     },
     {
@@ -1431,7 +1431,7 @@
     {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-7544df5/crates/jterm_engine\" \"cargo/vendor/jterm_engine\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-46e5b4c/crates/jterm_engine\" \"cargo/vendor/jterm_engine\""
         ]
     },
     {
@@ -1449,7 +1449,7 @@
     {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-7544df5/crates/jterm_gtk_view\" \"cargo/vendor/jterm_gtk_view\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-46e5b4c/crates/jterm_gtk_view\" \"cargo/vendor/jterm_gtk_view\""
         ]
     },
     {
@@ -1467,7 +1467,7 @@
     {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-7544df5/crates/jterm_protocol\" \"cargo/vendor/jterm_protocol\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-46e5b4c/crates/jterm_protocol\" \"cargo/vendor/jterm_protocol\""
         ]
     },
     {
@@ -1485,7 +1485,7 @@
     {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-7544df5/crates/jterm_remote_client\" \"cargo/vendor/jterm_remote_client\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-46e5b4c/crates/jterm_remote_client\" \"cargo/vendor/jterm_remote_client\""
         ]
     },
     {
@@ -1503,7 +1503,7 @@
     {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-7544df5/crates/jterm_runtime\" \"cargo/vendor/jterm_runtime\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-46e5b4c/crates/jterm_runtime\" \"cargo/vendor/jterm_runtime\""
         ]
     },
     {
@@ -1807,7 +1807,7 @@
     {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-7544df5/crates/organism_contracts\" \"cargo/vendor/organism_contracts\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-46e5b4c/crates/organism_contracts\" \"cargo/vendor/organism_contracts\""
         ]
     },
     {
