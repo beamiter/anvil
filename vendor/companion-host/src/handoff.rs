@@ -153,7 +153,7 @@ impl HandoffBoard {
             return None;
         }
         link.last = Some((state, validation));
-        if !matches!(state, AgentTaskState::Starting | AgentTaskState::Working) {
+        if state != AgentTaskState::Working || validation == AgentValidation::Running {
             link.progress = None;
         }
         Some(Request::AgentTaskStatus {
@@ -182,7 +182,7 @@ impl HandoffBoard {
             .find(|(_, link)| link.agent_task_id.as_deref() == Some(agent_task_id))?;
         if !matches!(
             link.last,
-            Some((AgentTaskState::Starting | AgentTaskState::Working, _))
+            Some((AgentTaskState::Working, validation)) if validation != AgentValidation::Running
         ) {
             return None;
         }
@@ -285,6 +285,10 @@ mod tests {
         board.observe(&handoff("operation"));
         board.take();
         board.created("operation", "task");
+        board.status("task", AgentTaskState::Starting, AgentValidation::NotRun);
+        assert!(board.progress("task", runtime, 1, 0, now).is_none());
+        board.status("task", AgentTaskState::Working, AgentValidation::Running);
+        assert!(board.progress("task", runtime, 1, 0, now).is_none());
         board.status("task", AgentTaskState::Working, AgentValidation::NotRun);
         assert!(matches!(
             board.progress("task", runtime, 1, 0, now),
