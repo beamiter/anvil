@@ -23,13 +23,13 @@
     "vendor/companion-host/src/conversation_switch.rs": "ca2fa680ff442da100d72261bbb915cec996d022cdf483b4eeb7208e67aaabc0",
     "vendor/companion-host/src/dialogue_save.rs": "a2dc9a3deffa52667f0d28bc323a1f889b031ce28cb093a39c69d4fc62c8dd37",
     "vendor/companion-host/src/handoff.rs": "2dce5318152f989e0e1159e8194e4520ff17dc1302922af7e33b4a7743ad5bc7",
-    "vendor/companion-host/src/history.rs": "f55aaf31ed9edbc5f90a093fdee902e4b721d43061e03f31db336dcfa70fd49b",
-    "vendor/companion-host/src/lib.rs": "9d7404fb371f6b31bc7536f8029d5ddc10a1ba178e049fc58aaba032b5421bfa",
+    "vendor/companion-host/src/history.rs": "cd0ee43ab800d8a080775c4f73dee26486e83e610ef5e3aa21cdd65721526688",
+    "vendor/companion-host/src/lib.rs": "679dd3b0e427c834915ded4746a8ee1886f7c3186ffc0eb568e0d782ededebdb",
     "vendor/companion-host/src/notice.rs": "b4cd883f02e73711a185bfc97f5f047876e97d4b2fa792dde606c4f9b6c3ce7a",
     "vendor/companion-host/src/owner_diagnostics.rs": "6ff6c68bbdcd5692829c8343f293ff16fc6ef732c0368a72e65baae6497a3ac8",
     "vendor/companion-host/src/plan_draft.rs": "1232b5b31a650731ac36513e7a76c4d63839f40371888e98e4f080483e4ebc21",
     "vendor/companion-host/src/plan_messages.rs": "948d7d020fdd919c9dcbec5222a2d287509b49bedb4e2ee9159f53dcd98d0614",
-    "vendor/companion-host/src/plan_work_card.rs": "db4b8f0d82d424c820284853ad1aed9e075ee0c1c390ae6136e809a5e4d4a28d",
+    "vendor/companion-host/src/plan_work_card.rs": "bc3803cd8b518c220413673af18ad3e28f46ce595beb0cbd10eabc4698badcd2",
     "vendor/companion-host/src/proposal.rs": "a2bb3560b2a0d6584ffac20e47791b70a65d65aba093860e6fb51335d9468f9d",
     "vendor/companion-host/src/provider_card.rs": "b374d71014172639cf4418b24600159002f113042d605ae447068c66dc6f7701",
     "vendor/companion-host/src/pty_session.rs": "268969144c489596e42fd33ec6c7f9c5e2dc52900fffadb927b883a1f2c86957",
@@ -42,7 +42,7 @@
     "vendor/companion-protocol/Cargo.toml": "3c577f5143a2f8cc3ccb514bba17440c2bdcf37dcc4668d16cd788990767f01b",
     "vendor/companion-protocol/LICENSE": "df864a86870c22b4a37004850372cd147b82495362f64676fecbe28f27f58d42",
     "vendor/companion-protocol/src/history.rs": "24ca55278873aa35e1c57125da4eb166dc33fb25913985f00ee8c7c4d1a4b746",
-    "vendor/companion-protocol/src/lib.rs": "71ca782305466adcf1b6596f96b82c947183f889d3d9b57274d625efd92fd9cd",
+    "vendor/companion-protocol/src/lib.rs": "c8dfd33bcc4db6ff6fcc6f6eb3dab5949e358215817e7dd56618f76129f66bd2",
     "vendor/companion-protocol/src/proactivity.rs": "26c157edee95a4f1afb23ce0f61ae8dbb51ff528a83afacde14aefc2dcdf99d9",
     "vendor/companion-protocol/src/provider.rs": "c7f974a0f437a59fe982450ca458754029187902f18a55de6a6b237878810f78",
     "vendor/companion-protocol/src/strict_json.rs": "164ee7f85ea1922492afb845f2ec56311511a8950985546ed2785be8f98504a1",
@@ -67,5 +67,9 @@
   },
   "schema": 1,
   "scope": "Exact versioned host/protocol/client source overlay with GTK frame identity and negotiated withdrawal resumption. Public core/atlas/jterm_core pins stay immutable. This is local reviewable source, not a published Git revision or installation.",
+  "transferred_dialogue_history_source": {
+    "repository": "https://github.com/beamiter/jcompanion.git",
+    "revision": "4640396533218a864762383c48d14abfc2be7cb4"
+  },
   "version": "0.1.0"
 }

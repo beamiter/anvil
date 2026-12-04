@@ -5,6 +5,8 @@ use companion_protocol::{
     ContextRef, Reply, Request,
 };
 
+const MAX_IMPORTED_CONTEXTS: usize = 32;
+
 pub const SCOPES: [Scope; 4] = [Scope::Context, Scope::Task, Scope::Project, Scope::Voice];
 
 pub fn scope_label(scope: Scope) -> &'static str {
@@ -21,6 +23,7 @@ struct Pending {
     context: ContextRef,
     scope: Scope,
     older: bool,
+    transferred: bool,
 }
 
 #[derive(Default)]
@@ -34,6 +37,9 @@ pub struct HistoryView {
     status: String,
     capped: bool,
     revision: u64,
+    transfer_import: Option<ContextRef>,
+    transferred_contexts: Vec<ContextRef>,
+    shown_transferred: bool,
 }
 
 fn same_origin(a: &ContextRef, b: &ContextRef) -> bool {
@@ -62,6 +68,72 @@ fn belongs(entry: &Entry, context: &ContextRef, scope: Scope) -> bool {
 }
 
 impl HistoryView {
+    /// Called only after a negotiated import has been submitted for this scope.
+    pub(crate) fn begin_transfer_import(&mut self, context: &ContextRef) {
+        self.transfer_import = Some(context.clone());
+    }
+    pub(crate) fn observe_transfer(&mut self, context: &ContextRef, status: &str) {
+        if status == "moved" {
+            self.reset_transferred_context(context);
+            return;
+        }
+        if !matches!(
+            status,
+            "imported"
+                | "transfer_busy"
+                | "transfer_destination_has_history"
+                | "transfer_unavailable"
+        ) {
+            return;
+        }
+        if self.transfer_import.as_ref() != Some(context) {
+            return;
+        }
+        self.transfer_import = None;
+        if status == "imported" {
+            self.transferred_contexts
+                .retain(|old| !same_origin(old, context));
+            if self.transferred_contexts.len() == MAX_IMPORTED_CONTEXTS {
+                self.transferred_contexts.remove(0);
+            }
+            self.transferred_contexts.push(context.clone());
+            self.clear();
+        }
+    }
+    pub(crate) fn reset_transferred_context(&mut self, context: &ContextRef) {
+        self.transferred_contexts
+            .retain(|old| !same_origin(old, context));
+        if self
+            .transfer_import
+            .as_ref()
+            .is_some_and(|old| same_origin(old, context))
+        {
+            self.transfer_import = None;
+        }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.transferred && same_origin(&pending.context, context))
+            || self.shown_transferred
+                && self
+                    .shown_for
+                    .as_ref()
+                    .is_some_and(|shown| same_origin(shown, context))
+        {
+            self.clear();
+        }
+    }
+    /// Privacy hide retires outstanding reads, not the clean consumed conversation.
+    /// The caller must still re-admit the exact current scope before another load.
+    pub(crate) fn hide_transferred_history(&mut self) {
+        self.transfer_import = None;
+        self.clear();
+    }
+    pub(crate) fn withdraw_transferred_history(&mut self) {
+        self.transfer_import = None;
+        self.transferred_contexts.clear();
+        self.clear();
+    }
     pub fn scope(&self) -> Scope {
         self.scope
     }
@@ -92,6 +164,7 @@ impl HistoryView {
         self.entries.clear();
         self.next = None;
         self.shown_for = None;
+        self.shown_transferred = false;
         self.pending = None;
         self.capped = false;
         self.status = status.into();
@@ -115,11 +188,28 @@ impl HistoryView {
             .as_ref()
             .map(|p| &p.context)
             .or(self.shown_for.as_ref());
-        if shown.is_some_and(|shown| current.is_none_or(|c| !same_origin(shown, c))) {
+        let transferred = self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.transferred)
+            || self.shown_transferred;
+        let stale = shown.is_some_and(|shown| {
+            current.is_none_or(|c| !same_origin(shown, c) || (transferred && shown != c))
+        });
+        if self
+            .transfer_import
+            .as_ref()
+            .is_some_and(|pending| Some(pending) != current)
+        {
+            self.transfer_import = None;
+        }
+        if stale {
             self.clear_with("The pane or task changed. Load history again.");
         }
     }
     pub fn disconnected(&mut self) {
+        self.transfer_import = None;
+        self.transferred_contexts.clear();
         if !self.entries.is_empty() || self.pending.is_some() {
             self.clear_with("Coordinator disconnected. History cleared.");
         }
@@ -138,10 +228,9 @@ impl HistoryView {
         }
         let before = if older {
             if !self.can_load_older()
-                || self
-                    .shown_for
-                    .as_ref()
-                    .is_none_or(|shown| !same_origin(shown, context))
+                || self.shown_for.as_ref().is_none_or(|shown| {
+                    !same_origin(shown, context) || (self.shown_transferred && shown != context)
+                })
             {
                 return Err("No older history to load.");
             }
@@ -158,6 +247,11 @@ impl HistoryView {
             context: context.clone(),
             scope: self.scope,
             older,
+            transferred: self.scope == Scope::Context
+                && self
+                    .transferred_contexts
+                    .iter()
+                    .any(|grant| same_origin(grant, context)),
         });
         self.status = "Loading history…".into();
         self.touch();
@@ -172,6 +266,7 @@ impl HistoryView {
     pub fn observe(&mut self, reply: &Reply) -> bool {
         match reply {
             Reply::DialogueHistoryWithdrawn { .. } => {
+                self.hide_transferred_history();
                 self.clear_with("History hidden: the session is locked or its state is unknown.");
                 true
             }
@@ -191,6 +286,7 @@ impl HistoryView {
                     // A late page for an older request, context or scope.
                     return true;
                 };
+                let transferred = pending.transferred;
                 let older = pending.older;
                 let context = pending.context.clone();
                 let scope = pending.scope;
@@ -208,6 +304,9 @@ impl HistoryView {
                         "history_unavailable" => "Local history is unavailable.",
                         _ => "This coordinator does not provide history.",
                     };
+                    if status == "desktop_locked_or_unknown" {
+                        self.hide_transferred_history();
+                    }
                     self.clear_with(message);
                     return true;
                 }
@@ -217,7 +316,31 @@ impl HistoryView {
                         .as_ref()
                         .is_some_and(|c| !history::cursor_valid(c))
                     || entries.iter().any(|e| {
-                        !e.valid() || !belongs(e, &context, scope) || !cursors.insert(&e.cursor)
+                        !e.valid()
+                            || !(belongs(e, &context, scope)
+                                || (transferred
+                                    && scope == Scope::Context
+                                    && e.source.as_ref().is_some_and(|source| {
+                                        (context
+                                            .project_id
+                                            .as_ref()
+                                            .is_some_and(|id| !id.is_empty())
+                                            || context
+                                                .task_id
+                                                .as_ref()
+                                                .is_some_and(|id| !id.is_empty()))
+                                            && e.text == Text::Shown
+                                            && e.route == history::Route::Text
+                                            && e.input.is_some()
+                                            && e.reply.is_some()
+                                            && e.finished
+                                            && e.generated
+                                            && !e.interrupted
+                                            && !e.recovered_after_restart
+                                            && source.project_id == context.project_id
+                                            && source.task_id == context.task_id
+                                    })))
+                            || !cursors.insert(&e.cursor)
                     })
                 {
                     self.clear_with("History reply rejected.");
@@ -238,6 +361,7 @@ impl HistoryView {
                 }
                 self.capped |= self.entries.len() >= history::MAX_VIEW && next_before.is_some();
                 self.next = next_before.clone();
+                self.shown_transferred = transferred;
                 self.shown_for = Some(context);
                 let n = self.entries.len();
                 let turns = if n == 1 {
@@ -633,6 +757,334 @@ mod tests {
         view.observe(&locked);
         assert!(view.status().contains("locked"));
         assert!(!view.pending());
+    }
+
+    fn imported_entry(n: u8, source: Option<ContextRef>) -> Entry {
+        let mut entry = entry(n, source);
+        entry.route = Route::Text;
+        entry
+    }
+
+    #[test]
+    fn transferred_context_requires_exact_consumed_import_and_preserves_source() {
+        let a = context("destination", Some("project"));
+        let mut source = context("source", Some("project"));
+        source.host_id = "anvil-original".into();
+        let mut view = HistoryView::default();
+        // A capability or unsolicited receipt alone supplies no authority.
+        view.observe_transfer(&a, "imported");
+        let request = view.request(&a, false).unwrap();
+        view.observe(&page(
+            &request,
+            vec![imported_entry(1, Some(source.clone()))],
+            None,
+        ));
+        assert!(view.entries().is_empty());
+        view.begin_transfer_import(&a);
+        let mut wrong = a.clone();
+        wrong.revision += 1;
+        view.observe_transfer(&wrong, "imported");
+        assert_eq!(view.transfer_import, Some(a.clone()));
+        view.observe_transfer(&a, "imported");
+        view.clear(); // Successful import handlers may hide the old history UI.
+        let request = view.request(&a, false).unwrap();
+        let next = "ab".repeat(32);
+        view.observe(&page(
+            &request,
+            vec![imported_entry(1, Some(source.clone()))],
+            Some(next),
+        ));
+        assert_eq!(view.entries()[0].source, Some(source.clone()));
+        assert!(view.text(Some(&a)).contains("Anvil original"));
+        let older = view.request(&a, true).unwrap();
+        view.observe(&page(
+            &older,
+            vec![imported_entry(2, Some(source.clone()))],
+            None,
+        ));
+        assert_eq!(view.entries().len(), 2);
+        view.set_scope(Scope::Voice);
+        view.set_scope(Scope::Context);
+        let request = view.request(&a, false).unwrap();
+        view.observe(&page(&request, vec![imported_entry(3, Some(source))], None));
+        assert_eq!(
+            view.entries().len(),
+            1,
+            "scope/hide must not revoke the imported conversation"
+        );
+    }
+
+    #[test]
+    fn transferred_pages_are_bound_to_request_project_task_and_revision() {
+        let a = context("destination", Some("project"));
+        let source = context("source", Some("project"));
+        let mut view = HistoryView::default();
+        // Permission is snapshotted when requesting, never retroactively granted.
+        let old = view.request(&a, false).unwrap();
+        view.begin_transfer_import(&a);
+        view.observe_transfer(&a, "imported");
+        view.observe(&page(
+            &old,
+            vec![imported_entry(1, Some(source.clone()))],
+            None,
+        ));
+        assert!(view.entries().is_empty());
+        for foreign in [
+            context("source", Some("other")),
+            ContextRef {
+                task_id: Some("other-task".into()),
+                ..source.clone()
+            },
+        ] {
+            let request = view.request(&a, false).unwrap();
+            view.observe(&page(
+                &request,
+                vec![
+                    imported_entry(1, Some(source.clone())),
+                    imported_entry(2, Some(foreign)),
+                ],
+                None,
+            ));
+            assert!(view.entries().is_empty(), "reject the entire foreign page");
+        }
+        let request = view.request(&a, false).unwrap();
+        view.observe(&page(
+            &request,
+            vec![imported_entry(3, Some(source.clone()))],
+            None,
+        ));
+        let pending = view.request(&a, false).unwrap();
+        let revised = ContextRef {
+            revision: a.revision + 1,
+            ..a.clone()
+        };
+        view.context_changed(Some(&revised));
+        assert!(view.entries().is_empty() && !view.pending());
+        view.observe(&page(
+            &pending,
+            vec![imported_entry(4, Some(source.clone()))],
+            None,
+        ));
+        assert!(view.entries().is_empty());
+        let request = view.request(&revised, false).unwrap();
+        view.observe(&page(&request, vec![imported_entry(5, Some(source))], None));
+        assert_eq!(
+            view.entries().len(),
+            1,
+            "backend may explicitly project a related revision"
+        );
+        let no_project = context("destination", None);
+        view.begin_transfer_import(&no_project);
+        view.observe_transfer(&no_project, "imported");
+        let request = view.request(&no_project, false).unwrap();
+        view.observe(&page(
+            &request,
+            vec![imported_entry(1, Some(context("source", None)))],
+            None,
+        ));
+        assert!(
+            view.entries().is_empty(),
+            "unscoped imports cannot authorize foreign history"
+        );
+    }
+
+    #[test]
+    fn imports_accept_task_only_live_pairs_and_reject_metadata_or_incomplete_pairs() {
+        let mut destination = context("destination", None);
+        destination.task_id = Some("task".into());
+        let mut source = destination.clone();
+        source.host_id = "anvil-origin".into();
+        source.pane_id = "source".into();
+        let mut view = HistoryView::default();
+        view.begin_transfer_import(&destination);
+        view.observe_transfer(&destination, "exported");
+        view.observe_transfer(&destination, "revoked");
+        assert_eq!(view.transfer_import, Some(destination.clone()));
+        view.observe_transfer(&destination, "imported");
+        let request = view.request(&destination, false).unwrap();
+        view.observe(&page(
+            &request,
+            vec![imported_entry(1, Some(source.clone()))],
+            Some("aa".repeat(32)),
+        ));
+        assert_eq!(view.entries().len(), 1);
+        let revised = ContextRef {
+            revision: destination.revision + 1,
+            ..destination.clone()
+        };
+        assert!(
+            view.request(&revised, true).is_err(),
+            "older imported pages require exact shown context even before a poll"
+        );
+        view.context_changed(None);
+        assert!(view.entries().is_empty());
+        let request = view.request(&destination, false).unwrap();
+        view.observe(&page(
+            &request,
+            vec![imported_entry(2, Some(source.clone()))],
+            None,
+        ));
+        assert_eq!(
+            view.entries().len(),
+            1,
+            "temporary deselection preserves the same-session grant"
+        );
+        for case in 0..8 {
+            let mut invalid = imported_entry(3, Some(source.clone()));
+            match case {
+                0 => invalid.recovered_after_restart = true,
+                1 => invalid.finished = false,
+                2 => invalid.generated = false,
+                3 => invalid.interrupted = true,
+                4 => invalid.input = None,
+                5 => invalid.reply = None,
+                6 => {
+                    invalid.text = Text::EarlierSession;
+                    invalid.input = None;
+                    invalid.reply = None;
+                }
+                _ => invalid.route = Route::Offline,
+            }
+            let request = view.request(&destination, false).unwrap();
+            view.observe(&page(&request, vec![invalid], None));
+            assert!(view.entries().is_empty(), "non-live foreign pair {case}");
+        }
+    }
+
+    #[test]
+    fn privacy_hide_retires_reads_and_unconsumed_import_but_preserves_consumed_history() {
+        let destination = context("destination", Some("project"));
+        let source = context("source", Some("project"));
+        for withdrawal_reply in [true, false] {
+            let mut view = HistoryView::default();
+            view.begin_transfer_import(&destination);
+            view.observe_transfer(&destination, "imported");
+            let request = view.request(&destination, false).unwrap();
+            view.observe(&page(
+                &request,
+                vec![imported_entry(1, Some(source.clone()))],
+                Some("aa".repeat(32)),
+            ));
+            let before_lock = view.request(&destination, true).unwrap();
+            view.begin_transfer_import(&destination);
+            if withdrawal_reply {
+                view.observe(&Reply::DialogueHistoryWithdrawn {
+                    reason: "desktop_locked_or_unknown".into(),
+                });
+            } else {
+                let mut locked = page(&before_lock, vec![], None);
+                if let Reply::DialogueHistory { status, .. } = &mut locked {
+                    *status = "desktop_locked_or_unknown".into();
+                }
+                view.observe(&locked);
+            }
+            assert!(view.entries().is_empty() && !view.pending() && !view.can_load_older());
+            assert!(view.transfer_import.is_none());
+            assert!(view.status().contains("hidden"));
+            view.observe(&page(
+                &before_lock,
+                vec![imported_entry(2, Some(source.clone()))],
+                None,
+            ));
+            assert!(
+                view.entries().is_empty(),
+                "pre-lock page cannot resurrect text"
+            );
+            let after_unlock = view.request(&destination, false).unwrap();
+            view.observe(&page(
+                &after_unlock,
+                vec![imported_entry(3, Some(source.clone()))],
+                None,
+            ));
+            assert_eq!(
+                view.entries().len(),
+                1,
+                "same admitted scope may load its consumed history again"
+            );
+            view.withdraw_transferred_history();
+            let revoked = view.request(&destination, false).unwrap();
+            view.observe(&page(
+                &revoked,
+                vec![imported_entry(4, Some(source.clone()))],
+                None,
+            ));
+            assert!(
+                view.entries().is_empty(),
+                "actual withdrawal still revokes authority"
+            );
+        }
+        let mut unconsumed = HistoryView::default();
+        unconsumed.begin_transfer_import(&destination);
+        unconsumed.hide_transferred_history();
+        unconsumed.observe_transfer(&destination, "imported");
+        assert!(unconsumed.transferred_contexts.is_empty());
+    }
+
+    #[test]
+    fn resetting_transfer_does_not_clear_an_ordinary_same_origin_history_view() {
+        let destination = context("destination", Some("project"));
+        let mut view = HistoryView::default();
+        let request = view.request(&destination, false).unwrap();
+        view.observe(&page(
+            &request,
+            vec![entry(1, Some(destination.clone()))],
+            None,
+        ));
+        view.reset_transferred_context(&destination);
+        assert_eq!(view.entries().len(), 1);
+    }
+
+    #[test]
+    fn transfer_grants_are_bounded_and_revoked_by_lifecycle_not_ui_clear() {
+        let a = context("destination", Some("project"));
+        let source = context("source", Some("project"));
+        for revoke in 0..4 {
+            let mut view = HistoryView::default();
+            view.begin_transfer_import(&a);
+            view.observe_transfer(&a, "imported");
+            let pending = view.request(&a, false).unwrap();
+            match revoke {
+                0 => view.reset_transferred_context(&a),
+                1 => view.observe_transfer(&a, "moved"),
+                2 => view.disconnected(),
+                3 => view.withdraw_transferred_history(),
+                _ => unreachable!(),
+            }
+            view.observe(&page(
+                &pending,
+                vec![imported_entry(1, Some(source.clone()))],
+                None,
+            ));
+            assert!(view.entries().is_empty());
+            let request = view.request(&a, false).unwrap();
+            view.observe(&page(
+                &request,
+                vec![imported_entry(2, Some(source.clone()))],
+                None,
+            ));
+            assert!(
+                view.entries().is_empty(),
+                "revoked foreign authority must not reappear"
+            );
+        }
+        let mut view = HistoryView::default();
+        for n in 0..33 {
+            let destination = context(&format!("pane-{n}"), Some("project"));
+            view.begin_transfer_import(&destination);
+            view.observe_transfer(&destination, "imported");
+        }
+        assert_eq!(view.transferred_contexts.len(), MAX_IMPORTED_CONTEXTS);
+        assert!(!view
+            .transferred_contexts
+            .iter()
+            .any(|c| c.pane_id == "pane-0"));
+        view.begin_transfer_import(&a);
+        view.context_changed(Some(&ContextRef {
+            revision: 4,
+            ..a.clone()
+        }));
+        view.observe_transfer(&a, "imported");
+        assert!(!view.transferred_contexts.iter().any(|c| same_origin(c, &a)));
     }
 
     #[test]

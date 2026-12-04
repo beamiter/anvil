@@ -2273,6 +2273,7 @@ mod preparation_tests {
             plans: Default::default(),
             conversation: None,
             conversation_transfer: None,
+            history_context: None,
             proactivity: None,
             withdrawal_generation: 0,
             history: Default::default(),

@@ -145,6 +145,7 @@ pub struct HostGate {
     night: bool,
     operation_error: Option<String>,
     history_supported: bool,
+    transferred_dialogue_history_supported: bool,
     voice_text_supported: bool,
     notices_supported: bool,
     proposals_supported: bool,
@@ -208,6 +209,7 @@ impl HostGate {
             night: false,
             operation_error: None,
             history_supported: false,
+            transferred_dialogue_history_supported: false,
             voice_text_supported: false,
             notices_supported: false,
             proposals_supported: false,
@@ -289,6 +291,9 @@ impl HostGate {
     /// The current connection negotiated `DialogueHistoryV1`.
     pub fn history_supported(&self) -> bool {
         self.history_supported
+    }
+    pub fn transferred_dialogue_history_supported(&self) -> bool {
+        self.transferred_dialogue_history_supported
     }
     /// Whether the current connection can review confidence assessments.
     pub fn memory_confidence_supported(&self) -> bool {
@@ -503,6 +508,7 @@ impl HostGate {
     }
     pub fn disconnect(&mut self) {
         self.history_supported = false;
+        self.transferred_dialogue_history_supported = false;
         self.voice_text_supported = false;
         self.notices_supported = false;
         self.proposals_supported = false;
@@ -567,6 +573,8 @@ impl HostGate {
                     return None;
                 }
                 self.history_supported = features.contains(&HostFeature::DialogueHistoryV1);
+                self.transferred_dialogue_history_supported =
+                    features.contains(&HostFeature::TransferredDialogueHistoryV1);
                 self.voice_text_supported = features.contains(&HostFeature::VoiceTextV1);
                 self.notices_supported = features.contains(&HostFeature::CognitionNoticeV1);
                 self.proposals_supported = features.contains(&HostFeature::CognitionProposalV1);
@@ -1104,6 +1112,7 @@ pub struct SharedHost {
     withdrawal_generation: u64,
     /// Read-only history page for this window; see [`history::HistoryView`].
     pub history: history::HistoryView,
+    history_context: Option<ContextRef>,
     /// Outcome of explicit voice-text requests; see [`voice_text::VoiceTextStatus`].
     pub voice_text: voice_text::VoiceTextStatus,
     /// Proactive notices for this window's context; see [`notice::NoticeBoard`].
@@ -1169,6 +1178,7 @@ fn worker_features(level: usize, delegates: bool, native_x11: bool) -> Vec<HostF
         .chain(delegates.then_some(HostFeature::PlanReportReleaseV1))
         .chain(delegates.then_some(HostFeature::PlanRecoveryV1))
         .chain(delegates.then_some(HostFeature::PlanReportRecoveryV1))
+        .chain(std::iter::once(HostFeature::TransferredDialogueHistoryV1))
         .chain(delegates.then_some(HostFeature::PlanNodePreparationV1))
         .chain(delegates.then_some(HostFeature::PlanPreparedGoalEvidenceV1))
         .take(level.max(1))
@@ -1332,6 +1342,7 @@ impl SharedHost {
             proactivity: None,
             withdrawal_generation: 0,
             history: Default::default(),
+            history_context: None,
             voice_text: Default::default(),
             notices: Default::default(),
             proposals: Default::default(),
@@ -1516,6 +1527,8 @@ impl SharedHost {
                 Ok(WorkerEvent::Reply(mut r)) => {
                     changed = true;
                     if matches!(&r, Reply::HostAccepted { .. }) {
+                        self.history.withdraw_transferred_history();
+                        self.history_context = None;
                         self.plans.disconnected();
                         self.owner_diagnostics = Default::default();
                         #[cfg(target_os = "linux")]
@@ -1596,7 +1609,16 @@ impl SharedHost {
                         }
                         continue;
                     }
-                    if matches!(r, Reply::ConversationTransfer { .. }) {
+                    if let Reply::ConversationTransfer {
+                        context, status, ..
+                    } = &r
+                    {
+                        if self.gate.transferred_dialogue_history_supported()
+                            && self.gate.admits_work_card()
+                            && self.history_context.as_ref() == Some(context)
+                        {
+                            self.history.observe_transfer(context, status);
+                        }
                         if self.gate.conversation_transfer_supported {
                             self.conversation_transfer = Some(r);
                         }
@@ -1849,6 +1871,7 @@ impl SharedHost {
             self.provider_card.disconnect();
         }
         if !self.gate.admits_work_card() || self.failed {
+            self.history.hide_transferred_history();
             self.plans.withdrawn();
             self.owner_diagnostics.dismiss();
         }
@@ -1880,6 +1903,10 @@ impl SharedHost {
         changed
     }
     fn clear_work_card(&mut self) {
+        self.history.hide_transferred_history();
+        if !self.gate.history_supported || self.failed {
+            self.history_context = None;
+        }
         self.withdrawal_generation = self.withdrawal_generation.wrapping_add(1);
         self.conversation = None;
         self.conversation_transfer = None;
@@ -2077,6 +2104,24 @@ impl SharedHost {
         {
             return;
         }
+        if self.gate.transferred_dialogue_history_supported() && self.gate.admits_work_card() {
+            match &request {
+                Request::ConversationTransferImport { context, .. }
+                    if self.history_context.as_ref() == Some(context) =>
+                {
+                    self.history.begin_transfer_import(context);
+                }
+                Request::ConversationControl {
+                    context,
+                    action:
+                        companion_protocol::ConversationAction::New
+                        | companion_protocol::ConversationAction::Clear,
+                } if self.history_context.as_ref() == Some(context) => {
+                    self.history.reset_transferred_context(context);
+                }
+                _ => {}
+            }
+        }
         if self.plans.request(&request).is_err() {
             self.gate.disconnect();
             self.plans.disconnected();
@@ -2090,6 +2135,8 @@ impl SharedHost {
         }
         match request {
             Request::Withdraw => {
+                self.history.withdraw_transferred_history();
+                self.history_context = None;
                 self.plans.withdrawn();
                 self.gate.begin_withdrawal();
                 self.flush_controls();
@@ -2110,6 +2157,16 @@ impl SharedHost {
                 exclusions,
             }),
             Request::ContextObserved { context } => {
+                if self.gate.admits_work_card()
+                    && context.host_id == self.gate.host_id()
+                    && companion_protocol::valid_context(&context)
+                {
+                    self.history.context_changed(Some(&context));
+                    self.history_context = Some(context.clone());
+                } else {
+                    self.history.withdraw_transferred_history();
+                    self.history_context = None;
+                }
                 self.plans.context_changed(&context);
                 self.notices.context_changed(&context);
                 self.proposals.context_changed(&context);
@@ -2458,6 +2515,7 @@ mod tests {
             proactivity: None,
             withdrawal_generation: 0,
             history: Default::default(),
+            history_context: None,
             voice_text: Default::default(),
             notices: Default::default(),
             proposals: Default::default(),
@@ -2515,6 +2573,7 @@ mod tests {
             proactivity: None,
             withdrawal_generation: 0,
             history: Default::default(),
+            history_context: None,
             voice_text: Default::default(),
             notices: Default::default(),
             proposals: Default::default(),
@@ -2613,6 +2672,7 @@ mod tests {
             proactivity: None,
             withdrawal_generation: 0,
             history: Default::default(),
+            history_context: None,
             voice_text: Default::default(),
             notices: Default::default(),
             proposals: Default::default(),
@@ -2781,6 +2841,7 @@ mod modern_admission_tests {
             proactivity: None,
             withdrawal_generation: 0,
             history: Default::default(),
+            history_context: None,
             voice_text: Default::default(),
             notices: Default::default(),
             proposals: Default::default(),
@@ -3049,7 +3110,7 @@ mod modern_admission_tests {
     #[test]
     fn plan_repair_old_coordinator_fallback_preserves_all_previous_features() {
         let latest = worker_features(usize::MAX, true, true);
-        let all = worker_features(latest.len() - 12, true, true);
+        let all = worker_features(latest.len() - 13, true, true);
         assert_eq!(all.last(), Some(&HostFeature::PlanRepairV1));
         for reason in ["invalid_schema", "invalid_host_features"] {
             assert!(predates_features(
@@ -3106,12 +3167,156 @@ mod modern_admission_tests {
     }
 
     #[test]
+    fn transferred_history_capability_requires_transfer_and_downgrades_without_authority() {
+        let all = worker_features(usize::MAX, true, false);
+        let index = all
+            .iter()
+            .position(|f| *f == HostFeature::TransferredDialogueHistoryV1)
+            .unwrap();
+        assert_eq!(all[index - 1], HostFeature::PlanReportRecoveryV1);
+        assert_eq!(all[index + 1], HostFeature::PlanNodePreparationV1);
+        let mut gate = HostGate::new_modern(host());
+        let mut welcome = accepted("new", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut welcome {
+            *features = all[..=index].to_vec();
+        }
+        gate.receive(welcome);
+        assert!(gate.transferred_dialogue_history_supported());
+        gate.disconnect();
+        assert!(!gate.transferred_dialogue_history_supported());
+        let mut welcome = accepted("old", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut welcome {
+            *features = all[..index].to_vec();
+        }
+        gate.receive(welcome);
+        assert!(!gate.transferred_dialogue_history_supported());
+    }
+
+    #[test]
+    fn shared_queue_only_displays_transferred_context_after_negotiated_matching_import() {
+        use companion_protocol::history::{End, Entry, Route, Scope, Text};
+        for negotiated in [false, true] {
+            let (mut h, requests, events) = unthreaded_native_host();
+            h.gate.history_supported = true;
+            h.gate.conversation_transfer_supported = true;
+            h.gate.transferred_dialogue_history_supported = negotiated;
+            let context = ContextRef {
+                host_id: "h".into(),
+                pane_id: "receiver".into(),
+                task_id: None,
+                project_id: Some("project".into()),
+                revision: 1,
+            };
+            h.send(Request::ContextObserved {
+                context: context.clone(),
+            });
+            h.send(Request::ConversationTransferImport {
+                context: context.clone(),
+                code: "a".repeat(32),
+            });
+            assert!(requests
+                .try_iter()
+                .any(|r| matches!(r, Request::ConversationTransferImport { .. })));
+            events
+                .send(WorkerEvent::Reply(Reply::ConversationTransfer {
+                    context: context.clone(),
+                    status: "imported".into(),
+                    code: None,
+                }))
+                .unwrap();
+            h.poll();
+            // Clearing ordinary dialogue display after Import must retain the exact grant.
+            h.history.clear();
+            let entry = Entry {
+                cursor: "a".repeat(64),
+                turn_id: "imported-turn".into(),
+                created_at_ms: 1,
+                route: Route::Text,
+                source: Some(ContextRef {
+                    host_id: "source-host".into(),
+                    pane_id: "source-pane".into(),
+                    ..context.clone()
+                }),
+                text: Text::Shown,
+                input: Some("reviewed question".into()),
+                reply: Some("reviewed answer".into()),
+                generated: true,
+                displayed: true,
+                interrupted: false,
+                finished: true,
+                end: Some(End::ResponseComplete),
+                recovered_after_restart: false,
+                generated_samples: None,
+                confirmed_played_samples: None,
+                receipts: None,
+            };
+            {
+                let page = |h: &mut SharedHost| {
+                    h.request_history(&context, false).unwrap();
+                    let request = requests
+                        .try_iter()
+                        .find(|r| matches!(r, Request::DialogueHistory { .. }))
+                        .unwrap();
+                    let Request::DialogueHistory { request_id, .. } = request else {
+                        unreachable!()
+                    };
+                    events
+                        .send(WorkerEvent::Reply(Reply::DialogueHistory {
+                            request_id,
+                            context: context.clone(),
+                            scope: Scope::Context,
+                            status: "ok".into(),
+                            entries: vec![entry.clone()],
+                            next_before: None,
+                        }))
+                        .unwrap();
+                    h.poll();
+                    !h.history.entries().is_empty()
+                };
+                assert_eq!(page(&mut h), negotiated);
+                events
+                    .send(WorkerEvent::Reply(Reply::DialogueHistoryWithdrawn {
+                        reason: "desktop_locked_or_unknown".into(),
+                    }))
+                    .unwrap();
+                h.poll();
+                assert!(h.history.entries().is_empty());
+                assert_eq!(page(&mut h), negotiated);
+            }
+            h.send(Request::ConversationControl {
+                context: context.clone(),
+                action: companion_protocol::ConversationAction::New,
+            });
+            h.request_history(&context, false).unwrap();
+            let request = requests
+                .try_iter()
+                .find(|r| matches!(r, Request::DialogueHistory { .. }))
+                .unwrap();
+            let Request::DialogueHistory { request_id, .. } = request else {
+                unreachable!()
+            };
+            events
+                .send(WorkerEvent::Reply(Reply::DialogueHistory {
+                    request_id,
+                    context,
+                    scope: Scope::Context,
+                    status: "ok".into(),
+                    entries: vec![entry],
+                    next_before: None,
+                }))
+                .unwrap();
+            h.poll();
+            assert!(h.history.entries().is_empty());
+        }
+    }
+
+    #[test]
     fn node_preparation_is_an_appended_delegating_capability_and_resets() {
         let full = worker_features(usize::MAX, true, false);
         let all = worker_features(full.len() - 1, true, false);
         assert_eq!(all.last(), Some(&HostFeature::PlanNodePreparationV1));
         let old = worker_features(all.len() - 1, true, false);
-        assert_eq!(old.last(), Some(&HostFeature::PlanReportRecoveryV1));
+        assert_eq!(old.last(), Some(&HostFeature::TransferredDialogueHistoryV1));
         assert!(valid_host_features(&all));
         assert!(!worker_features(usize::MAX, false, false)
             .contains(&HostFeature::PlanNodePreparationV1));
@@ -3135,7 +3340,7 @@ mod modern_admission_tests {
     #[test]
     fn report_recovery_capability_resets_and_falls_back_to_active_recovery() {
         let all = worker_features(usize::MAX, true, false);
-        let latest = worker_features(all.len() - 2, true, false);
+        let latest = worker_features(all.len() - 3, true, false);
         assert_eq!(latest.last(), Some(&HostFeature::PlanReportRecoveryV1));
         let fallback = worker_features(latest.len() - 1, true, false);
         assert_eq!(fallback.last(), Some(&HostFeature::PlanRecoveryV1));
@@ -3163,7 +3368,7 @@ mod modern_admission_tests {
     #[test]
     fn recovery_capability_resets_and_falls_back_to_prior_report_features() {
         let all = worker_features(usize::MAX, true, false);
-        let latest = worker_features(all.len() - 3, true, false);
+        let latest = worker_features(all.len() - 4, true, false);
         assert_eq!(latest.last(), Some(&HostFeature::PlanRecoveryV1));
         let fallback = worker_features(latest.len() - 1, true, false);
         assert_eq!(fallback.last(), Some(&HostFeature::PlanReportReleaseV1));
@@ -3189,7 +3394,7 @@ mod modern_admission_tests {
     #[test]
     fn report_release_capability_resets_and_falls_back_without_changing_retention() {
         let all = worker_features(usize::MAX, true, false);
-        let latest = worker_features(all.len() - 4, true, false);
+        let latest = worker_features(all.len() - 5, true, false);
         assert_eq!(latest.last(), Some(&HostFeature::PlanReportReleaseV1));
         let fallback = worker_features(latest.len() - 1, true, false);
         assert_eq!(fallback.last(), Some(&HostFeature::PlanReportRetentionV1));
@@ -3218,7 +3423,7 @@ mod modern_admission_tests {
     #[test]
     fn report_retention_capability_resets_and_falls_back_to_report_reads() {
         let all = worker_features(usize::MAX, true, false);
-        let latest = worker_features(all.len() - 5, true, false);
+        let latest = worker_features(all.len() - 6, true, false);
         assert_eq!(latest.last(), Some(&HostFeature::PlanReportRetentionV1));
         let fallback = worker_features(latest.len() - 1, true, false);
         assert_eq!(fallback.last(), Some(&HostFeature::RetainedPlanReportsV1));
@@ -3245,7 +3450,7 @@ mod modern_admission_tests {
     #[test]
     fn retained_report_capability_falls_back_and_resets_with_the_connection() {
         let all = worker_features(usize::MAX, true, false);
-        let latest = worker_features(all.len() - 6, true, false);
+        let latest = worker_features(all.len() - 7, true, false);
         assert_eq!(latest.last(), Some(&HostFeature::RetainedPlanReportsV1));
         let fallback = worker_features(latest.len() - 1, true, false);
         assert_eq!(fallback.last(), Some(&HostFeature::PlanValidationNoticesV1));
@@ -3272,7 +3477,7 @@ mod modern_admission_tests {
     #[test]
     fn plan_validation_capability_falls_back_without_losing_existing_features() {
         let all = worker_features(usize::MAX, true, false);
-        let latest = worker_features(all.len() - 7, true, false);
+        let latest = worker_features(all.len() - 8, true, false);
         assert_eq!(latest.last(), Some(&HostFeature::PlanValidationNoticesV1));
         let fallback = worker_features(latest.len() - 1, true, false);
         assert!(fallback.contains(&HostFeature::TerminalHostNoticesV1));
@@ -3302,7 +3507,7 @@ mod modern_admission_tests {
         gate.receive(accepted("old", "boot"));
         assert!(!gate.terminal_host_notices_supported);
         let latest = worker_features(usize::MAX, true, true);
-        let all = worker_features(latest.len() - 8, true, true);
+        let all = worker_features(latest.len() - 9, true, true);
         assert_eq!(all.last(), Some(&HostFeature::TerminalHostNoticesV1));
         let fallback = worker_features(all.len() - 1, true, true);
         assert_eq!(fallback.last(), Some(&HostFeature::ProjectNoticesV1));
@@ -3326,7 +3531,7 @@ mod modern_admission_tests {
         gate.receive(accepted("legacy", "boot"));
         assert!(!gate.project_notices_supported);
         let latest = worker_features(usize::MAX, true, true);
-        let all = worker_features(latest.len() - 9, true, true);
+        let all = worker_features(latest.len() - 10, true, true);
         assert_eq!(all.last(), Some(&HostFeature::ProjectNoticesV1));
         let fallback = worker_features(all.len() - 1, true, true);
         assert_eq!(fallback.last(), Some(&HostFeature::AgentTaskProgressV1));
@@ -3366,7 +3571,11 @@ mod modern_admission_tests {
         let mut extended = accepted("typed", "boot");
         if let Reply::HostAccepted { features, .. } = &mut extended {
             *features = worker_features(usize::MAX, false, false);
-            let legacy = &features[..features.len() - 4];
+            let typed = features
+                .iter()
+                .position(|f| *f == HostFeature::MemoryTypedV1)
+                .unwrap();
+            let legacy = &features[..typed];
             assert!(valid_host_features(legacy));
             assert!(!legacy.contains(&HostFeature::MemoryTypedV1));
         }
@@ -3419,7 +3628,11 @@ mod modern_admission_tests {
             for native_x11 in [true, false] {
                 let all = worker_features(usize::MAX, delegates, native_x11);
                 assert_eq!(all.contains(&HostFeature::CognitionDelegationV1), delegates);
-                let without_progress = &all[..all.len() - 2 - 9 * usize::from(delegates)];
+                let compaction = all
+                    .iter()
+                    .position(|f| *f == HostFeature::ConversationCompactionV1)
+                    .unwrap();
+                let without_progress = &all[..=compaction];
                 let common =
                     &without_progress[..without_progress.len() - 1 - usize::from(delegates)];
                 assert!(common.ends_with(COMMON_EXTENSIONS));
@@ -3442,7 +3655,7 @@ mod modern_admission_tests {
                     Some(if delegates {
                         &HostFeature::PlanPreparedGoalEvidenceV1
                     } else {
-                        &HostFeature::TerminalHostNoticesV1
+                        &HostFeature::TransferredDialogueHistoryV1
                     })
                 );
                 let fallback = worker_features(all.len() - 1, delegates, native_x11);

@@ -108,6 +108,8 @@ pub enum HostFeature {
     PlanRecoveryV1,
     /// Durable recovery tickets for exact retained report grants. Requires retained reads.
     PlanReportRecoveryV1,
+    /// Exact consumed-transfer working history in Context pages. Requires transfer.
+    TransferredDialogueHistoryV1,
     /// Explicit ready-node preparation; requires proposals and delegation.
     PlanNodePreparationV1,
     /// Saved-goal verdicts included in scoped plan proof pages. Requires delegation.
@@ -142,6 +144,11 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
     }
     if (features.contains(&ConversationTransferV1) || features.contains(&ConversationSourcesV1))
         && !features.contains(&ConversationContextV1)
+    {
+        return false;
+    }
+    if features.contains(&TransferredDialogueHistoryV1)
+        && !features.contains(&ConversationTransferV1)
     {
         return false;
     }
@@ -206,6 +213,7 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         PlanReportReleaseV1,
         PlanRecoveryV1,
         PlanReportRecoveryV1,
+        TransferredDialogueHistoryV1,
         PlanNodePreparationV1,
         PlanPreparedGoalEvidenceV1,
     ] {
@@ -3123,6 +3131,37 @@ mod tests {
 #[cfg(test)]
 mod host_feature_tests {
     use super::*;
+
+    #[test]
+    fn transferred_history_requires_transfer_and_preserves_legacy_negotiation() {
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            ConversationContextV1,
+            ConversationTransferV1,
+        ];
+        assert!(valid_host_features(&features));
+        assert!(!features.contains(&TransferredDialogueHistoryV1));
+        features.push(TransferredDialogueHistoryV1);
+        assert!(valid_host_features(&features));
+        assert_eq!(
+            serde_json::to_string(&TransferredDialogueHistoryV1).unwrap(),
+            "\"transferred_dialogue_history_v1\""
+        );
+        let mut reordered = features.clone();
+        let last = reordered.len() - 1;
+        reordered.swap(last - 1, last);
+        assert!(!valid_host_features(&reordered));
+        let mut duplicated = features.clone();
+        duplicated.push(TransferredDialogueHistoryV1);
+        assert!(!valid_host_features(&duplicated));
+        features.retain(|feature| *feature != ConversationTransferV1);
+        assert!(!valid_host_features(&features));
+    }
 
     #[test]
     fn report_recovery_requires_retained_reads_and_can_skip_active_recovery() {
