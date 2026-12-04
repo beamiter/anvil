@@ -257,7 +257,8 @@ impl AppModel {
             use relm4::gtk::prelude::*;
             crate::eva_companion::report_agent_tasks(
                 self.window.upcast_ref(),
-                self.task_manager.tasks(),
+                &self.task_manager,
+                &self.agent_runtime,
                 |id| self.task_interrupted(id),
             );
         }

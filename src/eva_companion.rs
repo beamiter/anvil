@@ -3110,7 +3110,8 @@ fn agent_validation(status: jterm_core::agent_task::TaskValidationStatus) -> hos
 /// runtime has them. Only linked tasks are sent, and only when they change.
 pub(crate) fn report_agent_tasks(
     window: &gtk::Window,
-    tasks: &[jterm_core::agent_task::AgentTask],
+    tasks: &jterm_core::agent_task::TaskManager,
+    runtime: &jterm_core::agent_task::AgentRuntimeManager,
     interrupted: impl Fn(jterm_core::agent_task::TaskId) -> bool,
 ) {
     with_state(window, |s| {
@@ -3121,13 +3122,24 @@ pub(crate) fn report_agent_tasks(
             .map(str::to_owned)
             .collect();
         for id in linked {
-            if let Some(task) = tasks.iter().find(|t| t.id.to_string() == id) {
-                if let Some(state) = agent_report_state(task.status, interrupted(task.id)) {
+            if let Some(task) = tasks.tasks().iter().find(|t| t.id.to_string() == id) {
+                let interrupted = interrupted(task.id);
+                if let Some(state) = agent_report_state(task.status, interrupted) {
                     s.client.agent_task_status(
                         &id,
                         state,
                         agent_validation(task.validation.status),
                     );
+                    if !interrupted {
+                        if let Some(progress) = runtime.hosted_native_task_progress(task.id) {
+                            s.client.agent_task_progress(
+                                &id,
+                                &progress.runtime_epoch.to_string(),
+                                progress.cursor.epoch.get(),
+                                progress.cursor.sequence,
+                            );
+                        }
+                    }
                 }
             }
         }
