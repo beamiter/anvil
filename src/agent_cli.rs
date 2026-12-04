@@ -140,7 +140,6 @@ pub(crate) fn vte_environment(block: Vec<String>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn exact_direct_argv_selects_only_interactive_agent_launches() {
@@ -188,9 +187,12 @@ mod tests {
         let bin = root.join("real bin");
         let shim = root.join("shim bin");
         std::fs::create_dir_all(&bin).unwrap();
-        let program = bin.join("codex");
-        std::fs::write(&program, "#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 23\n").unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        jterm_core::vendored_script::VendoredScript {
+            name: "codex",
+            source: "#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 23\n",
+        }
+        .materialize(&bin)
+        .unwrap();
         let block = prepare(
             vec![CString::new(format!("PATH={}", bin.display())).unwrap()],
             Some(&shim),

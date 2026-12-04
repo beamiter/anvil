@@ -34,8 +34,8 @@
               # then run `nix flake check --no-write-lock-file` and copy `got:`.
               # Full revisions beside the hashes make a stale repin conspicuous.
               outputHashes = {
-                # git+https://github.com/beamiter/jterm_core.git?rev=7544df5fa6def7fbb8e0b342793096bd06c562a8#7544df5fa6def7fbb8e0b342793096bd06c562a8
-                "jterm_core-0.2.0" = "sha256-PY10Nhs05+0hjfOjqFxR7C+Q/xs0blRHnnokSuCGMIM=";
+                # git+https://github.com/beamiter/jterm_core.git?rev=46e5b4ca4bae0fe796a73b2e3834742ccfe703ee#46e5b4ca4bae0fe796a73b2e3834742ccfe703ee
+                "jterm_core-0.2.0" = "sha256-el5Smw0+u1Tkyw1MK58yRuRvOtwkoWrIS3AlRl3yAp8=";
                 # git+https://github.com/beamiter/jagent.git?rev=b6ecae39a901f4836543541b0147a15a76ecbc4e#b6ecae39a901f4836543541b0147a15a76ecbc4e
                 "jagent-0.7.0" = "sha256-f+WxFhzuaeQHADgqNX4EAgaijuUPh1JUAosE5PxZuNw=";
                 # git+https://github.com/beamiter/jcompanion.git?rev=240fe5ac33f34d86906e40ad5baa64fc2a9d90d9#240fe5ac33f34d86906e40ad5baa64fc2a9d90d9
