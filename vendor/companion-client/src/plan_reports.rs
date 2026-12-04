@@ -49,6 +49,11 @@ impl ReportBuffer {
         (self.state == PageState::Complete).then_some(self.bytes.as_slice())
     }
 
+    pub fn report_digest(&self) -> Option<&str> {
+        self.bytes()?;
+        self.digest.as_deref()
+    }
+
     pub fn request(&self) -> companion_protocol::Request {
         companion_protocol::Request::PlanReportRead {
             context: self.context.clone(),

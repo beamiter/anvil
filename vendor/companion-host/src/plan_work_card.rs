@@ -26,6 +26,10 @@ pub enum Action {
     ReadReport {
         plan_id: String,
     },
+    ReviewReportProcedure {
+        plan_id: String,
+        report_digest: String,
+    },
     PreviewReportRelease {
         plan_id: String,
     },
@@ -186,6 +190,8 @@ pub struct ReportReleaseApproval {
 #[derive(Clone, Serialize)]
 pub struct RetainedReportView {
     pub plan_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub procedure_digest: Option<String>,
     #[serde(serialize_with = "serialize_report_text")]
     pub text: Arc<str>,
 }
@@ -335,6 +341,7 @@ enum Operation {
     Create,
     ProposeRepair(String),
     Review(String),
+    ReviewReportProcedure(String),
     Bind(BindIntent),
     Approve(Binding),
     Export {
@@ -399,7 +406,16 @@ pub struct PlanWorkCard {
     report_scope: Option<(ContextRef, u64)>,
     retained_reports: RetainedReportsView,
     retained_catalog_digest: Option<String>,
+    opened_report: Option<OpenedReport>,
     prepared_retention: Option<PreparedRetention>,
+}
+
+struct OpenedReport {
+    context: ContextRef,
+    generation: u64,
+    withdrawal: u64,
+    plan_id: String,
+    digest: String,
 }
 
 impl PlanWorkCard {
@@ -419,15 +435,48 @@ impl PlanWorkCard {
             .map(|context| (context.clone(), host.gate.connection_generation()));
         if self.report_scope != scope {
             self.report_scope = scope;
+            self.opened_report = None;
             self.retained_reports = RetainedReportsView::default();
             self.retained_catalog_digest = None;
             self.prepared_retention = None;
             if self.pending.as_ref().is_some_and(|pending| {
-                pending.operation.is_report() || pending.operation.is_retention()
+                pending.operation.is_report()
+                    || pending.operation.is_retention()
+                    || matches!(pending.operation, Operation::ReviewReportProcedure(_))
             }) {
                 self.pending = None;
             }
         }
+    }
+
+    fn procedure_digest(
+        &self,
+        host: &SharedHost,
+        context: &ContextRef,
+        plan_id: &str,
+    ) -> Option<&str> {
+        let OpenedReport {
+            context: scope,
+            generation,
+            withdrawal,
+            plan_id: opened_id,
+            digest,
+        } = self.opened_report.as_ref()?;
+        (Self::reports_enabled(host)
+            && host.gate.plan_report_procedure_supported()
+            && scope == context
+            && *generation == host.gate.connection_generation()
+            && *withdrawal == host.work_card_withdrawal_generation()
+            && opened_id == plan_id
+            && self
+                .retained_reports
+                .report
+                .as_ref()
+                .is_some_and(|report| report.plan_id == plan_id)
+            && self.retained_reports.rows.iter().any(|entry| {
+                entry.plan_id == plan_id && entry.available && entry.report_digest == *digest
+            }))
+        .then_some(digest.as_str())
     }
 
     fn report_review(
@@ -576,6 +625,11 @@ impl PlanWorkCard {
                     } else {
                         RetainedReportsView::default()
                     };
+                if let Some(report) = reports.report.as_mut() {
+                    report.procedure_digest = self
+                        .procedure_digest(host, context, &report.plan_id)
+                        .map(str::to_owned);
+                }
                 reports.release_supported = host.gate.plan_report_release_supported();
                 if !reports.release_supported {
                     reports.release_approval = None;
@@ -768,6 +822,23 @@ impl PlanWorkCard {
                     "Loading retained reports…",
                 )
             }
+            Action::ReviewReportProcedure {
+                plan_id,
+                report_digest,
+            } => {
+                if self.procedure_digest(host, &context, &plan_id) != Some(report_digest.as_str()) {
+                    return Err("Open the current verified report in this pane before reviewing its procedure.".into());
+                }
+                (
+                    Request::PlanReportProcedureReview {
+                        context: context.clone(),
+                        plan_id: plan_id.clone(),
+                        report_digest,
+                    },
+                    Operation::ReviewReportProcedure(plan_id),
+                    "Preparing the report procedure for separate review…",
+                )
+            }
             Action::ReadReport { plan_id } => {
                 if !Self::reports_enabled(host) {
                     return Err("This connection cannot browse retained reports.".into());
@@ -784,6 +855,7 @@ impl PlanWorkCard {
                     Some(entry.report_digest.clone()),
                 );
                 self.retained_reports.report = None;
+                self.opened_report = None;
                 (
                     buffer.request(),
                     Operation::ReadReport { plan_id, buffer },
@@ -1250,6 +1322,27 @@ impl PlanWorkCard {
 
     pub fn drain(&mut self, host: &mut SharedHost, context: Option<&ContextRef>, now: Instant) {
         self.sync_report_scope(host, context);
+        if self.opened_report.as_ref().is_some_and(
+            |OpenedReport {
+                 context: scope,
+                 generation,
+                 withdrawal,
+                 ..
+             }| {
+                context != Some(scope)
+                    || *generation != host.gate.connection_generation()
+                    || *withdrawal != host.work_card_withdrawal_generation()
+                    || !host.gate.plan_report_procedure_supported()
+                    || !Self::reports_enabled(host)
+            },
+        ) {
+            self.opened_report = None;
+            if self.pending.as_ref().is_some_and(|pending| {
+                matches!(pending.operation, Operation::ReviewReportProcedure(_))
+            }) {
+                self.pending = None;
+            }
+        }
         if self
             .repair_review_scope
             .as_ref()
@@ -1667,7 +1760,7 @@ impl PlanWorkCard {
                 }
             }
             (
-                Operation::ProposeRepair(id),
+                Operation::ProposeRepair(id) | Operation::ReviewReportProcedure(id),
                 Reply::PlanResult {
                     plan_id: Some(received),
                     status,
@@ -1934,6 +2027,8 @@ impl PlanWorkCard {
 
     fn report_released(&mut self, plan_id: &str, report_digest: Option<&str>) {
         self.retained_catalog_digest = None;
+        self.opened_report
+            .take_if(|opened| opened.plan_id == plan_id);
         let reports = &mut self.retained_reports;
         reports.rows.retain(|entry| {
             entry.plan_id != plan_id
@@ -1956,6 +2051,7 @@ impl PlanWorkCard {
                 plan_id: pending_id,
                 ..
             }
+            | Operation::ReviewReportProcedure(pending_id)
             | Operation::ReleaseReport(pending_id) => pending_id == plan_id,
             Operation::ReportRecovery {
                 plan_id: Some(id), ..
@@ -2020,7 +2116,19 @@ impl PlanWorkCard {
                     let value: serde_json::Value =
                         serde_json::from_slice(buffer.bytes().expect("validated sealed report"))
                             .expect("validated report JSON");
+                    let digest = buffer
+                        .report_digest()
+                        .expect("complete verified report digest")
+                        .to_owned();
+                    self.opened_report = Some(OpenedReport {
+                        context: context.clone(),
+                        generation: host.gate.connection_generation(),
+                        withdrawal: host.work_card_withdrawal_generation(),
+                        plan_id: plan_id.clone(),
+                        digest,
+                    });
                     self.retained_reports.report = Some(RetainedReportView {
+                        procedure_digest: None,
                         plan_id,
                         text: Arc::from(companion_client::terminal_safe_json(&value)),
                     });
@@ -2070,6 +2178,7 @@ impl PlanWorkCard {
             | Operation::PreviewReportRetention { plan_id: id, .. }
             | Operation::RetireRetainingReport(id)
             | Operation::ProposeRepair(id)
+            | Operation::ReviewReportProcedure(id)
             | Operation::Retire(id)
             | Operation::Export { plan_id: id, .. } => id == plan_id,
             Operation::PrepareNode { plan_id: id, .. } => id == plan_id,
@@ -2181,6 +2290,9 @@ fn flag_off(flag: &bool) -> bool {
 
 fn outcome(status: &str) -> &'static str {
     match status {
+        "plan_report_procedure_reviewed" => {
+            "Procedure prepared. Review it in Eva before approving memory storage."
+        }
         "plan_repair_proposed" => "Repair suggestion prepared. Review it in Eva before approving.",
         "plan_repair_unavailable" => {
             "Review a bound node with a recorded failed verification before preparing a repair."
@@ -2482,6 +2594,97 @@ mod preparation_tests {
         let pending = card.pending.take().unwrap();
         card.observe(host, pending, reply);
     }
+    #[test]
+    fn report_procedure_requires_open_verified_current_scope_and_explicit_action() {
+        let (mut host, requests) = host();
+        host.gate.retained_plan_reports_supported = true;
+        host.gate.plan_report_procedure_supported = true;
+        let ctx = context();
+        let digest = "a".repeat(64);
+        let mut card = PlanWorkCard::default();
+        card.sync_report_scope(&host, Some(&ctx));
+        card.retained_reports.loaded = true;
+        card.retained_reports.rows = vec![crate::RetainedPlanReportEntry {
+            plan_id: "plan".into(),
+            report_digest: digest.clone(),
+            available: true,
+            label: Some("Plan".into()),
+        }];
+        let action = || Action::ReviewReportProcedure {
+            plan_id: "plan".into(),
+            report_digest: digest.clone(),
+        };
+        assert!(
+            card.begin(&mut host, ctx.clone(), action()).is_err(),
+            "catalog alone is insufficient"
+        );
+        card.retained_reports.report = Some(RetainedReportView {
+            plan_id: "plan".into(),
+            procedure_digest: None,
+            text: Arc::from("verified report"),
+        });
+        assert!(
+            card.begin(&mut host, ctx.clone(), action()).is_err(),
+            "display alone is insufficient"
+        );
+        card.opened_report = Some(OpenedReport {
+            context: ctx.clone(),
+            generation: host.gate.connection_generation(),
+            withdrawal: host.work_card_withdrawal_generation(),
+            plan_id: "plan".into(),
+            digest: digest.clone(),
+        });
+        assert_eq!(
+            card.view(&host, &ctx)
+                .unwrap()
+                .retained_reports
+                .unwrap()
+                .report
+                .unwrap()
+                .procedure_digest,
+            Some(digest.clone())
+        );
+        assert!(
+            requests.try_recv().is_err(),
+            "rendering never proposes memory"
+        );
+        assert!(card
+            .begin(
+                &mut host,
+                ctx.clone(),
+                Action::ReviewReportProcedure {
+                    plan_id: "plan".into(),
+                    report_digest: "b".repeat(64)
+                }
+            )
+            .is_err());
+        host.gate.plan_report_procedure_supported = false;
+        assert!(card.procedure_digest(&host, &ctx, "plan").is_none());
+        assert!(card.begin(&mut host, ctx.clone(), action()).is_err());
+        host.gate.plan_report_procedure_supported = true;
+        host.withdrawal_generation += 1;
+        assert!(card.begin(&mut host, ctx.clone(), action()).is_err());
+        host.withdrawal_generation -= 1;
+        card.retained_reports.rows[0].available = false;
+        assert!(card.begin(&mut host, ctx.clone(), action()).is_err());
+        card.retained_reports.rows[0].available = true;
+        card.begin(&mut host, ctx.clone(), action()).unwrap();
+        assert!(
+            matches!(requests.try_recv().unwrap(),Request::PlanReportProcedureReview { context,plan_id,report_digest } if context==ctx && plan_id=="plan" && report_digest==digest)
+        );
+        assert!(
+            requests.try_recv().is_err(),
+            "no memory approval or task execution is sent"
+        );
+        assert!(
+            card.begin(&mut host, ctx.clone(), action()).is_err(),
+            "pending requests do not duplicate"
+        );
+        card.report_released("plan", Some(&digest));
+        assert!(card.opened_report.is_none() && card.pending.is_none());
+        assert!(card.begin(&mut host, ctx, action()).is_err());
+    }
+
     #[test]
     fn goal_evidence_labels_are_static_and_bound_to_exact_node_operation() {
         let mut node = PlanNodeView {

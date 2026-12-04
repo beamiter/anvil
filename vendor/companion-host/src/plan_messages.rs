@@ -338,7 +338,10 @@ impl PlanMessages {
                 (context, Expected::Claim(code.clone()))
             }
             Request::PlanCreate { context, .. } => (context, Expected::Create),
-            Request::PlanRepairProposeReviewed {
+            Request::PlanReportProcedureReview {
+                context, plan_id, ..
+            }
+            | Request::PlanRepairProposeReviewed {
                 context, plan_id, ..
             }
             | Request::PlanRepairPropose {

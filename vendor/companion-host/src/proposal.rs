@@ -36,6 +36,9 @@ fn status_text(status: &str) -> String {
         "goal_cancelled" => "Stopped watching that task.",
         "goal_already_active" => "Eva is already watching that task.",
         "proposal_stale" => "The pane, task or memory changed. Nothing was saved.",
+        "plan_report_procedure_stale" => {
+            "The retained report or its access changed. Reopen it to review the procedure again."
+        }
         "memory_paused" => "Memory is paused. Nothing was saved.",
         "memory_conflict" => "That memory changed meanwhile. Nothing was saved.",
         "no_current_task" => "This pane has no task to watch.",

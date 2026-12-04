@@ -83,6 +83,7 @@ struct Controls {
     load_reports: gtk::Button,
     report_list: Picker,
     read_report: gtk::Button,
+    report_procedure: gtk::Button,
     preview_release: gtk::Button,
     release_digest: gtk::Label,
     confirm_release: gtk::CheckButton,
@@ -610,6 +611,79 @@ mod tests {
         assert_eq!(actions.borrow().len(), 2);
     }
 
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn report_procedure_is_explicit_and_matches_open_report_and_selected_grant() {
+        gtk::init().expect("GTK display");
+        let parent = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let observed = actions.clone();
+        let pane = PlanPane::attach(
+            &parent,
+            Rc::new(move |rev, action| {
+                observed.borrow_mut().push((rev, action));
+                Ok(())
+            }),
+        );
+        let scope = ContextRef {
+            host_id: "host".into(),
+            pane_id: "pane".into(),
+            project_id: Some("project".into()),
+            task_id: None,
+            revision: 7,
+        };
+        let digest = "a".repeat(64);
+        let mut model = view(Some(RetainedReportsView {
+            loaded: true,
+            rows: vec![RetainedPlanReportEntry {
+                plan_id: "report".into(),
+                report_digest: digest.clone(),
+                available: true,
+                label: Some("Report".into()),
+            }],
+            report: Some(RetainedReportView {
+                plan_id: "report".into(),
+                procedure_digest: Some(digest.clone()),
+                text: Arc::from("Verified retained report"),
+            }),
+            ..Default::default()
+        }));
+        pane.render(Some(&scope), Some(model.clone()));
+        let c = &pane.0;
+        select(&c.report_list, "report");
+        assert!(actions.borrow().is_empty());
+        assert!(c.report_procedure.is_sensitive());
+        c.report_procedure.emit_clicked();
+        assert!(
+            matches!(&actions.borrow()[0],(7,Action::ReviewReportProcedure {plan_id,report_digest}) if plan_id=="report" && report_digest==&digest)
+        );
+        model.pending = true;
+        pane.render(Some(&scope), Some(model.clone()));
+        c.report_procedure.emit_clicked();
+        assert_eq!(actions.borrow().len(), 1);
+        model.pending = false;
+        model.retained_reports.as_mut().unwrap().rows[0].report_digest = "b".repeat(64);
+        pane.render(Some(&scope), Some(model.clone()));
+        c.report_procedure.emit_clicked();
+        assert_eq!(actions.borrow().len(), 1);
+        model.retained_reports.as_mut().unwrap().rows[0].report_digest = digest;
+        model
+            .retained_reports
+            .as_mut()
+            .unwrap()
+            .report
+            .as_mut()
+            .unwrap()
+            .procedure_digest = None;
+        pane.render(Some(&scope), Some(model));
+        c.report_procedure.emit_clicked();
+        assert_eq!(actions.borrow().len(), 1);
+        assert!(!c.report_procedure.is_visible());
+        pane.render(None, None);
+        c.report_procedure.emit_clicked();
+        assert_eq!(actions.borrow().len(), 1);
+    }
+
     fn contents(controls: &Controls) -> String {
         let buffer = controls.report_text.buffer();
         let (start, end) = buffer.bounds();
@@ -702,6 +776,7 @@ mod tests {
 
         let exact = "{\n  \"text\": \"<b>literal</b> 雪\"\n}";
         model.retained_reports.as_mut().unwrap().report = Some(RetainedReportView {
+            procedure_digest: None,
             plan_id: "plan-available".into(),
             text: Arc::from(exact),
         });
@@ -1203,6 +1278,7 @@ impl PlanPane {
             load_reports: gtk::Button::with_label("Load retained reports"),
             report_list: picker("Retained plan report"),
             read_report: gtk::Button::with_label("Read retained report"),
+            report_procedure: gtk::Button::with_label("Review procedure from report"),
             preview_release: gtk::Button::with_label("Preview access release"),
             release_digest: label(),
             confirm_release: gtk::CheckButton::with_label("Confirm release of report access"),
@@ -1308,6 +1384,7 @@ impl PlanPane {
         reports_panel.append(&controls.load_reports);
         reports_panel.append(&controls.report_list.widget);
         reports_panel.append(&controls.read_report);
+        reports_panel.append(&controls.report_procedure);
         reports_panel.append(&controls.preview_release);
         reports_panel.append(&controls.release_digest);
         reports_panel.append(&controls.confirm_release);
@@ -1401,6 +1478,14 @@ impl PlanPane {
         connect(&controls.read_report, &controls, |c| {
             if let Some(plan_id) = c.available_report() {
                 c.dispatch(Action::ReadReport { plan_id });
+            }
+        });
+        connect(&controls.report_procedure, &controls, |c| {
+            if let Some((plan_id, report_digest)) = c.report_procedure_selection() {
+                c.dispatch(Action::ReviewReportProcedure {
+                    plan_id,
+                    report_digest,
+                });
             }
         });
         connect(&controls.preview_release, &controls, |c| {
@@ -1859,7 +1944,10 @@ impl PlanPane {
                         &reports.release_approval,
                         reports.recovery_supported,
                         &reports.recovery_offer,
-                        reports.report.as_ref().map(|report| &report.plan_id),
+                        reports
+                            .report
+                            .as_ref()
+                            .map(|report| (&report.plan_id, &report.procedure_digest)),
                     )
                 }),
             )
@@ -1955,6 +2043,30 @@ impl Controls {
             .iter()
             .any(|row| row.plan_id == plan_id && row.available)
             .then_some(plan_id)
+    }
+
+    fn report_procedure_selection(&self) -> Option<(String, String)> {
+        let plan_id = active(&self.report_list)?;
+        self.scope.borrow().as_ref()?;
+        let view = self.view.borrow();
+        let reports = view
+            .as_ref()
+            .filter(|view| !view.pending)?
+            .retained_reports
+            .as_ref()?;
+        let report = reports
+            .report
+            .as_ref()
+            .filter(|report| report.plan_id == plan_id)?;
+        let digest = report.procedure_digest.as_ref()?;
+        (reports.loaded
+            && digest.len() == 64
+            && digest.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
+            && reports
+                .rows
+                .iter()
+                .any(|row| row.plan_id == plan_id && row.available && row.report_digest == *digest))
+        .then(|| (plan_id, digest.clone()))
     }
 
     fn releasable_report(&self) -> Option<String> {
@@ -2360,6 +2472,13 @@ impl Controls {
                         })
                 }),
         );
+        self.report_procedure.set_visible(
+            reports
+                .and_then(|reports| reports.report.as_ref())
+                .is_some_and(|report| report.procedure_digest.is_some()),
+        );
+        self.report_procedure
+            .set_sensitive(self.report_procedure_selection().is_some());
         let release_supported = reports.is_some_and(|reports| reports.release_supported);
         let approval = self.release_approval(view);
         let release_key = approval.map(|approval| {

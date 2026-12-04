@@ -116,6 +116,8 @@ pub enum HostFeature {
     PlanPreparedGoalEvidenceV1,
     /// Review a snapshot of authenticated failures and prepare from one exact receipt.
     PlanRepairEvidenceV1,
+    /// Prepare a project procedure review from an authorized retained plan report.
+    PlanReportProcedureV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
@@ -178,7 +180,8 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
     }
     if (features.contains(&PlanReportRetentionV1)
         || features.contains(&PlanReportReleaseV1)
-        || features.contains(&PlanReportRecoveryV1))
+        || features.contains(&PlanReportRecoveryV1)
+        || features.contains(&PlanReportProcedureV1))
         && !features.contains(&RetainedPlanReportsV1)
     {
         return false;
@@ -222,6 +225,7 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         PlanNodePreparationV1,
         PlanPreparedGoalEvidenceV1,
         PlanRepairEvidenceV1,
+        PlanReportProcedureV1,
     ] {
         if remaining.first() == Some(&optional) {
             remaining = &remaining[1..];
@@ -1090,6 +1094,12 @@ pub enum Request {
         context: ContextRef,
         offset: u32,
         catalog_digest: Option<String>,
+    },
+    /// Review a reusable procedure from the exact retained report and project.
+    PlanReportProcedureReview {
+        context: ContextRef,
+        plan_id: String,
+        report_digest: String,
     },
     /// Review release of the exact durable retained report grant.
     PlanReportReleasePreview {
@@ -2219,6 +2229,17 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
         {
             return Err("invalid_plan_report_release_preview".into());
         }
+        Request::PlanReportProcedureReview {
+            context,
+            plan_id,
+            report_digest,
+        } if !valid_context(context)
+            || context.project_id.is_none()
+            || !identifier(plan_id)
+            || !digest_hex(report_digest) =>
+        {
+            return Err("invalid_plan_report_procedure_review".into());
+        }
         Request::PlanReportRelease {
             context,
             plan_id,
@@ -3209,6 +3230,57 @@ mod tests {
 #[cfg(test)]
 mod host_feature_tests {
     use super::*;
+
+    #[test]
+    fn report_procedure_requires_retained_reports_and_an_exact_scoped_digest() {
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            CognitionDelegationV1,
+            RetainedPlanReportsV1,
+            PlanReportProcedureV1,
+        ];
+        assert!(valid_host_features(&features));
+        assert!(valid_host_features(&features[..7]));
+        features.swap(6, 7);
+        assert!(!valid_host_features(&features));
+        features.pop();
+        assert!(!valid_host_features(&features));
+
+        let wire = |body: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({
+                "protocol_version":1, "event_id":"procedure", "source_id":"host", "source_seq":1,
+                "boot_id":"boot", "session_id":"session", "body":body
+            }))
+            .unwrap()
+        };
+        let valid = serde_json::json!({
+            "type":"plan_report_procedure_review",
+            "context":{"host_id":"host","pane_id":"pane","task_id":null,
+                "project_id":"project","revision":7},
+            "plan_id":"plan", "report_digest":"c".repeat(64)
+        });
+        let request = decode(&wire(valid.clone())).unwrap().body;
+        assert!(matches!(request, Request::PlanReportProcedureReview { .. }));
+        assert_eq!(serde_json::to_value(request).unwrap(), valid);
+        for (field, value) in [
+            ("/context/project_id", serde_json::Value::Null),
+            ("/plan_id", "plan/other".into()),
+            ("/report_digest", "c".repeat(63).into()),
+            ("/report_digest", "C".repeat(64).into()),
+        ] {
+            let mut invalid = valid.clone();
+            *invalid.pointer_mut(field).unwrap() = value;
+            assert_eq!(
+                decode(&wire(invalid)).unwrap_err(),
+                "invalid_plan_report_procedure_review"
+            );
+        }
+    }
 
     #[test]
     fn transferred_history_requires_transfer_and_preserves_legacy_negotiation() {
