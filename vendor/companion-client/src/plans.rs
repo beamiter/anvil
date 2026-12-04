@@ -1,7 +1,9 @@
 //! Review-first plan controller shared by local operators and existing hosts.
 //! Observed identity, context and digest are retained unchanged until explicit
 //! confirmation. This controller creates only read/proof/retirement requests.
-use companion_protocol::{identifier, valid_context, ContextRef, PlanNodeView, Reply, Request};
+use companion_protocol::{
+    identifier, valid_context, ContextRef, PlanNodeView, PreparedGoalCheck, Reply, Request,
+};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -39,6 +41,7 @@ pub struct ReviewedPlan {
     context: ContextRef,
     graph: Value,
     nodes: Vec<PlanNodeView>,
+    prepared_goal_checks: Vec<PreparedGoalCheck>,
     digest: Option<String>,
     evidence_digest: String,
 }
@@ -58,6 +61,9 @@ impl ReviewedPlan {
     pub fn context(&self) -> &ContextRef {
         &self.context
     }
+    pub fn prepared_goal_checks(&self) -> &[PreparedGoalCheck] {
+        &self.prepared_goal_checks
+    }
     pub fn nodes(&self) -> &[PlanNodeView] {
         &self.nodes
     }
@@ -72,6 +78,7 @@ impl ReviewedPlan {
 
 #[derive(Default)]
 pub struct PlanController {
+    prepared_goal_evidence_enabled: bool,
     expected: Option<(String, ContextRef)>,
     collecting: Option<ReviewedPlan>,
     next_offset: Option<u32>,
@@ -142,6 +149,17 @@ fn proof_valid(node: &PlanNodeView, context: &ContextRef, require_terminal: bool
     }
 }
 impl PlanController {
+    /// Enable only for a peer that negotiated the additive proof-page extension.
+    /// Legacy/CLI controllers keep their original None-only wire path.
+    pub fn set_prepared_goal_evidence_enabled(&mut self, enabled: bool) {
+        if self.prepared_goal_evidence_enabled != enabled {
+            *self = Self {
+                prepared_goal_evidence_enabled: enabled,
+                ..Self::default()
+            };
+        }
+    }
+
     pub fn catalog_request(context: ContextRef) -> Result<Request, PlanReviewError> {
         if !valid_context(&context) {
             return Err(PlanReviewError::InvalidSelection);
@@ -295,6 +313,7 @@ impl PlanController {
                     context: context.clone(),
                     graph,
                     nodes: nodes.clone(),
+                    prepared_goal_checks: Vec::new(),
                     digest: retirement_digest.clone(),
                     evidence_digest: evidence_digest
                         .clone()
@@ -310,6 +329,7 @@ impl PlanController {
                 offset,
                 nodes,
                 next_offset,
+                prepared_goal_checks,
             } if plan_id == expected_id => {
                 let review = self
                     .collecting
@@ -329,6 +349,45 @@ impl PlanController {
                 {
                     return Err(PlanReviewError::UnexpectedEvidence);
                 }
+                let checks = match (self.prepared_goal_evidence_enabled, prepared_goal_checks) {
+                    (false, None) => &[][..],
+                    (true, Some(checks)) if checks.len() <= nodes.len() => checks.as_slice(),
+                    _ => return Err(PlanReviewError::UnexpectedEvidence),
+                };
+                let mut checked_nodes: BTreeSet<_> = review
+                    .prepared_goal_checks
+                    .iter()
+                    .map(|c| c.node_id.as_str())
+                    .collect();
+                let mut checked_operations: BTreeSet<_> = review
+                    .prepared_goal_checks
+                    .iter()
+                    .map(|c| c.operation_id.as_str())
+                    .collect();
+                for check in checks {
+                    if check.node_id.is_empty()
+                        || check.node_id.len() > 192
+                        || check.node_id.chars().any(char::is_control)
+                        || !identifier(&check.operation_id)
+                        || !checked_nodes.insert(check.node_id.as_str())
+                        || !checked_operations.insert(check.operation_id.as_str())
+                        || !nodes.iter().any(|node| {
+                            node.node_id == check.node_id
+                                && node.operation_id.as_deref() == Some(check.operation_id.as_str())
+                                && node.proof.is_some()
+                                && (check.verdict
+                                    == companion_protocol::PreparedGoalVerdict::Matched
+                                    || node.state != "completed"
+                                        && node
+                                            .proof
+                                            .as_ref()
+                                            .and_then(|p| p.receipt.as_ref())
+                                            .is_none_or(|r| !r.verified))
+                        })
+                    {
+                        return Err(PlanReviewError::UnexpectedEvidence);
+                    }
+                }
                 for (expected, observed) in review.nodes[start..end].iter_mut().zip(nodes) {
                     if expected.node_id != observed.node_id
                         || expected.operation_id != observed.operation_id
@@ -339,6 +398,7 @@ impl PlanController {
                     }
                     expected.proof = observed.proof.clone();
                 }
+                review.prepared_goal_checks.extend_from_slice(checks);
                 self.next_offset = *next_offset;
                 if next_offset.is_none() {
                     self.reviewed = self.collecting.take();
@@ -391,6 +451,124 @@ impl PlanController {
 mod tests {
     use super::*;
     use companion_protocol::{PlanOperationProof, PlanReceiptView};
+
+    fn check(index: usize) -> PreparedGoalCheck {
+        PreparedGoalCheck {
+            node_id: format!("node-{index}"),
+            operation_id: format!("op-{index}"),
+            verdict: companion_protocol::PreparedGoalVerdict::Matched,
+        }
+    }
+    fn checked_page(
+        offset: u32,
+        nodes: Vec<PlanNodeView>,
+        next_offset: Option<u32>,
+        checks: Option<Vec<PreparedGoalCheck>>,
+    ) -> Reply {
+        Reply::PlanProofPage {
+            plan_id: "plan-fixture".into(),
+            context: context(),
+            digest: "e".repeat(64),
+            offset,
+            nodes,
+            next_offset,
+            prepared_goal_checks: checks,
+        }
+    }
+    #[test]
+    fn goal_checks_publish_only_after_complete_matching_negotiated_pages() {
+        let mut controller = PlanController::default();
+        controller.set_prepared_goal_evidence_enabled(true);
+        begin(&mut controller);
+        controller
+            .observe(&base(vec![node(0), node(1)], None))
+            .unwrap();
+        controller
+            .observe(&checked_page(
+                0,
+                vec![proved(node(0))],
+                Some(1),
+                Some(vec![check(0)]),
+            ))
+            .unwrap();
+        assert!(controller.reviewed().is_none());
+        assert!(matches!(
+            controller.observe(&checked_page(1, vec![proved(node(1))], None, None)),
+            Err(PlanReviewError::UnexpectedEvidence)
+        ));
+        assert!(controller.reviewed().is_none());
+        controller
+            .observe(&checked_page(1, vec![proved(node(1))], None, Some(vec![])))
+            .unwrap();
+        assert_eq!(
+            controller.reviewed().unwrap().prepared_goal_checks(),
+            [check(0)]
+        );
+        controller.set_prepared_goal_evidence_enabled(false);
+        assert!(controller.reviewed().is_none());
+    }
+    #[test]
+    fn duplicate_goal_checks_are_rejected_within_an_otherwise_valid_page() {
+        let mut controller = PlanController::default();
+        controller.set_prepared_goal_evidence_enabled(true);
+        begin(&mut controller);
+        controller
+            .observe(&base(vec![node(0), node(1)], None))
+            .unwrap();
+        let reply = checked_page(
+            0,
+            vec![proved(node(0)), proved(node(1))],
+            None,
+            Some(vec![check(0), check(0)]),
+        );
+        assert!(matches!(
+            controller.observe(&reply),
+            Err(PlanReviewError::UnexpectedEvidence)
+        ));
+        assert!(controller.reviewed().is_none());
+    }
+
+    #[test]
+    fn goal_check_validation_rejects_scope_digest_binding_presence_and_duplicates() {
+        for invalid in 0..9 {
+            let mut controller = PlanController::default();
+            controller.set_prepared_goal_evidence_enabled(invalid != 8);
+            begin(&mut controller);
+            controller.observe(&base(vec![node(0)], None)).unwrap();
+            let mut page = checked_page(0, vec![proved(node(0))], None, Some(vec![check(0)]));
+            if let Reply::PlanProofPage {
+                context,
+                digest,
+                nodes,
+                prepared_goal_checks,
+                ..
+            } = &mut page
+            {
+                match invalid {
+                    0 => *prepared_goal_checks = None,
+                    1 => context.revision += 1,
+                    2 => *digest = "f".repeat(64),
+                    3 => prepared_goal_checks.as_mut().unwrap()[0].node_id = "foreign".into(),
+                    4 => prepared_goal_checks.as_mut().unwrap()[0].operation_id = "wrong".into(),
+                    5 => prepared_goal_checks.as_mut().unwrap().push(check(0)),
+                    6 => nodes[0].proof = None,
+                    7 => {
+                        prepared_goal_checks.as_mut().unwrap()[0].verdict =
+                            companion_protocol::PreparedGoalVerdict::Mismatch
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                matches!(
+                    controller.observe(&page),
+                    Err(PlanReviewError::UnexpectedEvidence)
+                ),
+                "case {invalid}"
+            );
+            assert!(controller.reviewed().is_none());
+        }
+    }
 
     fn context() -> ContextRef {
         ContextRef {
@@ -467,6 +645,7 @@ mod tests {
                 .map(proved)
                 .collect(),
             next_offset,
+            prepared_goal_checks: None,
         };
         let next = controller.observe(&page(0, 8, Some(8))).unwrap().unwrap();
         assert!(matches!(next, Request::PlanProofRead { offset: 8, .. }));
@@ -514,6 +693,7 @@ mod tests {
                 _ => nodes[0].proof = None,
             }
             let reply = Reply::PlanProofPage {
+                prepared_goal_checks: None,
                 plan_id: "plan-fixture".into(),
                 context: origin,
                 digest: received_digest,
@@ -627,6 +807,7 @@ mod tests {
             .is_some());
         controller
             .observe(&Reply::PlanProofPage {
+                prepared_goal_checks: None,
                 plan_id: "plan-fixture".into(),
                 context: context(),
                 digest: "e".repeat(64),
@@ -656,6 +837,7 @@ mod tests {
             .unwrap();
         controller
             .observe(&Reply::PlanProofPage {
+                prepared_goal_checks: None,
                 plan_id: "plan-fixture".into(),
                 context: context(),
                 digest: digest.clone(),

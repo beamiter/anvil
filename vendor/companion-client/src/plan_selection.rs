@@ -219,6 +219,7 @@ mod tests {
         }).unwrap();
         plans
             .observe(&Reply::PlanProofPage {
+                prepared_goal_checks: None,
                 plan_id: "plan-1".into(),
                 context: context.clone(),
                 digest: "c".repeat(64),

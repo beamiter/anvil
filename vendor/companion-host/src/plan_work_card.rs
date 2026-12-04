@@ -256,7 +256,24 @@ pub struct Review {
     pub plan_id: String,
     pub graph: serde_json::Value,
     pub nodes: Vec<PlanNodeView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prepared_goal_checks: Vec<crate::PreparedGoalCheck>,
     pub retirement_digest: Option<String>,
+}
+
+impl Review {
+    pub fn prepared_goal_label(&self, node: &PlanNodeView) -> Option<&'static str> {
+        let operation = node.operation_id.as_deref()?;
+        node.proof.as_ref()?;
+        self.prepared_goal_checks
+            .iter()
+            .find(|check| check.node_id == node.node_id && check.operation_id == operation)
+            .map(|check| match check.verdict {
+                crate::PreparedGoalVerdict::Awaiting => "Saved goal check pending",
+                crate::PreparedGoalVerdict::Matched => "Saved goal matches",
+                crate::PreparedGoalVerdict::Mismatch => "Saved goal differs",
+            })
+    }
 }
 
 enum Operation {
@@ -343,6 +360,7 @@ pub struct PlanWorkCard {
     loaded: bool,
     pending: Option<Pending>,
     controller: PlanController,
+    prepared_goal_review_scope: Option<(ContextRef, u64, u64)>,
     selection: PlanSelectionController,
     status: String,
     saved_plan: Option<String>,
@@ -438,6 +456,18 @@ impl PlanWorkCard {
                 plan_id: review.plan_id().into(),
                 graph: review.graph().clone(),
                 nodes: review.nodes().to_vec(),
+                prepared_goal_checks: if self.prepared_goal_review_scope.as_ref().is_some_and(
+                    |(scope, generation, withdrawal)| {
+                        scope == context
+                            && *generation == host.gate.connection_generation()
+                            && *withdrawal == host.work_card_withdrawal_generation()
+                    },
+                ) && host.gate.plan_prepared_goal_evidence_supported()
+                {
+                    review.prepared_goal_checks().to_vec()
+                } else {
+                    Vec::new()
+                },
                 retirement_digest: review.retirement_digest().map(str::to_owned),
             });
         Some(View {
@@ -878,6 +908,17 @@ impl PlanWorkCard {
                 )
             }
             Action::Review { plan_id } => {
+                self.prepared_goal_review_scope =
+                    host.gate.plan_prepared_goal_evidence_supported().then(|| {
+                        (
+                            context.clone(),
+                            host.gate.connection_generation(),
+                            host.work_card_withdrawal_generation(),
+                        )
+                    });
+                self.controller.set_prepared_goal_evidence_enabled(
+                    host.gate.plan_prepared_goal_evidence_supported(),
+                );
                 self.prepared_retention = None;
                 if self.prepared_binding.take().is_some() {
                     self.binding = None;
@@ -1132,6 +1173,25 @@ impl PlanWorkCard {
 
     pub fn drain(&mut self, host: &mut SharedHost, context: Option<&ContextRef>, now: Instant) {
         self.sync_report_scope(host, context);
+        if self.prepared_goal_review_scope.as_ref().is_some_and(
+            |(scope, generation, withdrawal)| {
+                context != Some(scope)
+                    || *generation != host.gate.connection_generation()
+                    || *withdrawal != host.work_card_withdrawal_generation()
+                    || !host.gate.admits_work_card()
+                    || !host.gate.plan_prepared_goal_evidence_supported()
+            },
+        ) {
+            self.prepared_goal_review_scope = None;
+            self.controller = PlanController::default();
+            if self
+                .pending
+                .as_ref()
+                .is_some_and(|p| matches!(p.operation, Operation::Review(_)))
+            {
+                self.pending = None;
+            }
+        }
         self.recovery_offer.take_if(|offer| {
             !host.gate.plan_recovery_supported()
                 || context != Some(&offer.context)
@@ -2089,6 +2149,7 @@ mod preparation_tests {
             .unwrap();
         card.controller
             .observe(&Reply::PlanProofPage {
+                prepared_goal_checks: None,
                 plan_id: "plan".into(),
                 context: context(),
                 digest: "e".repeat(64),
@@ -2127,6 +2188,46 @@ mod preparation_tests {
         let pending = card.pending.take().unwrap();
         card.observe(host, pending, reply);
     }
+    #[test]
+    fn goal_evidence_labels_are_static_and_bound_to_exact_node_operation() {
+        let mut node = PlanNodeView {
+            node_id: "node".into(),
+            operation_id: Some("op".into()),
+            state: "unknown".into(),
+            proof: Some(crate::PlanOperationProof {
+                origin: context(),
+                task_id: None,
+                owner_state: "unknown".into(),
+                report_revision: 1,
+                receipt: None,
+            }),
+        };
+        for (verdict, label) in [
+            (
+                crate::PreparedGoalVerdict::Awaiting,
+                "Saved goal check pending",
+            ),
+            (crate::PreparedGoalVerdict::Matched, "Saved goal matches"),
+            (crate::PreparedGoalVerdict::Mismatch, "Saved goal differs"),
+        ] {
+            let review = Review {
+                plan_id: "plan".into(),
+                graph: serde_json::json!({}),
+                nodes: vec![node.clone()],
+                retirement_digest: None,
+                prepared_goal_checks: vec![crate::PreparedGoalCheck {
+                    node_id: "node".into(),
+                    operation_id: "op".into(),
+                    verdict,
+                }],
+            };
+            assert_eq!(review.prepared_goal_label(&node), Some(label));
+            node.operation_id = Some("other".into());
+            assert_eq!(review.prepared_goal_label(&node), None);
+            node.operation_id = Some("op".into());
+        }
+    }
+
     #[test]
     fn prepared_binding_requires_separate_approval_without_public_proposals_and_can_replace() {
         let (mut host, requests) = host();

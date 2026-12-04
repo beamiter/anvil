@@ -144,7 +144,9 @@ mod tests {
         PlanRecoveryCode, PlanRecoveryView, ReportRetentionApproval, RetainedReportView,
         RetainedReportsView,
     };
-    use companion_host::{PlanCatalogEntry, RetainedPlanReportEntry};
+    use companion_host::{
+        PlanCatalogEntry, PreparedGoalCheck, PreparedGoalVerdict, RetainedPlanReportEntry,
+    };
     use std::{cell::Cell, sync::Arc};
 
     fn view(reports: Option<RetainedReportsView>) -> View {
@@ -331,6 +333,7 @@ mod tests {
         }];
         current.review = Some(Review {
             plan_id: "plan".into(),
+            prepared_goal_checks: Vec::new(),
             graph: serde_json::json!({"tasks":[]}),
             nodes: vec![
                 companion_host::PlanNodeView {
@@ -363,6 +366,67 @@ mod tests {
         assert!(
             matches!(&actions.borrow()[0],(7,Action::PrepareNode{plan_id,node_id}) if plan_id=="plan" && node_id=="ready")
         );
+        // Goal evidence is a separate reviewed fact: no verdict may change
+        // this blocked node, emit another action, or approve the task.
+        {
+            let reviewed = current.review.as_mut().unwrap();
+            reviewed.nodes[1].operation_id = Some("operation-goal".into());
+            reviewed.nodes[1].proof = Some(companion_host::PlanOperationProof {
+                origin: scope.clone(),
+                task_id: Some("task-goal".into()),
+                owner_state: "unknown".into(),
+                report_revision: 1,
+                receipt: None,
+            });
+        }
+        let labels = [
+            "Saved goal check pending",
+            "Saved goal matches",
+            "Saved goal differs",
+        ];
+        for (verdict, label) in [
+            (PreparedGoalVerdict::Awaiting, labels[0]),
+            (PreparedGoalVerdict::Matched, labels[1]),
+            (PreparedGoalVerdict::Mismatch, labels[2]),
+        ] {
+            current.review.as_mut().unwrap().prepared_goal_checks = vec![PreparedGoalCheck {
+                node_id: "blocked".into(),
+                operation_id: "operation-goal".into(),
+                verdict,
+            }];
+            pane.render(Some(&scope), Some(current.clone()));
+            let text = c.graph.text();
+            assert!(text.contains("blocked · blocked") && text.contains(label));
+            assert!(labels
+                .iter()
+                .filter(|other| **other != label)
+                .all(|other| !text.contains(*other)));
+            assert_eq!(current.review.as_ref().unwrap().nodes[1].state, "blocked");
+            assert_eq!(actions.borrow().len(), 1);
+            assert!(!c.approve.is_sensitive());
+        }
+        current
+            .review
+            .as_mut()
+            .unwrap()
+            .prepared_goal_checks
+            .clear();
+        pane.render(Some(&scope), Some(current.clone()));
+        assert!(labels.iter().all(|label| !c.graph.text().contains(*label)));
+        current.review.as_mut().unwrap().prepared_goal_checks = vec![PreparedGoalCheck {
+            node_id: "blocked".into(),
+            operation_id: "other-operation".into(),
+            verdict: PreparedGoalVerdict::Mismatch,
+        }];
+        pane.render(Some(&scope), Some(current.clone()));
+        assert!(labels.iter().all(|label| !c.graph.text().contains(*label)));
+        assert_eq!(actions.borrow().len(), 1);
+        current
+            .review
+            .as_mut()
+            .unwrap()
+            .prepared_goal_checks
+            .clear();
         current.pending = true;
         pane.render(Some(&scope), Some(current.clone()));
         c.prepare.emit_clicked();
@@ -538,6 +602,7 @@ mod tests {
         });
         active.review = Some(Review {
             plan_id: "plan-available".into(),
+            prepared_goal_checks: Vec::new(),
             graph: serde_json::json!({"tasks": []}),
             nodes: Vec::new(),
             retirement_digest: Some("c".repeat(64)),
@@ -696,6 +761,7 @@ mod tests {
         });
         recovery.review = Some(Review {
             plan_id: "plan-active".into(),
+            prepared_goal_checks: Vec::new(),
             graph: serde_json::json!({"tasks": []}),
             nodes: Vec::new(),
             retirement_digest: None,
@@ -1953,6 +2019,9 @@ impl Controls {
                     }
                     if let Some(operation) = &node.operation_id {
                         lines.push(format!("Operation {operation}"));
+                    }
+                    if let Some(label) = review.prepared_goal_label(node) {
+                        lines.push(label.into());
                     }
                     if let Some(proof) = &node.proof {
                         lines.push(serde_json::to_string_pretty(proof).expect("execution proof"));
