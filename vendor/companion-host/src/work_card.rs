@@ -99,6 +99,31 @@ pub fn memory_detail_lines(row: &MemoryManagementEntry) -> Vec<String> {
     lines
 }
 
+/// Identify the exact archive digest recorded by an approved report procedure.
+/// Archive access is checked separately through the current retained catalog.
+pub fn memory_report_source_digest(row: &MemoryManagementEntry) -> Option<&str> {
+    let metadata = row.metadata.as_ref()?;
+    let entry = &row.entry;
+    let digest = entry
+        .source_event_id
+        .strip_prefix("retained-plan-report:")?;
+    let [reference] = metadata.source_refs.as_slice() else {
+        return None;
+    };
+    (metadata.kind == MemoryManagementKind::Procedure
+        && metadata.origin == MemoryManagementOrigin::User
+        && matches!(entry.scope, MemoryScope::Project(_))
+        && entry.id > 0
+        && entry.revision > 0
+        && reference == &entry.source_event_id
+        && entry.key.strip_prefix("procedure-") == Some(digest)
+        && digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')))
+    .then_some(digest)
+}
+
 pub fn memory_kind_label(kind: MemoryManagementKind) -> &'static str {
     match kind {
         MemoryManagementKind::Note => "Note",
@@ -725,6 +750,46 @@ mod tests {
             "Last updated · {}",
             crate::history::local_time(1_700_000_300_000)
         )));
+    }
+
+    #[test]
+    fn only_approved_report_procedures_offer_archive_navigation() {
+        let digest = "a".repeat(64);
+        let source = format!("retained-plan-report:{digest}");
+        let mut row = MemoryManagementEntry {
+            entry: MemoryEntry {
+                id: 7,
+                scope: MemoryScope::Project("repo".into()),
+                key: format!("procedure-{digest}"),
+                value: "Reviewed steps".into(),
+                source_event_id: source.clone(),
+                consent_status: "confirmed".into(),
+                revision: 2,
+                created_at: 1,
+                expires_at: None,
+            },
+            metadata: Some(companion_protocol::MemoryManagementMetadata {
+                kind: MemoryManagementKind::Procedure,
+                origin: MemoryManagementOrigin::User,
+                source_refs: vec![source],
+                updated_at: None,
+                confidence: None,
+            }),
+        };
+        assert_eq!(memory_report_source_digest(&row), Some(digest.as_str()));
+        let original = row.clone();
+        row.metadata.as_mut().unwrap().origin = MemoryManagementOrigin::EvaSuggestion;
+        assert_eq!(memory_report_source_digest(&row), None);
+        row = original.clone();
+        row.entry.key = "my-procedure".into();
+        assert_eq!(memory_report_source_digest(&row), None);
+        row = original.clone();
+        row.entry.scope = MemoryScope::Global;
+        assert_eq!(memory_report_source_digest(&row), None);
+        row = original;
+        row.metadata.as_mut().unwrap().source_refs[0] =
+            format!("retained-plan-report:{}", "f".repeat(64));
+        assert_eq!(memory_report_source_digest(&row), None);
     }
 
     #[test]

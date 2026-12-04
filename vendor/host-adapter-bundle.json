@@ -29,14 +29,14 @@
     "vendor/companion-host/src/owner_diagnostics.rs": "6ff6c68bbdcd5692829c8343f293ff16fc6ef732c0368a72e65baae6497a3ac8",
     "vendor/companion-host/src/plan_draft.rs": "1232b5b31a650731ac36513e7a76c4d63839f40371888e98e4f080483e4ebc21",
     "vendor/companion-host/src/plan_messages.rs": "8d105f6e93e4b208db747d28249d3a0dfcd1a1c40340eb8791c3037d255aa458",
-    "vendor/companion-host/src/plan_work_card.rs": "b3d6f954ad2efded3d0e058d0d25db9f24702415b4ac904d2ddb0db149ee7692",
+    "vendor/companion-host/src/plan_work_card.rs": "141dde273934862f4922b2ffccca0c32c85596449e1454103e448b2960237fbc",
     "vendor/companion-host/src/proposal.rs": "1c2b9eef6d37053033366aa5ea703c928e9e4f368a9bdc86225ff41530847f97",
     "vendor/companion-host/src/provider_card.rs": "b374d71014172639cf4418b24600159002f113042d605ae447068c66dc6f7701",
     "vendor/companion-host/src/pty_session.rs": "268969144c489596e42fd33ec6c7f9c5e2dc52900fffadb927b883a1f2c86957",
     "vendor/companion-host/src/shell_identity.rs": "19c9d4aaba33215546398bd8b3319bc3c625bdd896cffd444928b5d3fe85e116",
     "vendor/companion-host/src/voice_text.rs": "d20266a40437aeab448a915e4d974bc2bab5d3c2ace272608e3b0dee0e2e84cf",
     "vendor/companion-host/src/wayland_owner.rs": "7b6fd41824d40eb7e4aca5ee64aadd52093a64e3671650425ee34b16c80325e5",
-    "vendor/companion-host/src/work_card.rs": "954b8cc585c4217be5b24c1207e29dec4c73345574faa03b98f097a9244d866e",
+    "vendor/companion-host/src/work_card.rs": "8c73f5f6ae8a696e201424f34ebdae37dd67fadd2afb689a7dcbec347aefb555",
     "vendor/companion-host/src/workspace_review.rs": "62bb2ff04d678001fe549af3bdde994f82414bf70769090813cde8996214ab74",
     "vendor/companion-host/upstream-Cargo.toml": "907dd41a95d648c73be024d073abbf4437a8672f19039b51aaeaa701123e4bfc",
     "vendor/companion-protocol/Cargo.toml": "3c577f5143a2f8cc3ccb514bba17440c2bdcf37dcc4668d16cd788990767f01b",
@@ -50,6 +50,10 @@
     "vendor/companion-protocol/src/workspace.rs": "02388ea6cd9b97af1bc0b1fedf1e0a2ffbb94f9ce5dbd3002755ca87d6cd02ba",
     "vendor/companion-protocol/src/x11_loss.rs": "2dce7f184a9b8439d188b50d4e76972dcabadfa1fb175fce7a523d99f2e6b1cf",
     "vendor/companion-protocol/upstream-Cargo.toml": "89c06787e200d75685facc835f0bb000186549b1b35eb62768d876e10eea6428"
+  },
+  "memory_report_source_navigation_source": {
+    "repository": "https://github.com/beamiter/jcompanion.git",
+    "revision": "87d0168edf513591002380cb1c8edaed981b313b"
   },
   "plan_validation_notices_source": {
     "repository": "https://github.com/beamiter/jcompanion.git",

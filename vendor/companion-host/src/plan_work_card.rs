@@ -308,7 +308,32 @@ impl Review {
     }
 }
 
+#[derive(Clone, Serialize)]
+pub struct MemoryReportSourceView {
+    pub status: String,
+    #[serde(serialize_with = "serialize_optional_source_text")]
+    pub text: Option<Arc<str>>,
+}
+fn serialize_optional_source_text<S: Serializer>(
+    text: &Option<Arc<str>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    text.as_deref().serialize(serializer)
+}
+struct MemoryReportSource {
+    context: ContextRef,
+    generation: u64,
+    withdrawal: u64,
+    entry_id: i64,
+    entry_revision: u64,
+    digest: String,
+    plan_id: Option<String>,
+    view: MemoryReportSourceView,
+}
+
 enum Operation {
+    MemorySourceCatalog(ReportCatalogBuffer),
+    MemorySourceRead(ReportBuffer),
     PrepareNode {
         request_id: String,
         plan_id: String,
@@ -358,6 +383,12 @@ enum Operation {
 }
 
 impl Operation {
+    fn is_memory_source(&self) -> bool {
+        matches!(
+            self,
+            Self::MemorySourceCatalog(_) | Self::MemorySourceRead(_)
+        )
+    }
     fn is_report(&self) -> bool {
         matches!(
             self,
@@ -407,6 +438,8 @@ pub struct PlanWorkCard {
     retained_reports: RetainedReportsView,
     retained_catalog_digest: Option<String>,
     opened_report: Option<OpenedReport>,
+    memory_report_source: Option<MemoryReportSource>,
+    memory_report_source_revision: u64,
     prepared_retention: Option<PreparedRetention>,
 }
 
@@ -436,17 +469,188 @@ impl PlanWorkCard {
         if self.report_scope != scope {
             self.report_scope = scope;
             self.opened_report = None;
+            if self.memory_report_source.take().is_some() {
+                self.memory_report_source_revision =
+                    self.memory_report_source_revision.wrapping_add(1);
+            }
             self.retained_reports = RetainedReportsView::default();
             self.retained_catalog_digest = None;
             self.prepared_retention = None;
             if self.pending.as_ref().is_some_and(|pending| {
                 pending.operation.is_report()
+                    || pending.operation.is_memory_source()
                     || pending.operation.is_retention()
                     || matches!(pending.operation, Operation::ReviewReportProcedure(_))
             }) {
                 self.pending = None;
             }
         }
+    }
+
+    pub fn memory_report_source_revision(&self) -> u64 {
+        self.memory_report_source_revision
+    }
+
+    pub fn can_open_memory_report_source(
+        &self,
+        host: &SharedHost,
+        context: &ContextRef,
+        row: &crate::MemoryManagementEntry,
+    ) -> bool {
+        Self::reports_enabled(host)
+            && host.gate.plan_report_release_supported()
+            && context.host_id == host.gate.host_id()
+            && crate::valid_context(context)
+            && crate::work_card::memory_report_source_digest(row).is_some()
+            && matches!(&row.entry.scope, crate::MemoryScope::Project(project) if Some(project) == context.project_id.as_ref())
+    }
+    pub fn open_memory_report_source(
+        &mut self,
+        host: &mut SharedHost,
+        context: &ContextRef,
+        row: &crate::MemoryManagementEntry,
+        now: Instant,
+    ) -> Result<(), String> {
+        if !self.can_open_memory_report_source(host, context, row) {
+            return Err("Retained report sources are unavailable in this pane.".into());
+        }
+        self.sync_report_scope(host, Some(context));
+        if self.pending.is_some() {
+            return Err("Wait for the current plan request to finish.".into());
+        }
+        let digest = crate::work_card::memory_report_source_digest(row)
+            .ok_or("This memory has no reviewed report source.")?;
+        let buffer = ReportCatalogBuffer::new(context.clone());
+        self.memory_report_source = Some(MemoryReportSource {
+            context: context.clone(),
+            generation: host.gate.connection_generation(),
+            withdrawal: host.work_card_withdrawal_generation(),
+            entry_id: row.entry.id,
+            entry_revision: row.entry.revision,
+            digest: digest.into(),
+            plan_id: None,
+            view: MemoryReportSourceView {
+                status: "Finding an accessible report source…".into(),
+                text: None,
+            },
+        });
+        self.memory_report_source_revision = self.memory_report_source_revision.wrapping_add(1);
+        host.send(buffer.request());
+        self.pending = Some(Pending {
+            operation: Operation::MemorySourceCatalog(buffer),
+            context: context.clone(),
+            deadline: now + RESPONSE_TIMEOUT,
+        });
+        Ok(())
+    }
+    pub fn memory_report_source_view(
+        &self,
+        host: &SharedHost,
+        context: &ContextRef,
+        row: &crate::MemoryManagementEntry,
+    ) -> Option<&MemoryReportSourceView> {
+        let source = self.memory_report_source.as_ref()?;
+        (self.memory_source_current(host,Some(context)) && source.entry_id == row.entry.id && source.entry_revision == row.entry.revision
+            && crate::work_card::memory_report_source_digest(row) == Some(source.digest.as_str())
+            && matches!(&row.entry.scope, crate::MemoryScope::Project(project) if Some(project) == context.project_id.as_ref()))
+            .then_some(&source.view)
+    }
+    fn memory_source_current(&self, host: &SharedHost, context: Option<&ContextRef>) -> bool {
+        self.memory_report_source.as_ref().is_some_and(|source| {
+            Self::reports_enabled(host)
+                && host.gate.plan_report_release_supported()
+                && context == Some(&source.context)
+                && source.generation == host.gate.connection_generation()
+                && source.withdrawal == host.work_card_withdrawal_generation()
+        })
+    }
+    fn memory_source_error(&mut self, status: &str) {
+        if let Some(source) = self.memory_report_source.as_mut() {
+            source.view.status = status.into();
+            source.view.text = None;
+            self.memory_report_source_revision = self.memory_report_source_revision.wrapping_add(1);
+        }
+    }
+    fn observe_memory_source(&mut self, host: &mut SharedHost, pending: Pending, reply: Reply) {
+        if !self.memory_source_current(host, Some(&pending.context)) {
+            if self.memory_report_source.take().is_some() {
+                self.memory_report_source_revision =
+                    self.memory_report_source_revision.wrapping_add(1);
+            }
+            return;
+        }
+        let (operation, request) = match pending.operation {
+            Operation::MemorySourceCatalog(mut buffer) => match buffer.page(reply) {
+                Ok(false) => {
+                    let request = buffer.request();
+                    (Operation::MemorySourceCatalog(buffer), request)
+                }
+                Ok(true) => {
+                    let catalog = buffer.into_catalog().expect("complete source catalog");
+                    let source = self.memory_report_source.as_mut().expect("current source");
+                    let mut matches = catalog
+                        .reports
+                        .iter()
+                        .filter(|entry| entry.available && entry.report_digest == source.digest);
+                    let Some(entry) = matches.next() else {
+                        self.memory_source_error(
+                            "The report source is not accessible in this pane.",
+                        );
+                        return;
+                    };
+                    if matches.next().is_some() {
+                        self.memory_source_error("The report source is ambiguous in this pane.");
+                        return;
+                    }
+                    source.plan_id = Some(entry.plan_id.clone());
+                    source.view.status = "Reading the verified report source…".into();
+                    self.memory_report_source_revision =
+                        self.memory_report_source_revision.wrapping_add(1);
+                    let buffer = ReportBuffer::new(
+                        entry.plan_id.clone(),
+                        pending.context.clone(),
+                        Some(source.digest.clone()),
+                    );
+                    let request = buffer.request();
+                    (Operation::MemorySourceRead(buffer), request)
+                }
+                Err(_) => {
+                    self.memory_source_error("Eva could not verify the accessible report catalog. Open the source again.");
+                    return;
+                }
+            },
+            Operation::MemorySourceRead(mut buffer) => match buffer.page(reply) {
+                Ok(false) => {
+                    let request = buffer.request();
+                    (Operation::MemorySourceRead(buffer), request)
+                }
+                Ok(true) => {
+                    let value: serde_json::Value =
+                        serde_json::from_slice(buffer.bytes().expect("verified source bytes"))
+                            .expect("verified source JSON");
+                    let source = self.memory_report_source.as_mut().expect("current source");
+                    source.view.text =
+                        Some(Arc::from(companion_client::terminal_safe_json(&value)));
+                    source.view.status = "Verified report source · read-only".into();
+                    self.memory_report_source_revision =
+                        self.memory_report_source_revision.wrapping_add(1);
+                    return;
+                }
+                Err(_) => {
+                    self.memory_source_error(
+                        "Eva could not verify this report source. Open the source again.",
+                    );
+                    return;
+                }
+            },
+            _ => unreachable!("source operation"),
+        };
+        host.send(request);
+        self.pending = Some(Pending {
+            operation,
+            context: pending.context,
+            deadline: pending.deadline,
+        });
     }
 
     fn procedure_digest(
@@ -1322,6 +1526,19 @@ impl PlanWorkCard {
 
     pub fn drain(&mut self, host: &mut SharedHost, context: Option<&ContextRef>, now: Instant) {
         self.sync_report_scope(host, context);
+        if self.memory_report_source.is_some() && !self.memory_source_current(host, context) {
+            if self.memory_report_source.take().is_some() {
+                self.memory_report_source_revision =
+                    self.memory_report_source_revision.wrapping_add(1);
+            }
+            if self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.operation.is_memory_source())
+            {
+                self.pending = None;
+            }
+        }
         if self.opened_report.as_ref().is_some_and(
             |OpenedReport {
                  context: scope,
@@ -1397,7 +1614,11 @@ impl PlanWorkCard {
             self.status = "The plan transfer code expired.".into();
         }
         if let Some(expired) = self.pending.take_if(|pending| pending.deadline <= now) {
-            if expired.operation.is_report() {
+            if expired.operation.is_memory_source() {
+                self.memory_source_error(
+                    "Eva did not finish opening the report source. Try opening it again.",
+                );
+            } else if expired.operation.is_report() {
                 self.retained_reports.status = "Eva did not finish the report request.".into();
             } else {
                 if expired.operation.is_retention() {
@@ -1556,6 +1777,10 @@ impl PlanWorkCard {
     }
 
     fn observe(&mut self, host: &mut SharedHost, pending: Pending, reply: Reply) {
+        if pending.operation.is_memory_source() {
+            self.observe_memory_source(host, pending, reply);
+            return;
+        }
         if matches!(pending.operation, Operation::ReportRecovery { .. }) {
             self.pending = Some(pending);
             return;
@@ -2026,6 +2251,20 @@ impl PlanWorkCard {
     }
 
     fn report_released(&mut self, plan_id: &str, report_digest: Option<&str>) {
+        if self.memory_report_source.as_ref().is_some_and(|source| {
+            source.plan_id.as_deref() == Some(plan_id)
+                || report_digest == Some(source.digest.as_str())
+                || source.plan_id.is_none()
+        }) {
+            self.memory_source_error("Report access was released. The source is no longer shown.");
+            if self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.operation.is_memory_source())
+            {
+                self.pending = None;
+            }
+        }
         self.retained_catalog_digest = None;
         self.opened_report
             .take_if(|opened| opened.plan_id == plan_id);
@@ -2594,6 +2833,157 @@ mod preparation_tests {
         let pending = card.pending.take().unwrap();
         card.observe(host, pending, reply);
     }
+    fn source_row(digest: &str) -> crate::MemoryManagementEntry {
+        let source = format!("retained-plan-report:{digest}");
+        crate::MemoryManagementEntry {
+            entry: crate::MemoryEntry {
+                id: 9,
+                revision: 2,
+                scope: crate::MemoryScope::Project("project".into()),
+                key: format!("procedure-{digest}"),
+                value: "Reviewed procedure".into(),
+                source_event_id: source.clone(),
+                consent_status: "confirmed".into(),
+                created_at: 1,
+                expires_at: None,
+            },
+            metadata: Some(crate::MemoryManagementMetadata {
+                kind: crate::MemoryManagementKind::Procedure,
+                origin: crate::MemoryManagementOrigin::User,
+                source_refs: vec![source],
+                updated_at: None,
+                confidence: None,
+            }),
+        }
+    }
+    fn source_catalog(ctx: &ContextRef, digest: &str, available: bool) -> Reply {
+        Reply::PlanReportCatalogPage {
+            context: ctx.clone(),
+            offset: 0,
+            catalog_digest: "c".repeat(64),
+            reports: vec![crate::RetainedPlanReportEntry {
+                plan_id: "source-plan".into(),
+                report_digest: digest.into(),
+                available,
+                label: available.then(|| "Source plan".into()),
+            }],
+            next_offset: None,
+        }
+    }
+    #[test]
+    fn memory_report_source_uses_fresh_authorized_catalog_then_verified_bytes_inline() {
+        use sha2::{Digest, Sha256};
+        let (mut host, requests) = host();
+        host.gate.retained_plan_reports_supported = true;
+        host.gate.plan_report_release_supported = true;
+        let ctx = context();
+        let bytes = "{\"schema_version\":1}";
+        let digest = format!("{:x}", Sha256::digest(bytes.as_bytes()));
+        let row = source_row(&digest);
+        let mut card = PlanWorkCard::default();
+        card.sync_report_scope(&host, Some(&ctx));
+        card.retained_reports.status = "Normal report view unchanged".into();
+        assert!(card.can_open_memory_report_source(&host, &ctx, &row));
+        assert!(card.memory_report_source_view(&host, &ctx, &row).is_none());
+        card.open_memory_report_source(&mut host, &ctx, &row, Instant::now())
+            .unwrap();
+        assert!(matches!(
+            requests.try_recv().unwrap(),
+            Request::PlanReportCatalog {
+                offset: 0,
+                catalog_digest: None,
+                ..
+            }
+        ));
+        assert!(card
+            .open_memory_report_source(&mut host, &ctx, &row, Instant::now())
+            .is_err());
+        let pending = card.pending.take().unwrap();
+        card.observe(&mut host, pending, source_catalog(&ctx, &digest, true));
+        assert!(
+            matches!(requests.try_recv().unwrap(),Request::PlanReportRead {plan_id,report_digest:Some(d),offset:0,..} if plan_id=="source-plan"&&d==digest)
+        );
+        let pending = card.pending.take().unwrap();
+        card.observe(
+            &mut host,
+            pending,
+            Reply::PlanReportPage {
+                plan_id: "source-plan".into(),
+                context: ctx.clone(),
+                digest: digest.clone(),
+                offset: 0,
+                data: bytes.into(),
+                next_offset: None,
+            },
+        );
+        let view = card.memory_report_source_view(&host, &ctx, &row).unwrap();
+        assert!(view.text.as_ref().unwrap().contains("schema_version"));
+        assert_eq!(card.retained_reports.status, "Normal report view unchanged");
+        assert!(card.retained_reports.rows.is_empty() && card.retained_reports.report.is_none());
+        assert!(requests.try_recv().is_err());
+        let mut changed = row.clone();
+        changed.entry.revision += 1;
+        assert!(card
+            .memory_report_source_view(&host, &ctx, &changed)
+            .is_none());
+        let revised = ContextRef {
+            revision: ctx.revision + 1,
+            ..ctx.clone()
+        };
+        assert!(card
+            .memory_report_source_view(&host, &revised, &row)
+            .is_none());
+        card.report_released("source-plan", Some(&digest));
+        assert!(card
+            .memory_report_source_view(&host, &ctx, &row)
+            .unwrap()
+            .text
+            .is_none());
+    }
+    #[test]
+    fn memory_report_source_refuses_unavailable_wrong_scope_and_lost_admission() {
+        let (mut host, requests) = host();
+        host.gate.retained_plan_reports_supported = true;
+        host.gate.plan_report_release_supported = true;
+        let ctx = context();
+        let digest = "a".repeat(64);
+        let row = source_row(&digest);
+        let mut card = PlanWorkCard::default();
+        host.gate.plan_report_release_supported = false;
+        assert!(!card.can_open_memory_report_source(&host, &ctx, &row));
+        assert!(card
+            .open_memory_report_source(&mut host, &ctx, &row, Instant::now())
+            .is_err());
+        host.gate.plan_report_release_supported = true;
+        let mut wrong = row.clone();
+        wrong.entry.scope = crate::MemoryScope::Project("other".into());
+        assert!(!card.can_open_memory_report_source(&host, &ctx, &wrong));
+        assert!(card
+            .open_memory_report_source(&mut host, &ctx, &wrong, Instant::now())
+            .is_err());
+        card.open_memory_report_source(&mut host, &ctx, &row, Instant::now())
+            .unwrap();
+        requests.try_recv().unwrap();
+        let pending = card.pending.take().unwrap();
+        card.observe(&mut host, pending, source_catalog(&ctx, &digest, false));
+        assert!(card
+            .memory_report_source_view(&host, &ctx, &row)
+            .unwrap()
+            .text
+            .is_none());
+        assert!(requests.try_recv().is_err());
+        card.open_memory_report_source(&mut host, &ctx, &row, Instant::now())
+            .unwrap();
+        requests.try_recv().unwrap();
+        let late = card.pending.take().unwrap();
+        host.withdrawal_generation += 1;
+        card.observe(&mut host, late, source_catalog(&ctx, &digest, true));
+        assert!(card.memory_report_source_view(&host, &ctx, &row).is_none());
+        assert!(requests.try_recv().is_err());
+        host.gate.retained_plan_reports_supported = false;
+        assert!(!card.can_open_memory_report_source(&host, &ctx, &row));
+    }
+
     #[test]
     fn report_procedure_requires_open_verified_current_scope_and_explicit_action() {
         let (mut host, requests) = host();

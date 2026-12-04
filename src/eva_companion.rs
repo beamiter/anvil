@@ -395,6 +395,12 @@ struct State {
     memory_entry_kind: Option<host::MemoryManagementKind>,
     memory_entry: Option<host::MemoryEntry>,
     memory_details: gtk::glib::WeakRef<gtk::Label>,
+    memory_source_row: RefCell<Option<host::MemoryManagementEntry>>,
+    memory_source_button: gtk::glib::WeakRef<gtk::Button>,
+    memory_source_status: gtk::glib::WeakRef<gtk::Label>,
+    memory_source_text: gtk::glib::WeakRef<gtk::TextView>,
+    memory_source_scroll: gtk::glib::WeakRef<gtk::ScrolledWindow>,
+    memory_source_signature: RefCell<String>,
     memory_next: Option<i64>,
     managed_scope: Option<host::MemoryScope>,
     scope_request: Option<(host::ContextRef, host::MemoryScope)>,
@@ -702,6 +708,12 @@ fn install_bound(
         memory_entry_kind: None,
         memory_entry: None,
         memory_details: gtk::glib::WeakRef::new(),
+        memory_source_row: RefCell::new(None),
+        memory_source_button: gtk::glib::WeakRef::new(),
+        memory_source_status: gtk::glib::WeakRef::new(),
+        memory_source_text: gtk::glib::WeakRef::new(),
+        memory_source_scroll: gtk::glib::WeakRef::new(),
+        memory_source_signature: RefCell::new(String::new()),
         memory_next: None,
         managed_scope: None,
         scope_request: None,
@@ -2377,6 +2389,7 @@ fn install_bound(
                                 .details
                                 .set_text(&host::work_card::memory_detail_lines(&row).join("\n"));
                             memory.details.set_visible(true);
+                            *s.memory_source_row.borrow_mut() = Some(row.clone());
                             row.entry
                         });
                         if let Some(entry) = &s.memory_entry {
@@ -2491,6 +2504,7 @@ fn install_bound(
                 current_context.clone(),
                 plans.deadline(),
                 client.proposals.revision(),
+                plans.memory_report_source_revision(),
             );
             if changed || rendered_plan_key.as_ref() != Some(&key) {
                 let view = current_context
@@ -2505,6 +2519,7 @@ fn install_bound(
             });
             proposal_approve.set_sensitive(standalone);
         }
+        s.render_memory_report_source();
         if changed {
             s.skin = atlas::Skin::from_key(s.client.gate.skin()).unwrap_or(atlas::Skin::Cat);
             s.motion = match s.client.gate.motion() {
@@ -3625,6 +3640,60 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
     details.set_visible(false);
     panel.append(&details);
     state.borrow().memory_details.set(Some(&details));
+    let source_button = gtk::Button::with_label("Open accessible report source");
+    source_button.set_visible(false);
+    source_button.set_tooltip_text(Some("Reads only a report already retained for this pane. Memory provenance grants no report access."));
+    let source_status = gtk::Label::new(None);
+    source_status.set_wrap(true);
+    source_status.set_xalign(0.0);
+    source_status.set_selectable(true);
+    let source_text = gtk::TextView::builder()
+        .editable(false)
+        .cursor_visible(false)
+        .monospace(true)
+        .wrap_mode(gtk::WrapMode::WordChar)
+        .build();
+    source_text.update_property(&[gtk::accessible::Property::Label(
+        "Memory report source contents",
+    )]);
+    let source_scroll = gtk::ScrolledWindow::builder()
+        .min_content_height(160)
+        .max_content_height(320)
+        .propagate_natural_height(true)
+        .child(&source_text)
+        .visible(false)
+        .build();
+    panel.append(&source_button);
+    panel.append(&source_status);
+    panel.append(&source_scroll);
+    {
+        let s = state.borrow();
+        s.memory_source_button.set(Some(&source_button));
+        s.memory_source_status.set(Some(&source_status));
+        s.memory_source_text.set(Some(&source_text));
+        s.memory_source_scroll.set(Some(&source_scroll));
+    }
+    {
+        let state = state.clone();
+        source_button.connect_clicked(move |_| {
+            let mut s = state.borrow_mut();
+            let Some(row) = s.selected_memory_report_row() else {
+                return;
+            };
+            let Some(context) = s.current_context.clone() else {
+                return;
+            };
+            let State { plans, client, .. } = &mut *s;
+            let result = plans.open_memory_report_source(client, &context, &row, Instant::now());
+            s.render_memory_report_source();
+            if let Err(message) = result {
+                if let Some(status) = s.memory_source_status.upgrade() {
+                    status.set_text(&message);
+                }
+            }
+        });
+    }
+
     let scope = gtk::DropDown::from_strings(&[
         "Current selected task",
         "Current pane project (explicit assignment)",
@@ -4883,7 +4952,79 @@ impl State {
         Ok(())
     }
 
+    fn selected_memory_report_row(&self) -> Option<host::MemoryManagementEntry> {
+        let context = self.current_context.as_ref()?;
+        if self.memory_context.as_ref() != Some(context) || !self.client.gate.admits_work_card() {
+            return None;
+        }
+        let row = self.memory_source_row.borrow().clone()?;
+        let entry = self.memory_entry.as_ref()?;
+        (entry.id == row.entry.id
+            && entry.revision == row.entry.revision
+            && self.listed_scope.as_ref() == Some(&row.entry.scope)
+            && self
+                .memory_details
+                .upgrade()
+                .is_some_and(|label| label.is_visible()))
+        .then_some(row)
+    }
+    fn render_memory_report_source(&self) {
+        let row = self.selected_memory_report_row();
+        let context = self.current_context.as_ref();
+        let can_open = context.zip(row.as_ref()).is_some_and(|(ctx, row)| {
+            self.plans
+                .can_open_memory_report_source(&self.client, ctx, row)
+        });
+        let busy = context
+            .and_then(|context| self.plans.view(&self.client, context))
+            .is_some_and(|view| view.pending);
+        let signature = serde_json::to_string(&(
+            context,
+            row.as_ref().map(|row| (row.entry.id, row.entry.revision)),
+            self.plans.memory_report_source_revision(),
+            can_open,
+            busy,
+        ))
+        .expect("memory source render identity");
+        if *self.memory_source_signature.borrow() == signature {
+            return;
+        }
+        *self.memory_source_signature.borrow_mut() = signature;
+        if let Some(button) = self.memory_source_button.upgrade() {
+            button.set_visible(can_open);
+            button.set_sensitive(can_open && !busy);
+        }
+        let view = context
+            .zip(row.as_ref())
+            .and_then(|(ctx, row)| self.plans.memory_report_source_view(&self.client, ctx, row));
+        if let Some(status) = self.memory_source_status.upgrade() {
+            status.set_text(view.map_or("", |view| view.status.as_str()));
+        }
+        if let Some(text) = self.memory_source_text.upgrade() {
+            text.buffer()
+                .set_text(view.and_then(|view| view.text.as_deref()).unwrap_or(""));
+        }
+        if let Some(scroll) = self.memory_source_scroll.upgrade() {
+            scroll.set_visible(view.is_some_and(|view| view.text.is_some()));
+        }
+    }
     fn clear_memory_details(&self) {
+        self.memory_source_row.borrow_mut().take();
+        self.memory_source_signature.borrow_mut().clear();
+        if let Some(button) = self.memory_source_button.upgrade() {
+            button.set_visible(false);
+            button.set_sensitive(false);
+        }
+        if let Some(status) = self.memory_source_status.upgrade() {
+            status.set_text("");
+        }
+        if let Some(text) = self.memory_source_text.upgrade() {
+            text.buffer().set_text("");
+        }
+        if let Some(scroll) = self.memory_source_scroll.upgrade() {
+            scroll.set_visible(false);
+        }
+
         if let Some(details) = self
             .memory_details
             .upgrade()
