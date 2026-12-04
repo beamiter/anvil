@@ -293,7 +293,14 @@ impl Navigation {
             (SharedAction::NewApiChat.label(), Action::NewApi),
             (SharedAction::NewTask.label(), Action::NewTask),
             (SharedAction::NewTerminal.label(), Action::NewTerminal),
-            ("Remote workspace · read only", Action::RemoteWorkspace),
+            (
+                if cfg!(anvil_shared_terminal) {
+                    "Remote Workspace"
+                } else {
+                    "Remote workspace · read only"
+                },
+                Action::RemoteWorkspace,
+            ),
         ] {
             let button = gtk::Button::with_label(label);
             button.add_css_class("flat");

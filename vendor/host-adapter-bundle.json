@@ -50,7 +50,7 @@
     "vendor/companion-protocol/upstream-Cargo.toml": "89c06787e200d75685facc835f0bb000186549b1b35eb62768d876e10eea6428"
   },
   "public_companion_base": "240fe5ac33f34d86906e40ad5baa64fc2a9d90d9",
-  "public_core_base": "5806e98cd621198deade14c967ca4dcb16010531",
+  "public_core_base": "b3597f33bbf25b6d72377392be792a8fd56850ff",
   "schema": 1,
   "scope": "Exact versioned host/protocol/client source overlay with GTK frame identity and negotiated withdrawal resumption. Public core/atlas/jterm_core pins stay immutable. This is local reviewable source, not a published Git revision or installation.",
   "version": "0.1.0"

@@ -1,5 +1,4 @@
-//! SSH workspaces have a separate read-only surface, with no local execution
-//! callbacks, context save, queue mutation or provider continuation controls.
+//! Remote catalog observation and explicitly selected project terminal views.
 use super::workspace_remote::RemoteWorkspace;
 use gtk::prelude::*;
 use relm4::gtk;
@@ -10,6 +9,8 @@ use std::time::Duration;
 #[derive(Clone)]
 struct Surface {
     state: Rc<RefCell<RemoteWorkspace>>,
+    #[cfg(anvil_shared_terminal)]
+    project: project::Surface,
     status: gtk::Label,
     scope: gtk::Label,
     catalog: gtk::Box,
@@ -35,8 +36,13 @@ fn label(text: &str) -> gtk::Label {
 
 pub(crate) fn show(parent: &impl IsA<gtk::Window>) {
     let state = Rc::new(RefCell::new(RemoteWorkspace::default()));
+    let title = if cfg!(anvil_shared_terminal) {
+        "Remote Workspace"
+    } else {
+        "Remote workspace · read only"
+    };
     let window = gtk::Window::builder()
-        .title("Remote workspace · read only")
+        .title(title)
         .transient_for(parent)
         .modal(true)
         .default_width(620)
@@ -48,7 +54,7 @@ pub(crate) fn show(parent: &impl IsA<gtk::Window>) {
     body.set_margin_bottom(16);
     body.set_margin_start(16);
     body.set_margin_end(16);
-    let heading = label("Remote workspace · read only");
+    let heading = label(title);
     heading.add_css_class("title-2");
     body.append(&heading);
     body.append(&label("Connect through an existing SSH alias to an already-running workspace host. Strict known-host checks and BatchMode use your existing SSH setup. This viewer does not start a host, task, terminal or provider."));
@@ -86,6 +92,8 @@ pub(crate) fn show(parent: &impl IsA<gtk::Window>) {
     let status = label("");
     status.add_css_class("dim-label");
     body.append(&status);
+    #[cfg(anvil_shared_terminal)]
+    let project = project::Surface::new(&body);
     let search = gtk::SearchEntry::new();
     search.set_placeholder_text(Some("Search the remote index"));
     search.set_sensitive(false);
@@ -129,6 +137,8 @@ pub(crate) fn show(parent: &impl IsA<gtk::Window>) {
     window.set_child(Some(&root));
     let surface = Surface {
         state: state.clone(),
+        #[cfg(anvil_shared_terminal)]
+        project: project.clone(),
         status,
         scope,
         catalog,
@@ -178,8 +188,15 @@ pub(crate) fn show(parent: &impl IsA<gtk::Window>) {
         entry.set_text("");
         model.borrow_mut().set_search("", None);
     });
+    #[cfg(anvil_shared_terminal)]
+    {
+        let project = project.clone();
+        window.connect_hide(move |_| project.disconnect());
+    }
     let model = state.clone();
     window.connect_close_request(move |_| {
+        #[cfg(anvil_shared_terminal)]
+        project.disconnect();
         model.borrow_mut().disconnect();
         gtk::glib::Propagation::Proceed
     });
@@ -200,6 +217,8 @@ pub(crate) fn show(parent: &impl IsA<gtk::Window>) {
 impl Surface {
     fn render(&self) {
         let state = self.state.borrow();
+        #[cfg(anvil_shared_terminal)]
+        self.project.sync(state.project_host());
         let status = if let Some(notice) = &state.notice {
             notice.clone()
         } else if state.loading {
@@ -208,7 +227,7 @@ impl Surface {
             "Searching the remote index…".into()
         } else if state.connected {
             format!(
-                "Connected read only · {} of {} catalog entries loaded · {}",
+                "Verified catalog · {} of {} entries loaded · {}",
                 state.rows.len(),
                 state.total,
                 state.page.coverage.label()
@@ -354,6 +373,471 @@ impl Surface {
                 });
                 self.document.set_text("");
             }
+        }
+    }
+}
+
+#[cfg(anvil_shared_terminal)]
+mod project {
+    use super::*;
+    use jterm_core::agent_workspace::{
+        controllers::project::ProjectWorkspace, ConversationKind, ProjectWorkingSetState,
+        WorkspaceSshHost, WorkspaceViewportOperation as Operation,
+    };
+    use jterm_gtk_view::{WorkspaceViewport, WorkspaceViewportInput};
+
+    #[derive(Clone)]
+    pub(super) struct Surface {
+        state: Rc<RefCell<ProjectWorkspace>>,
+        root: gtk::Entry,
+        review: gtk::Button,
+        entries: gtk::Box,
+        status: gtk::Label,
+        detach: gtk::Button,
+        resize: gtk::Button,
+        paste: gtk::Button,
+        output: gtk::TextBuffer,
+        viewport: Rc<WorkspaceViewport>,
+        viewport_scroll: gtk::ScrolledWindow,
+        snapshot_signature: Rc<RefCell<String>>,
+        frame_signature: Rc<RefCell<String>>,
+    }
+
+    impl Surface {
+        pub(super) fn new(body: &gtk::Box) -> Self {
+            let heading = label("Project working set");
+            heading.add_css_class("title-3");
+            body.append(&heading);
+            let root = gtk::Entry::new();
+            root.set_placeholder_text(Some("Absolute project root on the connected host"));
+            root.update_property(&[gtk::accessible::Property::Label("Project root")]);
+            body.append(&label("Project root"));
+            body.append(&root);
+            let review = gtk::Button::with_label("Review project");
+            review.set_halign(gtk::Align::Start);
+            body.append(&review);
+            let status = label("");
+            status.set_selectable(true);
+            body.append(&status);
+            let entries = gtk::Box::new(gtk::Orientation::Vertical, 8);
+            body.append(&entries);
+            let state = Rc::new(RefCell::new(ProjectWorkspace::default()));
+            let send = state.clone();
+            let viewport = WorkspaceViewport::new(move |input| {
+                let operation = match input {
+                    WorkspaceViewportInput::Text(text) => Operation::Text { text },
+                    WorkspaceViewportInput::Key {
+                        name,
+                        shift,
+                        alt,
+                        ctrl,
+                    } => Operation::Key {
+                        name,
+                        shift,
+                        alt,
+                        ctrl,
+                    },
+                };
+                let _ = send.borrow_mut().send(operation);
+            });
+            let scroll = gtk::ScrolledWindow::new();
+            scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+            scroll.set_min_content_height(240);
+            scroll.set_max_content_height(460);
+            scroll.set_propagate_natural_height(true);
+            scroll.set_child(Some(viewport.widget()));
+            scroll.set_visible(false);
+            body.append(&scroll);
+            let controls = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            let detach = gtk::Button::with_label("Detach terminal");
+            controls.append(&detach);
+            let rows = gtk::SpinButton::with_range(1.0, 120.0, 1.0);
+            rows.set_value(24.0);
+            rows.update_property(&[gtk::accessible::Property::Label("Terminal rows")]);
+            let cols = gtk::SpinButton::with_range(1.0, 256.0, 1.0);
+            cols.set_value(80.0);
+            cols.update_property(&[gtk::accessible::Property::Label("Terminal columns")]);
+            controls.append(&label("Rows"));
+            controls.append(&rows);
+            controls.append(&label("Columns"));
+            controls.append(&cols);
+            let resize = gtk::Button::with_label("Apply terminal size");
+            controls.append(&resize);
+            body.append(&controls);
+            let paste = gtk::Button::with_label("Review clipboard paste");
+            controls.append(&paste);
+            let snapshot = gtk::Button::with_label("Snapshot visible text");
+            snapshot.set_halign(gtk::Align::Start);
+            body.append(&snapshot);
+            let output_view = gtk::TextView::new();
+            output_view.set_editable(false);
+            output_view.set_cursor_visible(false);
+            output_view.set_monospace(true);
+            output_view.set_wrap_mode(gtk::WrapMode::None);
+            output_view.update_property(&[gtk::accessible::Property::Label(
+                "Project terminal visible text snapshot",
+            )]);
+            let output = output_view.buffer();
+            let output_scroll = gtk::ScrolledWindow::new();
+            output_scroll.set_min_content_height(120);
+            output_scroll.set_max_content_height(200);
+            output_scroll.set_propagate_natural_height(true);
+            output_scroll.set_child(Some(&output_view));
+            output_scroll.set_visible(false);
+            body.append(&output_scroll);
+            let model = state.clone();
+            let buffer = output.clone();
+            snapshot.connect_clicked(move |_| {
+                let text = model
+                    .borrow()
+                    .frame()
+                    .map(|frame| {
+                        frame
+                            .rows
+                            .iter()
+                            .map(|row| {
+                                row.iter()
+                                    .filter(|cell| cell.width != 0)
+                                    .map(|cell| {
+                                        if cell.rendition & jterm_gtk_view::RENDITION_CONCEALED != 0
+                                        {
+                                            " ".repeat(usize::from(cell.width))
+                                        } else {
+                                            cell.text.clone()
+                                        }
+                                    })
+                                    .collect::<String>()
+                                    .trim_end_matches(' ')
+                                    .to_owned()
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                buffer.set_text(&text);
+                output_scroll.set_visible(true);
+            });
+            let model = state.clone();
+            let message = status.clone();
+            paste.connect_clicked(move |button| {
+                let Some(identity) = model
+                    .borrow()
+                    .frame()
+                    .filter(|_| model.borrow().is_writable())
+                    .map(|frame| (frame.session.clone(), frame.epoch))
+                else {
+                    return;
+                };
+                let parent = button.root().and_downcast::<gtk::Window>();
+                let model = model.clone();
+                let message = message.clone();
+                button
+                    .clipboard()
+                    .read_text_async(None::<&gtk::gio::Cancellable>, move |result| {
+                        let Ok(Some(text)) = result else {
+                            return;
+                        };
+                        if text.is_empty() || text.len() > 4096 {
+                            message.set_text("Paste must contain 1–4096 UTF-8 bytes.");
+                            return;
+                        }
+                        let dialog = gtk::Window::builder()
+                            .title("Review terminal paste")
+                            .modal(true)
+                            .default_width(520)
+                            .default_height(260)
+                            .build();
+                        if let Some(parent) = parent.as_ref() {
+                            dialog.set_transient_for(Some(parent));
+                            dialog.set_destroy_with_parent(true);
+                        }
+                        let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
+                        body.set_margin_top(12);
+                        body.set_margin_bottom(12);
+                        body.set_margin_start(12);
+                        body.set_margin_end(12);
+                        body.append(&label(
+                            "Review the clipboard text before sending it to this terminal.",
+                        ));
+                        let preview = gtk::TextView::new();
+                        preview.set_editable(false);
+                        preview.set_monospace(true);
+                        preview.set_wrap_mode(gtk::WrapMode::WordChar);
+                        preview.buffer().set_text(
+                            &jterm_core::review_input::safe_multiline_display(&text, 32768),
+                        );
+                        let scroll = gtk::ScrolledWindow::new();
+                        scroll.set_vexpand(true);
+                        scroll.set_child(Some(&preview));
+                        body.append(&scroll);
+                        let controls = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                        controls.set_halign(gtk::Align::End);
+                        let cancel = gtk::Button::with_label("Cancel");
+                        let send = gtk::Button::with_label("Send reviewed paste");
+                        controls.append(&cancel);
+                        controls.append(&send);
+                        body.append(&controls);
+                        dialog.set_child(Some(&body));
+                        let weak = dialog.downgrade();
+                        cancel.connect_clicked(move |_| {
+                            if let Some(dialog) = weak.upgrade() {
+                                dialog.close();
+                            }
+                        });
+                        let weak = dialog.downgrade();
+                        send.connect_clicked(move |_| {
+                            let mut state = model.borrow_mut();
+                            if state.is_writable()
+                                && state.frame().is_some_and(|frame| {
+                                    (frame.session.as_str(), frame.epoch)
+                                        == (identity.0.as_str(), identity.1)
+                                })
+                            {
+                                if let Err(error) = state.send(Operation::Paste {
+                                    text: text.to_string(),
+                                }) {
+                                    message.set_text(&error);
+                                }
+                            }
+                            drop(state);
+                            if let Some(dialog) = weak.upgrade() {
+                                dialog.close();
+                            }
+                        });
+                        dialog.present();
+                    });
+            });
+            let surface = Self {
+                state,
+                root,
+                review,
+                entries,
+                status,
+                detach,
+                resize,
+                paste,
+                output,
+                viewport,
+                viewport_scroll: scroll,
+                snapshot_signature: Rc::new(RefCell::new(String::new())),
+                frame_signature: Rc::new(RefCell::new(String::new())),
+            };
+            let model = surface.state.clone();
+            let viewport = surface.viewport.clone();
+            let frame_signature = surface.frame_signature.clone();
+            let snapshot_signature = surface.snapshot_signature.clone();
+            let entries = surface.entries.clone();
+            let output = surface.output.clone();
+            surface.root.connect_changed(move |_| {
+                model.borrow_mut().invalidate();
+                viewport.clear();
+                viewport.set_writable(false);
+                frame_signature.borrow_mut().clear();
+                snapshot_signature.borrow_mut().clear();
+                output.set_text("");
+                while let Some(child) = entries.first_child() {
+                    entries.remove(&child);
+                }
+            });
+            let model = surface.state.clone();
+            let root = surface.root.clone();
+            let viewport = surface.viewport.clone();
+            let signature = surface.frame_signature.clone();
+            let status = surface.status.clone();
+            surface.review.connect_clicked(move |_| {
+                viewport.clear();
+                signature.borrow_mut().clear();
+                if let Err(error) = model.borrow_mut().review(&root.text()) {
+                    status.set_text(&error);
+                }
+            });
+            let model = surface.state.clone();
+            let viewport = surface.viewport.clone();
+            let signature = surface.frame_signature.clone();
+            let output = surface.output.clone();
+            surface.detach.connect_clicked(move |_| {
+                model.borrow_mut().detach();
+                viewport.clear();
+                signature.borrow_mut().clear();
+                viewport.set_writable(false);
+                output.set_text("");
+            });
+            let model = surface.state.clone();
+            let status = surface.status.clone();
+            surface.resize.connect_clicked(move |_| {
+                if let Err(error) = model.borrow_mut().send(Operation::Resize {
+                    rows: rows.value_as_int() as u16,
+                    cols: cols.value_as_int() as u16,
+                }) {
+                    status.set_text(&error);
+                }
+            });
+            surface
+        }
+
+        pub(super) fn sync(&self, host: Option<WorkspaceSshHost>) {
+            let connected = host.is_some();
+            let valid_root =
+                jterm_core::agent_workspace::normalize_project_working_set_root(&self.root.text())
+                    .is_ok();
+            let mut state = self.state.borrow_mut();
+            state.set_host(host);
+            state.poll();
+            if !connected {
+                self.status
+                    .set_text("Connect a verified Workspace host to review a project.");
+            } else if let Some(status) = state.status() {
+                self.status.set_text(status);
+            } else if self.status.text().is_empty() {
+                self.status
+                    .set_text("Review a project on the connected host.");
+            }
+            self.review
+                .set_sensitive(connected && valid_root && !state.is_busy() && !state.is_attached());
+            self.detach.set_sensitive(state.is_attached());
+            self.resize.set_sensitive(state.is_writable());
+            self.paste.set_sensitive(state.is_writable());
+            let writable = state.is_writable();
+            let signature = state
+                .snapshot()
+                .map(|snapshot| format!("{}:{}", snapshot.root, snapshot.revision))
+                .unwrap_or_default();
+            if *self.snapshot_signature.borrow() != signature {
+                *self.snapshot_signature.borrow_mut() = signature;
+                self.output.set_text("");
+                while let Some(child) = self.entries.first_child() {
+                    self.entries.remove(&child);
+                }
+                if let Some(snapshot) = state.snapshot() {
+                    if snapshot.truncated {
+                        self.entries
+                            .append(&label("More registered activity exists on the host."));
+                    }
+                    for entry in &snapshot.entries {
+                        let row = gtk::Box::new(gtk::Orientation::Vertical, 4);
+                        row.append(&label(&entry.title));
+                        row.append(&label(&format!(
+                            "{} · {:?}",
+                            match entry.kind {
+                                ConversationKind::Cli => "Terminal",
+                                _ => "Task",
+                            },
+                            entry.state
+                        )));
+                        if let Some(directory) = entry.cwd.as_ref().or(entry.worktree.as_ref()) {
+                            row.append(&label(directory));
+                        }
+                        if entry.kind == ConversationKind::Cli
+                            && entry.state == ProjectWorkingSetState::Running
+                        {
+                            let controls = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                            for (caption, attach) in [
+                                ("View terminal screen", false),
+                                ("Continue terminal here", true),
+                            ] {
+                                let button = gtk::Button::with_label(caption);
+                                let model = self.state.clone();
+                                let viewport = self.viewport.clone();
+                                let scroll = self.viewport_scroll.clone();
+                                let signature = self.frame_signature.clone();
+                                let status = self.status.clone();
+                                let output = self.output.clone();
+                                let id = entry.conversation.clone();
+                                let revision = snapshot.revision.clone();
+                                button.connect_clicked(move |_| {
+                                    viewport.clear();
+                                    scroll.set_visible(true);
+                                    signature.borrow_mut().clear();
+                                    output.set_text("");
+                                    let result = if attach {
+                                        model.borrow_mut().attach(&id, &revision)
+                                    } else {
+                                        model.borrow_mut().preview(&id, &revision)
+                                    };
+                                    if let Err(error) = result {
+                                        status.set_text(&error);
+                                    }
+                                    if attach {
+                                        viewport.widget().grab_focus();
+                                    }
+                                });
+                                controls.append(&button);
+                            }
+                            row.append(&controls);
+                        }
+                        self.entries.append(&row);
+                    }
+                }
+            }
+            set_buttons_sensitive(
+                self.entries.upcast_ref(),
+                !state.is_busy() && !state.is_attached(),
+            );
+            let attached = state.is_attached();
+            let busy = state.is_busy();
+            let has_frame = state.frame().is_some();
+            let changed_frame = state.frame().and_then(|frame| {
+                let signature = format!(
+                    "{}:{}:{}:{}:{}",
+                    frame.session, frame.epoch, frame.revision, frame.layout, attached
+                );
+                (*self.frame_signature.borrow() != signature).then(|| (signature, frame.clone()))
+            });
+            drop(state);
+            self.viewport.set_writable(writable);
+            self.viewport_scroll.set_visible(has_frame || busy);
+            if let Some((signature, frame)) = changed_frame {
+                *self.frame_signature.borrow_mut() = signature;
+                let state = self.state.clone();
+                let status = self.status.clone();
+                let epoch = frame.epoch;
+                let revision = frame.revision;
+                let result = self.viewport.present(&frame, move || {
+                    if attached {
+                        if let Err(error) = state.borrow_mut().acknowledge(epoch, revision) {
+                            status.set_text(&error);
+                        }
+                    }
+                });
+                if let Err(error) = result {
+                    self.status.set_text(&error);
+                }
+            } else if !has_frame && !self.frame_signature.borrow().is_empty() {
+                self.viewport.clear();
+                self.frame_signature.borrow_mut().clear();
+                self.output.set_text("");
+            }
+        }
+
+        pub(super) fn disconnect(&self) {
+            self.state.borrow_mut().set_host(None);
+            self.clear();
+        }
+
+        fn clear(&self) {
+            self.viewport.clear();
+            self.viewport.set_writable(false);
+            self.viewport_scroll.set_visible(false);
+            self.snapshot_signature.borrow_mut().clear();
+            self.frame_signature.borrow_mut().clear();
+            while let Some(child) = self.entries.first_child() {
+                self.entries.remove(&child);
+            }
+            self.detach.set_sensitive(false);
+            self.resize.set_sensitive(false);
+            self.paste.set_sensitive(false);
+            self.output.set_text("");
+        }
+    }
+
+    fn set_buttons_sensitive(root: &gtk::Widget, sensitive: bool) {
+        if let Some(button) = root.downcast_ref::<gtk::Button>() {
+            button.set_sensitive(sensitive);
+        }
+        let mut child = root.first_child();
+        while let Some(widget) = child {
+            set_buttons_sensitive(&widget, sensitive);
+            child = widget.next_sibling();
         }
     }
 }
