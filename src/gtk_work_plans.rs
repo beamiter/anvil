@@ -53,6 +53,12 @@ struct Controls {
     confirm_release: gtk::CheckButton,
     release_report: gtk::Button,
     release_key: RefCell<Option<(String, String, String)>>,
+    recovery: gtk::Expander,
+    recovery_export: gtk::Button,
+    recovery_cancel: gtk::Button,
+    recovery_offer: gtk::Entry,
+    recovery_code: gtk::Entry,
+    recovery_claim: gtk::Button,
     report_status: gtk::Label,
     report_title: gtk::Label,
     report_scroll: gtk::ScrolledWindow,
@@ -86,7 +92,8 @@ struct Controls {
 mod tests {
     use super::*;
     use companion_host::plan_work_card::{
-        ReportRetentionApproval, RetainedReportView, RetainedReportsView,
+        PlanRecoveryCode, PlanRecoveryView, ReportRetentionApproval, RetainedReportView,
+        RetainedReportsView,
     };
     use companion_host::{PlanCatalogEntry, RetainedPlanReportEntry};
     use std::{cell::Cell, sync::Arc};
@@ -106,6 +113,7 @@ mod tests {
             transfer: None,
             retained_reports: reports,
             report_retention: None,
+            plan_recovery: None,
         }
     }
 
@@ -406,6 +414,78 @@ mod tests {
         controls.preview_release.emit_clicked();
         controls.release_report.emit_clicked();
         assert_eq!(actions.borrow().len(), 7);
+        let mut recovery = view(None);
+        recovery.rows.push(PlanCatalogEntry {
+            plan_id: "plan-active".into(),
+            label: "Active build".into(),
+            origin: revised.clone(),
+            control: None,
+            node_count: 0,
+            state: "running".into(),
+            counts: None,
+            retirable: false,
+            detail: None,
+        });
+        recovery.review = Some(Review {
+            plan_id: "plan-active".into(),
+            graph: serde_json::json!({"tasks": []}),
+            nodes: Vec::new(),
+            retirement_digest: None,
+        });
+        recovery.plan_recovery = Some(PlanRecoveryView { offer: None });
+        pane.render(Some(&revised), Some(recovery.clone()));
+        select(&controls.list, "plan-active");
+        assert_eq!(actions.borrow().len(), 7);
+        controls.recovery_export.emit_clicked();
+        assert!(
+            matches!(&actions.borrow()[7], (8, Action::ExportRecovery { plan_id }) if plan_id == "plan-active")
+        );
+        let code = "1a".repeat(16);
+        recovery.plan_recovery.as_mut().unwrap().offer = Some(PlanRecoveryCode {
+            plan_id: "plan-active".into(),
+            code: code.clone(),
+        });
+        pane.render(Some(&revised), Some(recovery.clone()));
+        assert_eq!(controls.recovery_offer.text().as_str(), code);
+        assert!(!controls.recovery_offer.is_editable());
+        controls.recovery_cancel.emit_clicked();
+        assert!(
+            matches!(&actions.borrow()[8], (8, Action::CancelRecovery { plan_id }) if plan_id == "plan-active")
+        );
+        controls.recovery_code.set_text(&"AB".repeat(16));
+        assert!(!controls.recovery_claim.is_sensitive());
+        controls.recovery_claim.emit_clicked();
+        assert_eq!(actions.borrow().len(), 9);
+        let claim = "2b".repeat(16);
+        controls.recovery_code.set_text(&claim);
+        assert!(controls.recovery_claim.is_sensitive());
+        controls.recovery_claim.emit_clicked();
+        assert!(
+            matches!(&actions.borrow()[9], (8, Action::ClaimRecovery { code }) if code == &claim)
+        );
+        recovery.pending = true;
+        pane.render(Some(&revised), Some(recovery.clone()));
+        controls.recovery_export.emit_clicked();
+        controls.recovery_cancel.emit_clicked();
+        controls.recovery_claim.emit_clicked();
+        assert_eq!(actions.borrow().len(), 10);
+        recovery.pending = false;
+        recovery.plan_recovery = None;
+        pane.render(Some(&revised), Some(recovery));
+        assert!(
+            controls.recovery_code.text().is_empty() && controls.recovery_offer.text().is_empty()
+        );
+        controls.recovery_claim.emit_clicked();
+        assert_eq!(actions.borrow().len(), 10);
+        controls.recovery_code.set_text(&claim);
+        let next_scope = ContextRef {
+            revision: 9,
+            ..revised
+        };
+        pane.render(Some(&next_scope), Some(view(None)));
+        assert!(
+            controls.recovery_code.text().is_empty() && controls.recovery_offer.text().is_empty()
+        );
         window.close();
     }
 }
@@ -429,6 +509,13 @@ fn entry(name: &str, limit: i32) -> gtk::Entry {
     input.set_max_length(limit);
     input.update_property(&[gtk::accessible::Property::Label(name)]);
     input
+}
+
+fn valid_recovery_code(code: &str) -> bool {
+    code.len() == 32
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 struct Picker {
@@ -521,6 +608,12 @@ impl PlanPane {
             confirm_release: gtk::CheckButton::with_label("Confirm release of report access"),
             release_report: gtk::Button::with_label("Release access"),
             release_key: RefCell::default(),
+            recovery: gtk::Expander::new(Some("Plan recovery")),
+            recovery_export: gtk::Button::with_label("Create recovery code"),
+            recovery_cancel: gtk::Button::with_label("Cancel recovery code"),
+            recovery_offer: entry("Saved recovery code", 32),
+            recovery_code: entry("Recovery code", 32),
+            recovery_claim: gtk::Button::with_label("Recover plan"),
             report_status: label(),
             report_title: label(),
             report_scroll: gtk::ScrolledWindow::builder()
@@ -602,6 +695,19 @@ impl PlanPane {
         reports_panel.append(&controls.report_title);
         reports_panel.append(&controls.report_scroll);
         body.append(&controls.reports);
+
+        let recovery_panel = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        controls.recovery.set_child(Some(&recovery_panel));
+        let recovery_note = label();
+        recovery_note.set_text("Use this code after the owning pane disconnects.");
+        controls.recovery_offer.set_editable(false);
+        recovery_panel.append(&recovery_note);
+        recovery_panel.append(&controls.recovery_export);
+        recovery_panel.append(&controls.recovery_offer);
+        recovery_panel.append(&controls.recovery_cancel);
+        recovery_panel.append(&controls.recovery_code);
+        recovery_panel.append(&controls.recovery_claim);
+        body.append(&controls.recovery);
 
         let transfer = gtk::Expander::new(Some("Transfer plan control"));
         let transfer_panel = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -685,6 +791,54 @@ impl PlanPane {
             c.confirm_release.set_active(false);
             if let Some(action) = action {
                 c.dispatch(action);
+            }
+        });
+        connect(&controls.recovery_export, &controls, |c| {
+            let action = {
+                let view = c.view.borrow();
+                view.as_ref()
+                    .filter(|view| !view.pending && view.plan_recovery.is_some())
+                    .and_then(|view| c.selected_review(Some(view)))
+                    .map(|review| Action::ExportRecovery {
+                        plan_id: review.plan_id.clone(),
+                    })
+            };
+            if let Some(action) = action {
+                c.dispatch(action);
+            }
+        });
+        connect(&controls.recovery_cancel, &controls, |c| {
+            let action = {
+                let view = c.view.borrow();
+                view.as_ref().filter(|view| !view.pending).and_then(|view| {
+                    let review = c.selected_review(Some(view))?;
+                    view.plan_recovery
+                        .as_ref()?
+                        .offer
+                        .as_ref()
+                        .filter(|offer| offer.plan_id == review.plan_id)
+                        .map(|offer| Action::CancelRecovery {
+                            plan_id: offer.plan_id.clone(),
+                        })
+                })
+            };
+            if let Some(action) = action {
+                c.dispatch(action);
+            }
+        });
+        connect(&controls.recovery_claim, &controls, |c| {
+            let available = c
+                .view
+                .borrow()
+                .as_ref()
+                .is_some_and(|view| !view.pending && view.plan_recovery.is_some())
+                && c.scope
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|scope| scope.project_id.is_some());
+            let code = c.recovery_code.text().to_string();
+            if available && valid_recovery_code(&code) {
+                c.dispatch(Action::ClaimRecovery { code });
             }
         });
         connect(&controls.review, &controls, |c| {
@@ -857,6 +1011,7 @@ impl PlanPane {
             &controls.dependencies,
             &controls.transfer_destination,
             &controls.transfer_code,
+            &controls.recovery_code,
         ] {
             let weak = Rc::downgrade(&controls);
             input.connect_changed(move |_| {
@@ -905,6 +1060,7 @@ impl PlanPane {
                 &view.receiver_address,
                 &view.transfer,
                 &view.report_retention,
+                &view.plan_recovery,
                 view.retained_reports.as_ref().map(|reports| {
                     (
                         reports.loaded,
@@ -958,6 +1114,9 @@ impl PlanPane {
             c.retention_key.borrow_mut().take();
             c.transfer_destination.set_text("");
             c.transfer_code.set_text("");
+            c.recovery_code.set_text("");
+            c.recovery_offer.set_text("");
+            c.recovery.set_expanded(false);
             c.clear_reports();
         } else if claimed {
             c.transfer_code.set_text("");
@@ -1266,6 +1425,38 @@ impl Controls {
         self.release_report
             .set_sensitive(!busy && approval.is_some() && self.confirm_release.is_active());
         let review = self.selected_review(view);
+        let recovery = view.and_then(|view| view.plan_recovery.as_ref());
+        self.recovery.set_visible(recovery.is_some());
+        if recovery.is_none() {
+            if !self.recovery_code.text().is_empty() {
+                self.recovery_code.set_text("");
+            }
+            self.recovery.set_expanded(false);
+        }
+        let offer = recovery
+            .and_then(|recovery| recovery.offer.as_ref())
+            .filter(|offer| review.is_some_and(|review| review.plan_id == offer.plan_id));
+        let code = offer.map_or("", |offer| offer.code.as_str());
+        if self.recovery_offer.text().as_str() != code {
+            self.recovery_offer.set_text(code);
+        }
+        self.recovery_offer.set_visible(offer.is_some());
+        self.recovery_export
+            .set_sensitive(!busy && recovery.is_some() && review.is_some());
+        self.recovery_cancel.set_visible(offer.is_some());
+        self.recovery_cancel.set_sensitive(!busy && offer.is_some());
+        self.recovery_code
+            .set_sensitive(!busy && recovery.is_some());
+        self.recovery_claim.set_sensitive(
+            !busy
+                && recovery.is_some()
+                && self
+                    .scope
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|scope| scope.project_id.is_some())
+                && valid_recovery_code(self.recovery_code.text().as_str()),
+        );
         let binding = view
             .and_then(|view| view.binding.as_ref())
             .filter(|binding| review.is_some_and(|review| review.plan_id == binding.plan_id));

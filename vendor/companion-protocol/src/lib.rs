@@ -102,6 +102,8 @@ pub enum HostFeature {
     PlanReportRetentionV1,
     /// Explicit reviewed release and revocation notices. Requires retained report reads.
     PlanReportReleaseV1,
+    /// Durable explicitly issued active-plan recovery tickets. Requires delegation.
+    PlanRecoveryV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
@@ -117,6 +119,9 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         return !features.is_empty() && required.starts_with(features);
     }
     if !features.starts_with(&required) {
+        return false;
+    }
+    if features.contains(&PlanRecoveryV1) && !features.contains(&CognitionDelegationV1) {
         return false;
     }
     if features.contains(&RetainedPlanReportsV1) && !features.contains(&CognitionDelegationV1) {
@@ -183,6 +188,7 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         RetainedPlanReportsV1,
         PlanReportRetentionV1,
         PlanReportReleaseV1,
+        PlanRecoveryV1,
     ] {
         if remaining.first() == Some(&optional) {
             remaining = &remaining[1..];
@@ -1023,6 +1029,24 @@ pub enum Request {
         plan_id: String,
         digest: String,
     },
+    /// Explicitly issue a durable ticket for this reviewed active plan.
+    PlanRecoveryExport {
+        request_id: String,
+        context: ContextRef,
+        plan_id: String,
+        evidence_digest: String,
+    },
+    PlanRecoveryCancel {
+        request_id: String,
+        context: ContextRef,
+        plan_id: String,
+        evidence_digest: String,
+    },
+    PlanRecoveryClaim {
+        request_id: String,
+        context: ContextRef,
+        code: String,
+    },
     /// Explicit one-use control transfer to an authenticated current pane.
     PlanTransferExport {
         context: ContextRef,
@@ -1198,6 +1222,14 @@ pub struct PlanCatalogEntry {
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+pub enum PlanRecoveryAction {
+    Export,
+    Cancel,
+    Claim,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum PlanReportAction {
     Seal,
     PreviewRetention,
@@ -1269,6 +1301,19 @@ pub enum Reply {
         offset: u32,
         nodes: Vec<PlanNodeView>,
         next_offset: Option<u32>,
+    },
+    PlanRecoveryOffer {
+        request_id: String,
+        context: ContextRef,
+        plan_id: String,
+        code: String,
+    },
+    PlanRecoveryResult {
+        request_id: String,
+        context: ContextRef,
+        plan_id: Option<String>,
+        action: PlanRecoveryAction,
+        status: String,
     },
     PlanTransferOffer {
         context: ContextRef,
@@ -2003,6 +2048,31 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
         {
             return Err("invalid_plan_request".into());
         }
+        Request::PlanRecoveryExport {
+            request_id,
+            context,
+            plan_id,
+            evidence_digest,
+        }
+        | Request::PlanRecoveryCancel {
+            request_id,
+            context,
+            plan_id,
+            evidence_digest,
+        } if !identifier(request_id)
+            || !valid_context(context)
+            || !identifier(plan_id)
+            || !digest_hex(evidence_digest) =>
+        {
+            return Err("invalid_plan_recovery".into());
+        }
+        Request::PlanRecoveryClaim {
+            request_id,
+            context,
+            code,
+        } if !identifier(request_id) || !valid_context(context) || !valid_transfer_code(code) => {
+            return Err("invalid_plan_recovery".into());
+        }
         Request::PlanTransferExport {
             context,
             plan_id,
@@ -2415,6 +2485,58 @@ mod tests {
     }
 
     #[test]
+    fn plan_recovery_requests_bind_scope_evidence_and_canonical_code() {
+        let wire = |body: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({
+                "protocol_version":1,"event_id":"recovery","source_id":"host","source_seq":1,
+                "boot_id":"boot","session_id":"session","body":body
+            }))
+            .unwrap()
+        };
+        let context = serde_json::json!({"host_id":"host","pane_id":"pane","task_id":null,"project_id":"project","revision":7});
+        for kind in ["plan_recovery_export", "plan_recovery_cancel"] {
+            let request = serde_json::json!({"type":kind,"request_id":"recovery-request","context":context,"plan_id":"plan-1","evidence_digest":"a".repeat(64)});
+            assert!(decode(&wire(request.clone())).is_ok());
+            let mut invalid_id = request.clone();
+            invalid_id["request_id"] = serde_json::json!("bad request");
+            assert!(decode(&wire(invalid_id)).is_err());
+            for digest in ["", "a", &"A".repeat(64)] {
+                let mut invalid = request.clone();
+                invalid["evidence_digest"] = serde_json::json!(digest);
+                assert!(decode(&wire(invalid)).is_err());
+            }
+            let mut invalid = request;
+            invalid["context"]["pane_id"] = serde_json::json!("bad pane");
+            assert!(decode(&wire(invalid)).is_err());
+        }
+        let claim = serde_json::json!({"type":"plan_recovery_claim","request_id":"recovery-request","context":context,"code":"a".repeat(32)});
+        assert!(matches!(
+            decode(&wire(claim.clone())).unwrap().body,
+            Request::PlanRecoveryClaim { .. }
+        ));
+        let mut invalid_request = claim.clone();
+        invalid_request["request_id"] = serde_json::json!("bad request");
+        assert!(decode(&wire(invalid_request)).is_err());
+        for code in ["", "a", &"A".repeat(32), &"a".repeat(33)] {
+            let mut invalid = claim.clone();
+            invalid["code"] = serde_json::json!(code);
+            assert!(decode(&wire(invalid)).is_err());
+        }
+        assert_eq!(
+            serde_json::to_value(PlanRecoveryAction::Export).unwrap(),
+            "export"
+        );
+        assert_eq!(
+            serde_json::to_value(PlanRecoveryAction::Cancel).unwrap(),
+            "cancel"
+        );
+        assert_eq!(
+            serde_json::to_value(PlanRecoveryAction::Claim).unwrap(),
+            "claim"
+        );
+    }
+
+    #[test]
     fn report_release_requests_require_explicit_plan_scope_and_canonical_approval() {
         let wire = |body: serde_json::Value| {
             serde_json::to_vec(&serde_json::json!({
@@ -2757,6 +2879,27 @@ mod tests {
 #[cfg(test)]
 mod host_feature_tests {
     use super::*;
+
+    #[test]
+    fn plan_recovery_requires_delegation_and_preserves_feature_order() {
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            CognitionDelegationV1,
+            PlanRecoveryV1,
+        ];
+        assert!(valid_host_features(&features));
+        assert!(valid_host_features(&features[..features.len() - 1]));
+        features.retain(|feature| *feature != CognitionDelegationV1);
+        assert!(!valid_host_features(&features));
+        features.insert(5, CognitionDelegationV1);
+        features.push(PlanRecoveryV1);
+        assert!(!valid_host_features(&features));
+    }
 
     #[test]
     fn report_release_requires_read_capability_and_can_skip_retention_capability() {

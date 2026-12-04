@@ -6,7 +6,9 @@ use crate::{
     SharedHost,
 };
 use companion_client::plan_reports::{report_digest_valid, ReportBuffer, ReportCatalogBuffer};
-use companion_protocol::{PlanReportAction, PlanReportReleaseAction, RetainedPlanReportEntry};
+use companion_protocol::{
+    PlanRecoveryAction, PlanReportAction, PlanReportReleaseAction, RetainedPlanReportEntry,
+};
 use serde::{Deserialize, Serialize, Serializer};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -62,6 +64,15 @@ pub enum Action {
     Claim {
         code: String,
     },
+    ExportRecovery {
+        plan_id: String,
+    },
+    CancelRecovery {
+        plan_id: String,
+    },
+    ClaimRecovery {
+        code: String,
+    },
     Retire {
         plan_id: String,
         digest: String,
@@ -90,6 +101,8 @@ pub struct View {
     pub binding: Option<Binding>,
     pub receiver_address: String,
     pub transfer: Option<TransferCode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_recovery: Option<PlanRecoveryView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retained_reports: Option<RetainedReportsView>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -157,6 +170,23 @@ pub struct TransferCode {
 }
 
 #[derive(Clone, Serialize)]
+pub struct PlanRecoveryView {
+    pub offer: Option<PlanRecoveryCode>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct PlanRecoveryCode {
+    pub plan_id: String,
+    pub code: String,
+}
+
+struct ScopedRecoveryOffer {
+    offer: PlanRecoveryCode,
+    context: ContextRef,
+    generation: u64,
+}
+
+#[derive(Clone, Serialize)]
 pub struct Proposal {
     pub proposal_id: String,
     pub digest: String,
@@ -219,6 +249,11 @@ enum Operation {
         receiver: ContextRef,
     },
     Claim(String),
+    Recovery {
+        request_id: String,
+        action: PlanRecoveryAction,
+        plan_id: Option<String>,
+    },
     Retire(String),
 }
 
@@ -261,6 +296,7 @@ pub struct PlanWorkCard {
     saved_plan: Option<String>,
     binding: Option<Binding>,
     transfer: Option<TransferCode>,
+    recovery_offer: Option<ScopedRecoveryOffer>,
     report_scope: Option<(ContextRef, u64)>,
     retained_reports: RetainedReportsView,
     prepared_retention: Option<PreparedRetention>,
@@ -358,6 +394,19 @@ impl PlanWorkCard {
             binding: self.binding.clone(),
             receiver_address: serde_json::to_string(context).expect("context address"),
             transfer: self.transfer.clone(),
+            plan_recovery: host
+                .gate
+                .plan_recovery_supported()
+                .then(|| PlanRecoveryView {
+                    offer: self
+                        .recovery_offer
+                        .as_ref()
+                        .filter(|offer| {
+                            offer.context == *context
+                                && offer.generation == host.gate.connection_generation()
+                        })
+                        .map(|saved| saved.offer.clone()),
+                }),
             retained_reports: Self::reports_enabled(host).then(|| {
                 let mut reports =
                     if self
@@ -751,6 +800,77 @@ impl PlanWorkCard {
                     "Claiming the plan…",
                 )
             }
+            Action::ExportRecovery { ref plan_id } | Action::CancelRecovery { ref plan_id } => {
+                if !host.gate.plan_recovery_supported() {
+                    return Err("This connection does not support plan recovery codes.".into());
+                }
+                let cancel = matches!(action, Action::CancelRecovery { .. });
+                let plan_id = plan_id.clone();
+                let evidence_digest = self
+                    .controller
+                    .reviewed()
+                    .filter(|review| review.plan_id() == plan_id && review.context() == &context)
+                    .ok_or("Review the plan in this pane first.")?
+                    .evidence_digest()
+                    .to_owned();
+                self.recovery_offer = None;
+                let request_id = recovery_request_id();
+                let (request, action, message) = if cancel {
+                    (
+                        Request::PlanRecoveryCancel {
+                            context: context.clone(),
+                            plan_id: plan_id.clone(),
+                            evidence_digest,
+                            request_id: request_id.clone(),
+                        },
+                        PlanRecoveryAction::Cancel,
+                        "Cancelling the recovery code…",
+                    )
+                } else {
+                    (
+                        Request::PlanRecoveryExport {
+                            context: context.clone(),
+                            plan_id: plan_id.clone(),
+                            evidence_digest,
+                            request_id: request_id.clone(),
+                        },
+                        PlanRecoveryAction::Export,
+                        "Creating a recovery code…",
+                    )
+                };
+                (
+                    request,
+                    Operation::Recovery {
+                        request_id,
+                        action,
+                        plan_id: Some(plan_id),
+                    },
+                    message,
+                )
+            }
+            Action::ClaimRecovery { code } => {
+                if !host.gate.plan_recovery_supported() {
+                    return Err("This connection does not support plan recovery codes.".into());
+                }
+                let code = code.trim().to_owned();
+                if !crate::valid_transfer_code(&code) {
+                    return Err("Enter the saved recovery code for this project.".into());
+                }
+                let request_id = recovery_request_id();
+                (
+                    Request::PlanRecoveryClaim {
+                        context: context.clone(),
+                        code,
+                        request_id: request_id.clone(),
+                    },
+                    Operation::Recovery {
+                        request_id,
+                        action: PlanRecoveryAction::Claim,
+                        plan_id: None,
+                    },
+                    "Recovering plan control…",
+                )
+            }
             Action::Retire { plan_id, digest } => {
                 if self
                     .binding
@@ -800,6 +920,11 @@ impl PlanWorkCard {
 
     pub fn drain(&mut self, host: &mut SharedHost, context: Option<&ContextRef>, now: Instant) {
         self.sync_report_scope(host, context);
+        self.recovery_offer.take_if(|offer| {
+            !host.gate.plan_recovery_supported()
+                || context != Some(&offer.context)
+                || offer.generation != host.gate.connection_generation()
+        });
         if self
             .transfer
             .take_if(|offer| offer.expires <= now)
@@ -827,7 +952,11 @@ impl PlanWorkCard {
                     | Operation::Retire(_)
                     | Operation::RetireRetainingReport(_)
                     | Operation::Approve(_)
-                    | Operation::Claim(_) => {
+                    | Operation::Claim(_)
+                    | Operation::Recovery {
+                        action: PlanRecoveryAction::Claim,
+                        ..
+                    } => {
                         self.loaded = false;
                         self.catalog.clear();
                         "Plan change unconfirmed. Reload the project plans before trying again."
@@ -838,6 +967,19 @@ impl PlanWorkCard {
             }
         }
         while let Some(reply) = host.take_plan() {
+            let request_id = match &reply {
+                Reply::PlanRecoveryOffer { request_id, .. }
+                | Reply::PlanRecoveryResult { request_id, .. } => Some(request_id),
+                _ => None,
+            };
+            if let Some(request_id) = request_id {
+                if let Some(pending) = self.pending.take_if(|pending| {
+                    Some(&pending.context) == context && matches!(&pending.operation, Operation::Recovery { request_id: expected, .. } if expected == request_id)
+                }) {
+                    self.observe_recovery(host, pending, reply);
+                }
+                continue;
+            }
             if let Reply::RetainedPlanReportReleased {
                 context: released_scope,
                 plan_id,
@@ -879,6 +1021,55 @@ impl PlanWorkCard {
         }) {
             self.binding = None;
             self.selection.reset();
+        }
+    }
+
+    fn observe_recovery(&mut self, host: &mut SharedHost, pending: Pending, reply: Reply) {
+        let Operation::Recovery {
+            action,
+            plan_id: expected_id,
+            ..
+        } = pending.operation
+        else {
+            return;
+        };
+        match reply {
+            Reply::PlanRecoveryOffer {
+                context,
+                plan_id,
+                code,
+                ..
+            } if action == PlanRecoveryAction::Export
+                && Some(&plan_id) == expected_id.as_ref()
+                && context == pending.context
+                && crate::valid_transfer_code(&code) =>
+            {
+                self.recovery_offer = Some(ScopedRecoveryOffer {
+                    offer: PlanRecoveryCode { plan_id, code },
+                    context,
+                    generation: host.gate.connection_generation(),
+                });
+                self.status = "Recovery code created. Save it before closing this pane.".into();
+            }
+            Reply::PlanRecoveryResult {
+                context,
+                plan_id,
+                action: received_action,
+                status,
+                ..
+            } if context == pending.context && received_action == action => {
+                match (action, status.as_str(), plan_id) {
+                    (PlanRecoveryAction::Claim, "plan_recovered", Some(id)) => {
+                        self.saved_plan = Some(id);
+                        self.after_change(host, context, "Plan control recovered in this pane.");
+                    }
+                    (PlanRecoveryAction::Cancel, "plan_recovery_cancelled", _) => {
+                        self.status = "Recovery code cancelled.".into();
+                    }
+                    _ => self.status = outcome(&status).into(),
+                }
+            }
+            _ => self.status = "Eva returned an unexpected plan recovery response.".into(),
         }
     }
 
@@ -1307,6 +1498,8 @@ impl PlanWorkCard {
     fn control_transferred(&mut self, host: &mut SharedHost, plan_id: &str) {
         self.catalog.retain(|row| row.plan_id != plan_id);
         self.transfer.take_if(|offer| offer.plan_id == plan_id);
+        self.recovery_offer
+            .take_if(|saved| saved.offer.plan_id == plan_id);
         self.prepared_retention
             .take_if(|prepared| prepared.plan_id == plan_id);
         if self
@@ -1329,6 +1522,9 @@ impl PlanWorkCard {
             | Operation::Export { plan_id: id, .. } => id == plan_id,
             Operation::Bind(intent) => intent.plan_id == plan_id,
             Operation::Approve(binding) => binding.plan_id == plan_id,
+            Operation::Recovery {
+                plan_id: Some(id), ..
+            } => id == plan_id,
             _ => false,
         }) {
             match pending.operation {
@@ -1354,6 +1550,10 @@ impl PlanWorkCard {
             Err(error) => self.status = error.to_string(),
         }
     }
+}
+
+fn recovery_request_id() -> String {
+    format!("plan-recovery-{}", uuid::Uuid::new_v4())
 }
 
 fn exact_proposal<'a>(
@@ -1386,6 +1586,10 @@ fn outcome(status: &str) -> &'static str {
             "Review report retention again before retiring the plan."
         }
         "plan_report_access_full" => "This workspace has reached its retained report limit.",
+        "plan_recovery_owner_connected" => {
+            "Close the owning pane's connection before recovering this plan."
+        }
+        "plan_recovery_unavailable" => "This recovery code is unavailable for the current project.",
         "plan_evidence_stale" | "plan_node_not_ready" => {
             "The node or its evidence changed. Review the plan again."
         }
