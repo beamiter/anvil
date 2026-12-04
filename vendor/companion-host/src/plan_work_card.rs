@@ -5,8 +5,8 @@ use crate::{
     CognitionProposal, ContextRef, PlanCatalogEntry, PlanNodeView, ProposalChange, Reply, Request,
     SharedHost,
 };
-use companion_client::plan_reports::{ReportBuffer, ReportCatalogBuffer};
-use companion_protocol::RetainedPlanReportEntry;
+use companion_client::plan_reports::{report_digest_valid, ReportBuffer, ReportCatalogBuffer};
+use companion_protocol::{PlanReportAction, RetainedPlanReportEntry};
 use serde::{Deserialize, Serialize, Serializer};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,6 +22,16 @@ pub enum Action {
     ListReports,
     ReadReport {
         plan_id: String,
+    },
+    SealReport {
+        plan_id: String,
+    },
+    PreviewReportRetention {
+        plan_id: String,
+    },
+    RetireRetainingReport {
+        plan_id: String,
+        retention_digest: String,
     },
     Create {
         tasks: Vec<DraftTask>,
@@ -75,6 +85,30 @@ pub struct View {
     pub transfer: Option<TransferCode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retained_reports: Option<RetainedReportsView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report_retention: Option<ReportRetentionView>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct ReportRetentionView {
+    pub plan_id: String,
+    pub can_seal: bool,
+    pub can_preview: bool,
+    pub approval: Option<ReportRetentionApproval>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct ReportRetentionApproval {
+    pub report_digest: String,
+    pub retention_digest: String,
+}
+
+struct PreparedRetention {
+    context: ContextRef,
+    generation: u64,
+    plan_id: String,
+    retirement_digest: String,
+    approval: ReportRetentionApproval,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -142,6 +176,12 @@ pub struct Review {
 
 enum Operation {
     Catalog,
+    SealReport(String),
+    PreviewReportRetention {
+        plan_id: String,
+        retirement_digest: String,
+    },
+    RetireRetainingReport(String),
     ListReports(ReportCatalogBuffer),
     ReadReport {
         plan_id: String,
@@ -162,6 +202,15 @@ enum Operation {
 impl Operation {
     fn is_report(&self) -> bool {
         matches!(self, Self::ListReports(_) | Self::ReadReport { .. })
+    }
+
+    fn is_retention(&self) -> bool {
+        matches!(
+            self,
+            Self::SealReport(_)
+                | Self::PreviewReportRetention { .. }
+                | Self::RetireRetainingReport(_)
+        )
     }
 }
 
@@ -184,6 +233,7 @@ pub struct PlanWorkCard {
     transfer: Option<TransferCode>,
     report_scope: Option<(ContextRef, u64)>,
     retained_reports: RetainedReportsView,
+    prepared_retention: Option<PreparedRetention>,
 }
 
 impl PlanWorkCard {
@@ -204,14 +254,36 @@ impl PlanWorkCard {
         if self.report_scope != scope {
             self.report_scope = scope;
             self.retained_reports = RetainedReportsView::default();
-            if self
-                .pending
-                .as_ref()
-                .is_some_and(|pending| pending.operation.is_report())
-            {
+            self.prepared_retention = None;
+            if self.pending.as_ref().is_some_and(|pending| {
+                pending.operation.is_report() || pending.operation.is_retention()
+            }) {
                 self.pending = None;
             }
         }
+    }
+
+    fn report_review(
+        &self,
+        context: &ContextRef,
+    ) -> Option<&companion_client::plans::ReviewedPlan> {
+        self.controller
+            .reviewed()
+            .filter(|review| review.context() == context)
+    }
+
+    fn valid_retention_approval(
+        &self,
+        host: &SharedHost,
+        context: &ContextRef,
+    ) -> Option<&PreparedRetention> {
+        let review = self.report_review(context)?;
+        self.prepared_retention.as_ref().filter(|prepared| {
+            prepared.context == *context
+                && prepared.generation == host.gate.connection_generation()
+                && prepared.plan_id == review.plan_id()
+                && Some(prepared.retirement_digest.as_str()) == review.retirement_digest()
+        })
     }
 
     pub fn view(&self, host: &SharedHost, context: &ContextRef) -> Option<View> {
@@ -269,6 +341,20 @@ impl PlanWorkCard {
                     RetainedReportsView::default()
                 }
             }),
+            report_retention: self
+                .report_review(context)
+                .filter(|_| host.gate.plan_report_retention_supported())
+                .map(|review| {
+                    let complete = review.nodes().iter().all(|node| node.state == "completed");
+                    ReportRetentionView {
+                        plan_id: review.plan_id().into(),
+                        can_seal: complete,
+                        can_preview: complete && review.retirement_digest().is_some(),
+                        approval: self
+                            .valid_retention_approval(host, context)
+                            .map(|value| value.approval.clone()),
+                    }
+                }),
         })
     }
 
@@ -309,6 +395,83 @@ impl PlanWorkCard {
             return Err("Wait for the current plan request to finish.".into());
         }
         let (request, operation, message) = match action {
+            Action::SealReport { plan_id } => {
+                let review = self
+                    .report_review(&context)
+                    .filter(|review| {
+                        host.gate.plan_report_retention_supported()
+                            && review.plan_id() == plan_id
+                            && review.nodes().iter().all(|node| node.state == "completed")
+                    })
+                    .ok_or("Review the completed plan in this pane before sealing its report.")?;
+                let evidence_digest = review.evidence_digest().to_owned();
+                self.prepared_retention = None;
+                (
+                    Request::PlanReportSeal {
+                        context: context.clone(),
+                        plan_id: plan_id.clone(),
+                        evidence_digest,
+                    },
+                    Operation::SealReport(plan_id),
+                    "Sealing the reviewed report…",
+                )
+            }
+            Action::PreviewReportRetention { plan_id } => {
+                let retirement_digest = self
+                    .report_review(&context)
+                    .filter(|review| {
+                        host.gate.plan_report_retention_supported()
+                            && review.plan_id() == plan_id
+                            && review.nodes().iter().all(|node| node.state == "completed")
+                    })
+                    .and_then(|review| review.retirement_digest())
+                    .ok_or("Review the completed plan and its retirement evidence in this pane.")?
+                    .to_owned();
+                self.prepared_retention = None;
+                (
+                    Request::PlanReportRetentionPreview {
+                        context: context.clone(),
+                        plan_id: plan_id.clone(),
+                    },
+                    Operation::PreviewReportRetention {
+                        plan_id,
+                        retirement_digest,
+                    },
+                    "Reviewing report retention…",
+                )
+            }
+            Action::RetireRetainingReport {
+                plan_id,
+                retention_digest,
+            } => {
+                if self
+                    .binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.plan_id == plan_id)
+                {
+                    return Err("Resolve the bound suggestion before retiring this plan.".into());
+                }
+                if !host.gate.plan_report_retention_supported()
+                    || !self
+                        .valid_retention_approval(host, &context)
+                        .is_some_and(|prepared| {
+                            prepared.plan_id == plan_id
+                                && prepared.approval.retention_digest == retention_digest
+                        })
+                {
+                    return Err("Review report retention again before retiring the plan.".into());
+                }
+                self.prepared_retention = None;
+                (
+                    Request::PlanRetireRetainingReport {
+                        context: context.clone(),
+                        plan_id: plan_id.clone(),
+                        retention_digest,
+                    },
+                    Operation::RetireRetainingReport(plan_id),
+                    "Retiring the plan and retaining its report…",
+                )
+            }
             Action::ListReports => {
                 if !Self::reports_enabled(host) {
                     return Err("This connection cannot browse retained reports.".into());
@@ -344,6 +507,7 @@ impl PlanWorkCard {
                 )
             }
             Action::Catalog => {
+                self.prepared_retention = None;
                 self.catalog.clear();
                 self.loaded = false;
                 self.controller = PlanController::default();
@@ -377,6 +541,7 @@ impl PlanWorkCard {
                 )
             }
             Action::Review { plan_id } => {
+                self.prepared_retention = None;
                 if !self.catalog.iter().any(|row| row.plan_id == plan_id) {
                     return Err("Load the selected plan from this project again.".into());
                 }
@@ -513,6 +678,7 @@ impl PlanWorkCard {
                 }) {
                     return Err("Review this plan in the current project first.".into());
                 }
+                self.prepared_retention = None;
                 (
                     self.controller
                         .confirm_retirement(&digest)
@@ -560,6 +726,9 @@ impl PlanWorkCard {
             if expired.operation.is_report() {
                 self.retained_reports.status = "Eva did not finish the report request.".into();
             } else {
+                if expired.operation.is_retention() {
+                    self.prepared_retention = None;
+                }
                 self.controller = PlanController::default();
                 if matches!(
                     &expired.operation,
@@ -570,6 +739,7 @@ impl PlanWorkCard {
                 self.status = match expired.operation {
                     Operation::Create
                     | Operation::Retire(_)
+                    | Operation::RetireRetainingReport(_)
                     | Operation::Approve(_)
                     | Operation::Claim(_) => {
                         self.loaded = false;
@@ -621,6 +791,84 @@ impl PlanWorkCard {
             return;
         }
         match (&pending.operation, reply) {
+            (
+                Operation::SealReport(id),
+                Reply::PlanReportChangeResult {
+                    plan_id,
+                    action: PlanReportAction::Seal,
+                    status,
+                    ..
+                },
+            ) if id == &plan_id => {
+                self.status = if status == "plan_report_sealed" {
+                    "Plan report sealed."
+                } else {
+                    outcome(&status)
+                }
+                .into();
+            }
+            (
+                Operation::PreviewReportRetention {
+                    plan_id: id,
+                    retirement_digest: expected,
+                },
+                Reply::PlanReportRetentionReview {
+                    plan_id,
+                    context,
+                    retirement_digest,
+                    report_digest,
+                    retention_digest,
+                },
+            ) if id == &plan_id && pending.context == context => {
+                if expected == &retirement_digest
+                    && report_digest_valid(&report_digest)
+                    && report_digest_valid(&retention_digest)
+                    && self.report_review(&context).is_some_and(|review| {
+                        review.plan_id() == plan_id
+                            && review.retirement_digest() == Some(retirement_digest.as_str())
+                    })
+                {
+                    self.prepared_retention = Some(PreparedRetention {
+                        context,
+                        generation: host.gate.connection_generation(),
+                        plan_id,
+                        retirement_digest,
+                        approval: ReportRetentionApproval {
+                            report_digest,
+                            retention_digest,
+                        },
+                    });
+                    self.status.clear();
+                } else {
+                    self.status = "The retirement evidence changed. Review the plan again.".into();
+                }
+            }
+            (
+                Operation::PreviewReportRetention { plan_id: id, .. },
+                Reply::PlanReportChangeResult {
+                    plan_id,
+                    action: PlanReportAction::PreviewRetention,
+                    status,
+                    ..
+                },
+            ) if id == &plan_id => {
+                self.status = outcome(&status).into();
+            }
+            (
+                Operation::RetireRetainingReport(id),
+                Reply::PlanReportChangeResult {
+                    plan_id,
+                    action: PlanReportAction::RetireRetaining,
+                    status,
+                    ..
+                },
+            ) if id == &plan_id => {
+                if status == "plan_retired_report_retained" {
+                    self.after_change(host, pending.context, "Plan retired and report retained.");
+                } else {
+                    self.status = outcome(&status).into();
+                }
+            }
             (Operation::Catalog, reply) => {
                 match PlanController::catalog_entries(&reply, &pending.context) {
                     Ok(Some(plans)) => {
@@ -869,6 +1117,8 @@ impl PlanWorkCard {
     fn control_transferred(&mut self, host: &mut SharedHost, plan_id: &str) {
         self.catalog.retain(|row| row.plan_id != plan_id);
         self.transfer.take_if(|offer| offer.plan_id == plan_id);
+        self.prepared_retention
+            .take_if(|prepared| prepared.plan_id == plan_id);
         if self
             .controller
             .reviewed()
@@ -882,6 +1132,9 @@ impl PlanWorkCard {
         }
         if let Some(pending) = self.pending.take_if(|pending| match &pending.operation {
             Operation::Review(id)
+            | Operation::SealReport(id)
+            | Operation::PreviewReportRetention { plan_id: id, .. }
+            | Operation::RetireRetainingReport(id)
             | Operation::Retire(id)
             | Operation::Export { plan_id: id, .. } => id == plan_id,
             Operation::Bind(intent) => intent.plan_id == plan_id,
@@ -904,6 +1157,7 @@ impl PlanWorkCard {
         self.catalog.clear();
         self.loaded = false;
         self.controller = PlanController::default();
+        self.prepared_retention = None;
         self.status = status.into();
         match PlanController::catalog_request(context.clone()) {
             Ok(request) => self.queue(host, context, request, Operation::Catalog),
@@ -931,6 +1185,13 @@ fn outcome(status: &str) -> &'static str {
         "invalid_plan" => "Check the task IDs, descriptions and dependencies.",
         "plan_store_full" => "This workspace has reached its saved plan limit.",
         "plan_retirement_stale" => "The plan changed. Review it again before retiring it.",
+        "plan_report_not_found" => "Seal the completed plan report before previewing retention.",
+        "plan_report_stale" => "The report evidence changed. Review the plan again.",
+        "plan_report_incomplete" => "Complete and review the plan before sealing its report.",
+        "plan_report_retention_not_prepared" | "plan_report_retention_digest_mismatch" => {
+            "Review report retention again before retiring the plan."
+        }
+        "plan_report_access_full" => "This workspace has reached its retained report limit.",
         "plan_evidence_stale" | "plan_node_not_ready" => {
             "The node or its evidence changed. Review the plan again."
         }

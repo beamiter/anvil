@@ -98,6 +98,8 @@ pub enum HostFeature {
     PlanValidationNoticesV1,
     /// Explicit scoped reads of retained plan reports. Requires delegation.
     RetainedPlanReportsV1,
+    /// Explicitly reviewed report sealing and retention. Requires retained report reads.
+    PlanReportRetentionV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
@@ -142,6 +144,9 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
     {
         return false;
     }
+    if features.contains(&PlanReportRetentionV1) && !features.contains(&RetainedPlanReportsV1) {
+        return false;
+    }
     if features.contains(&WaylandOwnerLocationV1) && !features.contains(&OwnerDiagnosticsV1) {
         return false;
     }
@@ -172,6 +177,7 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         TerminalHostNoticesV1,
         PlanValidationNoticesV1,
         RetainedPlanReportsV1,
+        PlanReportRetentionV1,
     ] {
         if remaining.first() == Some(&optional) {
             remaining = &remaining[1..];
@@ -965,6 +971,12 @@ pub enum Request {
         digest: String,
         offset: u32,
     },
+    /// Persist this exact reviewed verified plan report without replaying work.
+    PlanReportSeal {
+        context: ContextRef,
+        plan_id: String,
+        evidence_digest: String,
+    },
     /// Read immutable compact UTF-8 JSON by byte offset and pinned report digest.
     PlanReportRead {
         context: ContextRef,
@@ -977,6 +989,17 @@ pub enum Request {
         context: ContextRef,
         offset: u32,
         catalog_digest: Option<String>,
+    },
+    /// Preview explicit retention of the exact sealed report during retirement.
+    PlanReportRetentionPreview {
+        context: ContextRef,
+        plan_id: String,
+    },
+    /// Confirm only the fresh combined retirement and report-retention digest.
+    PlanRetireRetainingReport {
+        context: ContextRef,
+        plan_id: String,
+        retention_digest: String,
     },
     /// Retire this exact reviewed plan and release only settled owner proof.
     PlanRetire {
@@ -1157,6 +1180,14 @@ pub struct PlanCatalogEntry {
     pub detail: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanReportAction {
+    Seal,
+    PreviewRetention,
+    RetireRetaining,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct RetainedPlanReportEntry {
@@ -1265,6 +1296,19 @@ pub enum Reply {
         catalog_digest: String,
         reports: Vec<RetainedPlanReportEntry>,
         next_offset: Option<u32>,
+    },
+    PlanReportChangeResult {
+        context: ContextRef,
+        plan_id: String,
+        action: PlanReportAction,
+        status: String,
+    },
+    PlanReportRetentionReview {
+        plan_id: String,
+        context: ContextRef,
+        report_digest: String,
+        retention_digest: String,
+        retirement_digest: String,
     },
     PlanReportPage {
         plan_id: String,
@@ -1827,6 +1871,13 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
         {
             return Err("invalid_plan_proof_request".into());
         }
+        Request::PlanReportSeal {
+            context,
+            plan_id,
+            evidence_digest,
+        } if !valid_context(context) || !identifier(plan_id) || !digest_hex(evidence_digest) => {
+            return Err("invalid_plan_report_seal".into());
+        }
         Request::PlanReportRead {
             context,
             plan_id,
@@ -1856,6 +1907,18 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
                 .is_some_and(|digest| !digest_hex(digest)) =>
         {
             return Err("invalid_plan_report_catalog".into());
+        }
+        Request::PlanReportRetentionPreview { context, plan_id }
+            if !valid_context(context) || !identifier(plan_id) =>
+        {
+            return Err("invalid_plan_report_retention_preview".into());
+        }
+        Request::PlanRetireRetainingReport {
+            context,
+            plan_id,
+            retention_digest,
+        } if !valid_context(context) || !identifier(plan_id) || !digest_hex(retention_digest) => {
+            return Err("invalid_plan_report_retention".into());
         }
         Request::PlanRetire {
             context,
@@ -2258,6 +2321,87 @@ mod tests {
     use super::*;
 
     #[test]
+    fn plan_report_requests_require_exact_digest_and_consistent_byte_cursor() {
+        let wire = |body: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({
+                "protocol_version":1,"event_id":"report","source_id":"operator","source_seq":1,
+                "boot_id":"boot","session_id":"session","body":body
+            }))
+            .unwrap()
+        };
+        let context = serde_json::json!({"host_id":"host","pane_id":"pane","task_id":null,"project_id":"project","revision":7});
+        let seal = serde_json::json!({"type":"plan_report_seal","context":context,"plan_id":"plan-1","evidence_digest":"a".repeat(64)});
+        assert!(matches!(
+            decode(&wire(seal.clone())).unwrap().body,
+            Request::PlanReportSeal { .. }
+        ));
+        let read = serde_json::json!({"type":"plan_report_read","context":context,"plan_id":"plan-1","offset":0,"report_digest":null});
+        assert!(matches!(
+            decode(&wire(read.clone())).unwrap().body,
+            Request::PlanReportRead { .. }
+        ));
+        for (field, value) in [
+            ("offset", serde_json::json!(1)),
+            ("offset", serde_json::json!(512 * 1024)),
+            ("report_digest", serde_json::json!("z".repeat(64))),
+            ("plan_id", serde_json::json!("bad id")),
+        ] {
+            let mut invalid = read.clone();
+            invalid[field] = value;
+            assert!(decode(&wire(invalid)).is_err());
+        }
+        let mut next = read.clone();
+        next["offset"] = serde_json::json!(1);
+        next["report_digest"] = serde_json::json!("b".repeat(64));
+        assert!(decode(&wire(next)).is_ok());
+        let mut invalid = seal.clone();
+        invalid["evidence_digest"] = serde_json::json!("a".repeat(63));
+        assert!(decode(&wire(invalid)).is_err());
+        let mut invalid = seal;
+        invalid["context"]["host_id"] = serde_json::json!("bad host");
+        assert!(decode(&wire(invalid)).is_err());
+    }
+
+    #[test]
+    fn report_retention_wire_is_explicit_and_requires_canonical_scope_and_digest() {
+        let wire = |body: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({
+                "protocol_version":1,"event_id":"retain","source_id":"operator","source_seq":1,
+                "boot_id":"boot","session_id":"session","body":body
+            }))
+            .unwrap()
+        };
+        let context = serde_json::json!({"host_id":"host","pane_id":"pane","task_id":null,"project_id":"project","revision":7});
+        let preview = serde_json::json!({"type":"plan_report_retention_preview","plan_id":"plan-1","context":context});
+        assert!(matches!(
+            decode(&wire(preview.clone())).unwrap().body,
+            Request::PlanReportRetentionPreview { .. }
+        ));
+        let confirm = serde_json::json!({"type":"plan_retire_retaining_report","plan_id":"plan-1","context":context,"retention_digest":"a".repeat(64)});
+        assert!(matches!(
+            decode(&wire(confirm.clone())).unwrap().body,
+            Request::PlanRetireRetainingReport { .. }
+        ));
+        for bad in ["", "abc", &"A".repeat(64), &"a".repeat(65)] {
+            let mut value = confirm.clone();
+            value["retention_digest"] = serde_json::json!(bad);
+            assert!(decode(&wire(value)).is_err());
+        }
+        for mut value in [preview, confirm] {
+            value["context"]["pane_id"] = serde_json::json!("bad pane");
+            assert!(decode(&wire(value)).is_err());
+        }
+        let mut missing = serde_json::to_value(Request::PlanRetireRetainingReport {
+            plan_id: "plan-1".into(),
+            context: serde_json::from_value(context).unwrap(),
+            retention_digest: "a".repeat(64),
+        })
+        .unwrap();
+        missing.as_object_mut().unwrap().remove("retention_digest");
+        assert!(decode(&wire(missing)).is_err());
+    }
+
+    #[test]
     fn retained_report_reads_validate_identity_digest_and_byte_cursor() {
         let wire = |body: serde_json::Value| {
             serde_json::to_vec(&serde_json::json!({
@@ -2531,6 +2675,39 @@ mod tests {
 #[cfg(test)]
 mod host_feature_tests {
     use super::*;
+
+    #[test]
+    fn plan_report_retention_requires_read_negotiation_and_ordered_tail() {
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            CognitionDelegationV1,
+            RetainedPlanReportsV1,
+            PlanReportRetentionV1,
+        ];
+        assert!(valid_host_features(&features));
+        assert!(valid_host_features(&features[..features.len() - 1]));
+        features.retain(|feature| *feature != RetainedPlanReportsV1);
+        assert!(!valid_host_features(&features));
+        features.insert(6, RetainedPlanReportsV1);
+        features.retain(|feature| *feature != CognitionDelegationV1);
+        assert!(!valid_host_features(&features));
+        features.insert(5, CognitionDelegationV1);
+        features.swap(6, 7);
+        assert!(!valid_host_features(&features));
+        assert_eq!(
+            serde_json::to_value(PlanReportAction::PreviewRetention).unwrap(),
+            "preview_retention"
+        );
+        assert_eq!(
+            serde_json::to_value(PlanReportAction::RetireRetaining).unwrap(),
+            "retire_retaining"
+        );
+    }
 
     #[test]
     fn retained_plan_report_reads_require_delegation_and_ordered_tail_negotiation() {

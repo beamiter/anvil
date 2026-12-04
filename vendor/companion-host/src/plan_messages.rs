@@ -1,7 +1,7 @@
 //! Bounded plan replies tagged with the work-card generation that requested
 //! them. Old pending tags survive context changes so a late legacy PlanResult
 //! cannot be mistaken for a new project's creation or retirement result.
-use companion_protocol::{ContextRef, Reply, Request};
+use companion_protocol::{ContextRef, PlanReportAction, Reply, Request};
 use std::collections::VecDeque;
 
 const LIMIT: usize = 32;
@@ -12,6 +12,10 @@ struct Pending {
 }
 enum Expected {
     Catalog,
+    ReportChange {
+        id: String,
+        action: PlanReportAction,
+    },
     ReportCatalog {
         offset: u32,
         digest: Option<String>,
@@ -73,6 +77,31 @@ impl PlanMessages {
     pub fn request(&mut self, request: &Request) -> Result<(), ()> {
         let (context, kind) = match request {
             Request::PlanCatalog { context } => (context, Expected::Catalog),
+            Request::PlanReportSeal {
+                context, plan_id, ..
+            } => (
+                context,
+                Expected::ReportChange {
+                    id: plan_id.clone(),
+                    action: PlanReportAction::Seal,
+                },
+            ),
+            Request::PlanReportRetentionPreview { context, plan_id } => (
+                context,
+                Expected::ReportChange {
+                    id: plan_id.clone(),
+                    action: PlanReportAction::PreviewRetention,
+                },
+            ),
+            Request::PlanRetireRetainingReport {
+                context, plan_id, ..
+            } => (
+                context,
+                Expected::ReportChange {
+                    id: plan_id.clone(),
+                    action: PlanReportAction::RetireRetaining,
+                },
+            ),
             Request::PlanReportCatalog {
                 context,
                 offset,
@@ -178,6 +207,8 @@ impl PlanMessages {
                 | Reply::PlanReportCatalogPage { .. }
                 | Reply::PlanReportPage { .. }
                 | Reply::PlanReportResult { .. }
+                | Reply::PlanReportRetentionReview { .. }
+                | Reply::PlanReportChangeResult { .. }
                 | Reply::PlanView { .. }
                 | Reply::PlanProofPage { .. }
                 | Reply::PlanResult { .. }
@@ -203,6 +234,27 @@ impl PlanMessages {
             return Ok(false);
         };
         let matching = match (&pending.kind, &reply) {
+            (
+                Expected::ReportChange {
+                    id,
+                    action: expected,
+                },
+                Reply::PlanReportChangeResult {
+                    context,
+                    plan_id,
+                    action,
+                    ..
+                },
+            ) => context == &pending.context && id == plan_id && expected == action,
+            (
+                Expected::ReportChange {
+                    id,
+                    action: PlanReportAction::PreviewRetention,
+                },
+                Reply::PlanReportRetentionReview {
+                    context, plan_id, ..
+                },
+            ) => context == &pending.context && id == plan_id,
             (
                 Expected::ReportCatalog { offset, digest },
                 Reply::PlanReportCatalogPage {
@@ -389,6 +441,107 @@ mod tests {
             status: "plan_saved".into(),
         }
     }
+    fn report_change_request(scope: &ContextRef, action: PlanReportAction) -> Request {
+        match action {
+            PlanReportAction::Seal => Request::PlanReportSeal {
+                context: scope.clone(),
+                plan_id: "plan-1".into(),
+                evidence_digest: "a".repeat(64),
+            },
+            PlanReportAction::PreviewRetention => Request::PlanReportRetentionPreview {
+                context: scope.clone(),
+                plan_id: "plan-1".into(),
+            },
+            PlanReportAction::RetireRetaining => Request::PlanRetireRetainingReport {
+                context: scope.clone(),
+                plan_id: "plan-1".into(),
+                retention_digest: "a".repeat(64),
+            },
+        }
+    }
+    #[test]
+    fn report_changes_require_exact_action_scope_and_plan() {
+        let scope = context("alpha");
+        for action in [
+            PlanReportAction::Seal,
+            PlanReportAction::PreviewRetention,
+            PlanReportAction::RetireRetaining,
+        ] {
+            for invalid in 0..4 {
+                let mut messages = PlanMessages::default();
+                messages.context_changed(&scope);
+                messages
+                    .request(&report_change_request(&scope, action))
+                    .unwrap();
+                let mut reply = Reply::PlanReportChangeResult {
+                    context: scope.clone(),
+                    plan_id: "plan-1".into(),
+                    action,
+                    status: "outcome".into(),
+                };
+                if let Reply::PlanReportChangeResult {
+                    context,
+                    plan_id,
+                    action: received,
+                    ..
+                } = &mut reply
+                {
+                    match invalid {
+                        1 => context.revision += 1,
+                        2 => *plan_id = "plan-other".into(),
+                        3 => {
+                            *received = if action == PlanReportAction::Seal {
+                                PlanReportAction::RetireRetaining
+                            } else {
+                                PlanReportAction::Seal
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                assert!(PlanMessages::is_reply(&reply));
+                assert_eq!(messages.observe(reply.clone(), true).unwrap(), invalid == 0);
+                assert_eq!(messages.take(), (invalid == 0).then_some(reply));
+            }
+        }
+    }
+    #[test]
+    fn retention_review_is_only_delivered_to_its_explicit_preview_generation() {
+        let scope = context("alpha");
+        for action in [
+            PlanReportAction::Seal,
+            PlanReportAction::PreviewRetention,
+            PlanReportAction::RetireRetaining,
+        ] {
+            let mut messages = PlanMessages::default();
+            messages.context_changed(&scope);
+            messages
+                .request(&report_change_request(&scope, action))
+                .unwrap();
+            let review = Reply::PlanReportRetentionReview {
+                context: scope.clone(),
+                plan_id: "plan-1".into(),
+                report_digest: "a".repeat(64),
+                retention_digest: "b".repeat(64),
+                retirement_digest: "c".repeat(64),
+            };
+            assert_eq!(
+                messages.observe(review.clone(), true).unwrap(),
+                action == PlanReportAction::PreviewRetention
+            );
+            messages
+                .request(&report_change_request(&scope, action))
+                .unwrap();
+            messages.context_changed(&context("beta"));
+            messages.context_changed(&scope);
+            assert!(!messages.observe(review, true).unwrap());
+            messages
+                .request(&report_change_request(&scope, action))
+                .unwrap();
+            assert!(!messages.observe(saved("plan-1"), true).unwrap());
+        }
+    }
+
     fn report_request(scope: &ContextRef, catalog: bool, offset: u32) -> Request {
         if catalog {
             Request::PlanReportCatalog {

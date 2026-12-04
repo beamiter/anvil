@@ -1,7 +1,7 @@
 //! GTK controls over the shared Eva plan work card.
 use super::gtk;
 use companion_host::{
-    plan_work_card::{Action, DraftTask, Proposal, Review, View},
+    plan_work_card::{Action, DraftTask, Proposal, ReportRetentionView, Review, View},
     ContextRef,
 };
 use gtk::prelude::*;
@@ -36,6 +36,12 @@ struct Controls {
     approve: gtk::Button,
     confirm_retirement: gtk::CheckButton,
     retire: gtk::Button,
+    seal_report: gtk::Button,
+    preview_retention: gtk::Button,
+    retention_digest: gtk::Label,
+    confirm_retention: gtk::CheckButton,
+    retire_retaining: gtk::Button,
+    retention_key: RefCell<Option<(String, String, String)>>,
     reports: gtk::Expander,
     load_reports: gtk::Button,
     report_list: Picker,
@@ -72,8 +78,10 @@ struct Controls {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use companion_host::plan_work_card::{RetainedReportView, RetainedReportsView};
-    use companion_host::RetainedPlanReportEntry;
+    use companion_host::plan_work_card::{
+        ReportRetentionApproval, RetainedReportView, RetainedReportsView,
+    };
+    use companion_host::{PlanCatalogEntry, RetainedPlanReportEntry};
     use std::{cell::Cell, sync::Arc};
 
     fn view(reports: Option<RetainedReportsView>) -> View {
@@ -90,6 +98,7 @@ mod tests {
             receiver_address: String::new(),
             transfer: None,
             retained_reports: reports,
+            report_retention: None,
         }
     }
 
@@ -230,6 +239,101 @@ mod tests {
         assert!(contents(controls).is_empty());
         assert!(!controls.root.is_visible());
         assert_eq!(actions.borrow().len(), 2);
+
+        let mut active = view(Some(RetainedReportsView::default()));
+        active.rows.push(PlanCatalogEntry {
+            plan_id: "plan-available".into(),
+            label: "Completed build".into(),
+            origin: revised.clone(),
+            control: None,
+            node_count: 0,
+            state: "completed".into(),
+            counts: None,
+            retirable: true,
+            detail: None,
+        });
+        active.review = Some(Review {
+            plan_id: "plan-available".into(),
+            graph: serde_json::json!({"tasks": []}),
+            nodes: Vec::new(),
+            retirement_digest: Some("c".repeat(64)),
+        });
+        active.report_retention = Some(ReportRetentionView {
+            plan_id: "plan-available".into(),
+            can_seal: true,
+            can_preview: false,
+            approval: None,
+        });
+        pane.render(Some(&revised), Some(active.clone()));
+        select(&controls.list, "plan-available");
+        assert_eq!(actions.borrow().len(), 2);
+        controls.seal_report.emit_clicked();
+        assert!(
+            matches!(&actions.borrow()[2], (8, Action::SealReport { plan_id }) if plan_id == "plan-available")
+        );
+        active.report_retention.as_mut().unwrap().can_seal = false;
+        active.report_retention.as_mut().unwrap().can_preview = true;
+        pane.render(Some(&revised), Some(active.clone()));
+        controls.seal_report.emit_clicked();
+        assert_eq!(actions.borrow().len(), 3);
+        controls.preview_retention.emit_clicked();
+        assert!(
+            matches!(&actions.borrow()[3], (8, Action::PreviewReportRetention { plan_id }) if plan_id == "plan-available")
+        );
+        active.report_retention.as_mut().unwrap().approval = Some(ReportRetentionApproval {
+            report_digest: "d".repeat(64),
+            retention_digest: "e".repeat(64),
+        });
+        pane.render(Some(&revised), Some(active.clone()));
+        assert!(controls.retention_digest.text().contains(&"d".repeat(64)));
+        assert!(
+            controls
+                .retention_digest
+                .measure(gtk::Orientation::Horizontal, -1)
+                .0
+                < 280
+        );
+        assert!(!controls.confirm_retention.is_active());
+        controls.retire_retaining.emit_clicked();
+        assert_eq!(actions.borrow().len(), 4);
+        controls.confirm_retention.set_active(true);
+        active
+            .report_retention
+            .as_mut()
+            .unwrap()
+            .approval
+            .as_mut()
+            .unwrap()
+            .retention_digest = "f".repeat(64);
+        pane.render(Some(&revised), Some(active.clone()));
+        assert!(
+            !controls.confirm_retention.is_active(),
+            "changed approval needs fresh consent"
+        );
+        controls.retire_retaining.emit_clicked();
+        assert_eq!(actions.borrow().len(), 4);
+        controls.confirm_retention.set_active(true);
+        controls.retire_retaining.emit_clicked();
+        assert!(
+            matches!(&actions.borrow()[4], (8, Action::RetireRetainingReport { plan_id, retention_digest })
+            if plan_id == "plan-available" && retention_digest == &"f".repeat(64))
+        );
+        assert!(!controls.confirm_retention.is_active());
+        active.pending = true;
+        pane.render(Some(&revised), Some(active.clone()));
+        controls.preview_retention.emit_clicked();
+        controls.confirm_retention.set_active(true);
+        controls.retire_retaining.emit_clicked();
+        assert_eq!(actions.borrow().len(), 5);
+        active.pending = false;
+        active.report_retention = None;
+        pane.render(Some(&revised), Some(active));
+        assert!(controls.retention_digest.text().is_empty());
+        assert!(!controls.confirm_retention.is_active());
+        controls.seal_report.emit_clicked();
+        controls.preview_retention.emit_clicked();
+        controls.retire_retaining.emit_clicked();
+        assert_eq!(actions.borrow().len(), 5);
         window.close();
     }
 }
@@ -330,6 +434,12 @@ impl PlanPane {
             approve: gtk::Button::with_label("Approve task for this node"),
             confirm_retirement: gtk::CheckButton::with_label("Confirm retirement of reviewed plan"),
             retire: gtk::Button::with_label("Retire plan"),
+            seal_report: gtk::Button::with_label("Seal report"),
+            preview_retention: gtk::Button::with_label("Preview report retention"),
+            retention_digest: label(),
+            confirm_retention: gtk::CheckButton::with_label("Confirm report retention"),
+            retire_retaining: gtk::Button::with_label("Retire and retain report"),
+            retention_key: RefCell::default(),
             reports: gtk::Expander::new(Some("Retained reports")),
             load_reports: gtk::Button::with_label("Load retained reports"),
             report_list: picker("Retained plan report"),
@@ -387,6 +497,14 @@ impl PlanPane {
         body.append(&controls.approve);
         body.append(&controls.confirm_retirement);
         body.append(&controls.retire);
+        body.append(&controls.seal_report);
+        body.append(&controls.preview_retention);
+        controls
+            .retention_digest
+            .set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        body.append(&controls.retention_digest);
+        body.append(&controls.confirm_retention);
+        body.append(&controls.retire_retaining);
 
         let reports_panel = gtk::Box::new(gtk::Orientation::Vertical, 4);
         controls.reports.set_child(Some(&reports_panel));
@@ -500,6 +618,68 @@ impl PlanPane {
                 }
             }
         });
+        connect(&controls.seal_report, &controls, |c| {
+            let action = {
+                let view = c.view.borrow();
+                view.as_ref()
+                    .filter(|view| !view.pending && view.binding.is_none())
+                    .and_then(|view| c.report_retention(Some(view)))
+                    .filter(|retention| retention.can_seal)
+                    .map(|retention| Action::SealReport {
+                        plan_id: retention.plan_id.clone(),
+                    })
+            };
+            if let Some(action) = action {
+                c.dispatch(action);
+            }
+        });
+        connect(&controls.preview_retention, &controls, |c| {
+            let action = {
+                let view = c.view.borrow();
+                view.as_ref()
+                    .filter(|view| !view.pending && view.binding.is_none())
+                    .and_then(|view| c.report_retention(Some(view)))
+                    .filter(|retention| retention.can_preview)
+                    .map(|retention| Action::PreviewReportRetention {
+                        plan_id: retention.plan_id.clone(),
+                    })
+            };
+            if let Some(action) = action {
+                c.dispatch(action);
+            }
+        });
+        connect(&controls.retire_retaining, &controls, |c| {
+            let action = {
+                let view = c.view.borrow();
+                view.as_ref()
+                    .filter(|view| !view.pending && view.binding.is_none())
+                    .and_then(|view| c.report_retention(Some(view)))
+                    .and_then(|retention| {
+                        retention
+                            .approval
+                            .as_ref()
+                            .map(|approval| (retention, approval))
+                    })
+                    .filter(|(retention, approval)| {
+                        retention.can_preview
+                            && c.confirm_retention.is_active()
+                            && c.retention_key.borrow().as_ref()
+                                == Some(&(
+                                    retention.plan_id.clone(),
+                                    approval.report_digest.clone(),
+                                    approval.retention_digest.clone(),
+                                ))
+                    })
+                    .map(|(retention, approval)| Action::RetireRetainingReport {
+                        plan_id: retention.plan_id.clone(),
+                        retention_digest: approval.retention_digest.clone(),
+                    })
+            };
+            c.confirm_retention.set_active(false);
+            if let Some(action) = action {
+                c.dispatch(action);
+            }
+        });
         connect(&controls.transfer_export, &controls, |c| {
             if let Some(review) = c.selected_review(c.view.borrow().as_ref()) {
                 c.dispatch(Action::Export {
@@ -544,6 +724,12 @@ impl PlanPane {
             });
         let weak = Rc::downgrade(&controls);
         controls.confirm_retirement.connect_toggled(move |_| {
+            if let Some(c) = weak.upgrade() {
+                c.update_buttons();
+            }
+        });
+        let weak = Rc::downgrade(&controls);
+        controls.confirm_retention.connect_toggled(move |_| {
             if let Some(c) = weak.upgrade() {
                 c.update_buttons();
             }
@@ -601,6 +787,7 @@ impl PlanPane {
                 &view.binding,
                 &view.receiver_address,
                 &view.transfer,
+                &view.report_retention,
                 view.retained_reports.as_ref().map(|reports| {
                     (
                         reports.loaded,
@@ -648,6 +835,8 @@ impl PlanPane {
         }
         if new_revision {
             c.confirm_retirement.set_active(false);
+            c.confirm_retention.set_active(false);
+            c.retention_key.borrow_mut().take();
             c.transfer_destination.set_text("");
             c.transfer_code.set_text("");
             c.clear_reports();
@@ -772,6 +961,14 @@ impl Controls {
             .review
             .as_ref()
             .filter(|review| review.plan_id == plan)
+    }
+
+    fn report_retention<'a>(&self, view: Option<&'a View>) -> Option<&'a ReportRetentionView> {
+        let review = self.selected_review(view)?;
+        view?
+            .report_retention
+            .as_ref()
+            .filter(|retention| retention.plan_id == review.plan_id)
     }
 
     fn selected_proposal<'a>(&self, view: Option<&'a View>) -> Option<&'a Proposal> {
@@ -927,6 +1124,51 @@ impl Controls {
         self.retire.set_visible(can_retire);
         self.retire
             .set_sensitive(!busy && can_retire && self.confirm_retirement.is_active());
+        let retention = self.report_retention(view);
+        let approval = retention.and_then(|retention| retention.approval.as_ref());
+        let key = retention
+            .filter(|retention| retention.can_preview)
+            .and_then(|retention| {
+                retention.approval.as_ref().map(|approval| {
+                    (
+                        retention.plan_id.clone(),
+                        approval.report_digest.clone(),
+                        approval.retention_digest.clone(),
+                    )
+                })
+            });
+        if *self.retention_key.borrow() != key {
+            *self.retention_key.borrow_mut() = key;
+            self.confirm_retention.set_active(false);
+        }
+        self.seal_report.set_visible(retention.is_some());
+        self.preview_retention.set_visible(retention.is_some());
+        self.seal_report.set_sensitive(
+            !busy && binding.is_none() && retention.is_some_and(|retention| retention.can_seal),
+        );
+        self.preview_retention.set_sensitive(
+            !busy && binding.is_none() && retention.is_some_and(|retention| retention.can_preview),
+        );
+        self.retention_digest.set_visible(approval.is_some());
+        self.retention_digest
+            .set_text(&approval.map_or_else(String::new, |approval| {
+                format!("Report SHA-256\n{}", approval.report_digest)
+            }));
+        self.confirm_retention.set_visible(approval.is_some());
+        self.confirm_retention.set_sensitive(
+            !busy
+                && binding.is_none()
+                && approval.is_some()
+                && retention.is_some_and(|retention| retention.can_preview),
+        );
+        self.retire_retaining.set_visible(approval.is_some());
+        self.retire_retaining.set_sensitive(
+            !busy
+                && binding.is_none()
+                && approval.is_some()
+                && retention.is_some_and(|retention| retention.can_preview)
+                && self.confirm_retention.is_active(),
+        );
         let address = view.map_or("", |view| view.receiver_address.as_str());
         if self.transfer_address.text().as_str() != address {
             self.transfer_address.set_text(address);

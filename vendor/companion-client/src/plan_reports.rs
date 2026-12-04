@@ -19,7 +19,7 @@ pub struct ReportCatalog {
     pub reports: Vec<companion_protocol::RetainedPlanReportEntry>,
 }
 
-fn report_digest_valid(digest: &str) -> bool {
+pub fn report_digest_valid(digest: &str) -> bool {
     digest.len() == 64
         && digest
             .bytes()
