@@ -59,6 +59,7 @@ tests=(
     block_view::blocks::tests::completed_headings_keep_large_blank_and_control_bearing_commands_as_documents
     shared_terminal::tests::configured_standalone_shell_uses_runtime_beyond_probe_profile
     local_preview::tests::mapped_preview_jumps_reloads_and_retires_the_page
+    eva_companion::work_plans::tests::retained_reports_require_explicit_native_actions_and_clear_at_scope_boundaries
     vte_reference::tests::mapped_url_rows_cannot_retarget_the_origin_or_bypass_osc8
     vte_reference::tests::mapped_vte_blocks_ambiguous_paths_and_preserves_native_selection
     eva_companion::tests::navigation_background_hosts_body_without_covering_controls

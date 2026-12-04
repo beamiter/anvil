@@ -12,6 +12,15 @@ struct Pending {
 }
 enum Expected {
     Catalog,
+    ReportCatalog {
+        offset: u32,
+        digest: Option<String>,
+    },
+    Report {
+        id: String,
+        offset: u32,
+        digest: Option<String>,
+    },
     Export {
         id: String,
         receiver: ContextRef,
@@ -64,6 +73,30 @@ impl PlanMessages {
     pub fn request(&mut self, request: &Request) -> Result<(), ()> {
         let (context, kind) = match request {
             Request::PlanCatalog { context } => (context, Expected::Catalog),
+            Request::PlanReportCatalog {
+                context,
+                offset,
+                catalog_digest,
+            } => (
+                context,
+                Expected::ReportCatalog {
+                    offset: *offset,
+                    digest: catalog_digest.clone(),
+                },
+            ),
+            Request::PlanReportRead {
+                context,
+                plan_id,
+                offset,
+                report_digest,
+            } => (
+                context,
+                Expected::Report {
+                    id: plan_id.clone(),
+                    offset: *offset,
+                    digest: report_digest.clone(),
+                },
+            ),
             Request::PlanRead { context, plan_id } | Request::PlanReview { context, plan_id } => {
                 (context, Expected::View(plan_id.clone()))
             }
@@ -142,6 +175,9 @@ impl PlanMessages {
             reply,
             Reply::PlanCatalog { .. }
                 | Reply::PlanCatalogResult { .. }
+                | Reply::PlanReportCatalogPage { .. }
+                | Reply::PlanReportPage { .. }
+                | Reply::PlanReportResult { .. }
                 | Reply::PlanView { .. }
                 | Reply::PlanProofPage { .. }
                 | Reply::PlanResult { .. }
@@ -167,6 +203,56 @@ impl PlanMessages {
             return Ok(false);
         };
         let matching = match (&pending.kind, &reply) {
+            (
+                Expected::ReportCatalog { offset, digest },
+                Reply::PlanReportCatalogPage {
+                    context,
+                    offset: received_offset,
+                    catalog_digest,
+                    ..
+                },
+            ) => {
+                context == &pending.context
+                    && offset == received_offset
+                    && digest
+                        .as_ref()
+                        .is_none_or(|expected| expected == catalog_digest)
+            }
+            (
+                Expected::Report { id, offset, digest },
+                Reply::PlanReportPage {
+                    context,
+                    plan_id,
+                    offset: received_offset,
+                    digest: received_digest,
+                    ..
+                },
+            ) => {
+                context == &pending.context
+                    && id == plan_id
+                    && offset == received_offset
+                    && digest
+                        .as_ref()
+                        .is_none_or(|expected| expected == received_digest)
+            }
+            (
+                Expected::ReportCatalog { offset, .. },
+                Reply::PlanReportResult {
+                    context,
+                    plan_id: None,
+                    offset: received_offset,
+                    ..
+                },
+            ) => context == &pending.context && offset == received_offset,
+            (
+                Expected::Report { id, offset, .. },
+                Reply::PlanReportResult {
+                    context,
+                    plan_id: Some(plan_id),
+                    offset: received_offset,
+                    ..
+                },
+            ) => context == &pending.context && id == plan_id && offset == received_offset,
             (
                 Expected::Catalog,
                 Reply::PlanCatalog { context, .. } | Reply::PlanCatalogResult { context, .. },
@@ -303,6 +389,163 @@ mod tests {
             status: "plan_saved".into(),
         }
     }
+    fn report_request(scope: &ContextRef, catalog: bool, offset: u32) -> Request {
+        if catalog {
+            Request::PlanReportCatalog {
+                context: scope.clone(),
+                offset,
+                catalog_digest: (offset != 0).then(|| "a".repeat(64)),
+            }
+        } else {
+            Request::PlanReportRead {
+                context: scope.clone(),
+                plan_id: "plan-1".into(),
+                offset,
+                report_digest: (offset != 0).then(|| "a".repeat(64)),
+            }
+        }
+    }
+    fn report_page(scope: &ContextRef, catalog: bool, offset: u32) -> Reply {
+        if catalog {
+            Reply::PlanReportCatalogPage {
+                context: scope.clone(),
+                offset,
+                catalog_digest: "a".repeat(64),
+                reports: vec![],
+                next_offset: None,
+            }
+        } else {
+            Reply::PlanReportPage {
+                context: scope.clone(),
+                plan_id: "plan-1".into(),
+                offset,
+                digest: "a".repeat(64),
+                data: "{}".into(),
+                next_offset: None,
+            }
+        }
+    }
+    #[test]
+    fn report_pages_match_scope_request_offset_and_pinned_digest() {
+        let scope = context("alpha");
+        for catalog in [true, false] {
+            for invalid in 0..4 {
+                let mut messages = PlanMessages::default();
+                messages.context_changed(&scope);
+                messages
+                    .request(&report_request(&scope, catalog, 8))
+                    .unwrap();
+                let mut reply = report_page(&scope, catalog, 8);
+                match &mut reply {
+                    Reply::PlanReportCatalogPage {
+                        context,
+                        offset,
+                        catalog_digest,
+                        ..
+                    } => match invalid {
+                        1 => context.revision += 1,
+                        2 => *offset = 16,
+                        3 => *catalog_digest = "b".repeat(64),
+                        _ => {}
+                    },
+                    Reply::PlanReportPage {
+                        context,
+                        offset,
+                        digest,
+                        ..
+                    } => match invalid {
+                        1 => context.revision += 1,
+                        2 => *offset = 16,
+                        3 => *digest = "b".repeat(64),
+                        _ => {}
+                    },
+                    _ => unreachable!(),
+                }
+                assert!(PlanMessages::is_reply(&reply));
+                assert_eq!(messages.observe(reply.clone(), true).unwrap(), invalid == 0);
+                assert_eq!(messages.take(), (invalid == 0).then_some(reply));
+            }
+        }
+    }
+    #[test]
+    fn report_failures_require_scoped_kind_identity_and_offset() {
+        let scope = context("alpha");
+        for catalog in [true, false] {
+            for invalid in 0..4 {
+                let mut messages = PlanMessages::default();
+                messages.context_changed(&scope);
+                messages
+                    .request(&report_request(&scope, catalog, 8))
+                    .unwrap();
+                let mut reply = Reply::PlanReportResult {
+                    context: scope.clone(),
+                    plan_id: (!catalog).then(|| "plan-1".into()),
+                    offset: 8,
+                    status: "plan_report_unreadable".into(),
+                };
+                if let Reply::PlanReportResult {
+                    context,
+                    plan_id,
+                    offset,
+                    ..
+                } = &mut reply
+                {
+                    match invalid {
+                        1 => context.pane_id = "other-pane".into(),
+                        2 => *offset = 0,
+                        3 => *plan_id = if catalog { Some("plan-1".into()) } else { None },
+                        _ => {}
+                    }
+                }
+                assert_eq!(messages.observe(reply, true).unwrap(), invalid == 0);
+            }
+        }
+    }
+    #[test]
+    fn report_pages_cannot_cross_context_aba_withdrawal_or_legacy_failure() {
+        let scope = context("alpha");
+        for catalog in [true, false] {
+            let mut messages = PlanMessages::default();
+            messages.context_changed(&scope);
+            messages
+                .request(&report_request(&scope, catalog, 0))
+                .unwrap();
+            messages.context_changed(&context("beta"));
+            messages.context_changed(&scope);
+            assert!(!messages
+                .observe(report_page(&scope, catalog, 0), true)
+                .unwrap());
+            messages
+                .request(&report_request(&scope, catalog, 0))
+                .unwrap();
+            messages.withdrawn();
+            messages.context_changed(&scope);
+            assert!(!messages
+                .observe(report_page(&scope, catalog, 0), true)
+                .unwrap());
+            messages
+                .request(&report_request(&scope, catalog, 0))
+                .unwrap();
+            assert!(!messages
+                .observe(
+                    Reply::PlanResult {
+                        plan_id: (!catalog).then(|| "plan-1".into()),
+                        status: "legacy failure".into()
+                    },
+                    true
+                )
+                .unwrap());
+            assert!(messages.take().is_none());
+            messages
+                .request(&report_request(&scope, catalog, 0))
+                .unwrap();
+            assert!(!messages
+                .observe(report_page(&scope, catalog, 0), false)
+                .unwrap());
+            assert!(messages.take().is_none());
+        }
+    }
+
     #[test]
     fn late_creation_result_cannot_enter_a_new_work_card_context() {
         let mut queue = PlanMessages::default();

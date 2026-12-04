@@ -1,4 +1,5 @@
 //! Unix IPC only: no network, model, audio, or autonomous fallback body.
+pub mod plan_reports;
 pub mod plan_selection;
 pub mod plans;
 use companion_protocol::*;

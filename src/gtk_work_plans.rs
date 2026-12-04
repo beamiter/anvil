@@ -36,6 +36,14 @@ struct Controls {
     approve: gtk::Button,
     confirm_retirement: gtk::CheckButton,
     retire: gtk::Button,
+    reports: gtk::Expander,
+    load_reports: gtk::Button,
+    report_list: Picker,
+    read_report: gtk::Button,
+    report_status: gtk::Label,
+    report_title: gtk::Label,
+    report_scroll: gtk::ScrolledWindow,
+    report_text: gtk::TextView,
     transfer_address: gtk::Entry,
     transfer_destination: gtk::Entry,
     transfer_export: gtk::Button,
@@ -57,7 +65,173 @@ struct Controls {
     saved_plan: RefCell<Option<String>>,
     preferred_plan: RefCell<Option<String>>,
     binding_choices: RefCell<String>,
+    report_choices: RefCell<String>,
     action: ActionSink,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use companion_host::plan_work_card::{RetainedReportView, RetainedReportsView};
+    use companion_host::RetainedPlanReportEntry;
+    use std::{cell::Cell, sync::Arc};
+
+    fn view(reports: Option<RetainedReportsView>) -> View {
+        View {
+            project_id: "project".into(),
+            rows: Vec::new(),
+            loaded: true,
+            pending: false,
+            status: String::new(),
+            saved_plan: None,
+            review: None,
+            proposals: Vec::new(),
+            binding: None,
+            receiver_address: String::new(),
+            transfer: None,
+            retained_reports: reports,
+        }
+    }
+
+    fn contents(controls: &Controls) -> String {
+        let buffer = controls.report_text.buffer();
+        let (start, end) = buffer.bounds();
+        buffer.text(&start, &end, true).to_string()
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn retained_reports_require_explicit_native_actions_and_clear_at_scope_boundaries() {
+        gtk::init().expect("GTK display");
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let window = gtk::Window::builder()
+            .child(&body)
+            .default_width(360)
+            .build();
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let observed = Rc::clone(&actions);
+        let pane = PlanPane::attach(
+            &body,
+            Rc::new(move |revision, action| {
+                observed.borrow_mut().push((revision, action));
+                Ok(())
+            }),
+        );
+        let controls = &pane.0;
+        let scope = ContextRef {
+            host_id: "host".into(),
+            pane_id: "pane".into(),
+            task_id: None,
+            project_id: Some("project".into()),
+            revision: 7,
+        };
+        pane.render(
+            Some(&scope),
+            Some(view(Some(RetainedReportsView::default()))),
+        );
+        controls.root.set_expanded(true);
+        controls.reports.set_expanded(true);
+        window.present();
+        while gtk::glib::MainContext::default().iteration(false) {}
+        assert!(
+            actions.borrow().is_empty(),
+            "showing reports must not fetch them"
+        );
+        controls.load_reports.emit_clicked();
+        assert!(matches!(&actions.borrow()[0], (7, Action::ListReports)));
+
+        let mut model = view(Some(RetainedReportsView {
+            loaded: true,
+            rows: vec![
+                RetainedPlanReportEntry {
+                    plan_id: "plan-available".into(),
+                    label: Some("Completed build".into()),
+                    report_digest: "a".repeat(64),
+                    available: true,
+                },
+                RetainedPlanReportEntry {
+                    plan_id: "plan-unavailable".into(),
+                    label: None,
+                    report_digest: "b".repeat(64),
+                    available: false,
+                },
+            ],
+            report: None,
+            status: String::new(),
+        }));
+        pane.render(Some(&scope), Some(model.clone()));
+        select(&controls.report_list, "plan-unavailable");
+        assert!(!controls.read_report.is_sensitive());
+        controls.read_report.emit_clicked();
+        assert_eq!(actions.borrow().len(), 1);
+        select(&controls.report_list, "plan-available");
+        assert!(controls.read_report.is_sensitive());
+        model.pending = true;
+        pane.render(Some(&scope), Some(model.clone()));
+        assert!(!controls.load_reports.is_sensitive());
+        assert!(!controls.read_report.is_sensitive());
+        controls.load_reports.emit_clicked();
+        controls.read_report.emit_clicked();
+        assert_eq!(actions.borrow().len(), 1);
+        model.pending = false;
+        pane.render(Some(&scope), Some(model.clone()));
+        controls.read_report.emit_clicked();
+        assert!(
+            matches!(&actions.borrow()[1], (7, Action::ReadReport { plan_id }) if plan_id == "plan-available")
+        );
+
+        let exact = "{\n  \"text\": \"<b>literal</b> 雪\"\n}";
+        model.retained_reports.as_mut().unwrap().report = Some(RetainedReportView {
+            plan_id: "plan-available".into(),
+            text: Arc::from(exact),
+        });
+        pane.render(Some(&scope), Some(model.clone()));
+        assert_eq!(contents(controls), exact);
+        assert!(!controls.report_text.is_editable());
+        assert_eq!(controls.report_scroll.max_content_height(), 320);
+        let rewrites = Rc::new(Cell::new(0));
+        let changed = Rc::clone(&rewrites);
+        controls
+            .report_text
+            .buffer()
+            .connect_changed(move |_| changed.set(changed.get() + 1));
+        pane.render(Some(&scope), Some(model.clone()));
+        model.pending = true;
+        pane.render(Some(&scope), Some(model.clone()));
+        assert_eq!(
+            rewrites.get(),
+            0,
+            "unchanged report text must retain its GTK buffer"
+        );
+        assert_eq!(actions.borrow().len(), 2);
+
+        let mut withdrawn = model.clone();
+        withdrawn.retained_reports = None;
+        pane.render(Some(&scope), Some(withdrawn));
+        assert!(!controls.reports.is_visible());
+        assert!(contents(controls).is_empty());
+        assert_eq!(&*controls.report_list.ids.borrow(), &[String::new()]);
+
+        model.pending = false;
+        pane.render(Some(&scope), Some(model));
+        assert_eq!(contents(controls), exact);
+        let revised = ContextRef {
+            revision: 8,
+            ..scope
+        };
+        pane.render(
+            Some(&revised),
+            Some(view(Some(RetainedReportsView::default()))),
+        );
+        assert!(contents(controls).is_empty());
+        assert_eq!(&*controls.report_list.ids.borrow(), &[String::new()]);
+        assert!(!controls.reports.is_expanded());
+        pane.render(None, None);
+        assert!(contents(controls).is_empty());
+        assert!(!controls.root.is_visible());
+        assert_eq!(actions.borrow().len(), 2);
+        window.close();
+    }
 }
 
 fn row() -> gtk::Box {
@@ -156,6 +330,24 @@ impl PlanPane {
             approve: gtk::Button::with_label("Approve task for this node"),
             confirm_retirement: gtk::CheckButton::with_label("Confirm retirement of reviewed plan"),
             retire: gtk::Button::with_label("Retire plan"),
+            reports: gtk::Expander::new(Some("Retained reports")),
+            load_reports: gtk::Button::with_label("Load retained reports"),
+            report_list: picker("Retained plan report"),
+            read_report: gtk::Button::with_label("Read retained report"),
+            report_status: label(),
+            report_title: label(),
+            report_scroll: gtk::ScrolledWindow::builder()
+                .min_content_width(1)
+                .min_content_height(160)
+                .max_content_height(320)
+                .propagate_natural_height(true)
+                .build(),
+            report_text: gtk::TextView::builder()
+                .editable(false)
+                .cursor_visible(false)
+                .monospace(true)
+                .wrap_mode(gtk::WrapMode::WordChar)
+                .build(),
             transfer_address: entry("Plan receiver address", 2048),
             transfer_destination: entry("Destination pane address", 2048),
             transfer_export: gtk::Button::with_label("Create plan transfer code"),
@@ -177,6 +369,7 @@ impl PlanPane {
             saved_plan: RefCell::default(),
             preferred_plan: RefCell::default(),
             binding_choices: RefCell::default(),
+            report_choices: RefCell::default(),
             action,
         });
         let browse = row();
@@ -194,6 +387,22 @@ impl PlanPane {
         body.append(&controls.approve);
         body.append(&controls.confirm_retirement);
         body.append(&controls.retire);
+
+        let reports_panel = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        controls.reports.set_child(Some(&reports_panel));
+        controls
+            .report_text
+            .update_property(&[gtk::accessible::Property::Label("Retained report contents")]);
+        controls
+            .report_scroll
+            .set_child(Some(&controls.report_text));
+        reports_panel.append(&controls.load_reports);
+        reports_panel.append(&controls.report_list.widget);
+        reports_panel.append(&controls.read_report);
+        reports_panel.append(&controls.report_status);
+        reports_panel.append(&controls.report_title);
+        reports_panel.append(&controls.report_scroll);
+        body.append(&controls.reports);
 
         let transfer = gtk::Expander::new(Some("Transfer plan control"));
         let transfer_panel = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -233,6 +442,21 @@ impl PlanPane {
 
         connect(&controls.refresh, &controls, |c| {
             c.dispatch(Action::Catalog)
+        });
+        connect(&controls.load_reports, &controls, |c| {
+            let available = c
+                .view
+                .borrow()
+                .as_ref()
+                .is_some_and(|view| !view.pending && view.retained_reports.is_some());
+            if available {
+                c.dispatch(Action::ListReports)
+            }
+        });
+        connect(&controls.read_report, &controls, |c| {
+            if let Some(plan_id) = c.available_report() {
+                c.dispatch(Action::ReadReport { plan_id });
+            }
         });
         connect(&controls.review, &controls, |c| {
             if let Some(plan_id) = active(&c.list) {
@@ -310,6 +534,15 @@ impl PlanPane {
             });
         }
         let weak = Rc::downgrade(&controls);
+        controls
+            .report_list
+            .widget
+            .connect_selected_notify(move |_| {
+                if let Some(c) = weak.upgrade() {
+                    c.update_buttons();
+                }
+            });
+        let weak = Rc::downgrade(&controls);
         controls.confirm_retirement.connect_toggled(move |_| {
             if let Some(c) = weak.upgrade() {
                 c.update_buttons();
@@ -340,8 +573,46 @@ impl PlanPane {
         });
         let new_revision = c.scope.borrow().as_ref() != scope;
         *c.scope.borrow_mut() = scope.cloned();
-        let signature = serde_json::to_string(&view).expect("serialize plan work card");
-        if !new_revision && *c.signature.borrow() == signature {
+        // The report body can be large. Compare the owned text directly and
+        // serialize only metadata when deciding whether GTK needs an update.
+        let old_view = c.view.borrow();
+        let old_report = old_view
+            .as_ref()
+            .and_then(|view| view.retained_reports.as_ref())
+            .and_then(|reports| reports.report.as_ref());
+        let new_report = view
+            .as_ref()
+            .and_then(|view| view.retained_reports.as_ref())
+            .and_then(|reports| reports.report.as_ref());
+        let report_changed = new_revision
+            || old_report.map(|report| (&report.plan_id, &report.text))
+                != new_report.map(|report| (&report.plan_id, &report.text));
+        drop(old_view);
+        let signature = serde_json::to_string(&view.as_ref().map(|view| {
+            (
+                &view.project_id,
+                &view.rows,
+                view.loaded,
+                view.pending,
+                &view.status,
+                &view.saved_plan,
+                &view.review,
+                &view.proposals,
+                &view.binding,
+                &view.receiver_address,
+                &view.transfer,
+                view.retained_reports.as_ref().map(|reports| {
+                    (
+                        reports.loaded,
+                        &reports.rows,
+                        &reports.status,
+                        reports.report.as_ref().map(|report| &report.plan_id),
+                    )
+                }),
+            )
+        }))
+        .expect("serialize plan work card metadata");
+        if !new_revision && !report_changed && *c.signature.borrow() == signature {
             return;
         }
         *c.signature.borrow_mut() = signature;
@@ -379,6 +650,7 @@ impl PlanPane {
             c.confirm_retirement.set_active(false);
             c.transfer_destination.set_text("");
             c.transfer_code.set_text("");
+            c.clear_reports();
         } else if claimed {
             c.transfer_code.set_text("");
         }
@@ -391,11 +663,87 @@ impl PlanPane {
             }
         }));
         drop(view);
+        c.render_reports(report_changed);
         c.render_review();
     }
 }
 
 impl Controls {
+    fn clear_reports(&self) {
+        self.report_choices.borrow_mut().clear();
+        fill(&self.report_list, "Choose a retained report", &[], None);
+        self.report_text.buffer().set_text("");
+        self.report_title.set_text("");
+        self.report_status.set_text("");
+        self.report_scroll.set_visible(false);
+        self.report_title.set_visible(false);
+        self.reports.set_expanded(false);
+    }
+
+    fn available_report(&self) -> Option<String> {
+        let plan_id = active(&self.report_list)?;
+        let view = self.view.borrow();
+        let view = view.as_ref().filter(|view| !view.pending)?;
+        view.retained_reports
+            .as_ref()
+            .filter(|reports| reports.loaded)?
+            .rows
+            .iter()
+            .any(|row| row.plan_id == plan_id && row.available)
+            .then_some(plan_id)
+    }
+
+    fn render_reports(&self, report_changed: bool) {
+        let view = self.view.borrow();
+        let reports = view
+            .as_ref()
+            .and_then(|view| view.retained_reports.as_ref());
+        self.reports.set_visible(reports.is_some());
+        let Some(reports) = reports else {
+            drop(view);
+            self.clear_reports();
+            return;
+        };
+        let rows: Vec<_> = reports
+            .rows
+            .iter()
+            .map(|report| {
+                (
+                    report.plan_id.clone(),
+                    if report.available {
+                        report.plan_id.clone()
+                    } else {
+                        format!("{} · unavailable", report.plan_id)
+                    },
+                )
+            })
+            .collect();
+        let choices = serde_json::to_string(&rows).expect("retained report options");
+        if *self.report_choices.borrow() != choices {
+            *self.report_choices.borrow_mut() = choices;
+            fill(&self.report_list, "Choose a retained report", &rows, None);
+        }
+        self.report_status.set_text(
+            if reports.status.is_empty() && reports.loaded && rows.is_empty() {
+                "No retained reports in this pane."
+            } else {
+                &reports.status
+            },
+        );
+        if report_changed {
+            if let Some(report) = &reports.report {
+                self.report_title
+                    .set_text(&format!("Report {}", report.plan_id));
+                self.report_text.buffer().set_text(report.text.as_ref());
+            } else {
+                self.report_title.set_text("");
+                self.report_text.buffer().set_text("");
+            }
+        }
+        self.report_title.set_visible(reports.report.is_some());
+        self.report_scroll.set_visible(reports.report.is_some());
+    }
+
     fn dispatch(&self, action: Action) {
         if let Some(scope) = self.scope.borrow().as_ref() {
             if let Err(error) = (self.action)(scope.revision, action) {
@@ -519,6 +867,23 @@ impl Controls {
         let view = self.view.borrow();
         let view = view.as_ref();
         let busy = view.is_none_or(|view| view.pending);
+        let reports = view.and_then(|view| view.retained_reports.as_ref());
+        self.load_reports.set_sensitive(!busy && reports.is_some());
+        self.report_list
+            .widget
+            .set_sensitive(!busy && reports.is_some_and(|reports| !reports.rows.is_empty()));
+        self.read_report.set_sensitive(
+            !busy
+                && reports.is_some_and(|reports| {
+                    reports.loaded
+                        && active(&self.report_list).is_some_and(|id| {
+                            reports
+                                .rows
+                                .iter()
+                                .any(|row| row.plan_id == id && row.available)
+                        })
+                }),
+        );
         let review = self.selected_review(view);
         let binding = view
             .and_then(|view| view.binding.as_ref())

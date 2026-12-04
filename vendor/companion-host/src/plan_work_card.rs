@@ -5,7 +5,10 @@ use crate::{
     CognitionProposal, ContextRef, PlanCatalogEntry, PlanNodeView, ProposalChange, Reply, Request,
     SharedHost,
 };
-use serde::{Deserialize, Serialize};
+use companion_client::plan_reports::{ReportBuffer, ReportCatalogBuffer};
+use companion_protocol::RetainedPlanReportEntry;
+use serde::{Deserialize, Serialize, Serializer};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MAX_TASKS: usize = 32;
@@ -16,6 +19,10 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     Catalog,
+    ListReports,
+    ReadReport {
+        plan_id: String,
+    },
     Create {
         tasks: Vec<DraftTask>,
     },
@@ -66,6 +73,27 @@ pub struct View {
     pub binding: Option<Binding>,
     pub receiver_address: String,
     pub transfer: Option<TransferCode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retained_reports: Option<RetainedReportsView>,
+}
+
+#[derive(Clone, Default, Serialize)]
+pub struct RetainedReportsView {
+    pub loaded: bool,
+    pub rows: Vec<RetainedPlanReportEntry>,
+    pub report: Option<RetainedReportView>,
+    pub status: String,
+}
+
+#[derive(Clone, Serialize)]
+pub struct RetainedReportView {
+    pub plan_id: String,
+    #[serde(serialize_with = "serialize_report_text")]
+    pub text: Arc<str>,
+}
+
+fn serialize_report_text<S: Serializer>(text: &Arc<str>, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(text)
 }
 
 #[derive(Clone, Serialize)]
@@ -114,6 +142,11 @@ pub struct Review {
 
 enum Operation {
     Catalog,
+    ListReports(ReportCatalogBuffer),
+    ReadReport {
+        plan_id: String,
+        buffer: ReportBuffer,
+    },
     Create,
     Review(String),
     Bind(BindIntent),
@@ -124,6 +157,12 @@ enum Operation {
     },
     Claim(String),
     Retire(String),
+}
+
+impl Operation {
+    fn is_report(&self) -> bool {
+        matches!(self, Self::ListReports(_) | Self::ReadReport { .. })
+    }
 }
 
 struct Pending {
@@ -143,6 +182,8 @@ pub struct PlanWorkCard {
     saved_plan: Option<String>,
     binding: Option<Binding>,
     transfer: Option<TransferCode>,
+    report_scope: Option<(ContextRef, u64)>,
+    retained_reports: RetainedReportsView,
 }
 
 impl PlanWorkCard {
@@ -150,6 +191,27 @@ impl PlanWorkCard {
         host.gate.admits_work_card()
             && host.gate.proposals_supported()
             && host.gate.delegation_supported()
+    }
+
+    fn reports_enabled(host: &SharedHost) -> bool {
+        Self::enabled(host) && host.gate.retained_plan_reports_supported()
+    }
+
+    fn sync_report_scope(&mut self, host: &SharedHost, context: Option<&ContextRef>) {
+        let scope = context
+            .filter(|context| Self::reports_enabled(host) && context.project_id.is_some())
+            .map(|context| (context.clone(), host.gate.connection_generation()));
+        if self.report_scope != scope {
+            self.report_scope = scope;
+            self.retained_reports = RetainedReportsView::default();
+            if self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.operation.is_report())
+            {
+                self.pending = None;
+            }
+        }
     }
 
     pub fn view(&self, host: &SharedHost, context: &ContextRef) -> Option<View> {
@@ -194,6 +256,19 @@ impl PlanWorkCard {
             binding: self.binding.clone(),
             receiver_address: serde_json::to_string(context).expect("context address"),
             transfer: self.transfer.clone(),
+            retained_reports: Self::reports_enabled(host).then(|| {
+                if self
+                    .report_scope
+                    .as_ref()
+                    .is_some_and(|(owner, generation)| {
+                        owner == context && *generation == host.gate.connection_generation()
+                    })
+                {
+                    self.retained_reports.clone()
+                } else {
+                    RetainedReportsView::default()
+                }
+            }),
         })
     }
 
@@ -226,6 +301,7 @@ impl PlanWorkCard {
         context: ContextRef,
         action: Action,
     ) -> Result<(), String> {
+        self.sync_report_scope(host, Some(&context));
         if !Self::enabled(host) || context.project_id.is_none() {
             return Err("Choose a Workspace project connected to Eva.".into());
         }
@@ -233,6 +309,40 @@ impl PlanWorkCard {
             return Err("Wait for the current plan request to finish.".into());
         }
         let (request, operation, message) = match action {
+            Action::ListReports => {
+                if !Self::reports_enabled(host) {
+                    return Err("This connection cannot browse retained reports.".into());
+                }
+                self.retained_reports = RetainedReportsView::default();
+                let buffer = ReportCatalogBuffer::new(context.clone());
+                (
+                    buffer.request(),
+                    Operation::ListReports(buffer),
+                    "Loading retained reports…",
+                )
+            }
+            Action::ReadReport { plan_id } => {
+                if !Self::reports_enabled(host) {
+                    return Err("This connection cannot browse retained reports.".into());
+                }
+                let entry = self
+                    .retained_reports
+                    .rows
+                    .iter()
+                    .find(|entry| entry.plan_id == plan_id && entry.available)
+                    .ok_or("Select an available report from this project's catalog.")?;
+                let buffer = ReportBuffer::new(
+                    plan_id.clone(),
+                    context.clone(),
+                    Some(entry.report_digest.clone()),
+                );
+                self.retained_reports.report = None;
+                (
+                    buffer.request(),
+                    Operation::ReadReport { plan_id, buffer },
+                    "Reading the sealed report…",
+                )
+            }
             Action::Catalog => {
                 self.catalog.clear();
                 self.loaded = false;
@@ -412,8 +522,12 @@ impl PlanWorkCard {
                 )
             }
         };
+        if operation.is_report() {
+            self.retained_reports.status = message.into();
+        } else {
+            self.status = message.into();
+        }
         self.queue(host, context, request, operation);
-        self.status = message.into();
         Ok(())
     }
 
@@ -433,6 +547,7 @@ impl PlanWorkCard {
     }
 
     pub fn drain(&mut self, host: &mut SharedHost, context: Option<&ContextRef>, now: Instant) {
+        self.sync_report_scope(host, context);
         if self
             .transfer
             .take_if(|offer| offer.expires <= now)
@@ -442,25 +557,29 @@ impl PlanWorkCard {
             self.status = "The plan transfer code expired.".into();
         }
         if let Some(expired) = self.pending.take_if(|pending| pending.deadline <= now) {
-            self.controller = PlanController::default();
-            if matches!(
-                &expired.operation,
-                Operation::Bind(_) | Operation::Approve(_)
-            ) {
-                self.selection.reset();
-            }
-            self.status = match expired.operation {
-                Operation::Create
-                | Operation::Retire(_)
-                | Operation::Approve(_)
-                | Operation::Claim(_) => {
-                    self.loaded = false;
-                    self.catalog.clear();
-                    "Plan change unconfirmed. Reload the project plans before trying again."
+            if expired.operation.is_report() {
+                self.retained_reports.status = "Eva did not finish the report request.".into();
+            } else {
+                self.controller = PlanController::default();
+                if matches!(
+                    &expired.operation,
+                    Operation::Bind(_) | Operation::Approve(_)
+                ) {
+                    self.selection.reset();
                 }
-                _ => "Eva did not confirm the plan request. Reload or review the plan again.",
+                self.status = match expired.operation {
+                    Operation::Create
+                    | Operation::Retire(_)
+                    | Operation::Approve(_)
+                    | Operation::Claim(_) => {
+                        self.loaded = false;
+                        self.catalog.clear();
+                        "Plan change unconfirmed. Reload the project plans before trying again."
+                    }
+                    _ => "Eva did not confirm the plan request. Reload or review the plan again.",
+                }
+                .into();
             }
-            .into();
         }
         while let Some(reply) = host.take_plan() {
             if let Reply::PlanControlTransferred {
@@ -497,6 +616,10 @@ impl PlanWorkCard {
     }
 
     fn observe(&mut self, host: &mut SharedHost, pending: Pending, reply: Reply) {
+        if pending.operation.is_report() {
+            self.observe_report_page(host, pending, reply);
+            return;
+        }
         match (&pending.operation, reply) {
             (Operation::Catalog, reply) => {
                 match PlanController::catalog_entries(&reply, &pending.context) {
@@ -665,6 +788,82 @@ impl PlanWorkCard {
             }
             _ => self.pending = Some(pending),
         }
+    }
+
+    fn observe_report_page(&mut self, host: &mut SharedHost, pending: Pending, reply: Reply) {
+        if let Reply::PlanReportResult { status, .. } = reply {
+            self.retained_reports.status = match status.as_str() {
+                "plan_report_catalog_stale" => "Retained reports changed. Load the catalog again.",
+                "plan_report_not_found" | "plan_report_unreadable" => {
+                    "The sealed report is unavailable."
+                }
+                "plan_scope_mismatch" | "stale_context" => {
+                    "The report is unavailable in this pane."
+                }
+                _ => "Eva could not read the retained reports.",
+            }
+            .into();
+            return;
+        }
+        let Pending {
+            operation,
+            context,
+            deadline,
+        } = pending;
+        let (operation, request) = match operation {
+            Operation::ListReports(mut buffer) => match buffer.page(reply) {
+                Ok(true) => {
+                    let catalog = buffer.into_catalog().expect("validated catalog");
+                    self.retained_reports.status = if catalog.reports.is_empty() {
+                        "No retained reports in this pane.".into()
+                    } else {
+                        String::new()
+                    };
+                    self.retained_reports.loaded = true;
+                    self.retained_reports.rows = catalog.reports;
+                    return;
+                }
+                Ok(false) => {
+                    let request = buffer.request();
+                    (Operation::ListReports(buffer), request)
+                }
+                Err(error) => {
+                    self.retained_reports.status = error.to_string();
+                    return;
+                }
+            },
+            Operation::ReadReport {
+                plan_id,
+                mut buffer,
+            } => match buffer.page(reply) {
+                Ok(true) => {
+                    let value: serde_json::Value =
+                        serde_json::from_slice(buffer.bytes().expect("validated sealed report"))
+                            .expect("validated report JSON");
+                    self.retained_reports.report = Some(RetainedReportView {
+                        plan_id,
+                        text: Arc::from(companion_client::terminal_safe_json(&value)),
+                    });
+                    self.retained_reports.status.clear();
+                    return;
+                }
+                Ok(false) => {
+                    let request = buffer.request();
+                    (Operation::ReadReport { plan_id, buffer }, request)
+                }
+                Err(error) => {
+                    self.retained_reports.status = error.to_string();
+                    return;
+                }
+            },
+            _ => unreachable!("non-report operation"),
+        };
+        host.send(request);
+        self.pending = Some(Pending {
+            operation,
+            context,
+            deadline,
+        });
     }
 
     fn control_transferred(&mut self, host: &mut SharedHost, plan_id: &str) {
