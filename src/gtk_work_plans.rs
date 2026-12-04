@@ -1,7 +1,9 @@
 //! GTK controls over the shared Eva plan work card.
 use super::gtk;
 use companion_host::{
-    plan_work_card::{Action, DraftTask, Proposal, ReportRetentionView, Review, View},
+    plan_work_card::{
+        Action, DraftTask, Proposal, ReportReleaseApproval, ReportRetentionView, Review, View,
+    },
     ContextRef,
 };
 use gtk::prelude::*;
@@ -46,6 +48,11 @@ struct Controls {
     load_reports: gtk::Button,
     report_list: Picker,
     read_report: gtk::Button,
+    preview_release: gtk::Button,
+    release_digest: gtk::Label,
+    confirm_release: gtk::CheckButton,
+    release_report: gtk::Button,
+    release_key: RefCell<Option<(String, String, String)>>,
     report_status: gtk::Label,
     report_title: gtk::Label,
     report_scroll: gtk::ScrolledWindow,
@@ -167,6 +174,8 @@ mod tests {
             ],
             report: None,
             status: String::new(),
+            release_supported: true,
+            release_approval: None,
         }));
         pane.render(Some(&scope), Some(model.clone()));
         select(&controls.report_list, "plan-unavailable");
@@ -334,6 +343,69 @@ mod tests {
         controls.preview_retention.emit_clicked();
         controls.retire_retaining.emit_clicked();
         assert_eq!(actions.borrow().len(), 5);
+        let mut release = view(Some(RetainedReportsView {
+            loaded: true,
+            rows: vec![RetainedPlanReportEntry {
+                plan_id: "plan-unavailable".into(),
+                label: None,
+                report_digest: "b".repeat(64),
+                available: false,
+            }],
+            report: None,
+            status: String::new(),
+            release_supported: true,
+            release_approval: None,
+        }));
+        pane.render(Some(&revised), Some(release.clone()));
+        select(&controls.report_list, "plan-unavailable");
+        assert!(!controls.read_report.is_sensitive());
+        assert!(controls.preview_release.is_sensitive());
+        assert_eq!(actions.borrow().len(), 5);
+        controls.preview_release.emit_clicked();
+        assert!(
+            matches!(&actions.borrow()[5], (8, Action::PreviewReportRelease { plan_id }) if plan_id == "plan-unavailable")
+        );
+        release.retained_reports.as_mut().unwrap().release_approval = Some(ReportReleaseApproval {
+            plan_id: "plan-unavailable".into(),
+            report_digest: "b".repeat(64),
+            release_digest: "c".repeat(64),
+        });
+        pane.render(Some(&revised), Some(release.clone()));
+        assert!(controls.release_digest.text().contains(&"b".repeat(64)));
+        assert!(!controls.confirm_release.is_active());
+        controls.release_report.emit_clicked();
+        assert_eq!(actions.borrow().len(), 6);
+        controls.confirm_release.set_active(true);
+        release
+            .retained_reports
+            .as_mut()
+            .unwrap()
+            .release_approval
+            .as_mut()
+            .unwrap()
+            .release_digest = "d".repeat(64);
+        pane.render(Some(&revised), Some(release.clone()));
+        assert!(!controls.confirm_release.is_active());
+        controls.release_report.emit_clicked();
+        assert_eq!(actions.borrow().len(), 6);
+        controls.confirm_release.set_active(true);
+        controls.release_report.emit_clicked();
+        assert!(
+            matches!(&actions.borrow()[6], (8, Action::ReleaseReport { plan_id, release_digest })
+            if plan_id == "plan-unavailable" && release_digest == &"d".repeat(64))
+        );
+        controls.confirm_release.set_active(true);
+        controls.report_list.widget.set_selected(0);
+        assert!(!controls.confirm_release.is_active());
+        select(&controls.report_list, "plan-unavailable");
+        controls.confirm_release.set_active(true);
+        release.retained_reports.as_mut().unwrap().release_supported = false;
+        pane.render(Some(&revised), Some(release));
+        assert!(!controls.confirm_release.is_active());
+        assert!(controls.release_digest.text().is_empty());
+        controls.preview_release.emit_clicked();
+        controls.release_report.emit_clicked();
+        assert_eq!(actions.borrow().len(), 7);
         window.close();
     }
 }
@@ -444,6 +516,11 @@ impl PlanPane {
             load_reports: gtk::Button::with_label("Load retained reports"),
             report_list: picker("Retained plan report"),
             read_report: gtk::Button::with_label("Read retained report"),
+            preview_release: gtk::Button::with_label("Preview access release"),
+            release_digest: label(),
+            confirm_release: gtk::CheckButton::with_label("Confirm release of report access"),
+            release_report: gtk::Button::with_label("Release access"),
+            release_key: RefCell::default(),
             report_status: label(),
             report_title: label(),
             report_scroll: gtk::ScrolledWindow::builder()
@@ -517,6 +594,10 @@ impl PlanPane {
         reports_panel.append(&controls.load_reports);
         reports_panel.append(&controls.report_list.widget);
         reports_panel.append(&controls.read_report);
+        reports_panel.append(&controls.preview_release);
+        reports_panel.append(&controls.release_digest);
+        reports_panel.append(&controls.confirm_release);
+        reports_panel.append(&controls.release_report);
         reports_panel.append(&controls.report_status);
         reports_panel.append(&controls.report_title);
         reports_panel.append(&controls.report_scroll);
@@ -574,6 +655,36 @@ impl PlanPane {
         connect(&controls.read_report, &controls, |c| {
             if let Some(plan_id) = c.available_report() {
                 c.dispatch(Action::ReadReport { plan_id });
+            }
+        });
+        connect(&controls.preview_release, &controls, |c| {
+            if let Some(plan_id) = c.releasable_report() {
+                c.dispatch(Action::PreviewReportRelease { plan_id });
+            }
+        });
+        connect(&controls.release_report, &controls, |c| {
+            let action = {
+                let view = c.view.borrow();
+                view.as_ref()
+                    .filter(|view| !view.pending)
+                    .and_then(|view| c.release_approval(Some(view)))
+                    .filter(|approval| {
+                        c.confirm_release.is_active()
+                            && c.release_key.borrow().as_ref()
+                                == Some(&(
+                                    approval.plan_id.clone(),
+                                    approval.report_digest.clone(),
+                                    approval.release_digest.clone(),
+                                ))
+                    })
+                    .map(|approval| Action::ReleaseReport {
+                        plan_id: approval.plan_id.clone(),
+                        release_digest: approval.release_digest.clone(),
+                    })
+            };
+            c.confirm_release.set_active(false);
+            if let Some(action) = action {
+                c.dispatch(action);
             }
         });
         connect(&controls.review, &controls, |c| {
@@ -734,6 +845,12 @@ impl PlanPane {
                 c.update_buttons();
             }
         });
+        let weak = Rc::downgrade(&controls);
+        controls.confirm_release.connect_toggled(move |_| {
+            if let Some(c) = weak.upgrade() {
+                c.update_buttons();
+            }
+        });
         for input in [
             &controls.task_id,
             &controls.goal,
@@ -793,6 +910,8 @@ impl PlanPane {
                         reports.loaded,
                         &reports.rows,
                         &reports.status,
+                        reports.release_supported,
+                        &reports.release_approval,
                         reports.report.as_ref().map(|report| &report.plan_id),
                     )
                 }),
@@ -859,6 +978,9 @@ impl PlanPane {
 
 impl Controls {
     fn clear_reports(&self) {
+        self.release_key.borrow_mut().take();
+        self.confirm_release.set_active(false);
+        self.release_digest.set_text("");
         self.report_choices.borrow_mut().clear();
         fill(&self.report_list, "Choose a retained report", &[], None);
         self.report_text.buffer().set_text("");
@@ -880,6 +1002,34 @@ impl Controls {
             .iter()
             .any(|row| row.plan_id == plan_id && row.available)
             .then_some(plan_id)
+    }
+
+    fn releasable_report(&self) -> Option<String> {
+        let plan_id = active(&self.report_list)?;
+        let view = self.view.borrow();
+        let reports = view
+            .as_ref()
+            .filter(|view| !view.pending)?
+            .retained_reports
+            .as_ref()?;
+        (reports.release_supported
+            && reports.loaded
+            && reports.rows.iter().any(|row| row.plan_id == plan_id))
+        .then_some(plan_id)
+    }
+
+    fn release_approval<'a>(&self, view: Option<&'a View>) -> Option<&'a ReportReleaseApproval> {
+        let plan_id = active(&self.report_list)?;
+        let reports = view?
+            .retained_reports
+            .as_ref()
+            .filter(|reports| reports.release_supported && reports.loaded)?;
+        reports.release_approval.as_ref().filter(|approval| {
+            approval.plan_id == plan_id
+                && reports.rows.iter().any(|row| {
+                    row.plan_id == approval.plan_id && row.report_digest == approval.report_digest
+                })
+        })
     }
 
     fn render_reports(&self, report_changed: bool) {
@@ -1081,6 +1231,40 @@ impl Controls {
                         })
                 }),
         );
+        let release_supported = reports.is_some_and(|reports| reports.release_supported);
+        let approval = self.release_approval(view);
+        let release_key = approval.map(|approval| {
+            (
+                approval.plan_id.clone(),
+                approval.report_digest.clone(),
+                approval.release_digest.clone(),
+            )
+        });
+        if *self.release_key.borrow() != release_key {
+            *self.release_key.borrow_mut() = release_key;
+            self.confirm_release.set_active(false);
+        }
+        self.preview_release.set_visible(release_supported);
+        self.preview_release.set_sensitive(
+            !busy
+                && release_supported
+                && reports.is_some_and(|reports| {
+                    reports.loaded
+                        && active(&self.report_list)
+                            .is_some_and(|id| reports.rows.iter().any(|row| row.plan_id == id))
+                }),
+        );
+        self.release_digest.set_visible(approval.is_some());
+        self.release_digest
+            .set_text(&approval.map_or_else(String::new, |approval| {
+                format!("Report SHA-256\n{}", approval.report_digest)
+            }));
+        self.confirm_release.set_visible(approval.is_some());
+        self.confirm_release
+            .set_sensitive(!busy && approval.is_some());
+        self.release_report.set_visible(approval.is_some());
+        self.release_report
+            .set_sensitive(!busy && approval.is_some() && self.confirm_release.is_active());
         let review = self.selected_review(view);
         let binding = view
             .and_then(|view| view.binding.as_ref())

@@ -1,7 +1,7 @@
 //! Bounded plan replies tagged with the work-card generation that requested
 //! them. Old pending tags survive context changes so a late legacy PlanResult
 //! cannot be mistaken for a new project's creation or retirement result.
-use companion_protocol::{ContextRef, PlanReportAction, Reply, Request};
+use companion_protocol::{ContextRef, PlanReportAction, PlanReportReleaseAction, Reply, Request};
 use std::collections::VecDeque;
 
 const LIMIT: usize = 32;
@@ -12,6 +12,10 @@ struct Pending {
 }
 enum Expected {
     Catalog,
+    ReportRelease {
+        id: String,
+        action: PlanReportReleaseAction,
+    },
     ReportChange {
         id: String,
         action: PlanReportAction,
@@ -77,6 +81,22 @@ impl PlanMessages {
     pub fn request(&mut self, request: &Request) -> Result<(), ()> {
         let (context, kind) = match request {
             Request::PlanCatalog { context } => (context, Expected::Catalog),
+            Request::PlanReportReleasePreview { context, plan_id } => (
+                context,
+                Expected::ReportRelease {
+                    id: plan_id.clone(),
+                    action: PlanReportReleaseAction::Preview,
+                },
+            ),
+            Request::PlanReportRelease {
+                context, plan_id, ..
+            } => (
+                context,
+                Expected::ReportRelease {
+                    id: plan_id.clone(),
+                    action: PlanReportReleaseAction::Release,
+                },
+            ),
             Request::PlanReportSeal {
                 context, plan_id, ..
             } => (
@@ -209,6 +229,9 @@ impl PlanMessages {
                 | Reply::PlanReportResult { .. }
                 | Reply::PlanReportRetentionReview { .. }
                 | Reply::PlanReportChangeResult { .. }
+                | Reply::PlanReportReleaseReview { .. }
+                | Reply::PlanReportReleaseResult { .. }
+                | Reply::RetainedPlanReportReleased { .. }
                 | Reply::PlanView { .. }
                 | Reply::PlanProofPage { .. }
                 | Reply::PlanResult { .. }
@@ -220,7 +243,24 @@ impl PlanMessages {
         )
     }
     pub fn observe(&mut self, reply: Reply, enabled: bool) -> Result<bool, ()> {
-        if let Reply::PlanControlTransferred { context, .. } = &reply {
+        if let Reply::RetainedPlanReportReleased {
+            plan_id,
+            report_digest,
+            ..
+        } = &reply
+        {
+            if !companion_protocol::identifier(plan_id)
+                || report_digest.len() != 64
+                || !report_digest
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                return Ok(false);
+            }
+        }
+        if let Reply::PlanControlTransferred { context, .. }
+        | Reply::RetainedPlanReportReleased { context, .. } = &reply
+        {
             if enabled && self.context.as_ref() == Some(context) {
                 if self.replies.len() >= LIMIT {
                     return Err(());
@@ -234,6 +274,27 @@ impl PlanMessages {
             return Ok(false);
         };
         let matching = match (&pending.kind, &reply) {
+            (
+                Expected::ReportRelease {
+                    id,
+                    action: expected,
+                },
+                Reply::PlanReportReleaseResult {
+                    context,
+                    plan_id,
+                    action,
+                    ..
+                },
+            ) => context == &pending.context && id == plan_id && expected == action,
+            (
+                Expected::ReportRelease {
+                    id,
+                    action: PlanReportReleaseAction::Preview,
+                },
+                Reply::PlanReportReleaseReview {
+                    context, plan_id, ..
+                },
+            ) => context == &pending.context && id == plan_id,
             (
                 Expected::ReportChange {
                     id,
@@ -441,6 +502,130 @@ mod tests {
             status: "plan_saved".into(),
         }
     }
+    fn release_request(scope: &ContextRef, action: PlanReportReleaseAction) -> Request {
+        match action {
+            PlanReportReleaseAction::Preview => Request::PlanReportReleasePreview {
+                context: scope.clone(),
+                plan_id: "plan-1".into(),
+            },
+            PlanReportReleaseAction::Release => Request::PlanReportRelease {
+                context: scope.clone(),
+                plan_id: "plan-1".into(),
+                release_digest: "a".repeat(64),
+            },
+        }
+    }
+    #[test]
+    fn report_release_results_and_previews_match_the_requested_action_and_scope() {
+        let scope = context("alpha");
+        for action in [
+            PlanReportReleaseAction::Preview,
+            PlanReportReleaseAction::Release,
+        ] {
+            for invalid in 0..4 {
+                let mut messages = PlanMessages::default();
+                messages.context_changed(&scope);
+                messages.request(&release_request(&scope, action)).unwrap();
+                let mut reply = Reply::PlanReportReleaseResult {
+                    context: scope.clone(),
+                    plan_id: "plan-1".into(),
+                    action,
+                    status: "status".into(),
+                };
+                if let Reply::PlanReportReleaseResult {
+                    context,
+                    plan_id,
+                    action: received,
+                    ..
+                } = &mut reply
+                {
+                    match invalid {
+                        1 => context.revision += 1,
+                        2 => *plan_id = "another-plan".into(),
+                        3 => {
+                            *received = if action == PlanReportReleaseAction::Preview {
+                                PlanReportReleaseAction::Release
+                            } else {
+                                PlanReportReleaseAction::Preview
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(messages.observe(reply, true).unwrap(), invalid == 0);
+            }
+            let mut messages = PlanMessages::default();
+            messages.context_changed(&scope);
+            messages.request(&release_request(&scope, action)).unwrap();
+            let preview = Reply::PlanReportReleaseReview {
+                context: scope.clone(),
+                plan_id: "plan-1".into(),
+                report_digest: "a".repeat(64),
+                release_digest: "b".repeat(64),
+            };
+            assert_eq!(
+                messages.observe(preview, true).unwrap(),
+                action == PlanReportReleaseAction::Preview
+            );
+            messages.request(&release_request(&scope, action)).unwrap();
+            messages.withdrawn();
+            messages.context_changed(&scope);
+            assert!(!messages
+                .observe(
+                    Reply::PlanReportReleaseResult {
+                        context: scope.clone(),
+                        plan_id: "plan-1".into(),
+                        action,
+                        status: "released".into()
+                    },
+                    true
+                )
+                .unwrap());
+        }
+    }
+    #[test]
+    fn report_release_notice_preserves_pending_tags_and_rejects_other_contexts() {
+        let scope = context("alpha");
+        let mut messages = PlanMessages::default();
+        messages.context_changed(&scope);
+        messages
+            .request(&release_request(&scope, PlanReportReleaseAction::Release))
+            .unwrap();
+        let notice = Reply::RetainedPlanReportReleased {
+            context: scope.clone(),
+            plan_id: "plan-1".into(),
+            report_digest: "a".repeat(64),
+        };
+        assert!(PlanMessages::is_reply(&notice));
+        for invalid in 0..3 {
+            let mut wrong = notice.clone();
+            if let Reply::RetainedPlanReportReleased {
+                context,
+                plan_id,
+                report_digest,
+            } = &mut wrong
+            {
+                match invalid {
+                    0 => context.project_id = Some("beta".into()),
+                    1 => *plan_id = "bad plan".into(),
+                    _ => *report_digest = "A".repeat(64),
+                }
+            }
+            assert!(!messages.observe(wrong, true).unwrap());
+        }
+        assert!(!messages.observe(notice.clone(), false).unwrap());
+        assert!(messages.observe(notice.clone(), true).unwrap());
+        assert_eq!(messages.take(), Some(notice));
+        let result = Reply::PlanReportReleaseResult {
+            context: scope,
+            plan_id: "plan-1".into(),
+            action: PlanReportReleaseAction::Release,
+            status: "released".into(),
+        };
+        assert!(messages.observe(result.clone(), true).unwrap());
+        assert_eq!(messages.take(), Some(result));
+    }
+
     fn report_change_request(scope: &ContextRef, action: PlanReportAction) -> Request {
         match action {
             PlanReportAction::Seal => Request::PlanReportSeal {

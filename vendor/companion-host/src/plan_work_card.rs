@@ -6,7 +6,7 @@ use crate::{
     SharedHost,
 };
 use companion_client::plan_reports::{report_digest_valid, ReportBuffer, ReportCatalogBuffer};
-use companion_protocol::{PlanReportAction, RetainedPlanReportEntry};
+use companion_protocol::{PlanReportAction, PlanReportReleaseAction, RetainedPlanReportEntry};
 use serde::{Deserialize, Serialize, Serializer};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,6 +22,13 @@ pub enum Action {
     ListReports,
     ReadReport {
         plan_id: String,
+    },
+    PreviewReportRelease {
+        plan_id: String,
+    },
+    ReleaseReport {
+        plan_id: String,
+        release_digest: String,
     },
     SealReport {
         plan_id: String,
@@ -117,6 +124,17 @@ pub struct RetainedReportsView {
     pub rows: Vec<RetainedPlanReportEntry>,
     pub report: Option<RetainedReportView>,
     pub status: String,
+    #[serde(skip_serializing_if = "flag_off")]
+    pub release_supported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_approval: Option<ReportReleaseApproval>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct ReportReleaseApproval {
+    pub plan_id: String,
+    pub report_digest: String,
+    pub release_digest: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -187,6 +205,11 @@ enum Operation {
         plan_id: String,
         buffer: ReportBuffer,
     },
+    PreviewReportRelease {
+        plan_id: String,
+        report_digest: String,
+    },
+    ReleaseReport(String),
     Create,
     Review(String),
     Bind(BindIntent),
@@ -201,7 +224,14 @@ enum Operation {
 
 impl Operation {
     fn is_report(&self) -> bool {
-        matches!(self, Self::ListReports(_) | Self::ReadReport { .. })
+        matches!(self, Self::ListReports(_) | Self::ReadReport { .. }) || self.is_report_release()
+    }
+
+    fn is_report_release(&self) -> bool {
+        matches!(
+            self,
+            Self::PreviewReportRelease { .. } | Self::ReleaseReport(_)
+        )
     }
 
     fn is_retention(&self) -> bool {
@@ -329,17 +359,23 @@ impl PlanWorkCard {
             receiver_address: serde_json::to_string(context).expect("context address"),
             transfer: self.transfer.clone(),
             retained_reports: Self::reports_enabled(host).then(|| {
-                if self
-                    .report_scope
-                    .as_ref()
-                    .is_some_and(|(owner, generation)| {
-                        owner == context && *generation == host.gate.connection_generation()
-                    })
-                {
-                    self.retained_reports.clone()
-                } else {
-                    RetainedReportsView::default()
+                let mut reports =
+                    if self
+                        .report_scope
+                        .as_ref()
+                        .is_some_and(|(owner, generation)| {
+                            owner == context && *generation == host.gate.connection_generation()
+                        })
+                    {
+                        self.retained_reports.clone()
+                    } else {
+                        RetainedReportsView::default()
+                    };
+                reports.release_supported = host.gate.plan_report_release_supported();
+                if !reports.release_supported {
+                    reports.release_approval = None;
                 }
+                reports
             }),
             report_retention: self
                 .report_review(context)
@@ -504,6 +540,56 @@ impl PlanWorkCard {
                     buffer.request(),
                     Operation::ReadReport { plan_id, buffer },
                     "Reading the sealed report…",
+                )
+            }
+            Action::PreviewReportRelease { plan_id } => {
+                if !host.gate.plan_report_release_supported() {
+                    return Err("This connection cannot release retained report access.".into());
+                }
+                let entry = self
+                    .retained_reports
+                    .rows
+                    .iter()
+                    .find(|entry| entry.plan_id == plan_id)
+                    .ok_or("Select a report from this pane's retained catalog.")?;
+                let report_digest = entry.report_digest.clone();
+                self.retained_reports.release_approval = None;
+                (
+                    Request::PlanReportReleasePreview {
+                        context: context.clone(),
+                        plan_id: plan_id.clone(),
+                    },
+                    Operation::PreviewReportRelease {
+                        plan_id,
+                        report_digest,
+                    },
+                    "Reviewing release of report access…",
+                )
+            }
+            Action::ReleaseReport {
+                plan_id,
+                release_digest,
+            } => {
+                if !host.gate.plan_report_release_supported()
+                    || !self
+                        .retained_reports
+                        .release_approval
+                        .as_ref()
+                        .is_some_and(|approval| {
+                            approval.plan_id == plan_id && approval.release_digest == release_digest
+                        })
+                {
+                    return Err("Review the current report access before releasing it.".into());
+                }
+                self.retained_reports.release_approval = None;
+                (
+                    Request::PlanReportRelease {
+                        context: context.clone(),
+                        plan_id: plan_id.clone(),
+                        release_digest,
+                    },
+                    Operation::ReleaseReport(plan_id),
+                    "Releasing report access…",
                 )
             }
             Action::Catalog => {
@@ -752,6 +838,17 @@ impl PlanWorkCard {
             }
         }
         while let Some(reply) = host.take_plan() {
+            if let Reply::RetainedPlanReportReleased {
+                context: released_scope,
+                plan_id,
+                report_digest,
+            } = &reply
+            {
+                if context == Some(released_scope) && host.gate.plan_report_release_supported() {
+                    self.report_released(plan_id, Some(report_digest));
+                }
+                continue;
+            }
             if let Reply::PlanControlTransferred {
                 context: source,
                 plan_id,
@@ -786,6 +883,10 @@ impl PlanWorkCard {
     }
 
     fn observe(&mut self, host: &mut SharedHost, pending: Pending, reply: Reply) {
+        if pending.operation.is_report_release() {
+            self.observe_report_release(pending, reply);
+            return;
+        }
         if pending.operation.is_report() {
             self.observe_report_page(host, pending, reply);
             return;
@@ -1038,6 +1139,95 @@ impl PlanWorkCard {
         }
     }
 
+    fn observe_report_release(&mut self, pending: Pending, reply: Reply) {
+        match (pending.operation, reply) {
+            (
+                Operation::PreviewReportRelease {
+                    plan_id: expected_id,
+                    report_digest: expected_digest,
+                },
+                Reply::PlanReportReleaseReview {
+                    context,
+                    plan_id,
+                    report_digest,
+                    release_digest,
+                },
+            ) if context == pending.context
+                && plan_id == expected_id
+                && report_digest == expected_digest
+                && report_digest_valid(&report_digest)
+                && report_digest_valid(&release_digest) =>
+            {
+                self.retained_reports.release_approval = Some(ReportReleaseApproval {
+                    plan_id,
+                    report_digest,
+                    release_digest,
+                });
+                self.retained_reports.status.clear();
+            }
+            (
+                Operation::ReleaseReport(expected_id),
+                Reply::PlanReportReleaseResult {
+                    context,
+                    plan_id,
+                    action: PlanReportReleaseAction::Release,
+                    status,
+                },
+            ) if context == pending.context
+                && plan_id == expected_id
+                && status == "plan_report_access_released" =>
+            {
+                self.report_released(&plan_id, None);
+            }
+            (_, Reply::PlanReportReleaseResult { status, .. }) => {
+                self.retained_reports.status = match status.as_str() {
+                    "plan_report_release_not_prepared" | "plan_report_release_digest_mismatch" => {
+                        "Review report access again before releasing it."
+                    }
+                    "plan_report_access_unavailable" => {
+                        "This report no longer has retained access in this pane."
+                    }
+                    _ => "Eva could not release report access.",
+                }
+                .into();
+            }
+            _ => {
+                self.retained_reports.status =
+                    "The report access review changed. Load the catalog again.".into()
+            }
+        }
+    }
+
+    fn report_released(&mut self, plan_id: &str, report_digest: Option<&str>) {
+        let reports = &mut self.retained_reports;
+        reports.rows.retain(|entry| {
+            entry.plan_id != plan_id
+                || report_digest.is_some_and(|digest| digest != entry.report_digest)
+        });
+        reports.report.take_if(|report| report.plan_id == plan_id);
+        reports
+            .release_approval
+            .take_if(|approval| approval.plan_id == plan_id);
+        if let Some(pending) = self.pending.take_if(|pending| match &pending.operation {
+            Operation::ListReports(_) => true,
+            Operation::ReadReport {
+                plan_id: pending_id,
+                ..
+            }
+            | Operation::PreviewReportRelease {
+                plan_id: pending_id,
+                ..
+            }
+            | Operation::ReleaseReport(pending_id) => pending_id == plan_id,
+            _ => false,
+        }) {
+            if matches!(pending.operation, Operation::ListReports(_)) {
+                reports.loaded = false;
+            }
+        }
+        reports.status = "Report access released.".into();
+    }
+
     fn observe_report_page(&mut self, host: &mut SharedHost, pending: Pending, reply: Reply) {
         if let Reply::PlanReportResult { status, .. } = reply {
             self.retained_reports.status = match status.as_str() {
@@ -1175,6 +1365,10 @@ fn exact_proposal<'a>(
     host.proposals
         .handoff_proposal(id, context)
         .filter(|proposal| proposal.digest == digest)
+}
+
+fn flag_off(flag: &bool) -> bool {
+    !*flag
 }
 
 fn outcome(status: &str) -> &'static str {

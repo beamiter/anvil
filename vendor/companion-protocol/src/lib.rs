@@ -100,6 +100,8 @@ pub enum HostFeature {
     RetainedPlanReportsV1,
     /// Explicitly reviewed report sealing and retention. Requires retained report reads.
     PlanReportRetentionV1,
+    /// Explicit reviewed release and revocation notices. Requires retained report reads.
+    PlanReportReleaseV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
@@ -144,7 +146,9 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
     {
         return false;
     }
-    if features.contains(&PlanReportRetentionV1) && !features.contains(&RetainedPlanReportsV1) {
+    if (features.contains(&PlanReportRetentionV1) || features.contains(&PlanReportReleaseV1))
+        && !features.contains(&RetainedPlanReportsV1)
+    {
         return false;
     }
     if features.contains(&WaylandOwnerLocationV1) && !features.contains(&OwnerDiagnosticsV1) {
@@ -178,6 +182,7 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         PlanValidationNoticesV1,
         RetainedPlanReportsV1,
         PlanReportRetentionV1,
+        PlanReportReleaseV1,
     ] {
         if remaining.first() == Some(&optional) {
             remaining = &remaining[1..];
@@ -990,6 +995,17 @@ pub enum Request {
         offset: u32,
         catalog_digest: Option<String>,
     },
+    /// Review release of the exact durable retained report grant.
+    PlanReportReleasePreview {
+        context: ContextRef,
+        plan_id: String,
+    },
+    /// Remove only the exact scoped retained grant approved by the release digest.
+    PlanReportRelease {
+        context: ContextRef,
+        plan_id: String,
+        release_digest: String,
+    },
     /// Preview explicit retention of the exact sealed report during retirement.
     PlanReportRetentionPreview {
         context: ContextRef,
@@ -1188,6 +1204,13 @@ pub enum PlanReportAction {
     RetireRetaining,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanReportReleaseAction {
+    Preview,
+    Release,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct RetainedPlanReportEntry {
@@ -1296,6 +1319,23 @@ pub enum Reply {
         catalog_digest: String,
         reports: Vec<RetainedPlanReportEntry>,
         next_offset: Option<u32>,
+    },
+    PlanReportReleaseReview {
+        context: ContextRef,
+        plan_id: String,
+        report_digest: String,
+        release_digest: String,
+    },
+    PlanReportReleaseResult {
+        context: ContextRef,
+        plan_id: String,
+        action: PlanReportReleaseAction,
+        status: String,
+    },
+    RetainedPlanReportReleased {
+        context: ContextRef,
+        plan_id: String,
+        report_digest: String,
     },
     PlanReportChangeResult {
         context: ContextRef,
@@ -1908,6 +1948,18 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
         {
             return Err("invalid_plan_report_catalog".into());
         }
+        Request::PlanReportReleasePreview { context, plan_id }
+            if !valid_context(context) || !identifier(plan_id) =>
+        {
+            return Err("invalid_plan_report_release_preview".into());
+        }
+        Request::PlanReportRelease {
+            context,
+            plan_id,
+            release_digest,
+        } if !valid_context(context) || !identifier(plan_id) || !digest_hex(release_digest) => {
+            return Err("invalid_plan_report_release".into());
+        }
         Request::PlanReportRetentionPreview { context, plan_id }
             if !valid_context(context) || !identifier(plan_id) =>
         {
@@ -2363,6 +2415,36 @@ mod tests {
     }
 
     #[test]
+    fn report_release_requests_require_explicit_plan_scope_and_canonical_approval() {
+        let wire = |body: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({
+                "protocol_version":1,"event_id":"release","source_id":"operator","source_seq":1,
+                "boot_id":"boot","session_id":"session","body":body
+            }))
+            .unwrap()
+        };
+        let context = serde_json::json!({"host_id":"host","pane_id":"pane","task_id":null,"project_id":"project","revision":7});
+        let preview = serde_json::json!({"type":"plan_report_release_preview","plan_id":"plan-1","context":context});
+        assert!(matches!(
+            decode(&wire(preview)).unwrap().body,
+            Request::PlanReportReleasePreview { .. }
+        ));
+        let request = serde_json::json!({"type":"plan_report_release","plan_id":"plan-1","context":context,"release_digest":"a".repeat(64)});
+        assert!(matches!(
+            decode(&wire(request.clone())).unwrap().body,
+            Request::PlanReportRelease { .. }
+        ));
+        for invalid_digest in ["", "a", &"A".repeat(64), &"a".repeat(65)] {
+            let mut invalid = request.clone();
+            invalid["release_digest"] = serde_json::json!(invalid_digest);
+            assert!(decode(&wire(invalid)).is_err());
+        }
+        let mut invalid = request;
+        invalid["context"]["pane_id"] = serde_json::json!("bad pane");
+        assert!(decode(&wire(invalid)).is_err());
+    }
+
+    #[test]
     fn report_retention_wire_is_explicit_and_requires_canonical_scope_and_digest() {
         let wire = |body: serde_json::Value| {
             serde_json::to_vec(&serde_json::json!({
@@ -2675,6 +2757,36 @@ mod tests {
 #[cfg(test)]
 mod host_feature_tests {
     use super::*;
+
+    #[test]
+    fn report_release_requires_read_capability_and_can_skip_retention_capability() {
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            CognitionDelegationV1,
+            RetainedPlanReportsV1,
+            PlanReportReleaseV1,
+        ];
+        assert!(valid_host_features(&features));
+        assert!(valid_host_features(&features[..features.len() - 1]));
+        features.retain(|feature| *feature != RetainedPlanReportsV1);
+        assert!(!valid_host_features(&features));
+        features.insert(6, RetainedPlanReportsV1);
+        features.swap(6, 7);
+        assert!(!valid_host_features(&features));
+        assert_eq!(
+            serde_json::to_value(PlanReportReleaseAction::Preview).unwrap(),
+            "preview"
+        );
+        assert_eq!(
+            serde_json::to_value(PlanReportReleaseAction::Release).unwrap(),
+            "release"
+        );
+    }
 
     #[test]
     fn plan_report_retention_requires_read_negotiation_and_ordered_tail() {
