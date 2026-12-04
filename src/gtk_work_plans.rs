@@ -11,6 +11,7 @@ use gtk::prelude::*;
 use std::{cell::RefCell, rc::Rc};
 
 type ActionSink = Rc<dyn Fn(u64, Action) -> Result<(), String>>;
+type DraftActionSink = Rc<dyn Fn(u64, String) -> Result<(), String>>;
 
 const ROLES: [(&str, &str); 6] = [
     ("architect", "Architect"),
@@ -20,6 +21,26 @@ const ROLES: [(&str, &str); 6] = [
     ("review", "Review"),
     ("optimization", "Optimization"),
 ];
+
+fn append_reviewed_tasks(
+    authored: &[DraftTask],
+    proposed: &[DraftTask],
+) -> Result<Vec<DraftTask>, &'static str> {
+    if proposed.is_empty() || authored.len() + proposed.len() > 32 {
+        return Err("Keep the combined draft within 32 tasks.");
+    }
+    let combined = authored.iter().chain(proposed).cloned().collect::<Vec<_>>();
+    let mut ids = std::collections::BTreeSet::new();
+    if combined.iter().any(|task| !ids.insert(task.id.as_str())) {
+        return Err("Task IDs must be unique across authored and proposed rows.");
+    }
+    let encoded = serde_json::to_vec(&serde_json::json!({"schema_version":1,"tasks":&combined}))
+        .map_err(|_| "The combined draft cannot be encoded.")?;
+    if encoded.len() > 16 * 1024 {
+        return Err("Keep the combined plan within 16 KiB.");
+    }
+    Ok(combined)
+}
 
 #[derive(Clone)]
 pub(super) struct PlanPane(Rc<Controls>);
@@ -93,6 +114,17 @@ struct Controls {
     binding_choices: RefCell<String>,
     report_choices: RefCell<String>,
     action: ActionSink,
+    model_goal: gtk::Entry,
+    model_request: gtk::Button,
+    model_load: gtk::Button,
+    model_status: gtk::Label,
+    model_error: RefCell<Option<String>>,
+    model_tasks: gtk::Label,
+    model_view: RefCell<Option<companion_host::plan_draft::PlanDraftView>>,
+    model_scope: RefCell<Option<ContextRef>>,
+    model_busy: std::cell::Cell<bool>,
+    model_loaded: std::cell::Cell<bool>,
+    model_action: RefCell<Option<DraftActionSink>>,
 }
 
 #[cfg(test)]
@@ -122,6 +154,124 @@ mod tests {
             report_retention: None,
             plan_recovery: None,
         }
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn eva_draft_requires_explicit_request_load_and_separate_save() {
+        gtk::init().expect("GTK display");
+        let parent = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let sink = actions.clone();
+        let pane = PlanPane::attach(
+            &parent,
+            Rc::new(move |revision, action| {
+                sink.borrow_mut().push((revision, action));
+                Ok(())
+            }),
+        );
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let sink = requests.clone();
+        pane.set_draft_action(Rc::new(move |revision, goal| {
+            sink.borrow_mut().push((revision, goal));
+            Ok(())
+        }));
+        let scope = ContextRef {
+            host_id: "host".into(),
+            pane_id: "pane".into(),
+            project_id: Some("project".into()),
+            task_id: None,
+            revision: 4,
+        };
+        pane.render(Some(&scope), Some(view(None)));
+        pane.render_model(Some(&scope), None, false);
+        let c = &pane.0;
+        c.model_goal.set_text("Inspect the build");
+        assert!(requests.borrow().is_empty());
+        c.model_request.emit_clicked();
+        assert_eq!(&*requests.borrow(), &[(4, "Inspect the build".to_owned())]);
+        pane.set_draft_action(Rc::new(|_, _| {
+            Err("Stop using selected material first.".into())
+        }));
+        c.model_request.emit_clicked();
+        assert_eq!(
+            c.model_status.text().as_str(),
+            "Stop using selected material first."
+        );
+        pane.render_model(Some(&scope), None, false);
+        assert_eq!(
+            c.model_status.text().as_str(),
+            "Stop using selected material first."
+        );
+        c.model_goal
+            .set_text("Edited goal clears the previous error");
+        let model = companion_host::plan_draft::PlanDraftView {
+            pending: false,
+            status: "Ready for review",
+            tasks: vec![DraftTask {
+                id: "inspect".into(),
+                role: "testing".into(),
+                description: "<untrusted> intended check".into(),
+                dependencies: vec![],
+            }],
+        };
+        pane.render_model(Some(&scope), Some(model.clone()), false);
+        assert!(c.draft.borrow().is_empty());
+        assert!(actions.borrow().is_empty());
+        assert!(c.model_tasks.text().contains("<untrusted>"));
+        c.draft.borrow_mut().push(DraftTask {
+            id: "manual".into(),
+            role: "research".into(),
+            description: "Authored task".into(),
+            dependencies: vec![],
+        });
+        c.goal.set_text("Unfinished independent author input");
+        c.model_load.emit_clicked();
+        assert_eq!(c.draft.borrow().len(), 2);
+        assert_eq!(
+            c.goal.text().as_str(),
+            "Unfinished independent author input"
+        );
+        c.goal.set_text("");
+        assert!(actions.borrow().is_empty());
+        c.save.emit_clicked();
+        assert!(
+            matches!(&actions.borrow()[0], (4, Action::Create { tasks }) if tasks.len() == 2 && tasks[0].id == "manual" && tasks[1].id == "inspect")
+        );
+        let revised = ContextRef {
+            revision: 5,
+            ..scope
+        };
+        pane.render(Some(&revised), Some(view(None)));
+        pane.render_model(Some(&revised), None, true);
+        assert_eq!(c.draft.borrow().len(), 2);
+        assert!(c.model_goal.text().is_empty());
+        c.model_goal.set_text("Do not submit while busy");
+        c.model_request.emit_clicked();
+        assert_eq!(requests.borrow().len(), 1);
+    }
+
+    #[test]
+    fn reviewed_append_is_atomic_on_duplicates_count_and_serialized_budget() {
+        let task = |id: &str| DraftTask {
+            id: id.into(),
+            role: "testing".into(),
+            description: "Intended check".into(),
+            dependencies: vec![],
+        };
+        let authored = vec![task("manual")];
+        assert!(append_reviewed_tasks(&authored, &[task("manual")]).is_err());
+        assert_eq!(authored[0].id, "manual");
+        let many = (0..32).map(|n| task(&format!("t-{n}"))).collect::<Vec<_>>();
+        assert!(append_reviewed_tasks(&many, &[task("new")]).is_err());
+        let mut huge = task("huge");
+        huge.description = "界".repeat(5500);
+        assert!(append_reviewed_tasks(&authored, &[huge]).is_err());
+        let appended = append_reviewed_tasks(&authored, &[task("proposed")]).unwrap();
+        assert_eq!(
+            appended.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            ["manual", "proposed"]
+        );
     }
 
     fn contents(controls: &Controls) -> String {
@@ -763,6 +913,19 @@ impl PlanPane {
             binding_choices: RefCell::default(),
             report_choices: RefCell::default(),
             action,
+            model_goal: gtk::Entry::builder()
+                .placeholder_text("Goal for Eva's dependency draft")
+                .build(),
+            model_request: gtk::Button::with_label("Draft with Eva"),
+            model_load: gtk::Button::with_label("Load reviewed draft into unsaved builder"),
+            model_status: label(),
+            model_error: RefCell::new(None),
+            model_tasks: label(),
+            model_view: RefCell::new(None),
+            model_scope: RefCell::new(None),
+            model_busy: std::cell::Cell::new(true),
+            model_loaded: std::cell::Cell::new(false),
+            model_action: RefCell::new(None),
         });
         let browse = row();
         browse.append(&controls.refresh);
@@ -860,6 +1023,11 @@ impl PlanPane {
             .map(|(id, label)| (id.to_string(), label.to_string()))
             .collect();
         fill(&controls.role, "Choose a role", &roles, Some("coding"));
+        form.append(&controls.model_goal);
+        form.append(&controls.model_request);
+        form.append(&controls.model_status);
+        form.append(&controls.model_tasks);
+        form.append(&controls.model_load);
         form.append(&controls.draft_summary);
         form.append(&controls.task_id);
         form.append(&controls.role.widget);
@@ -1132,6 +1300,42 @@ impl PlanPane {
                 code: c.transfer_code.text().to_string(),
             })
         });
+        connect(&controls.model_request, &controls, |c| {
+            c.update_buttons();
+            if !c.model_request.is_sensitive() {
+                return;
+            }
+            *c.model_error.borrow_mut() = None;
+            if let (Some(scope), Some(action)) =
+                (c.scope.borrow().as_ref(), c.model_action.borrow().as_ref())
+            {
+                if let Err(error) = action(scope.revision, c.model_goal.text().to_string()) {
+                    c.model_status.set_text(&error);
+                    *c.model_error.borrow_mut() = Some(error);
+                }
+            }
+        });
+        connect(&controls.model_load, &controls, |c| {
+            c.update_buttons();
+            if !c.model_load.is_sensitive() {
+                return;
+            }
+            if let Some(model) = c.model_view.borrow().as_ref() {
+                let combined = append_reviewed_tasks(&c.draft.borrow(), &model.tasks);
+                match combined {
+                    Ok(tasks) => {
+                        *c.draft.borrow_mut() = tasks;
+                        c.model_loaded.set(true);
+                        c.render_draft();
+                    }
+                    Err(reason) => {
+                        c.model_status.set_text(reason);
+                        *c.model_error.borrow_mut() = Some(reason.into());
+                    }
+                }
+                c.update_buttons();
+            }
+        });
         connect(&controls.add, &controls, Controls::add_task);
         connect(&controls.remove, &controls, |c| {
             c.draft.borrow_mut().pop();
@@ -1180,6 +1384,7 @@ impl PlanPane {
             }
         });
         for input in [
+            &controls.model_goal,
             &controls.task_id,
             &controls.goal,
             &controls.dependencies,
@@ -1195,8 +1400,65 @@ impl PlanPane {
                 }
             });
         }
+        let weak = Rc::downgrade(&controls);
+        controls.model_goal.connect_changed(move |_| {
+            if let Some(c) = weak.upgrade() {
+                *c.model_error.borrow_mut() = None;
+                c.update_buttons();
+            }
+        });
         controls.update_buttons();
         Self(controls)
+    }
+
+    pub(super) fn set_draft_action(&self, action: DraftActionSink) {
+        *self.0.model_action.borrow_mut() = Some(action);
+    }
+
+    pub(super) fn render_model(
+        &self,
+        scope: Option<&ContextRef>,
+        view: Option<companion_host::plan_draft::PlanDraftView>,
+        busy: bool,
+    ) {
+        let c = &self.0;
+        if c.model_scope.borrow().as_ref() != scope {
+            *c.model_scope.borrow_mut() = scope.cloned();
+            c.model_goal.set_text("");
+            c.model_loaded.set(false);
+            *c.model_error.borrow_mut() = None;
+        }
+        if view.as_ref().is_none_or(|v| v.pending) {
+            c.model_loaded.set(false);
+        }
+        let model_status = c.model_error.borrow().clone().unwrap_or_else(|| view.as_ref().map_or("Model tasks require review, Load, and a separate Save. No task runs automatically.", |v| v.status).into());
+        if c.model_status.text().as_str() != model_status {
+            c.model_status.set_text(&model_status);
+        }
+        let model_tasks = view
+            .as_ref()
+            .map(|v| {
+                v.tasks
+                    .iter()
+                    .map(|t| {
+                        format!(
+                            "{} · {} · {} · depends on {}",
+                            t.id,
+                            t.role,
+                            t.description,
+                            t.dependencies.join(", ")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        if c.model_tasks.text().as_str() != model_tasks {
+            c.model_tasks.set_text(&model_tasks);
+        }
+        *c.model_view.borrow_mut() = view;
+        c.model_busy.set(busy);
+        c.update_buttons();
     }
 
     pub(super) fn render(&self, scope: Option<&ContextRef>, view: Option<View>) {
@@ -1564,6 +1826,41 @@ impl Controls {
     }
 
     fn update_buttons(&self) {
+        let scoped = self
+            .scope
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| s.project_id.is_some());
+        let loaded = self
+            .view
+            .borrow()
+            .as_ref()
+            .is_some_and(|v| v.loaded && !v.pending);
+        let model = self.model_view.borrow();
+        let busy_model = self.model_busy.get() || model.as_ref().is_some_and(|v| v.pending);
+        self.model_goal.set_sensitive(scoped && !busy_model);
+        self.model_request.set_sensitive(
+            scoped
+                && loaded
+                && !busy_model
+                && self.model_action.borrow().is_some()
+                && !self.model_goal.text().trim().is_empty(),
+        );
+        let loadable = model
+            .as_ref()
+            .map(|v| append_reviewed_tasks(&self.draft.borrow(), &v.tasks));
+        self.model_load.set_sensitive(
+            scoped
+                && loaded
+                && !busy_model
+                && !self.model_loaded.get()
+                && loadable.as_ref().is_some_and(|result| result.is_ok()),
+        );
+        self.model_load.set_tooltip_text(
+            loadable
+                .as_ref()
+                .and_then(|result| result.as_ref().err().copied()),
+        );
         let view = self.view.borrow();
         let view = view.as_ref();
         let busy = view.is_none_or(|view| view.pending);

@@ -229,6 +229,7 @@ struct DialogueRetry {
     resetting: bool,
     importing: bool,
     selection_granted: bool,
+    selection_pending: Option<String>,
 }
 
 impl DialogueRetry {
@@ -238,10 +239,13 @@ impl DialogueRetry {
         self.resetting = false;
         self.importing = false;
         self.selection_granted = false;
+        self.selection_pending = None;
         // Keep the draft's binding until the composer clears or stashes it.
     }
 
     fn begin_reset(&mut self) {
+        self.selection_granted = false;
+        self.selection_pending = None;
         self.clear_turn();
         self.resetting = true;
     }
@@ -297,7 +301,10 @@ impl DialogueRetry {
             self.clear_turn();
         }
         self.conversation = Some(scope);
-        self.selection_granted = selection_granted;
+        if selection_granted && exact_turn && self.selection_pending.as_deref() == turn_id {
+            self.selection_granted = true;
+            self.selection_pending = None;
+        }
         exact_turn
     }
 
@@ -332,6 +339,7 @@ struct State {
     client: host::SharedHost,
     x11_owner: x11_owner::Pin,
     plans: host::plan_work_card::PlanWorkCard,
+    plan_draft: Option<host::plan_draft::PlanDraft>,
     materials: work_materials::Materials,
     wake: work_wake::WakeSender,
     handoff_sink: Option<HandoffSink>,
@@ -619,6 +627,7 @@ fn install_bound(
     let state = Rc::new(RefCell::new(State {
         wake: wake.clone(),
         plans: Default::default(),
+        plan_draft: None,
         materials: Default::default(),
         // Only a window that can open its task composer asks for handoffs.
         client: if handoff_sink.is_some() {
@@ -878,6 +887,51 @@ fn install_bound(
             Ok(())
         }),
     );
+    {
+        let state = Rc::downgrade(&state);
+        plan_pane.set_draft_action(Rc::new(move |revision, goal| {
+            let state = state.upgrade().ok_or("Eva is no longer available.")?;
+            let mut s = state.borrow_mut();
+            let context = s
+                .current_context
+                .clone()
+                .filter(|c| c.revision == revision && c.project_id.is_some())
+                .ok_or("Refresh the current project before drafting.")?;
+            if s.dialogue_retry.selection_granted || s.dialogue_retry.selection_pending.is_some() {
+                return Err("Choose Stop using selected material before drafting a plan.".into());
+            }
+            if s.selection_review.is_some() || s.dialogue_retry.draft.is_some() {
+                return Err(
+                    "Clear selected material and edited-message drafts before drafting a plan."
+                        .into(),
+                );
+            }
+            if !s
+                .plans
+                .view(&s.client, &context)
+                .is_some_and(|v| v.loaded && !v.pending)
+            {
+                return Err("Load the current project plans before drafting.".into());
+            }
+            let prompt = host::plan_draft::prompt(
+                &goal,
+                jterm_core::review_input::contains_noncontrol_visual_spoofing,
+            )?;
+            s.send_dialogue_input(host::provider::ModelRole::default(), &prompt, None, true)
+                .map_err(str::to_owned)?;
+            let (turn, exact) = s
+                .active_turn
+                .clone()
+                .ok_or("Eva did not admit the draft.")?;
+            if exact != context {
+                return Err("The project scope changed.".into());
+            }
+            s.plan_draft = Some(host::plan_draft::PlanDraft::pending(context, turn));
+            s.wake.notify();
+            Ok(())
+        }));
+    }
+
     controls.append(&proposal_status);
     let management_panel = gtk::Expander::new(Some("Memory and appearance"));
     let management = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -1171,7 +1225,10 @@ fn install_bound(
         let state = state.clone();
         cancel.connect_clicked(move |_| {
             let mut s = state.borrow_mut();
-            if let Some((turn_id, _)) = s.active_turn.clone() {
+            if let Some((turn_id, context)) = s.active_turn.clone() {
+                if let Some(draft) = s.plan_draft.as_mut() {
+                    draft.cancel(&context, &turn_id);
+                }
                 s.history_source_turn = None;
                 s.client.send(Request::DialogueCancel { turn_id });
             }
@@ -1338,6 +1395,12 @@ fn install_bound(
                 s.history_source_turn = None;
                 s.client
                     .send(Request::ConversationControl { context, action });
+                if action == host::ConversationAction::RevokeSelection
+                    && s.client.gate.admits_work_card()
+                {
+                    s.dialogue_retry.selection_granted = false;
+                    s.dialogue_retry.selection_pending = None;
+                }
                 drop(s);
                 if clear_retry_draft {
                     input.set_text("");
@@ -1687,6 +1750,7 @@ fn install_bound(
                 materials.clear(client);
             }
             s.plans = Default::default();
+            s.plan_draft = None;
             s.active_turn = None;
             s.history_source_turn = None;
             s.pending_displayed = None;
@@ -1866,6 +1930,7 @@ fn install_bound(
                     .is_some_and(|known| known != &conversation_id)
                 {
                     if !confirms_turn {
+                        s.plan_draft = None;
                         s.active_turn = None;
                         s.history_source_turn = None;
                         s.dialogue_save.clear();
@@ -1945,8 +2010,32 @@ fn install_bound(
         }) = s.client.take_dialogue()
         {
             let status = host::work_card::DialogueStatus::from_wire(&reply_status);
-            s.dialogue_save
-                .observe(&turn_id, &context, &reply_status, reply.as_deref());
+            let model_turn = s
+                .plan_draft
+                .as_ref()
+                .is_some_and(|d| d.matches(&context, &turn_id));
+            let exact_current = s.current_context.as_ref() == Some(&context)
+                && s.active_turn.as_ref() == Some(&(turn_id.clone(), context.clone()));
+            let model_summary = if model_turn && exact_current && !status.pending() {
+                s.plan_draft.as_mut().and_then(|d| {
+                    d.finish(
+                        &context,
+                        &turn_id,
+                        if reply_status == "generated" {
+                            reply.as_deref()
+                        } else {
+                            None
+                        },
+                        jterm_core::review_input::contains_noncontrol_visual_spoofing,
+                    )
+                })
+            } else {
+                None
+            };
+            if !model_turn {
+                s.dialogue_save
+                    .observe(&turn_id, &context, &reply_status, reply.as_deref());
+            }
             if s.active_turn.as_ref() == Some(&(turn_id.clone(), context.clone())) {
                 let in_current_scope = s.current_context.as_ref() == Some(&context);
                 if in_current_scope {
@@ -1956,7 +2045,11 @@ fn install_bound(
                             trace.mark(latency_trace::Metric::Cancel, 1, dialogue.status_widget());
                         }
                     }
-                    if let Some(reply) = reply.as_deref() {
+                    if model_turn {
+                        if let Some(summary) = model_summary {
+                            dialogue.receive(summary);
+                        }
+                    } else if let Some(reply) = reply.as_deref() {
                         dialogue.receive(reply);
                         s.pending_displayed = Some(turn_id.clone());
                     }
@@ -1965,7 +2058,8 @@ fn install_bound(
                     dialogue.clear();
                 }
                 if !status.pending() {
-                    let editable = s.materials_turn.as_ref() != Some(&turn_id)
+                    let editable = !model_turn
+                        && s.materials_turn.as_ref() != Some(&turn_id)
                         && in_current_scope
                         && s.dialogue_retry
                             .current_scope(Some(&context))
@@ -2314,6 +2408,7 @@ fn install_bound(
             }
             s.current_context = None;
             s.plans = Default::default();
+            s.plan_draft = None;
             s.dialogue_save.clear();
             s.clear_project_conversations();
             let focused_pane = focused_context_pane(&window);
@@ -2366,6 +2461,23 @@ fn install_bound(
             s.blocked = true;
         }
         s.sync_shell_panes(&window);
+        if s.plan_draft.as_ref().is_some_and(|d| {
+            s.current_context
+                .as_ref()
+                .is_none_or(|c| d.view(c).is_none())
+        }) || !s.client.gate.admits_work_card()
+        {
+            s.plan_draft = None;
+        }
+        plan_pane.render_model(
+            s.current_context.as_ref(),
+            s.plan_draft
+                .as_ref()
+                .and_then(|d| s.current_context.as_ref().and_then(|c| d.view(c)))
+                .cloned(),
+            s.active_turn.is_some() || !s.client.gate.admits_work_card(),
+        );
+
         {
             let State {
                 client,
@@ -4666,6 +4778,7 @@ impl State {
     }
 
     fn reset_local_conversation(&mut self) -> bool {
+        self.plan_draft = None;
         self.materials.clear(&mut self.client);
         self.dialogue_retry.begin_reset();
         self.history_source_turn = None;
@@ -4677,6 +4790,16 @@ impl State {
         role: host::provider::ModelRole,
         text: &str,
         selection: Option<(host::SelectionEvidence, bool)>,
+    ) -> Result<(), &'static str> {
+        self.send_dialogue_input(role, text, selection, false)
+    }
+
+    fn send_dialogue_input(
+        &mut self,
+        role: host::provider::ModelRole,
+        text: &str,
+        selection: Option<(host::SelectionEvidence, bool)>,
+        model_draft: bool,
     ) -> Result<(), &'static str> {
         if !self.client.gate.admits_work_card() {
             return Err("Eva is connecting.");
@@ -4713,6 +4836,7 @@ impl State {
                 return Err("Only one-time access is available.");
             }
         }
+        self.plan_draft = None;
         let context = active_memory_context(self);
         let turn_id = uuid::Uuid::new_v4().to_string();
         let approved_selection = selection.as_ref().map(|(evidence, _)| evidence.clone());
@@ -4727,6 +4851,7 @@ impl State {
             let context = evidence.context;
             let consent_id = evidence.consent_id;
             let request = if reusable {
+                self.dialogue_retry.selection_pending = Some(turn_id.clone());
                 Request::ConversationSelectionGrant {
                     context,
                     consent_id,
@@ -4744,9 +4869,16 @@ impl State {
         self.pending_displayed = None;
         self.history_source_turn = Some((turn_id.clone(), context.clone()));
         self.active_turn = Some((turn_id.clone(), context.clone()));
-        self.dialogue_save.begin(&turn_id, &context, text);
+        if !model_draft {
+            self.dialogue_save.begin(&turn_id, &context, text);
+        }
         self.dialogue_retry.draft = None;
-        self.dialogue_retry.submitted(&turn_id);
+        if model_draft {
+            self.dialogue_retry.clear_turn();
+            self.history_source_turn = None;
+        } else {
+            self.dialogue_retry.submitted(&turn_id);
+        }
         self.client.send(dialogue);
         Ok(())
     }
@@ -4833,6 +4965,7 @@ impl State {
         if changed {
             self.materials.clear(&mut self.client);
             self.plans = Default::default();
+            self.plan_draft = None;
             self.invalidate_memory_management();
             self.dialogue_retry.invalidate_conversation();
             self.project_reset = None;
@@ -5002,6 +5135,33 @@ fn restore_close_focus(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn selection_grant_requires_its_exact_ordinary_send_and_never_clears_on_old_reply() {
+        let context = host::ContextRef {
+            host_id: "host".into(),
+            pane_id: "pane".into(),
+            project_id: Some("project".into()),
+            task_id: None,
+            revision: 4,
+        };
+        let mut retry = DialogueRetry::default();
+        retry.submitted("grant-turn");
+        retry.selection_pending = Some("grant-turn".into());
+        retry.observe_conversation(&context, "conversation", Some("older"), true);
+        assert!(!retry.selection_granted);
+        assert!(retry.selection_pending.is_some());
+        retry.observe_conversation(&context, "conversation", Some("grant-turn"), false);
+        assert!(retry.selection_pending.is_some());
+        retry.observe_conversation(&context, "conversation", Some("grant-turn"), true);
+        assert!(retry.selection_granted);
+        assert!(retry.selection_pending.is_none());
+        retry.observe_conversation(&context, "conversation", None, false);
+        assert!(retry.selection_granted);
+        retry.begin_reset();
+        assert!(!retry.selection_granted);
+        assert!(retry.selection_pending.is_none());
+    }
+
     use super::*;
     #[test]
     fn read_only_registered_terminal_focus_is_not_an_editor() {

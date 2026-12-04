@@ -10,6 +10,7 @@ mod plan_messages;
 pub mod proposal;
 mod provider_card;
 pub use companion_client::plan_selection;
+pub mod plan_draft;
 pub mod plan_work_card;
 pub use companion_client::plans as plan_review;
 pub mod pty_session;
