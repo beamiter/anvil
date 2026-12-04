@@ -5,7 +5,9 @@
 //! is a label, and acting on it still takes the user's own explicit request.
 //! Notices are kept only for the context they were generated for: a project
 //! or pane change, lock, or disconnect clears them.
-use companion_protocol::{valid_notice, ContextRef, Notice, Reply, Request};
+use companion_protocol::{
+    is_plan_validation_notice, valid_notice, ContextRef, Notice, Reply, Request,
+};
 use std::collections::VecDeque;
 
 pub const MAX_NOTICES: usize = 4;
@@ -22,6 +24,9 @@ pub struct NoticeBoard {
 /// pane and task. Revision changes inside one project keep the notice.
 fn fits(n: &Notice, c: Option<&ContextRef>) -> bool {
     let Some(c) = c else { return false };
+    if is_plan_validation_notice(n) {
+        return &n.context == c;
+    }
     n.context.host_id == c.host_id
         && match (&n.context.project_id, &c.project_id) {
             (Some(a), Some(b)) => a == b,
@@ -197,6 +202,39 @@ mod tests {
         assert!(board.is_empty());
         board.observe(&project);
         assert!(board.is_empty());
+    }
+
+    #[test]
+    fn plan_validation_notices_reject_delayed_or_changed_exact_context() {
+        let original = context(Some("alpha"), "p", 1);
+        let Reply::CognitionNotice { notice: mut tagged } = notice("shared", original.clone())
+        else {
+            unreachable!()
+        };
+        tagged.evidence_refs = vec!["evt:plan-validation:operation:1".into()];
+        assert!(is_plan_validation_notice(&tagged));
+        assert!(valid_notice(&tagged));
+        for changed in [
+            context(Some("alpha"), "p2", 1),
+            context(Some("alpha"), "p", 2),
+            ContextRef {
+                task_id: Some("other".into()),
+                ..original.clone()
+            },
+        ] {
+            let mut board = NoticeBoard::default();
+            board.context_changed(&original);
+            board.observe(&Reply::CognitionNotice {
+                notice: tagged.clone(),
+            });
+            assert!(!board.is_empty());
+            board.context_changed(&changed);
+            assert!(board.is_empty());
+            board.observe(&Reply::CognitionNotice {
+                notice: tagged.clone(),
+            });
+            assert!(board.is_empty());
+        }
     }
 
     #[test]
