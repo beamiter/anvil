@@ -928,9 +928,11 @@ impl PreviewPanel {
             if !panel.source_tools.is_visible() {
                 return;
             }
-            let (_, by) = panel
-                .text
-                .window_to_buffer_coords(gtk4::TextWindowType::Widget, x as i32, y as i32);
+            let (_, by) = panel.text.window_to_buffer_coords(
+                gtk4::TextWindowType::Widget,
+                x as i32,
+                y as i32,
+            );
             let (iter, _) = panel.text.line_at_y(by);
             let target_line = (iter.line() + 1).max(1) as usize;
             panel.jump_to(target_line, None, false);
@@ -1123,10 +1125,7 @@ impl PreviewPanel {
 
     fn show_path(&self, path: &Path) {
         let value = display_path(path);
-        let name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&value);
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or(&value);
         self.filename.set_text(name);
         self.filename.set_tooltip_text(Some(&value));
         self.path.set_text(&value);
@@ -1237,10 +1236,7 @@ impl PreviewPanel {
                     let card = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
                     card.add_css_class("local-preview-md-code");
                     if !lang.is_empty() {
-                        let lang_lbl = gtk4::Label::builder()
-                            .label(&lang)
-                            .xalign(0.0)
-                            .build();
+                        let lang_lbl = gtk4::Label::builder().label(&lang).xalign(0.0).build();
                         lang_lbl.add_css_class("local-preview-md-code-lang");
                         card.append(&lang_lbl);
                     }
@@ -1496,7 +1492,7 @@ impl PreviewPanel {
             let result = match rx.try_recv() {
                 Ok(result) => result,
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    return gtk4::glib::ControlFlow::Continue
+                    return gtk4::glib::ControlFlow::Continue;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     Err(std::io::Error::other("Preview reader stopped"))
@@ -1591,22 +1587,20 @@ impl PreviewPanel {
                     self.markdown_toggle.set_active(false);
                 }
                 let showing_md = self.markdown_toggle.is_active() && lang.is_markdown();
-                self.body.set_visible_child_name(if showing_md {
-                    "markdown"
-                } else {
-                    "source"
-                });
+                self.body
+                    .set_visible_child_name(if showing_md { "markdown" } else { "source" });
                 self.zoom_bar.set_visible(false);
                 self.texture.replace(None);
                 self.picture.set_paintable(None::<&gtk4::gdk::Texture>);
                 self.copy_text.set_visible(!source.is_empty());
                 self.copy_line.set_visible(!source.is_empty());
                 self.copy_line.set_sensitive(false);
-                self.wrap_toggle.set_visible(!source.is_empty() && !showing_md);
-                self.source_tools.set_visible(!source.is_empty() && !showing_md);
-                self.find_tools.set_visible(
-                    !source.is_empty() && !showing_md && self.find.is_active(),
-                );
+                self.wrap_toggle
+                    .set_visible(!source.is_empty() && !showing_md);
+                self.source_tools
+                    .set_visible(!source.is_empty() && !showing_md);
+                self.find_tools
+                    .set_visible(!source.is_empty() && !showing_md && self.find.is_active());
                 let byte_size = format_byte_size(source.len());
                 if changed {
                     self.cancel_scroll();
