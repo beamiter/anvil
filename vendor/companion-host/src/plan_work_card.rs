@@ -7,7 +7,8 @@ use crate::{
 };
 use companion_client::plan_reports::{report_digest_valid, ReportBuffer, ReportCatalogBuffer};
 use companion_protocol::{
-    PlanRecoveryAction, PlanReportAction, PlanReportReleaseAction, RetainedPlanReportEntry,
+    PlanRecoveryAction, PlanReportAction, PlanReportRecoveryAction, PlanReportReleaseAction,
+    RetainedPlanReportEntry,
 };
 use serde::{Deserialize, Serialize, Serializer};
 use std::sync::Arc;
@@ -31,6 +32,15 @@ pub enum Action {
     ReleaseReport {
         plan_id: String,
         release_digest: String,
+    },
+    ExportReportRecovery {
+        plan_id: String,
+    },
+    CancelReportRecovery {
+        plan_id: String,
+    },
+    ClaimReportRecovery {
+        code: String,
     },
     SealReport {
         plan_id: String,
@@ -141,6 +151,17 @@ pub struct RetainedReportsView {
     pub release_supported: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub release_approval: Option<ReportReleaseApproval>,
+    #[serde(skip_serializing_if = "flag_off")]
+    pub recovery_supported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_offer: Option<ReportRecoveryCode>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct ReportRecoveryCode {
+    pub plan_id: String,
+    pub report_digest: String,
+    pub code: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -240,6 +261,12 @@ enum Operation {
         report_digest: String,
     },
     ReleaseReport(String),
+    ReportRecovery {
+        request_id: String,
+        action: PlanReportRecoveryAction,
+        plan_id: Option<String>,
+        report_digest: Option<String>,
+    },
     Create,
     Review(String),
     Bind(BindIntent),
@@ -259,7 +286,10 @@ enum Operation {
 
 impl Operation {
     fn is_report(&self) -> bool {
-        matches!(self, Self::ListReports(_) | Self::ReadReport { .. }) || self.is_report_release()
+        matches!(
+            self,
+            Self::ListReports(_) | Self::ReadReport { .. } | Self::ReportRecovery { .. }
+        ) || self.is_report_release()
     }
 
     fn is_report_release(&self) -> bool {
@@ -299,6 +329,7 @@ pub struct PlanWorkCard {
     recovery_offer: Option<ScopedRecoveryOffer>,
     report_scope: Option<(ContextRef, u64)>,
     retained_reports: RetainedReportsView,
+    retained_catalog_digest: Option<String>,
     prepared_retention: Option<PreparedRetention>,
 }
 
@@ -320,6 +351,7 @@ impl PlanWorkCard {
         if self.report_scope != scope {
             self.report_scope = scope;
             self.retained_reports = RetainedReportsView::default();
+            self.retained_catalog_digest = None;
             self.prepared_retention = None;
             if self.pending.as_ref().is_some_and(|pending| {
                 pending.operation.is_report() || pending.operation.is_retention()
@@ -423,6 +455,10 @@ impl PlanWorkCard {
                 reports.release_supported = host.gate.plan_report_release_supported();
                 if !reports.release_supported {
                     reports.release_approval = None;
+                }
+                reports.recovery_supported = host.gate.plan_report_recovery_supported();
+                if !reports.recovery_supported {
+                    reports.recovery_offer = None;
                 }
                 reports
             }),
@@ -562,6 +598,7 @@ impl PlanWorkCard {
                     return Err("This connection cannot browse retained reports.".into());
                 }
                 self.retained_reports = RetainedReportsView::default();
+                self.retained_catalog_digest = None;
                 let buffer = ReportCatalogBuffer::new(context.clone());
                 (
                     buffer.request(),
@@ -639,6 +676,87 @@ impl PlanWorkCard {
                     },
                     Operation::ReleaseReport(plan_id),
                     "Releasing report access…",
+                )
+            }
+            Action::ExportReportRecovery { ref plan_id }
+            | Action::CancelReportRecovery { ref plan_id } => {
+                if !host.gate.plan_report_recovery_supported() {
+                    return Err("This connection does not support report access recovery.".into());
+                }
+                let cancel = matches!(action, Action::CancelReportRecovery { .. });
+                let plan_id = plan_id.clone();
+                let entry = self
+                    .retained_reports
+                    .rows
+                    .iter()
+                    .find(|entry| entry.plan_id == plan_id)
+                    .ok_or("Select a report from this pane's retained catalog.")?;
+                let report_digest = entry.report_digest.clone();
+                let catalog_digest = self
+                    .retained_catalog_digest
+                    .clone()
+                    .ok_or("Load the current retained reports before reviewing report recovery.")?;
+                self.retained_reports.release_approval = None;
+                self.retained_reports.recovery_offer = None;
+                let request_id = recovery_request_id();
+                let (request, action, message) = if cancel {
+                    (
+                        Request::PlanReportRecoveryCancel {
+                            request_id: request_id.clone(),
+                            context: context.clone(),
+                            plan_id: plan_id.clone(),
+                            report_digest: report_digest.clone(),
+                            catalog_digest,
+                        },
+                        PlanReportRecoveryAction::Cancel,
+                        "Cancelling the report recovery code…",
+                    )
+                } else {
+                    (
+                        Request::PlanReportRecoveryExport {
+                            request_id: request_id.clone(),
+                            context: context.clone(),
+                            plan_id: plan_id.clone(),
+                            report_digest: report_digest.clone(),
+                            catalog_digest,
+                        },
+                        PlanReportRecoveryAction::Export,
+                        "Creating a report recovery code…",
+                    )
+                };
+                (
+                    request,
+                    Operation::ReportRecovery {
+                        request_id,
+                        action,
+                        plan_id: Some(plan_id),
+                        report_digest: Some(report_digest),
+                    },
+                    message,
+                )
+            }
+            Action::ClaimReportRecovery { code } => {
+                if !host.gate.plan_report_recovery_supported() {
+                    return Err("This connection does not support report access recovery.".into());
+                }
+                let code = code.trim().to_owned();
+                if !crate::valid_transfer_code(&code) {
+                    return Err("Enter the saved report recovery code for this project.".into());
+                }
+                let request_id = recovery_request_id();
+                (
+                    Request::PlanReportRecoveryClaim {
+                        request_id: request_id.clone(),
+                        context: context.clone(),
+                        code,
+                    },
+                    Operation::ReportRecovery {
+                        request_id,
+                        action: PlanReportRecoveryAction::Claim,
+                        plan_id: None,
+                        report_digest: None,
+                    },
+                    "Recovering report access…",
                 )
             }
             Action::Catalog => {
@@ -967,6 +1085,19 @@ impl PlanWorkCard {
             }
         }
         while let Some(reply) = host.take_plan() {
+            let report_request_id = match &reply {
+                Reply::PlanReportRecoveryOffer { request_id, .. }
+                | Reply::PlanReportRecoveryResult { request_id, .. } => Some(request_id),
+                _ => None,
+            };
+            if let Some(request_id) = report_request_id {
+                if let Some(pending) = self.pending.take_if(|pending| {
+                    Some(&pending.context) == context && matches!(&pending.operation, Operation::ReportRecovery { request_id: expected, .. } if expected == request_id)
+                }) {
+                    self.observe_report_recovery(pending, reply);
+                }
+                continue;
+            }
             let request_id = match &reply {
                 Reply::PlanRecoveryOffer { request_id, .. }
                 | Reply::PlanRecoveryResult { request_id, .. } => Some(request_id),
@@ -1074,6 +1205,10 @@ impl PlanWorkCard {
     }
 
     fn observe(&mut self, host: &mut SharedHost, pending: Pending, reply: Reply) {
+        if matches!(pending.operation, Operation::ReportRecovery { .. }) {
+            self.pending = Some(pending);
+            return;
+        }
         if pending.operation.is_report_release() {
             self.observe_report_release(pending, reply);
             return;
@@ -1330,6 +1465,80 @@ impl PlanWorkCard {
         }
     }
 
+    fn observe_report_recovery(&mut self, pending: Pending, reply: Reply) {
+        let Operation::ReportRecovery {
+            action,
+            plan_id: expected_id,
+            report_digest: expected_digest,
+            ..
+        } = pending.operation
+        else {
+            return;
+        };
+        match reply {
+            Reply::PlanReportRecoveryOffer {
+                context,
+                plan_id,
+                report_digest,
+                code,
+                ..
+            } if action == PlanReportRecoveryAction::Export
+                && Some(&plan_id) == expected_id.as_ref()
+                && Some(&report_digest) == expected_digest.as_ref()
+                && context == pending.context
+                && crate::valid_transfer_code(&code) =>
+            {
+                self.retained_reports.recovery_offer = Some(ReportRecoveryCode {
+                    plan_id,
+                    report_digest,
+                    code,
+                });
+                self.retained_reports.status =
+                    "Report recovery code created. Save it before closing this pane.".into();
+            }
+            Reply::PlanReportRecoveryResult {
+                context,
+                plan_id,
+                action: received,
+                status,
+                ..
+            } if context == pending.context && received == action => {
+                match (action, status.as_str(), plan_id) {
+                    (PlanReportRecoveryAction::Claim, "report_access_recovered", Some(_)) => {
+                        self.retained_catalog_digest = None;
+                        self.retained_reports = RetainedReportsView::default();
+                        self.retained_reports.status =
+                            "Report access recovered in this pane.".into();
+                    }
+                    (PlanReportRecoveryAction::Cancel, "report_recovery_cancelled", _) => {
+                        self.retained_reports.status = "Report recovery code cancelled.".into();
+                    }
+                    (_, "report_recovery_owner_connected", _) => {
+                        self.retained_reports.status =
+                            "Close the owning window before recovering report access.".into();
+                    }
+                    (_, "report_recovery_catalog_stale", _) => {
+                        self.retained_catalog_digest = None;
+                        self.retained_reports.status =
+                            "Retained reports changed. Load the catalog again.".into();
+                    }
+                    (_, "report_recovery_unavailable", _) => {
+                        self.retained_reports.status =
+                            "This report recovery request is unavailable in this pane.".into();
+                    }
+                    _ => {
+                        self.retained_reports.status =
+                            "Eva could not complete the report recovery request.".into()
+                    }
+                }
+            }
+            _ => {
+                self.retained_reports.status =
+                    "Eva returned an unexpected report recovery response.".into()
+            }
+        }
+    }
+
     fn observe_report_release(&mut self, pending: Pending, reply: Reply) {
         match (pending.operation, reply) {
             (
@@ -1390,6 +1599,7 @@ impl PlanWorkCard {
     }
 
     fn report_released(&mut self, plan_id: &str, report_digest: Option<&str>) {
+        self.retained_catalog_digest = None;
         let reports = &mut self.retained_reports;
         reports.rows.retain(|entry| {
             entry.plan_id != plan_id
@@ -1399,6 +1609,9 @@ impl PlanWorkCard {
         reports
             .release_approval
             .take_if(|approval| approval.plan_id == plan_id);
+        reports
+            .recovery_offer
+            .take_if(|offer| offer.plan_id == plan_id);
         if let Some(pending) = self.pending.take_if(|pending| match &pending.operation {
             Operation::ListReports(_) => true,
             Operation::ReadReport {
@@ -1410,6 +1623,9 @@ impl PlanWorkCard {
                 ..
             }
             | Operation::ReleaseReport(pending_id) => pending_id == plan_id,
+            Operation::ReportRecovery {
+                plan_id: Some(id), ..
+            } => id == plan_id,
             _ => false,
         }) {
             if matches!(pending.operation, Operation::ListReports(_)) {
@@ -1443,6 +1659,7 @@ impl PlanWorkCard {
             Operation::ListReports(mut buffer) => match buffer.page(reply) {
                 Ok(true) => {
                     let catalog = buffer.into_catalog().expect("validated catalog");
+                    self.retained_catalog_digest = Some(catalog.catalog_digest);
                     self.retained_reports.status = if catalog.reports.is_empty() {
                         "No retained reports in this pane.".into()
                     } else {

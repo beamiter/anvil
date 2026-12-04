@@ -2,7 +2,8 @@
 use super::gtk;
 use companion_host::{
     plan_work_card::{
-        Action, DraftTask, Proposal, ReportReleaseApproval, ReportRetentionView, Review, View,
+        Action, DraftTask, Proposal, ReportRecoveryCode, ReportReleaseApproval,
+        ReportRetentionView, Review, View,
     },
     ContextRef,
 };
@@ -53,6 +54,12 @@ struct Controls {
     confirm_release: gtk::CheckButton,
     release_report: gtk::Button,
     release_key: RefCell<Option<(String, String, String)>>,
+    report_recovery: gtk::Expander,
+    report_recovery_export: gtk::Button,
+    report_recovery_cancel: gtk::Button,
+    report_recovery_offer: gtk::Entry,
+    report_recovery_code: gtk::Entry,
+    report_recovery_claim: gtk::Button,
     recovery: gtk::Expander,
     recovery_export: gtk::Button,
     recovery_cancel: gtk::Button,
@@ -184,6 +191,7 @@ mod tests {
             status: String::new(),
             release_supported: true,
             release_approval: None,
+            ..Default::default()
         }));
         pane.render(Some(&scope), Some(model.clone()));
         select(&controls.report_list, "plan-unavailable");
@@ -363,6 +371,7 @@ mod tests {
             status: String::new(),
             release_supported: true,
             release_approval: None,
+            ..Default::default()
         }));
         pane.render(Some(&revised), Some(release.clone()));
         select(&controls.report_list, "plan-unavailable");
@@ -486,6 +495,103 @@ mod tests {
         assert!(
             controls.recovery_code.text().is_empty() && controls.recovery_offer.text().is_empty()
         );
+        let mut reports = view(Some(RetainedReportsView {
+            loaded: true,
+            rows: vec![RetainedPlanReportEntry {
+                plan_id: "plan-report-recovery".into(),
+                label: None,
+                report_digest: "c".repeat(64),
+                available: false,
+            }],
+            recovery_supported: true,
+            ..Default::default()
+        }));
+        pane.render(Some(&next_scope), Some(reports.clone()));
+        select(&controls.report_list, "plan-report-recovery");
+        assert!(!controls.read_report.is_sensitive());
+        assert!(controls.report_recovery_export.is_sensitive());
+        assert_eq!(actions.borrow().len(), 10);
+        controls.report_recovery_export.emit_clicked();
+        assert!(
+            matches!(&actions.borrow()[10], (9, Action::ExportReportRecovery { plan_id }) if plan_id == "plan-report-recovery")
+        );
+        let report_code = "3c".repeat(16);
+        reports.retained_reports.as_mut().unwrap().recovery_offer = Some(ReportRecoveryCode {
+            plan_id: "plan-report-recovery".into(),
+            report_digest: "c".repeat(64),
+            code: report_code.clone(),
+        });
+        pane.render(Some(&next_scope), Some(reports.clone()));
+        assert_eq!(controls.report_recovery_offer.text().as_str(), report_code);
+        assert!(!controls.report_recovery_offer.is_editable());
+        controls.report_list.widget.set_selected(0);
+        assert!(controls.report_recovery_offer.text().is_empty());
+        select(&controls.report_list, "plan-report-recovery");
+        reports
+            .retained_reports
+            .as_mut()
+            .unwrap()
+            .recovery_offer
+            .as_mut()
+            .unwrap()
+            .report_digest = "e".repeat(64);
+        pane.render(Some(&next_scope), Some(reports.clone()));
+        assert!(controls.report_recovery_offer.text().is_empty());
+        controls.report_recovery_cancel.emit_clicked();
+        assert_eq!(actions.borrow().len(), 11);
+        reports
+            .retained_reports
+            .as_mut()
+            .unwrap()
+            .recovery_offer
+            .as_mut()
+            .unwrap()
+            .report_digest = "c".repeat(64);
+        pane.render(Some(&next_scope), Some(reports));
+        controls.report_recovery_cancel.emit_clicked();
+        assert!(
+            matches!(&actions.borrow()[11], (9, Action::CancelReportRecovery { plan_id }) if plan_id == "plan-report-recovery")
+        );
+        let mut empty = view(Some(RetainedReportsView {
+            recovery_supported: true,
+            ..Default::default()
+        }));
+        pane.render(Some(&next_scope), Some(empty.clone()));
+        controls.report_recovery_code.set_text(&"AA".repeat(16));
+        assert!(!controls.report_recovery_claim.is_sensitive());
+        controls.report_recovery_claim.emit_clicked();
+        assert_eq!(actions.borrow().len(), 12);
+        let claim_report = "4d".repeat(16);
+        controls.report_recovery_code.set_text(&claim_report);
+        assert!(
+            controls.report_recovery_claim.is_sensitive(),
+            "empty catalogue can recover access"
+        );
+        controls.report_recovery_claim.emit_clicked();
+        assert!(
+            matches!(&actions.borrow()[12], (9, Action::ClaimReportRecovery { code }) if code == &claim_report)
+        );
+        empty.pending = true;
+        pane.render(Some(&next_scope), Some(empty.clone()));
+        controls.report_recovery_claim.emit_clicked();
+        assert_eq!(actions.borrow().len(), 13);
+        empty.pending = false;
+        let final_scope = ContextRef {
+            revision: 10,
+            ..next_scope
+        };
+        pane.render(Some(&final_scope), Some(empty.clone()));
+        assert!(controls.report_recovery_code.text().is_empty());
+        controls.report_recovery_code.set_text(&claim_report);
+        empty.retained_reports.as_mut().unwrap().recovery_supported = false;
+        pane.render(Some(&final_scope), Some(empty));
+        assert!(
+            controls.report_recovery_code.text().is_empty()
+                && controls.report_recovery_offer.text().is_empty()
+        );
+        controls.report_recovery_export.emit_clicked();
+        controls.report_recovery_claim.emit_clicked();
+        assert_eq!(actions.borrow().len(), 13);
         window.close();
     }
 }
@@ -608,6 +714,12 @@ impl PlanPane {
             confirm_release: gtk::CheckButton::with_label("Confirm release of report access"),
             release_report: gtk::Button::with_label("Release access"),
             release_key: RefCell::default(),
+            report_recovery: gtk::Expander::new(Some("Report access recovery")),
+            report_recovery_export: gtk::Button::with_label("Create report recovery code"),
+            report_recovery_cancel: gtk::Button::with_label("Cancel report recovery code"),
+            report_recovery_offer: entry("Saved report access recovery code", 32),
+            report_recovery_code: entry("Report access recovery code", 32),
+            report_recovery_claim: gtk::Button::with_label("Recover report access"),
             recovery: gtk::Expander::new(Some("Plan recovery")),
             recovery_export: gtk::Button::with_label("Create recovery code"),
             recovery_cancel: gtk::Button::with_label("Cancel recovery code"),
@@ -691,6 +803,20 @@ impl PlanPane {
         reports_panel.append(&controls.release_digest);
         reports_panel.append(&controls.confirm_release);
         reports_panel.append(&controls.release_report);
+        let report_recovery_panel = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        controls
+            .report_recovery
+            .set_child(Some(&report_recovery_panel));
+        let report_recovery_note = label();
+        report_recovery_note.set_text("Use this code after the original window disconnects.");
+        controls.report_recovery_offer.set_editable(false);
+        report_recovery_panel.append(&report_recovery_note);
+        report_recovery_panel.append(&controls.report_recovery_export);
+        report_recovery_panel.append(&controls.report_recovery_offer);
+        report_recovery_panel.append(&controls.report_recovery_cancel);
+        report_recovery_panel.append(&controls.report_recovery_code);
+        report_recovery_panel.append(&controls.report_recovery_claim);
+        reports_panel.append(&controls.report_recovery);
         reports_panel.append(&controls.report_status);
         reports_panel.append(&controls.report_title);
         reports_panel.append(&controls.report_scroll);
@@ -791,6 +917,54 @@ impl PlanPane {
             c.confirm_release.set_active(false);
             if let Some(action) = action {
                 c.dispatch(action);
+            }
+        });
+        connect(&controls.report_recovery_export, &controls, |c| {
+            let action = {
+                let view = c.view.borrow();
+                view.as_ref()
+                    .filter(|view| !view.pending)
+                    .and_then(|view| view.retained_reports.as_ref())
+                    .filter(|reports| reports.recovery_supported && reports.loaded)
+                    .and_then(|reports| {
+                        active(&c.report_list)
+                            .filter(|id| reports.rows.iter().any(|row| &row.plan_id == id))
+                    })
+                    .map(|plan_id| Action::ExportReportRecovery { plan_id })
+            };
+            if let Some(action) = action {
+                c.dispatch(action);
+            }
+        });
+        connect(&controls.report_recovery_cancel, &controls, |c| {
+            let action = {
+                let view = c.view.borrow();
+                view.as_ref()
+                    .filter(|view| !view.pending)
+                    .and_then(|view| c.report_recovery_offer(Some(view)))
+                    .map(|offer| Action::CancelReportRecovery {
+                        plan_id: offer.plan_id.clone(),
+                    })
+            };
+            if let Some(action) = action {
+                c.dispatch(action);
+            }
+        });
+        connect(&controls.report_recovery_claim, &controls, |c| {
+            let available = c
+                .view
+                .borrow()
+                .as_ref()
+                .filter(|view| !view.pending)
+                .and_then(|view| view.retained_reports.as_ref())
+                .is_some_and(|reports| reports.recovery_supported)
+                && c.scope
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|scope| scope.project_id.is_some());
+            let code = c.report_recovery_code.text().to_string();
+            if available && valid_recovery_code(&code) {
+                c.dispatch(Action::ClaimReportRecovery { code });
             }
         });
         connect(&controls.recovery_export, &controls, |c| {
@@ -1012,6 +1186,7 @@ impl PlanPane {
             &controls.transfer_destination,
             &controls.transfer_code,
             &controls.recovery_code,
+            &controls.report_recovery_code,
         ] {
             let weak = Rc::downgrade(&controls);
             input.connect_changed(move |_| {
@@ -1068,6 +1243,8 @@ impl PlanPane {
                         &reports.status,
                         reports.release_supported,
                         &reports.release_approval,
+                        reports.recovery_supported,
+                        &reports.recovery_offer,
                         reports.report.as_ref().map(|report| &report.plan_id),
                     )
                 }),
@@ -1137,6 +1314,9 @@ impl PlanPane {
 
 impl Controls {
     fn clear_reports(&self) {
+        self.report_recovery_code.set_text("");
+        self.report_recovery_offer.set_text("");
+        self.report_recovery.set_expanded(false);
         self.release_key.borrow_mut().take();
         self.confirm_release.set_active(false);
         self.release_digest.set_text("");
@@ -1187,6 +1367,20 @@ impl Controls {
             approval.plan_id == plan_id
                 && reports.rows.iter().any(|row| {
                     row.plan_id == approval.plan_id && row.report_digest == approval.report_digest
+                })
+        })
+    }
+
+    fn report_recovery_offer<'a>(&self, view: Option<&'a View>) -> Option<&'a ReportRecoveryCode> {
+        let plan_id = active(&self.report_list)?;
+        let reports = view?
+            .retained_reports
+            .as_ref()
+            .filter(|reports| reports.recovery_supported && reports.loaded)?;
+        reports.recovery_offer.as_ref().filter(|offer| {
+            offer.plan_id == plan_id
+                && reports.rows.iter().any(|row| {
+                    row.plan_id == offer.plan_id && row.report_digest == offer.report_digest
                 })
         })
     }
@@ -1425,6 +1619,46 @@ impl Controls {
         self.release_report
             .set_sensitive(!busy && approval.is_some() && self.confirm_release.is_active());
         let review = self.selected_review(view);
+        let report_recovery_supported = reports.is_some_and(|reports| reports.recovery_supported);
+        let report_offer = self.report_recovery_offer(view);
+        self.report_recovery.set_visible(report_recovery_supported);
+        if !report_recovery_supported {
+            if !self.report_recovery_code.text().is_empty() {
+                self.report_recovery_code.set_text("");
+            }
+            self.report_recovery.set_expanded(false);
+        }
+        let report_code = report_offer.map_or("", |offer| offer.code.as_str());
+        if self.report_recovery_offer.text().as_str() != report_code {
+            self.report_recovery_offer.set_text(report_code);
+        }
+        self.report_recovery_offer
+            .set_visible(report_offer.is_some());
+        self.report_recovery_export.set_sensitive(
+            !busy
+                && report_recovery_supported
+                && reports.is_some_and(|reports| {
+                    reports.loaded
+                        && active(&self.report_list)
+                            .is_some_and(|id| reports.rows.iter().any(|row| row.plan_id == id))
+                }),
+        );
+        self.report_recovery_cancel
+            .set_visible(report_offer.is_some());
+        self.report_recovery_cancel
+            .set_sensitive(!busy && report_offer.is_some());
+        self.report_recovery_code
+            .set_sensitive(!busy && report_recovery_supported);
+        self.report_recovery_claim.set_sensitive(
+            !busy
+                && report_recovery_supported
+                && self
+                    .scope
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|scope| scope.project_id.is_some())
+                && valid_recovery_code(self.report_recovery_code.text().as_str()),
+        );
         let recovery = view.and_then(|view| view.plan_recovery.as_ref());
         self.recovery.set_visible(recovery.is_some());
         if recovery.is_none() {

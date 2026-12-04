@@ -2,7 +2,8 @@
 //! them. Old pending tags survive context changes so a late legacy PlanResult
 //! cannot be mistaken for a new project's creation or retirement result.
 use companion_protocol::{
-    ContextRef, PlanRecoveryAction, PlanReportAction, PlanReportReleaseAction, Reply, Request,
+    ContextRef, PlanRecoveryAction, PlanReportAction, PlanReportRecoveryAction,
+    PlanReportReleaseAction, Reply, Request,
 };
 use std::collections::VecDeque;
 
@@ -14,6 +15,12 @@ struct Pending {
 }
 enum Expected {
     Catalog,
+    ReportRecovery {
+        request_id: String,
+        id: Option<String>,
+        report_digest: Option<String>,
+        action: PlanReportRecoveryAction,
+    },
     Recovery {
         request_id: String,
         id: Option<String>,
@@ -88,6 +95,49 @@ impl PlanMessages {
     pub fn request(&mut self, request: &Request) -> Result<(), ()> {
         let (context, kind) = match request {
             Request::PlanCatalog { context } => (context, Expected::Catalog),
+            Request::PlanReportRecoveryExport {
+                request_id,
+                context,
+                plan_id,
+                report_digest,
+                ..
+            } => (
+                context,
+                Expected::ReportRecovery {
+                    request_id: request_id.clone(),
+                    id: Some(plan_id.clone()),
+                    report_digest: Some(report_digest.clone()),
+                    action: PlanReportRecoveryAction::Export,
+                },
+            ),
+            Request::PlanReportRecoveryCancel {
+                request_id,
+                context,
+                plan_id,
+                report_digest,
+                ..
+            } => (
+                context,
+                Expected::ReportRecovery {
+                    request_id: request_id.clone(),
+                    id: Some(plan_id.clone()),
+                    report_digest: Some(report_digest.clone()),
+                    action: PlanReportRecoveryAction::Cancel,
+                },
+            ),
+            Request::PlanReportRecoveryClaim {
+                request_id,
+                context,
+                ..
+            } => (
+                context,
+                Expected::ReportRecovery {
+                    request_id: request_id.clone(),
+                    id: None,
+                    report_digest: None,
+                    action: PlanReportRecoveryAction::Claim,
+                },
+            ),
             Request::PlanRecoveryExport {
                 request_id,
                 context,
@@ -282,6 +332,8 @@ impl PlanMessages {
                 | Reply::PlanResult { .. }
                 | Reply::PlanSelectionResult { .. }
                 | Reply::PlanApprovalResult { .. }
+                | Reply::PlanReportRecoveryOffer { .. }
+                | Reply::PlanReportRecoveryResult { .. }
                 | Reply::PlanRecoveryOffer { .. }
                 | Reply::PlanRecoveryResult { .. }
                 | Reply::PlanTransferOffer { .. }
@@ -318,6 +370,13 @@ impl PlanMessages {
             return Ok(false);
         }
         let pending = match &reply {
+            Reply::PlanReportRecoveryOffer { request_id, .. }
+            | Reply::PlanReportRecoveryResult { request_id, .. } => {
+                let matching = self.pending.iter().position(|pending| {
+                    matches!(&pending.kind, Expected::ReportRecovery { request_id: expected, .. } if expected == request_id)
+                });
+                matching.and_then(|index| self.pending.remove(index))
+            }
             Reply::PlanRecoveryOffer { request_id, .. }
             | Reply::PlanRecoveryResult { request_id, .. } => {
                 let matching = self.pending.iter().position(|pending| {
@@ -331,6 +390,52 @@ impl PlanMessages {
             return Ok(false);
         };
         let matching = match (&pending.kind, &reply) {
+            (
+                Expected::ReportRecovery {
+                    request_id: expected_request,
+                    id: Some(id),
+                    report_digest: Some(expected_digest),
+                    action: PlanReportRecoveryAction::Export,
+                },
+                Reply::PlanReportRecoveryOffer {
+                    request_id,
+                    context,
+                    plan_id,
+                    report_digest,
+                    code,
+                },
+            ) => {
+                request_id == expected_request
+                    && context == &pending.context
+                    && id == plan_id
+                    && report_digest == expected_digest
+                    && companion_protocol::valid_transfer_code(code)
+            }
+            (
+                Expected::ReportRecovery {
+                    request_id: expected_request,
+                    id,
+                    action: expected,
+                    ..
+                },
+                Reply::PlanReportRecoveryResult {
+                    request_id,
+                    context,
+                    plan_id,
+                    action,
+                    ..
+                },
+            ) => {
+                request_id == expected_request
+                    && context == &pending.context
+                    && expected == action
+                    && match id {
+                        Some(expected) => plan_id.as_ref() == Some(expected),
+                        None => plan_id
+                            .as_ref()
+                            .is_none_or(|received| companion_protocol::identifier(received)),
+                    }
+            }
             (
                 Expected::Recovery {
                     request_id: expected_request,
@@ -601,6 +706,197 @@ mod tests {
             status: "plan_saved".into(),
         }
     }
+    fn report_recovery_request(scope: &ContextRef, action: PlanReportRecoveryAction) -> Request {
+        match action {
+            PlanReportRecoveryAction::Export => Request::PlanReportRecoveryExport {
+                request_id: "report-request".into(),
+                context: scope.clone(),
+                plan_id: "plan-1".into(),
+                report_digest: "a".repeat(64),
+                catalog_digest: "b".repeat(64),
+            },
+            PlanReportRecoveryAction::Cancel => Request::PlanReportRecoveryCancel {
+                request_id: "report-request".into(),
+                context: scope.clone(),
+                plan_id: "plan-1".into(),
+                report_digest: "a".repeat(64),
+                catalog_digest: "b".repeat(64),
+            },
+            PlanReportRecoveryAction::Claim => Request::PlanReportRecoveryClaim {
+                request_id: "report-request".into(),
+                context: scope.clone(),
+                code: "a".repeat(32),
+            },
+        }
+    }
+    #[test]
+    fn report_recovery_offers_match_request_plan_context_digest_and_kind() {
+        let scope = context("alpha");
+        for invalid in 0..5 {
+            let mut messages = PlanMessages::default();
+            messages.context_changed(&scope);
+            messages
+                .request(&report_recovery_request(
+                    &scope,
+                    PlanReportRecoveryAction::Export,
+                ))
+                .unwrap();
+            let mut offer = Reply::PlanReportRecoveryOffer {
+                request_id: "report-request".into(),
+                context: scope.clone(),
+                plan_id: "plan-1".into(),
+                report_digest: "a".repeat(64),
+                code: "b".repeat(32),
+            };
+            if let Reply::PlanReportRecoveryOffer {
+                request_id,
+                context,
+                plan_id,
+                report_digest,
+                ..
+            } = &mut offer
+            {
+                match invalid {
+                    1 => *request_id = "unknown-request".into(),
+                    2 => context.revision += 1,
+                    3 => *plan_id = "other-plan".into(),
+                    4 => *report_digest = "c".repeat(64),
+                    _ => {}
+                }
+            }
+            assert_eq!(messages.observe(offer, true).unwrap(), invalid == 0);
+        }
+        let mut messages = PlanMessages::default();
+        messages.context_changed(&scope);
+        messages
+            .request(&report_recovery_request(
+                &scope,
+                PlanReportRecoveryAction::Cancel,
+            ))
+            .unwrap();
+        assert!(!messages
+            .observe(
+                Reply::PlanReportRecoveryOffer {
+                    request_id: "report-request".into(),
+                    context: scope,
+                    plan_id: "plan-1".into(),
+                    report_digest: "a".repeat(64),
+                    code: "b".repeat(32)
+                },
+                true
+            )
+            .unwrap());
+    }
+    #[test]
+    fn report_recovery_reordered_replies_preserve_unknown_and_distinct_pending_requests() {
+        let scope = context("alpha");
+        let mut messages = PlanMessages::default();
+        messages.context_changed(&scope);
+        messages
+            .request(&report_recovery_request(
+                &scope,
+                PlanReportRecoveryAction::Claim,
+            ))
+            .unwrap();
+        let mut second = report_recovery_request(&scope, PlanReportRecoveryAction::Claim);
+        if let Request::PlanReportRecoveryClaim { request_id, .. } = &mut second {
+            *request_id = "second-request".into();
+        }
+        messages.request(&second).unwrap();
+        let mut reply = Reply::PlanReportRecoveryResult {
+            request_id: "unknown-request".into(),
+            context: scope.clone(),
+            plan_id: Some("plan-1".into()),
+            action: PlanReportRecoveryAction::Claim,
+            status: "claimed".into(),
+        };
+        assert!(!messages.observe(reply.clone(), true).unwrap());
+        if let Reply::PlanReportRecoveryResult { request_id, .. } = &mut reply {
+            *request_id = "second-request".into();
+        }
+        assert!(messages.observe(reply.clone(), true).unwrap());
+        assert_eq!(messages.take(), Some(reply.clone()));
+        if let Reply::PlanReportRecoveryResult { request_id, .. } = &mut reply {
+            *request_id = "report-request".into();
+        }
+        assert!(messages.observe(reply.clone(), true).unwrap());
+        assert_eq!(messages.take(), Some(reply));
+        let mut active = recovery_request(&scope, PlanRecoveryAction::Claim);
+        if let Request::PlanRecoveryClaim { request_id, .. } = &mut active {
+            *request_id = "report-request".into();
+        }
+        messages.request(&active).unwrap();
+        assert!(!messages
+            .observe(
+                Reply::PlanReportRecoveryResult {
+                    request_id: "report-request".into(),
+                    context: scope.clone(),
+                    plan_id: None,
+                    action: PlanReportRecoveryAction::Claim,
+                    status: "unavailable".into()
+                },
+                true
+            )
+            .unwrap());
+        assert!(messages
+            .observe(
+                Reply::PlanRecoveryResult {
+                    request_id: "report-request".into(),
+                    context: scope,
+                    plan_id: None,
+                    action: PlanRecoveryAction::Claim,
+                    status: "unavailable".into()
+                },
+                true
+            )
+            .unwrap());
+    }
+    #[test]
+    fn report_recovery_rejects_wrong_actions_and_context_aba() {
+        let scope = context("alpha");
+        for action in [
+            PlanReportRecoveryAction::Export,
+            PlanReportRecoveryAction::Cancel,
+            PlanReportRecoveryAction::Claim,
+        ] {
+            let mut messages = PlanMessages::default();
+            messages.context_changed(&scope);
+            messages
+                .request(&report_recovery_request(&scope, action))
+                .unwrap();
+            let mut result = Reply::PlanReportRecoveryResult {
+                request_id: "report-request".into(),
+                context: scope.clone(),
+                plan_id: Some("plan-1".into()),
+                action,
+                status: "status".into(),
+            };
+            if let Reply::PlanReportRecoveryResult {
+                action: received, ..
+            } = &mut result
+            {
+                *received = if action == PlanReportRecoveryAction::Claim {
+                    PlanReportRecoveryAction::Cancel
+                } else {
+                    PlanReportRecoveryAction::Claim
+                };
+            }
+            assert!(!messages.observe(result.clone(), true).unwrap());
+            messages
+                .request(&report_recovery_request(&scope, action))
+                .unwrap();
+            messages.context_changed(&context("beta"));
+            messages.context_changed(&scope);
+            if let Reply::PlanReportRecoveryResult {
+                action: received, ..
+            } = &mut result
+            {
+                *received = action;
+            }
+            assert!(!messages.observe(result, true).unwrap());
+        }
+    }
+
     fn recovery_request(scope: &ContextRef, action: PlanRecoveryAction) -> Request {
         match action {
             PlanRecoveryAction::Export => Request::PlanRecoveryExport {

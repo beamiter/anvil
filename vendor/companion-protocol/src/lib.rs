@@ -104,6 +104,8 @@ pub enum HostFeature {
     PlanReportReleaseV1,
     /// Durable explicitly issued active-plan recovery tickets. Requires delegation.
     PlanRecoveryV1,
+    /// Durable recovery tickets for exact retained report grants. Requires retained reads.
+    PlanReportRecoveryV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
@@ -151,7 +153,9 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
     {
         return false;
     }
-    if (features.contains(&PlanReportRetentionV1) || features.contains(&PlanReportReleaseV1))
+    if (features.contains(&PlanReportRetentionV1)
+        || features.contains(&PlanReportReleaseV1)
+        || features.contains(&PlanReportRecoveryV1))
         && !features.contains(&RetainedPlanReportsV1)
     {
         return false;
@@ -189,6 +193,7 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         PlanReportRetentionV1,
         PlanReportReleaseV1,
         PlanRecoveryV1,
+        PlanReportRecoveryV1,
     ] {
         if remaining.first() == Some(&optional) {
             remaining = &remaining[1..];
@@ -1029,6 +1034,25 @@ pub enum Request {
         plan_id: String,
         digest: String,
     },
+    PlanReportRecoveryExport {
+        request_id: String,
+        context: ContextRef,
+        plan_id: String,
+        report_digest: String,
+        catalog_digest: String,
+    },
+    PlanReportRecoveryCancel {
+        request_id: String,
+        context: ContextRef,
+        plan_id: String,
+        report_digest: String,
+        catalog_digest: String,
+    },
+    PlanReportRecoveryClaim {
+        request_id: String,
+        context: ContextRef,
+        code: String,
+    },
     /// Explicitly issue a durable ticket for this reviewed active plan.
     PlanRecoveryExport {
         request_id: String,
@@ -1222,6 +1246,14 @@ pub struct PlanCatalogEntry {
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+pub enum PlanReportRecoveryAction {
+    Export,
+    Cancel,
+    Claim,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum PlanRecoveryAction {
     Export,
     Cancel,
@@ -1301,6 +1333,20 @@ pub enum Reply {
         offset: u32,
         nodes: Vec<PlanNodeView>,
         next_offset: Option<u32>,
+    },
+    PlanReportRecoveryOffer {
+        request_id: String,
+        context: ContextRef,
+        plan_id: String,
+        report_digest: String,
+        code: String,
+    },
+    PlanReportRecoveryResult {
+        request_id: String,
+        context: ContextRef,
+        plan_id: Option<String>,
+        action: PlanReportRecoveryAction,
+        status: String,
     },
     PlanRecoveryOffer {
         request_id: String,
@@ -2048,6 +2094,34 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
         {
             return Err("invalid_plan_request".into());
         }
+        Request::PlanReportRecoveryExport {
+            request_id,
+            context,
+            plan_id,
+            report_digest,
+            catalog_digest,
+        }
+        | Request::PlanReportRecoveryCancel {
+            request_id,
+            context,
+            plan_id,
+            report_digest,
+            catalog_digest,
+        } if !identifier(request_id)
+            || !valid_context(context)
+            || !identifier(plan_id)
+            || !digest_hex(report_digest)
+            || !digest_hex(catalog_digest) =>
+        {
+            return Err("invalid_plan_report_recovery".into());
+        }
+        Request::PlanReportRecoveryClaim {
+            request_id,
+            context,
+            code,
+        } if !identifier(request_id) || !valid_context(context) || !valid_transfer_code(code) => {
+            return Err("invalid_plan_report_recovery".into());
+        }
         Request::PlanRecoveryExport {
             request_id,
             context,
@@ -2485,6 +2559,41 @@ mod tests {
     }
 
     #[test]
+    fn report_recovery_requests_require_exact_report_catalog_and_request_identity() {
+        let wire = |body: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({
+                "protocol_version":1,"event_id":"report-recovery","source_id":"host","source_seq":1,
+                "boot_id":"boot","session_id":"session","body":body
+            }))
+            .unwrap()
+        };
+        let context = serde_json::json!({"host_id":"host","pane_id":"pane","task_id":null,"project_id":"project","revision":7});
+        for kind in ["plan_report_recovery_export", "plan_report_recovery_cancel"] {
+            let request = serde_json::json!({"type":kind,"request_id":"request-1","context":context,
+                "plan_id":"plan-1","report_digest":"a".repeat(64),"catalog_digest":"b".repeat(64)});
+            assert!(decode(&wire(request.clone())).is_ok());
+            for field in ["report_digest", "catalog_digest"] {
+                let mut invalid = request.clone();
+                invalid[field] = serde_json::json!("A".repeat(64));
+                assert!(decode(&wire(invalid)).is_err());
+            }
+            let mut invalid = request;
+            invalid["request_id"] = serde_json::json!("bad request");
+            assert!(decode(&wire(invalid)).is_err());
+        }
+        let claim = serde_json::json!({"type":"plan_report_recovery_claim","request_id":"request-1","context":context,"code":"a".repeat(32)});
+        assert!(decode(&wire(claim.clone())).is_ok());
+        for code in ["", "a", &"A".repeat(32), &"a".repeat(33)] {
+            let mut invalid = claim.clone();
+            invalid["code"] = serde_json::json!(code);
+            assert!(decode(&wire(invalid)).is_err());
+        }
+        let mut invalid = claim;
+        invalid["context"]["host_id"] = serde_json::json!("bad host");
+        assert!(decode(&wire(invalid)).is_err());
+    }
+
+    #[test]
     fn plan_recovery_requests_bind_scope_evidence_and_canonical_code() {
         let wire = |body: serde_json::Value| {
             serde_json::to_vec(&serde_json::json!({
@@ -2879,6 +2988,28 @@ mod tests {
 #[cfg(test)]
 mod host_feature_tests {
     use super::*;
+
+    #[test]
+    fn report_recovery_requires_retained_reads_and_can_skip_active_recovery() {
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            CognitionDelegationV1,
+            RetainedPlanReportsV1,
+            PlanReportRecoveryV1,
+        ];
+        assert!(valid_host_features(&features));
+        assert!(valid_host_features(&features[..features.len() - 1]));
+        features.retain(|feature| *feature != RetainedPlanReportsV1);
+        assert!(!valid_host_features(&features));
+        features.insert(6, RetainedPlanReportsV1);
+        features.swap(6, 7);
+        assert!(!valid_host_features(&features));
+    }
 
     #[test]
     fn plan_recovery_requires_delegation_and_preserves_feature_order() {
