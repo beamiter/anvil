@@ -302,7 +302,7 @@ struct PreviewPanel {
     find_previous: gtk4::Button,
     find_next: gtk4::Button,
     matches: RefCell<SourceMatches>,
-    zoom_bar: gtk4::Box,
+    zoom_bar: gtk4::FlowBox,
     zoom: gtk4::DropDown,
     checker_toggle: gtk4::ToggleButton,
     texture: RefCell<Option<gtk4::gdk::Texture>>,
@@ -578,7 +578,13 @@ impl PreviewPanel {
         find_tools.append(&find_count);
         find_tools.set_visible(false);
 
-        let zoom_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        let zoom_bar = gtk4::FlowBox::builder()
+            .min_children_per_line(1)
+            .max_children_per_line(4)
+            .column_spacing(4)
+            .row_spacing(4)
+            .selection_mode(gtk4::SelectionMode::None)
+            .build();
         let zoom_out = gtk4::Button::with_label("−");
         zoom_out.set_tooltip_text(Some("Zoom out"));
         let zoom_labels = ImageZoom::OPTIONS.map(|zoom| zoom.to_string());
@@ -2137,7 +2143,10 @@ mod tests {
             .unwrap();
         state.present_source(&stack, ReadTarget::exact(image_path), None);
         let image = state.current.borrow().as_ref().unwrap().clone();
-        wait("image read", &|| image.loaded.get());
+        wait("image read and allocation", &|| {
+            image.loaded.get() && image.image_scroll.width() > 0
+        });
+        assert_eq!(window.width(), 280);
         assert_eq!(image.status.text(), "640 × 480 pixels");
         assert_eq!(
             image.image_scroll.hscrollbar_policy(),
