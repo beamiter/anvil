@@ -1256,6 +1256,10 @@ fn install_bound(
     source_count.set_xalign(0.);
     source_count.set_visible(false);
     conversation_controls.append(&source_count);
+    let compacted_count = gtk::Label::new(None);
+    compacted_count.set_xalign(0.);
+    compacted_count.set_visible(false);
+    conversation_controls.append(&compacted_count);
     let source_list = gtk::Expander::new(Some("Earlier exchanges used"));
     source_list.set_visible(false);
     let source_text = gtk::Label::new(None);
@@ -1554,10 +1558,14 @@ fn install_bound(
     let mut displayed_sources = None;
     let clear_source_preview = {
         let source_count = source_count.clone();
+        let compacted_count = compacted_count.clone();
         let source_list = source_list.clone();
         let source_text = source_text.clone();
         move || {
             source_count.set_visible(false);
+            compacted_count.set_text("");
+            compacted_count.set_tooltip_text(None);
+            compacted_count.set_visible(false);
             source_list.set_visible(false);
             source_list.set_expanded(false);
             source_text.set_text("");
@@ -1826,6 +1834,7 @@ fn install_bound(
             turn_id,
             used_turn_ids,
             used_turns,
+            used_compacted_turn_ids,
             ..
         }) = s.client.take_conversation()
         {
@@ -1886,6 +1895,15 @@ fn install_bound(
                 if turn_id.is_none() || is_active {
                     displayed_sources = None;
                     clear_source_preview();
+                }
+                if is_active && !paused && !used_compacted_turn_ids.is_empty() {
+                    compacted_count.set_text(&format!(
+                        "Earlier exchanges compacted: {}",
+                        used_compacted_turn_ids.len()
+                    ));
+                    compacted_count.set_tooltip_text(Some(&used_compacted_turn_ids.join("\n")));
+                    compacted_count.set_visible(true);
+                    displayed_sources = turn_id.clone();
                 }
                 if is_active && !paused && !used_turn_ids.is_empty() {
                     // SharedHost supplies text only after validating the negotiated turn IDs.

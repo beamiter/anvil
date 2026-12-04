@@ -81,6 +81,9 @@ pub enum HostFeature {
     /// Native authors can request and display an exact typed memory review.
     /// Requires memory management metadata so edits can retain the saved kind.
     MemoryTypedV1,
+    /// Bounded excerpts from older exchanges with explicit source IDs.
+    /// Requires conversation sources and context.
+    ConversationCompactionV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
@@ -101,6 +104,9 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
     if (features.contains(&ConversationTransferV1) || features.contains(&ConversationSourcesV1))
         && !features.contains(&ConversationContextV1)
     {
+        return false;
+    }
+    if features.contains(&ConversationCompactionV1) && !features.contains(&ConversationSourcesV1) {
         return false;
     }
     if features.contains(&WaylandOwnerLocationV1) && !features.contains(&OwnerDiagnosticsV1) {
@@ -127,6 +133,7 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         MemoryConfidenceV1,
         WorkspaceContextV1,
         MemoryTypedV1,
+        ConversationCompactionV1,
     ] {
         if remaining.first() == Some(&optional) {
             remaining = &remaining[1..];
@@ -1374,6 +1381,8 @@ pub enum Reply {
         used_turn_ids: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         used_turns: Vec<HistorySource>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        used_compacted_turn_ids: Vec<String>,
     },
     ConversationTransfer {
         context: ContextRef,
@@ -2292,6 +2301,26 @@ mod tests {
 #[cfg(test)]
 mod host_feature_tests {
     use super::*;
+
+    #[test]
+    fn compaction_requires_context_and_sources_in_negotiated_order() {
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            ConversationContextV1,
+            ConversationCompactionV1,
+        ];
+        assert!(!valid_host_features(&features));
+        features.insert(6, ConversationSourcesV1);
+        assert!(valid_host_features(&features));
+        features.swap(6, 7);
+        assert!(!valid_host_features(&features));
+    }
+
     #[test]
     fn notice_feature_extends_the_ordered_chain_only() {
         use HostFeature::*;
