@@ -2,7 +2,8 @@
 //! Observed identity, context and digest are retained unchanged until explicit
 //! confirmation. This controller creates only read/proof/retirement requests.
 use companion_protocol::{
-    identifier, valid_context, ContextRef, PlanNodeView, PreparedGoalCheck, Reply, Request,
+    identifier, valid_context, ContextRef, PlanNodeView, PlanRepairFailure, PreparedGoalCheck,
+    Reply, Request,
 };
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -42,6 +43,8 @@ pub struct ReviewedPlan {
     graph: Value,
     nodes: Vec<PlanNodeView>,
     prepared_goal_checks: Vec<PreparedGoalCheck>,
+    repair_failures: Option<Vec<PlanRepairFailure>>,
+    repair_snapshot: Option<String>,
     digest: Option<String>,
     evidence_digest: String,
 }
@@ -64,6 +67,9 @@ impl ReviewedPlan {
     pub fn prepared_goal_checks(&self) -> &[PreparedGoalCheck] {
         &self.prepared_goal_checks
     }
+    pub fn repair_failures(&self) -> Option<&[PlanRepairFailure]> {
+        self.repair_failures.as_deref()
+    }
     pub fn nodes(&self) -> &[PlanNodeView] {
         &self.nodes
     }
@@ -79,6 +85,7 @@ impl ReviewedPlan {
 #[derive(Default)]
 pub struct PlanController {
     prepared_goal_evidence_enabled: bool,
+    repair_evidence_enabled: bool,
     expected: Option<(String, ContextRef)>,
     collecting: Option<ReviewedPlan>,
     next_offset: Option<u32>,
@@ -149,12 +156,24 @@ fn proof_valid(node: &PlanNodeView, context: &ContextRef, require_terminal: bool
     }
 }
 impl PlanController {
+    pub fn set_repair_evidence_enabled(&mut self, enabled: bool) {
+        if self.repair_evidence_enabled != enabled {
+            *self = Self {
+                prepared_goal_evidence_enabled: self.prepared_goal_evidence_enabled,
+                repair_evidence_enabled: enabled,
+                ..Self::default()
+            };
+        }
+        self.repair_evidence_enabled = enabled;
+    }
+
     /// Enable only for a peer that negotiated the additive proof-page extension.
     /// Legacy/CLI controllers keep their original None-only wire path.
     pub fn set_prepared_goal_evidence_enabled(&mut self, enabled: bool) {
         if self.prepared_goal_evidence_enabled != enabled {
             *self = Self {
                 prepared_goal_evidence_enabled: enabled,
+                repair_evidence_enabled: self.repair_evidence_enabled,
                 ..Self::default()
             };
         }
@@ -257,6 +276,18 @@ impl PlanController {
 
     /// Return the next digest-bound proof page request, if one is needed.
     pub fn observe(&mut self, reply: &Reply) -> Result<Option<Request>, PlanReviewError> {
+        let result = self.observe_inner(reply);
+        if result.is_err()
+            && (self.repair_evidence_enabled || matches!(reply, Reply::PlanRepairProofPage { .. }))
+        {
+            self.collecting = None;
+            self.reviewed = None;
+            self.expected = None;
+            self.next_offset = None;
+        }
+        result
+    }
+    fn observe_inner(&mut self, reply: &Reply) -> Result<Option<Request>, PlanReviewError> {
         let Some((expected_id, expected_context)) = &self.expected else {
             return Ok(None);
         };
@@ -314,6 +345,8 @@ impl PlanController {
                     graph,
                     nodes: nodes.clone(),
                     prepared_goal_checks: Vec::new(),
+                    repair_failures: self.repair_evidence_enabled.then(Vec::new),
+                    repair_snapshot: None,
                     digest: retirement_digest.clone(),
                     evidence_digest: evidence_digest
                         .clone()
@@ -330,6 +363,16 @@ impl PlanController {
                 nodes,
                 next_offset,
                 prepared_goal_checks,
+            }
+            | Reply::PlanRepairProofPage {
+                plan_id,
+                context,
+                digest,
+                offset,
+                nodes,
+                next_offset,
+                prepared_goal_checks,
+                ..
             } if plan_id == expected_id => {
                 let review = self
                     .collecting
@@ -348,6 +391,63 @@ impl PlanController {
                     || *next_offset != (end < review.nodes.len()).then_some(end as u32)
                 {
                     return Err(PlanReviewError::UnexpectedEvidence);
+                }
+                match (self.repair_evidence_enabled, reply) {
+                    (false, Reply::PlanProofPage { .. }) => {}
+                    (
+                        true,
+                        Reply::PlanRepairProofPage {
+                            repair_snapshot,
+                            repair_failures,
+                            ..
+                        },
+                    ) => {
+                        if !digest_valid(repair_snapshot)
+                            || review
+                                .repair_snapshot
+                                .as_ref()
+                                .is_some_and(|old| old != repair_snapshot)
+                            || (*offset != 0 && review.repair_snapshot.is_none())
+                            || repair_failures.len() > nodes.len()
+                        {
+                            return Err(PlanReviewError::UnexpectedEvidence);
+                        }
+                        let accumulated = review
+                            .repair_failures
+                            .as_mut()
+                            .ok_or(PlanReviewError::UnexpectedEvidence)?;
+                        let mut ids: BTreeSet<_> =
+                            accumulated.iter().map(|f| f.node_id.clone()).collect();
+                        let mut operations: BTreeSet<_> =
+                            accumulated.iter().map(|f| f.operation_id.clone()).collect();
+                        for failure in repair_failures {
+                            if !digest_valid(&failure.repair_digest)
+                                || failure.validation_attempt == 0
+                                || failure.exit_code == 0
+                                || !identifier(&failure.operation_id)
+                                || !ids.insert(failure.node_id.clone())
+                                || !operations.insert(failure.operation_id.clone())
+                                || !nodes.iter().any(|node| {
+                                    node.node_id == failure.node_id
+                                        && node.operation_id.as_deref()
+                                            == Some(failure.operation_id.as_str())
+                                        && matches!(
+                                            node.state.as_str(),
+                                            "failed" | "unknown" | "in_flight"
+                                        )
+                                        && node
+                                            .proof
+                                            .as_ref()
+                                            .is_some_and(|proof| proof.task_id.is_some())
+                                })
+                            {
+                                return Err(PlanReviewError::UnexpectedEvidence);
+                            }
+                        }
+                        accumulated.extend_from_slice(repair_failures);
+                        review.repair_snapshot = Some(repair_snapshot.clone());
+                    }
+                    _ => return Err(PlanReviewError::UnexpectedEvidence),
                 }
                 let checks = match (self.prepared_goal_evidence_enabled, prepared_goal_checks) {
                     (false, None) => &[][..],
@@ -412,6 +512,17 @@ impl PlanController {
             .collecting
             .as_ref()
             .ok_or(PlanReviewError::UnexpectedEvidence)?;
+        if self.repair_evidence_enabled {
+            return Ok(Some(Request::PlanRepairProofRead {
+                plan_id: review.plan_id.clone(),
+                context: review.context.clone(),
+                digest: review.evidence_digest.clone(),
+                offset: self
+                    .next_offset
+                    .ok_or(PlanReviewError::UnexpectedEvidence)?,
+                repair_snapshot: review.repair_snapshot.clone(),
+            }));
+        }
         Ok(Some(Request::PlanProofRead {
             plan_id: review.plan_id.clone(),
             context: review.context.clone(),
@@ -617,6 +728,107 @@ mod tests {
             .begin_review("plan-fixture".into(), context())
             .unwrap();
     }
+    fn failed_node(index: usize) -> PlanNodeView {
+        let mut node = proved(node(index));
+        node.state = "failed".into();
+        let proof = node.proof.as_mut().unwrap();
+        proof.owner_state = "failed".into();
+        proof.receipt.as_mut().unwrap().verified = false;
+        node
+    }
+    fn repair_page(offset: u32, end: usize, snapshot: &str) -> Reply {
+        Reply::PlanRepairProofPage {
+            context: context(),
+            plan_id: "plan-fixture".into(),
+            digest: "e".repeat(64),
+            offset,
+            nodes: (offset as usize..end).map(failed_node).collect(),
+            next_offset: (end < 9).then_some(end as u32),
+            repair_snapshot: snapshot.into(),
+            prepared_goal_checks: None,
+            repair_failures: (offset as usize..end)
+                .map(|i| PlanRepairFailure {
+                    node_id: format!("node-{i}"),
+                    operation_id: format!("op-{i}"),
+                    repair_digest: "b".repeat(64),
+                    validation_attempt: 1,
+                    exit_code: 7,
+                })
+                .collect(),
+        }
+    }
+    #[test]
+    fn repair_evidence_pages_are_snapshot_bound_and_published_only_complete() {
+        let mut c = PlanController::default();
+        c.set_repair_evidence_enabled(true);
+        begin(&mut c);
+        let first = c
+            .observe(&base((0..9).map(failed_node).collect(), None))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            first,
+            Request::PlanRepairProofRead {
+                offset: 0,
+                repair_snapshot: None,
+                ..
+            }
+        ));
+        let next = c
+            .observe(&repair_page(0, 8, &"a".repeat(64)))
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(next, Request::PlanRepairProofRead { offset: 8, repair_snapshot: Some(ref snapshot), .. } if snapshot == &"a".repeat(64))
+        );
+        assert!(c.reviewed().is_none());
+        c.observe(&repair_page(8, 9, &"a".repeat(64))).unwrap();
+        assert_eq!(c.reviewed().unwrap().repair_failures().unwrap().len(), 9);
+    }
+    #[test]
+    fn repair_evidence_rejects_replacement_malformed_rows_and_legacy_mixing() {
+        for invalid in 0..8 {
+            let mut c = PlanController::default();
+            c.set_repair_evidence_enabled(true);
+            begin(&mut c);
+            c.observe(&base((0..9).map(failed_node).collect(), None))
+                .unwrap();
+            c.observe(&repair_page(0, 8, &"a".repeat(64))).unwrap();
+            let mut page = repair_page(8, 9, &"a".repeat(64));
+            if let Reply::PlanRepairProofPage {
+                repair_snapshot,
+                repair_failures,
+                ..
+            } = &mut page
+            {
+                match invalid {
+                    0 => *repair_snapshot = "c".repeat(64),
+                    1 => repair_failures[0].validation_attempt = 0,
+                    2 => repair_failures[0].exit_code = 0,
+                    3 => repair_failures[0].repair_digest = "A".repeat(64),
+                    4 => repair_failures[0].node_id = "node-0".into(),
+                    5 => repair_failures[0].operation_id = "op-0".into(),
+                    6 => repair_failures.push(repair_failures[0].clone()),
+                    _ => {}
+                }
+            }
+            if invalid == 7 {
+                page = checked_page(8, vec![failed_node(8)], None, None);
+            }
+            assert!(matches!(
+                c.observe(&page),
+                Err(PlanReviewError::UnexpectedEvidence)
+            ));
+            assert!(c.reviewed().is_none());
+            assert!(
+                c.observe(&repair_page(8, 9, &"a".repeat(64)))
+                    .unwrap()
+                    .is_none(),
+                "rejected collection cannot resume"
+            );
+        }
+    }
+
     #[test]
     fn complete_proof_pages_preserve_exact_selected_context_and_digest() {
         let mut controller = PlanController::default();

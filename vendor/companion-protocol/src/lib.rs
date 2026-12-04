@@ -114,6 +114,8 @@ pub enum HostFeature {
     PlanNodePreparationV1,
     /// Saved-goal verdicts included in scoped plan proof pages. Requires delegation.
     PlanPreparedGoalEvidenceV1,
+    /// Review a snapshot of authenticated failures and prepare from one exact receipt.
+    PlanRepairEvidenceV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
@@ -150,6 +152,9 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
     if features.contains(&TransferredDialogueHistoryV1)
         && !features.contains(&ConversationTransferV1)
     {
+        return false;
+    }
+    if features.contains(&PlanRepairEvidenceV1) && !features.contains(&PlanRepairV1) {
         return false;
     }
     if features.contains(&ConversationCompactionV1) && !features.contains(&ConversationSourcesV1) {
@@ -216,6 +221,7 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         TransferredDialogueHistoryV1,
         PlanNodePreparationV1,
         PlanPreparedGoalEvidenceV1,
+        PlanRepairEvidenceV1,
     ] {
         if remaining.first() == Some(&optional) {
             remaining = &remaining[1..];
@@ -1057,6 +1063,15 @@ pub enum Request {
         digest: String,
         offset: u32,
     },
+    /// The first page identifies the complete failure snapshot. Each continuation pins it.
+    PlanRepairProofRead {
+        context: ContextRef,
+        plan_id: String,
+        digest: String,
+        offset: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repair_snapshot: Option<String>,
+    },
     /// Persist this exact reviewed verified plan report without replaying work.
     PlanReportSeal {
         context: ContextRef,
@@ -1159,6 +1174,14 @@ pub enum Request {
         plan_id: String,
         node_id: String,
         evidence_digest: String,
+    },
+    /// Prepare a proposal from the exact failed validation receipt in the review.
+    PlanRepairProposeReviewed {
+        context: ContextRef,
+        plan_id: String,
+        node_id: String,
+        evidence_digest: String,
+        repair_digest: String,
     },
     /// Prepare review data for one exact ready node. This is not approval.
     PlanPrepareNode {
@@ -1413,6 +1436,16 @@ pub struct PreparedGoalCheck {
     pub verdict: PreparedGoalVerdict,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PlanRepairFailure {
+    pub node_id: String,
+    pub operation_id: String,
+    pub repair_digest: String,
+    pub validation_attempt: u64,
+    pub exit_code: i32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reply {
@@ -1435,6 +1468,18 @@ pub enum Reply {
         offset: u32,
         nodes: Vec<PlanNodeView>,
         next_offset: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prepared_goal_checks: Option<Vec<PreparedGoalCheck>>,
+    },
+    PlanRepairProofPage {
+        plan_id: String,
+        context: ContextRef,
+        digest: String,
+        offset: u32,
+        nodes: Vec<PlanNodeView>,
+        next_offset: Option<u32>,
+        repair_snapshot: String,
+        repair_failures: Vec<PlanRepairFailure>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prepared_goal_checks: Option<Vec<PreparedGoalCheck>>,
     },
@@ -2115,6 +2160,23 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
         {
             return Err("invalid_plan_proof_request".into());
         }
+        Request::PlanRepairProofRead {
+            context,
+            plan_id,
+            digest,
+            offset,
+            repair_snapshot,
+        } if !valid_context(context)
+            || !identifier(plan_id)
+            || !digest_hex(digest)
+            || !matches!(*offset, 0 | 8 | 16 | 24)
+            || match repair_snapshot {
+                None => *offset != 0,
+                Some(snapshot) => *offset == 0 || !digest_hex(snapshot),
+            } =>
+        {
+            return Err("invalid_plan_repair_proof_request".into());
+        }
         Request::PlanReportSeal {
             context,
             plan_id,
@@ -2207,6 +2269,22 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
         } if !valid_context(context)
             || !identifier(plan_id)
             || !digest_hex(evidence_digest)
+            || node_id.trim().is_empty()
+            || node_id.len() > 192
+            || node_id.chars().any(char::is_control) =>
+        {
+            return Err("invalid_plan_repair_request".into());
+        }
+        Request::PlanRepairProposeReviewed {
+            context,
+            plan_id,
+            node_id,
+            evidence_digest,
+            repair_digest,
+        } if !valid_context(context)
+            || !identifier(plan_id)
+            || !digest_hex(evidence_digest)
+            || !digest_hex(repair_digest)
             || node_id.trim().is_empty()
             || node_id.len() > 192
             || node_id.chars().any(char::is_control) =>
@@ -3870,6 +3948,84 @@ mod host_feature_tests {
             valid_host_features(&features),
             "dropping the unsupported tail preserves legacy negotiation"
         );
+    }
+
+    #[test]
+    fn reviewed_repairs_require_legacy_repair_capability_before_the_evidence_tail() {
+        use HostFeature::*;
+        let capabilities = [
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            CognitionDelegationV1,
+            PlanRepairV1,
+            PlanPreparedGoalEvidenceV1,
+            PlanRepairEvidenceV1,
+        ];
+        assert!(valid_host_features(&capabilities));
+        assert!(valid_host_features(&capabilities[..8]));
+        let mut missing = capabilities.to_vec();
+        missing.remove(6);
+        assert!(!valid_host_features(&missing));
+        let mut unordered = capabilities;
+        unordered.swap(7, 8);
+        assert!(!valid_host_features(&unordered));
+        assert_eq!(
+            serde_json::to_value(PlanRepairEvidenceV1).unwrap(),
+            "plan_repair_evidence_v1"
+        );
+    }
+
+    #[test]
+    fn repair_proof_continuations_and_reviewed_proposals_require_exact_digests() {
+        let wire = |body: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({
+                "protocol_version":1, "event_id":"repair", "source_id":"host", "source_seq":1,
+                "boot_id":"boot", "session_id":"session", "body":body
+            }))
+            .unwrap()
+        };
+        let context = serde_json::json!({
+            "host_id":"host","pane_id":"pane","task_id":null,"project_id":"project","revision":7
+        });
+        let page = serde_json::json!({"type":"plan_repair_proof_read","context":context,
+            "plan_id":"plan","digest":"c".repeat(64),"offset":0});
+        let initial = decode(&wire(page.clone())).unwrap().body;
+        assert!(matches!(
+            initial,
+            Request::PlanRepairProofRead {
+                repair_snapshot: None,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(initial).unwrap(), page);
+        for (offset, snapshot) in [
+            (0, Some("f".repeat(64))),
+            (8, None),
+            (1, Some("f".repeat(64))),
+            (32, Some("f".repeat(64))),
+            (16, Some("f".repeat(63))),
+        ] {
+            let mut invalid = page.clone();
+            invalid["offset"] = offset.into();
+            invalid["repair_snapshot"] = serde_json::json!(snapshot);
+            assert!(decode(&wire(invalid)).is_err());
+        }
+        let mut continuation = page;
+        continuation["offset"] = 8.into();
+        continuation["repair_snapshot"] = "d".repeat(64).into();
+        assert!(decode(&wire(continuation)).is_ok());
+
+        let mut prepare = serde_json::json!({"type":"plan_repair_propose_reviewed",
+            "context":context,"plan_id":"plan","node_id":"verify",
+            "evidence_digest":"c".repeat(64),"repair_digest":"e".repeat(64)});
+        let request = decode(&wire(prepare.clone())).unwrap().body;
+        assert!(matches!(request, Request::PlanRepairProposeReviewed { .. }));
+        assert_eq!(serde_json::to_value(request).unwrap(), prepare);
+        prepare["repair_digest"] = "f".repeat(63).into();
+        assert!(decode(&wire(prepare)).is_err());
     }
 
     #[test]

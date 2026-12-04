@@ -264,15 +264,30 @@ pub struct Review {
     pub nodes: Vec<PlanNodeView>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub prepared_goal_checks: Vec<crate::PreparedGoalCheck>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repair_failures: Option<Vec<crate::PlanRepairFailure>>,
     pub retirement_digest: Option<String>,
 }
 
 impl Review {
     /// Display a repair control for a current reviewed node with an executor task.
     pub fn can_propose_repair(&self, node: &PlanNodeView) -> bool {
-        self.nodes.contains(node) && repair_candidate(node)
+        self.nodes.contains(node)
+            && match &self.repair_failures {
+                Some(_) => self.repair_failure(node).is_some(),
+                None => repair_candidate(node),
+            }
     }
 
+    pub fn repair_failure(&self, node: &PlanNodeView) -> Option<&crate::PlanRepairFailure> {
+        if !self.nodes.contains(node) || !repair_candidate(node) {
+            return None;
+        }
+        self.repair_failures.as_ref()?.iter().find(|failure| {
+            failure.node_id == node.node_id
+                && node.operation_id.as_deref() == Some(failure.operation_id.as_str())
+        })
+    }
     pub fn prepared_goal_label(&self, node: &PlanNodeView) -> Option<&'static str> {
         let operation = node.operation_id.as_deref()?;
         node.proof.as_ref()?;
@@ -373,6 +388,7 @@ pub struct PlanWorkCard {
     pending: Option<Pending>,
     controller: PlanController,
     prepared_goal_review_scope: Option<(ContextRef, u64, u64)>,
+    repair_review_scope: Option<(ContextRef, u64, u64)>,
     selection: PlanSelectionController,
     status: String,
     saved_plan: Option<String>,
@@ -479,6 +495,24 @@ impl PlanWorkCard {
                     review.prepared_goal_checks().to_vec()
                 } else {
                     Vec::new()
+                },
+                repair_failures: if host.gate.plan_repair_evidence_supported() {
+                    Some(
+                        if self.repair_review_scope.as_ref().is_some_and(
+                            |(scope, generation, withdrawal)| {
+                                scope == context
+                                    && *generation == host.gate.connection_generation()
+                                    && *withdrawal == host.work_card_withdrawal_generation()
+                                    && host.gate.admits_work_card()
+                            },
+                        ) {
+                            review.repair_failures().unwrap_or_default().to_vec()
+                        } else {
+                            Vec::new()
+                        },
+                    )
+                } else {
+                    None
                 },
                 retirement_digest: review.retirement_digest().map(str::to_owned),
             });
@@ -922,6 +956,15 @@ impl PlanWorkCard {
                 )
             }
             Action::Review { plan_id } => {
+                self.repair_review_scope = host.gate.plan_repair_evidence_supported().then(|| {
+                    (
+                        context.clone(),
+                        host.gate.connection_generation(),
+                        host.work_card_withdrawal_generation(),
+                    )
+                });
+                self.controller
+                    .set_repair_evidence_enabled(host.gate.plan_repair_evidence_supported());
                 self.prepared_goal_review_scope =
                     host.gate.plan_prepared_goal_evidence_supported().then(|| {
                         (
@@ -949,6 +992,16 @@ impl PlanWorkCard {
                 )
             }
             Action::ProposeRepair { plan_id, node_id } => {
+                if host.gate.plan_repair_evidence_supported()
+                    != self
+                        .controller
+                        .reviewed()
+                        .is_some_and(|review| review.repair_failures().is_some())
+                {
+                    return Err(
+                        "Repair evidence capability changed. Review this plan again.".into(),
+                    );
+                }
                 if !host.gate.plan_repair_supported() {
                     return Err("This coordinator has not negotiated plan repair proposals.".into());
                 }
@@ -1197,6 +1250,27 @@ impl PlanWorkCard {
 
     pub fn drain(&mut self, host: &mut SharedHost, context: Option<&ContextRef>, now: Instant) {
         self.sync_report_scope(host, context);
+        if self
+            .repair_review_scope
+            .as_ref()
+            .is_some_and(|(scope, generation, withdrawal)| {
+                context != Some(scope)
+                    || *generation != host.gate.connection_generation()
+                    || *withdrawal != host.work_card_withdrawal_generation()
+                    || !host.gate.admits_work_card()
+                    || !host.gate.plan_repair_evidence_supported()
+            })
+        {
+            self.repair_review_scope = None;
+            self.controller = PlanController::default();
+            if self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| matches!(pending.operation, Operation::Review(_)))
+            {
+                self.pending = None;
+            }
+        }
         if self.prepared_goal_review_scope.as_ref().is_some_and(
             |(scope, generation, withdrawal)| {
                 context != Some(scope)
@@ -2060,6 +2134,21 @@ fn repair_request(
         .reviewed()
         .filter(|review| review.plan_id() == plan_id && review.context() == context)
         .ok_or("Review this plan in the current project before preparing a repair.")?;
+    if let Some(failures) = review.repair_failures() {
+        let failure = failures
+            .iter()
+            .find(|failure| failure.node_id == node_id)
+            .ok_or(
+                "Review a node with an authenticated failed validation before preparing a repair.",
+            )?;
+        return Ok(Request::PlanRepairProposeReviewed {
+            context: review.context().clone(),
+            plan_id,
+            node_id,
+            evidence_digest: review.evidence_digest().into(),
+            repair_digest: failure.repair_digest.clone(),
+        });
+    }
     if !review
         .nodes()
         .iter()
@@ -2213,15 +2302,33 @@ mod repair_tests {
     fn repair_controls_follow_the_exact_reviewed_executor_task() {
         let controller = reviewed();
         let observed = controller.reviewed().unwrap();
-        let review = Review {
+        let mut review = Review {
             plan_id: observed.plan_id().into(),
             graph: observed.graph().clone(),
             nodes: observed.nodes().to_vec(),
+            repair_failures: None,
             prepared_goal_checks: vec![],
             retirement_digest: None,
         };
         let node = &review.nodes[0];
         assert!(review.can_propose_repair(node));
+        let node = node.clone();
+        review.repair_failures = Some(vec![]);
+        assert!(
+            !review.can_propose_repair(&node),
+            "negotiated empty evidence overrides legacy heuristic"
+        );
+        review.repair_failures = Some(vec![crate::PlanRepairFailure {
+            node_id: node.node_id.clone(),
+            operation_id: node.operation_id.clone().unwrap(),
+            repair_digest: "a".repeat(64),
+            validation_attempt: 2,
+            exit_code: 7,
+        }]);
+        assert!(review.can_propose_repair(&node));
+        assert_eq!(review.repair_failure(&node).unwrap().validation_attempt, 2);
+        review.repair_failures = None;
+        let node = &node;
 
         let mut stale = node.clone();
         stale.proof.as_mut().unwrap().report_revision += 1;
@@ -2402,6 +2509,7 @@ mod preparation_tests {
                 graph: serde_json::json!({}),
                 nodes: vec![node.clone()],
                 retirement_digest: None,
+                repair_failures: None,
                 prepared_goal_checks: vec![crate::PreparedGoalCheck {
                     node_id: "node".into(),
                     operation_id: "op".into(),

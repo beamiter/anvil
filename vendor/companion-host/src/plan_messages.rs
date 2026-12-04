@@ -60,6 +60,12 @@ enum Expected {
         digest: String,
         offset: u32,
     },
+    RepairProof {
+        id: String,
+        digest: String,
+        offset: u32,
+        snapshot: Option<String>,
+    },
     Create,
     Result(String),
     Selection {
@@ -265,6 +271,21 @@ impl PlanMessages {
             Request::PlanRead { context, plan_id } | Request::PlanReview { context, plan_id } => {
                 (context, Expected::View(plan_id.clone()))
             }
+            Request::PlanRepairProofRead {
+                context,
+                plan_id,
+                digest,
+                offset,
+                repair_snapshot,
+            } => (
+                context,
+                Expected::RepairProof {
+                    id: plan_id.clone(),
+                    digest: digest.clone(),
+                    offset: *offset,
+                    snapshot: repair_snapshot.clone(),
+                },
+            ),
             Request::PlanProofRead {
                 context,
                 plan_id,
@@ -317,7 +338,10 @@ impl PlanMessages {
                 (context, Expected::Claim(code.clone()))
             }
             Request::PlanCreate { context, .. } => (context, Expected::Create),
-            Request::PlanRepairPropose {
+            Request::PlanRepairProposeReviewed {
+                context, plan_id, ..
+            }
+            | Request::PlanRepairPropose {
                 context, plan_id, ..
             }
             | Request::PlanRetire {
@@ -354,6 +378,7 @@ impl PlanMessages {
                 | Reply::RetainedPlanReportReleased { .. }
                 | Reply::PlanView { .. }
                 | Reply::PlanProofPage { .. }
+                | Reply::PlanRepairProofPage { .. }
                 | Reply::PlanResult { .. }
                 | Reply::PlanSelectionResult { .. }
                 | Reply::PlanApprovalResult { .. }
@@ -395,6 +420,38 @@ impl PlanMessages {
             return Ok(false);
         }
         let pending = match &reply {
+            Reply::PlanRepairProofPage {
+                context,
+                plan_id,
+                digest,
+                offset,
+                repair_snapshot,
+                ..
+            } => {
+                if !enabled
+                    || self.context.as_ref() != Some(context)
+                    || repair_snapshot.len() != 64
+                    || !repair_snapshot
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                {
+                    return Ok(false);
+                }
+                let index = self.pending.iter().position(|pending| {
+                    pending.generation == self.generation && pending.context == *context
+                        && matches!(&pending.kind, Expected::RepairProof { id, digest: expected_digest, offset: expected_offset, snapshot }
+                            if id == plan_id && expected_digest == digest && expected_offset == offset
+                                && match snapshot { Some(expected) => expected == repair_snapshot, None => *offset == 0 })
+                });
+                index.and_then(|index| self.pending.remove(index))
+            }
+            Reply::PlanProofPage { .. }
+                if self.pending.front().is_some_and(|pending| {
+                    matches!(pending.kind, Expected::RepairProof { .. })
+                }) =>
+            {
+                None
+            }
             Reply::PlanNodePreparationResult {
                 request_id,
                 context,
@@ -642,6 +699,30 @@ impl PlanMessages {
                 },
             ) => id == plan_id && context == &pending.context,
             (
+                Expected::RepairProof {
+                    id,
+                    digest,
+                    offset,
+                    snapshot,
+                },
+                Reply::PlanRepairProofPage {
+                    plan_id,
+                    context,
+                    digest: received_digest,
+                    offset: received_offset,
+                    repair_snapshot,
+                    ..
+                },
+            ) => {
+                id == plan_id
+                    && context == &pending.context
+                    && digest == received_digest
+                    && offset == received_offset
+                    && snapshot
+                        .as_ref()
+                        .is_none_or(|expected| expected == repair_snapshot)
+            }
+            (
                 Expected::Proof { id, digest, offset },
                 Reply::PlanProofPage {
                     plan_id,
@@ -717,7 +798,10 @@ impl PlanMessages {
                         && status == "plan_saved")
             }
             (
-                Expected::View(id) | Expected::Result(id) | Expected::Proof { id, .. },
+                Expected::View(id)
+                | Expected::Result(id)
+                | Expected::Proof { id, .. }
+                | Expected::RepairProof { id, .. },
                 Reply::PlanResult {
                     plan_id: Some(received),
                     ..
@@ -1740,6 +1824,74 @@ mod tests {
             .unwrap();
         assert!(queue.take().is_none());
     }
+    #[test]
+    fn repair_proof_pages_match_route_snapshot_context_and_pending_generation() {
+        let mut queue = PlanMessages::default();
+        let ctx = context("source");
+        queue.context_changed(&ctx);
+        let request = Request::PlanRepairProofRead {
+            context: ctx.clone(),
+            plan_id: "plan".into(),
+            digest: "a".repeat(64),
+            offset: 8,
+            repair_snapshot: Some("b".repeat(64)),
+        };
+        queue.request(&request).unwrap();
+        let reply = Reply::PlanRepairProofPage {
+            context: ctx.clone(),
+            plan_id: "plan".into(),
+            digest: "a".repeat(64),
+            offset: 8,
+            nodes: vec![],
+            next_offset: None,
+            repair_snapshot: "b".repeat(64),
+            repair_failures: vec![],
+            prepared_goal_checks: None,
+        };
+        let mut wrong = reply.clone();
+        if let Reply::PlanRepairProofPage {
+            repair_snapshot, ..
+        } = &mut wrong
+        {
+            *repair_snapshot = "c".repeat(64);
+        }
+        assert!(!queue.observe(wrong, true).unwrap());
+        assert!(!queue
+            .observe(
+                Reply::PlanProofPage {
+                    context: ctx.clone(),
+                    plan_id: "plan".into(),
+                    digest: "a".repeat(64),
+                    offset: 8,
+                    nodes: vec![],
+                    next_offset: None,
+                    prepared_goal_checks: None
+                },
+                true
+            )
+            .unwrap());
+        assert!(queue.observe(reply.clone(), true).unwrap());
+        assert!(queue.take().is_some());
+        queue.request(&request).unwrap();
+        assert!(queue
+            .observe(
+                Reply::PlanResult {
+                    plan_id: Some("plan".into()),
+                    status: "plan_repair_evidence_stale".into()
+                },
+                true
+            )
+            .unwrap());
+        assert!(matches!(queue.take(), Some(Reply::PlanResult { .. })));
+        assert!(
+            !queue.observe(reply.clone(), true).unwrap(),
+            "stale result consumes the request"
+        );
+        queue.request(&request).unwrap();
+        queue.withdrawn();
+        assert!(!queue.observe(reply, true).unwrap());
+    }
+
     #[test]
     fn repair_result_is_bound_to_original_work_card_generation() {
         let mut queue = PlanMessages::default();

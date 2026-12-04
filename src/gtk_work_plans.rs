@@ -337,6 +337,7 @@ mod tests {
         }];
         current.review = Some(Review {
             plan_id: "plan".into(),
+            repair_failures: None,
             prepared_goal_checks: Vec::new(),
             graph: serde_json::json!({"tasks":[]}),
             nodes: vec![
@@ -505,13 +506,46 @@ mod tests {
             plan_id: "plan".into(),
             graph: serde_json::json!({"tasks":[{"id":"verify","role":"testing","description":"Untrusted intended verification","dependencies":[]}]}),
             nodes: vec![node],
+            repair_failures: None,
             prepared_goal_checks: vec![],
             retirement_digest: None,
         });
         pane.render(Some(&scope), Some(current.clone()));
         let c = &pane.0;
         select(&c.list, "plan");
+        assert_eq!(
+            c.repair_buttons.borrow().len(),
+            1,
+            "legacy offer remains available"
+        );
+        current.review.as_mut().unwrap().repair_failures = Some(vec![]);
+        pane.render(Some(&scope), Some(current.clone()));
+        assert!(
+            c.repair_buttons.borrow().is_empty(),
+            "negotiated empty evidence hides the offer"
+        );
+        current.review.as_mut().unwrap().repair_failures =
+            Some(vec![companion_host::PlanRepairFailure {
+                node_id: "verify".into(),
+                operation_id: "operation".into(),
+                repair_digest: "a".repeat(64),
+                validation_attempt: 1,
+                exit_code: 7,
+            }]);
+        pane.render(Some(&scope), Some(current.clone()));
         assert_eq!(c.repair_buttons.borrow().len(), 1);
+        let line = c.repair_actions.first_child().unwrap();
+        let attempt = line
+            .first_child()
+            .unwrap()
+            .next_sibling()
+            .unwrap()
+            .downcast::<gtk::Label>()
+            .unwrap();
+        assert_eq!(
+            attempt.text().as_str(),
+            "Validation attempt 1 failed (exit 7)"
+        );
         assert!(actions.borrow().is_empty());
         assert!(!c.approve.is_sensitive());
         let old = c.repair_buttons.borrow()[0].clone();
@@ -526,17 +560,34 @@ mod tests {
         old.emit_clicked();
         assert_eq!(actions.borrow().len(), 1);
         current.pending = false;
-        current.review.as_mut().unwrap().nodes[0]
-            .proof
+        let failure = &mut current
+            .review
             .as_mut()
             .unwrap()
-            .report_revision += 1;
+            .repair_failures
+            .as_mut()
+            .unwrap()[0];
+        failure.validation_attempt = 2;
+        failure.repair_digest = "b".repeat(64);
+        // Node state and proof remain identical; only authoritative failed attempt changes.
         pane.render(Some(&scope), Some(current.clone()));
         old.emit_clicked();
         assert_eq!(
             actions.borrow().len(),
             1,
-            "detached old proof cannot request a fresh repair"
+            "detached old attempt cannot request the newer same-state repair"
+        );
+        let line = c.repair_actions.first_child().unwrap();
+        let attempt = line
+            .first_child()
+            .unwrap()
+            .next_sibling()
+            .unwrap()
+            .downcast::<gtk::Label>()
+            .unwrap();
+        assert_eq!(
+            attempt.text().as_str(),
+            "Validation attempt 2 failed (exit 7)"
         );
         let fresh = c.repair_buttons.borrow()[0].clone();
         fresh.emit_clicked();
@@ -714,6 +765,7 @@ mod tests {
         });
         active.review = Some(Review {
             plan_id: "plan-available".into(),
+            repair_failures: None,
             prepared_goal_checks: Vec::new(),
             graph: serde_json::json!({"tasks": []}),
             nodes: Vec::new(),
@@ -873,6 +925,7 @@ mod tests {
         });
         recovery.review = Some(Review {
             plan_id: "plan-active".into(),
+            repair_failures: None,
             prepared_goal_checks: Vec::new(),
             graph: serde_json::json!({"tasks": []}),
             nodes: Vec::new(),
@@ -2198,6 +2251,16 @@ impl Controls {
             )));
             let line = row();
             line.append(&gtk::Label::new(Some(&node.node_id)));
+            if let Some(failure) = review.repair_failure(node) {
+                let label = gtk::Label::new(Some(&format!(
+                    "Validation attempt {} failed (exit {})",
+                    failure.validation_attempt, failure.exit_code
+                )));
+                label.set_wrap(true);
+                label.set_xalign(0.0);
+                label.set_selectable(true);
+                line.append(&label);
+            }
             line.append(&button);
             let weak = Rc::downgrade(self);
             let expected_scope = scope.clone();
