@@ -22,6 +22,15 @@ const ROLES: [(&str, &str); 6] = [
     ("optimization", "Optimization"),
 ];
 
+fn preparation_allowed(
+    supported: bool,
+    pending: bool,
+    binding_prepared: Option<bool>,
+    selected_ready: bool,
+) -> bool {
+    supported && !pending && binding_prepared != Some(false) && selected_ready
+}
+
 fn append_reviewed_tasks(
     authored: &[DraftTask],
     proposed: &[DraftTask],
@@ -56,6 +65,7 @@ struct Controls {
     suggestion: Picker,
     suggestion_text: gtk::Label,
     bind: gtk::Button,
+    prepare: gtk::Button,
     bound: gtk::Label,
     approve: gtk::Button,
     confirm_retirement: gtk::CheckButton,
@@ -143,6 +153,7 @@ mod tests {
             rows: Vec::new(),
             loaded: true,
             pending: false,
+            preparation_supported: false,
             status: String::new(),
             saved_plan: None,
             review: None,
@@ -272,6 +283,104 @@ mod tests {
             appended.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
             ["manual", "proposed"]
         );
+    }
+
+    #[test]
+    fn preparation_gate_preserves_legacy_binding_and_allows_only_prepared_replacement() {
+        assert!(preparation_allowed(true, false, None, true));
+        assert!(preparation_allowed(true, false, Some(true), true));
+        assert!(!preparation_allowed(true, false, Some(false), true));
+        assert!(!preparation_allowed(false, false, Some(true), true));
+        assert!(!preparation_allowed(true, true, Some(true), true));
+        assert!(!preparation_allowed(true, false, None, false));
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn ready_node_preparation_needs_no_suggestion_and_never_approves_automatically() {
+        gtk::init().expect("GTK display");
+        let parent = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let observed = actions.clone();
+        let pane = PlanPane::attach(
+            &parent,
+            Rc::new(move |revision, action| {
+                observed.borrow_mut().push((revision, action));
+                Ok(())
+            }),
+        );
+        let scope = ContextRef {
+            host_id: "host".into(),
+            pane_id: "pane".into(),
+            project_id: Some("project".into()),
+            task_id: None,
+            revision: 7,
+        };
+        let mut current = view(None);
+        current.preparation_supported = true;
+        current.rows = vec![PlanCatalogEntry {
+            plan_id: "plan".into(),
+            label: "Plan".into(),
+            state: "ready".into(),
+            origin: scope.clone(),
+            control: None,
+            node_count: 2,
+            counts: None,
+            retirable: false,
+            detail: None,
+        }];
+        current.review = Some(Review {
+            plan_id: "plan".into(),
+            graph: serde_json::json!({"tasks":[]}),
+            nodes: vec![
+                companion_host::PlanNodeView {
+                    node_id: "ready".into(),
+                    state: "ready".into(),
+                    operation_id: None,
+                    proof: None,
+                },
+                companion_host::PlanNodeView {
+                    node_id: "blocked".into(),
+                    state: "blocked".into(),
+                    operation_id: None,
+                    proof: None,
+                },
+            ],
+            retirement_digest: None,
+        });
+        pane.render(Some(&scope), Some(current.clone()));
+        let c = &pane.0;
+        select(&c.list, "plan");
+        select(&c.target, "ready");
+        c.update_buttons();
+        assert!(c.prepare.is_visible());
+        assert!(c.prepare.is_sensitive());
+        assert!(c.target.widget.is_visible());
+        assert!(!c.bind.is_sensitive());
+        assert!(!c.approve.is_sensitive());
+        assert!(actions.borrow().is_empty());
+        c.prepare.emit_clicked();
+        assert!(
+            matches!(&actions.borrow()[0],(7,Action::PrepareNode{plan_id,node_id}) if plan_id=="plan" && node_id=="ready")
+        );
+        current.pending = true;
+        pane.render(Some(&scope), Some(current.clone()));
+        c.prepare.emit_clicked();
+        assert_eq!(actions.borrow().len(), 1);
+        current.pending = false;
+        current.preparation_supported = false;
+        pane.render(Some(&scope), Some(current.clone()));
+        c.prepare.emit_clicked();
+        assert!(!c.prepare.is_visible());
+        assert_eq!(actions.borrow().len(), 1);
+        current.preparation_supported = true;
+        current.review.as_mut().unwrap().nodes[0].state = "in_flight".into();
+        pane.render(Some(&scope), Some(current));
+        c.prepare.emit_clicked();
+        assert_eq!(actions.borrow().len(), 1);
+        pane.render(None, None);
+        c.prepare.emit_clicked();
+        assert_eq!(actions.borrow().len(), 1);
     }
 
     fn contents(controls: &Controls) -> String {
@@ -845,6 +954,7 @@ impl PlanPane {
             suggestion: picker("Eva task suggestion"),
             suggestion_text: label(),
             bind: gtk::Button::with_label("Bind suggestion"),
+            prepare: gtk::Button::with_label("Prepare task draft"),
             bound: label(),
             approve: gtk::Button::with_label("Approve task for this node"),
             confirm_retirement: gtk::CheckButton::with_label("Confirm retirement of reviewed plan"),
@@ -938,6 +1048,7 @@ impl PlanPane {
         body.append(&controls.suggestion.widget);
         body.append(&controls.suggestion_text);
         body.append(&controls.bind);
+        body.append(&controls.prepare);
         body.append(&controls.bound);
         body.append(&controls.approve);
         body.append(&controls.confirm_retirement);
@@ -1186,6 +1297,11 @@ impl PlanPane {
         connect(&controls.review, &controls, |c| {
             if let Some(plan_id) = active(&c.list) {
                 c.dispatch(Action::Review { plan_id });
+            }
+        });
+        connect(&controls.prepare, &controls, |c| {
+            if let Some(action) = c.preparation_action() {
+                c.dispatch(action);
             }
         });
         connect(&controls.bind, &controls, |c| {
@@ -1736,6 +1852,34 @@ impl Controls {
             .filter(|retention| retention.plan_id == review.plan_id)
     }
 
+    fn preparation_action(&self) -> Option<Action> {
+        let view = self.view.borrow();
+        let view = view.as_ref()?;
+        let scope = self.scope.borrow();
+        let scope = scope.as_ref()?;
+        if scope.project_id.as_deref() != Some(view.project_id.as_str()) {
+            return None;
+        }
+        let review = self.selected_review(Some(view))?;
+        let node_id = active(&self.target)?;
+        let ready = review
+            .nodes
+            .iter()
+            .any(|n| n.node_id == node_id && n.state == "ready");
+        if !preparation_allowed(
+            view.preparation_supported,
+            view.pending,
+            view.binding.as_ref().map(|b| b.prepared),
+            ready,
+        ) {
+            return None;
+        }
+        Some(Action::PrepareNode {
+            plan_id: review.plan_id.clone(),
+            node_id,
+        })
+    }
+
     fn selected_proposal<'a>(&self, view: Option<&'a View>) -> Option<&'a Proposal> {
         let choice = active(&self.suggestion)?;
         view?
@@ -1990,7 +2134,10 @@ impl Controls {
         );
         let binding = view
             .and_then(|view| view.binding.as_ref())
-            .filter(|binding| review.is_some_and(|review| review.plan_id == binding.plan_id));
+            .filter(|binding| {
+                review.is_some_and(|review| review.plan_id == binding.plan_id)
+                    && (!binding.prepared || view.is_some_and(|v| v.preparation_supported))
+            });
         let possible = review.is_some_and(|r| r.nodes.iter().any(|node| node.state == "ready"))
             && view.is_some_and(|v| !v.proposals.is_empty());
         self.refresh.set_sensitive(!busy);
@@ -2000,10 +2147,19 @@ impl Controls {
         self.review
             .set_sensitive(!busy && active(&self.list).is_some());
         let choose = possible && binding.is_none();
-        self.target.widget.set_visible(choose);
+        let can_prepare = view.is_some_and(|v| v.preparation_supported)
+            && review.is_some()
+            && view.is_some_and(|v| v.binding.as_ref().is_none_or(|b| b.prepared));
+        self.prepare
+            .set_visible(view.is_some_and(|v| v.preparation_supported) && review.is_some());
+        self.prepare
+            .set_sensitive(self.preparation_action().is_some());
+        self.target.widget.set_visible(choose || can_prepare);
         self.suggestion.widget.set_visible(choose);
         self.bind.set_visible(choose);
-        self.target.widget.set_sensitive(choose && !busy);
+        self.target
+            .widget
+            .set_sensitive((choose || can_prepare) && !busy);
         self.suggestion.widget.set_sensitive(choose && !busy);
         let proposal = self.selected_proposal(view);
         self.suggestion_text

@@ -58,6 +58,10 @@ pub enum Action {
     Review {
         plan_id: String,
     },
+    PrepareNode {
+        plan_id: String,
+        node_id: String,
+    },
     Bind {
         plan_id: String,
         node_id: String,
@@ -104,6 +108,8 @@ pub struct View {
     pub rows: Vec<PlanCatalogEntry>,
     pub loaded: bool,
     pub pending: bool,
+    #[serde(skip_serializing_if = "flag_off")]
+    pub preparation_supported: bool,
     pub status: String,
     pub saved_plan: Option<String>,
     pub review: Option<Review>,
@@ -215,6 +221,14 @@ pub struct Proposal {
     pub text: String,
 }
 
+struct PreparedBinding {
+    context: ContextRef,
+    generation: u64,
+    withdrawal_generation: u64,
+    evidence_digest: String,
+    selection_id: String,
+}
+
 struct BindIntent {
     plan_id: String,
     node_id: String,
@@ -233,6 +247,8 @@ pub struct Binding {
     #[serde(skip)]
     proposal_digest: String,
     pub text: String,
+    #[serde(skip_serializing_if = "flag_off")]
+    pub prepared: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -244,6 +260,12 @@ pub struct Review {
 }
 
 enum Operation {
+    PrepareNode {
+        request_id: String,
+        plan_id: String,
+        node_id: String,
+        evidence_digest: String,
+    },
     Catalog,
     SealReport(String),
     PreviewReportRetention {
@@ -325,6 +347,7 @@ pub struct PlanWorkCard {
     status: String,
     saved_plan: Option<String>,
     binding: Option<Binding>,
+    prepared_binding: Option<PreparedBinding>,
     transfer: Option<TransferCode>,
     recovery_offer: Option<ScopedRecoveryOffer>,
     report_scope: Option<(ContextRef, u64)>,
@@ -384,6 +407,24 @@ impl PlanWorkCard {
         })
     }
 
+    fn prepared_binding_current(&self, host: &SharedHost, context: &ContextRef) -> bool {
+        let Some(prepared) = self.prepared_binding.as_ref() else {
+            return false;
+        };
+        host.gate.plan_node_preparation_supported()
+            && host.gate.admits_work_card()
+            && prepared.withdrawal_generation == host.work_card_withdrawal_generation()
+            && prepared.context == *context
+            && prepared.generation == host.gate.connection_generation()
+            && self
+                .binding
+                .as_ref()
+                .is_some_and(|b| b.selection_id == prepared.selection_id)
+            && self.controller.reviewed().is_some_and(|r| {
+                r.context() == context && r.evidence_digest() == prepared.evidence_digest
+            })
+    }
+
     pub fn view(&self, host: &SharedHost, context: &ContextRef) -> Option<View> {
         let project_id = context.project_id.clone()?;
         if !Self::enabled(host) {
@@ -404,6 +445,7 @@ impl PlanWorkCard {
             rows: self.catalog.clone(),
             loaded: self.loaded,
             pending: self.pending.is_some(),
+            preparation_supported: host.gate.plan_node_preparation_supported(),
             status: self.status.clone(),
             saved_plan: self.saved_plan.clone(),
             review,
@@ -423,7 +465,11 @@ impl PlanWorkCard {
                     })
                 })
                 .collect(),
-            binding: self.binding.clone(),
+            binding: self
+                .binding
+                .as_ref()
+                .filter(|b| !b.prepared || self.prepared_binding_current(host, context))
+                .cloned(),
             receiver_address: serde_json::to_string(context).expect("context address"),
             transfer: self.transfer.clone(),
             plan_recovery: host
@@ -516,6 +562,44 @@ impl PlanWorkCard {
             return Err("Wait for the current plan request to finish.".into());
         }
         let (request, operation, message) = match action {
+            Action::PrepareNode { plan_id, node_id } => {
+                if !host.gate.plan_node_preparation_supported() {
+                    return Err("Task draft preparation is unavailable on this connection.".into());
+                }
+                if self.binding.is_some() && self.prepared_binding.is_none() {
+                    return Err("Resolve the current reviewed task draft first.".into());
+                }
+                let review = self
+                    .controller
+                    .reviewed()
+                    .filter(|r| r.context() == &context && r.plan_id() == plan_id)
+                    .ok_or("Review this plan before preparing a task draft.")?;
+                if !review
+                    .nodes()
+                    .iter()
+                    .any(|n| n.node_id == node_id && n.state == "ready")
+                {
+                    return Err("Choose a ready node from the current review.".into());
+                }
+                let request_id = format!("prepare-{}", uuid::Uuid::new_v4());
+                let evidence_digest = review.evidence_digest().to_owned();
+                (
+                    Request::PlanPrepareNode {
+                        request_id: request_id.clone(),
+                        context: context.clone(),
+                        plan_id: plan_id.clone(),
+                        node_id: node_id.clone(),
+                        evidence_digest: evidence_digest.clone(),
+                    },
+                    Operation::PrepareNode {
+                        request_id,
+                        plan_id,
+                        node_id,
+                        evidence_digest,
+                    },
+                    "Preparing the selected node's task draft for review…",
+                )
+            }
             Action::SealReport { plan_id } => {
                 let review = self
                     .report_review(&context)
@@ -795,6 +879,9 @@ impl PlanWorkCard {
             }
             Action::Review { plan_id } => {
                 self.prepared_retention = None;
+                if self.prepared_binding.take().is_some() {
+                    self.binding = None;
+                }
                 if !self.catalog.iter().any(|row| row.plan_id == plan_id) {
                     return Err("Load the selected plan from this project again.".into());
                 }
@@ -853,17 +940,24 @@ impl PlanWorkCard {
                     })
                     .ok_or("Review the exact bound plan suggestion before approving it.")?
                     .clone();
-                let proposal = exact_proposal(
-                    host,
-                    &context,
-                    &binding.proposal_id,
-                    &binding.proposal_digest,
-                )
-                .ok_or("The bound suggestion is no longer available.")?;
-                let request = self
-                    .selection
-                    .approve_selected(&context, proposal)
-                    .map_err(|error| error.to_string())?;
+                let request = if self.prepared_binding_current(host, &context) {
+                    Request::PlanApproveSelected {
+                        context: context.clone(),
+                        selection_id: binding.selection_id.clone(),
+                    }
+                } else {
+                    let proposal = exact_proposal(
+                        host,
+                        &context,
+                        &binding.proposal_id,
+                        &binding.proposal_digest,
+                    )
+                    .ok_or("The bound suggestion is no longer available.")?;
+                    self.selection
+                        .approve_selected(&context, proposal)
+                        .map_err(|error| error.to_string())?
+                };
+                self.prepared_binding = None;
                 self.binding = None;
                 (
                     request,
@@ -1085,6 +1179,10 @@ impl PlanWorkCard {
             }
         }
         while let Some(reply) = host.take_plan() {
+            if let Reply::PlanNodePreparationResult { request_id, .. } = &reply {
+                if let Some(pending)=self.pending.take_if(|p| Some(&p.context)==context && matches!(&p.operation, Operation::PrepareNode {request_id:r,..} if r==request_id)) {self.observe(host,pending,reply);}
+                continue;
+            }
             let report_request_id = match &reply {
                 Reply::PlanReportRecoveryOffer { request_id, .. }
                 | Reply::PlanReportRecoveryResult { request_id, .. } => Some(request_id),
@@ -1141,16 +1239,18 @@ impl PlanWorkCard {
         }
         if self.binding.as_ref().is_some_and(|binding| {
             !context.is_some_and(|context| {
-                exact_proposal(
-                    host,
-                    context,
-                    &binding.proposal_id,
-                    &binding.proposal_digest,
-                )
-                .is_some()
+                self.prepared_binding_current(host, context)
+                    || exact_proposal(
+                        host,
+                        context,
+                        &binding.proposal_id,
+                        &binding.proposal_digest,
+                    )
+                    .is_some()
             })
         }) {
             self.binding = None;
+            self.prepared_binding = None;
             self.selection.reset();
         }
     }
@@ -1218,6 +1318,72 @@ impl PlanWorkCard {
             return;
         }
         match (&pending.operation, reply) {
+            (
+                Operation::PrepareNode {
+                    request_id: expected,
+                    plan_id: id,
+                    node_id: node,
+                    evidence_digest: digest,
+                },
+                response @ Reply::PlanNodePreparationResult { .. },
+            ) => {
+                if !companion_protocol::valid_plan_node_preparation_result(&response) {
+                    self.status = "Eva returned an invalid task draft.".into();
+                    return;
+                }
+                let Reply::PlanNodePreparationResult {
+                    request_id,
+                    context,
+                    plan_id,
+                    node_id,
+                    evidence_digest,
+                    status,
+                    prepared,
+                } = response
+                else {
+                    unreachable!()
+                };
+                let current = self.controller.reviewed().is_some_and(|r| {
+                    r.context() == &context
+                        && r.plan_id() == id
+                        && r.evidence_digest() == digest
+                        && r.nodes()
+                            .iter()
+                            .any(|n| n.node_id == *node && n.state == "ready")
+                });
+                if request_id != *expected
+                    || plan_id != *id
+                    || node_id != *node
+                    || evidence_digest != *digest
+                    || context != pending.context
+                    || !current
+                {
+                    self.status = "The reviewed node changed. Review the plan again.".into();
+                    return;
+                }
+                if let Some(prepared) = prepared.filter(|_| status == "plan_node_prepared") {
+                    self.prepared_binding = Some(PreparedBinding {
+                        context,
+                        generation: host.gate.connection_generation(),
+                        withdrawal_generation: host.work_card_withdrawal_generation(),
+                        evidence_digest,
+                        selection_id: prepared.selection_id.clone(),
+                    });
+                    self.binding = Some(Binding {
+                        selection_id: prepared.selection_id,
+                        plan_id,
+                        node_id,
+                        proposal_id: prepared.proposal_id,
+                        proposal_digest: String::new(),
+                        text: format!("{}\n\n{}", prepared.title, prepared.goal),
+                        prepared: true,
+                    });
+                    self.status =
+                        "Task draft prepared. Review its goal, then approve separately.".into();
+                } else {
+                    self.status = outcome(&status).into();
+                }
+            }
             (
                 Operation::SealReport(id),
                 Reply::PlanReportChangeResult {
@@ -1375,6 +1541,7 @@ impl PlanWorkCard {
                                 proposal_id: intent.proposal_id.clone(),
                                 proposal_digest: intent.proposal_digest.clone(),
                                 text: intent.text.clone(),
+                                prepared: false,
                             });
                             self.status =
                                 "Suggestion bound. Review it and approve when ready.".into();
@@ -1737,6 +1904,7 @@ impl PlanWorkCard {
             | Operation::RetireRetainingReport(id)
             | Operation::Retire(id)
             | Operation::Export { plan_id: id, .. } => id == plan_id,
+            Operation::PrepareNode { plan_id: id, .. } => id == plan_id,
             Operation::Bind(intent) => intent.plan_id == plan_id,
             Operation::Approve(binding) => binding.plan_id == plan_id,
             Operation::Recovery {
@@ -1761,6 +1929,8 @@ impl PlanWorkCard {
         self.loaded = false;
         self.controller = PlanController::default();
         self.prepared_retention = None;
+        self.prepared_binding = None;
+        self.binding = None;
         self.status = status.into();
         match PlanController::catalog_request(context.clone()) {
             Ok(request) => self.queue(host, context, request, Operation::Catalog),
@@ -1820,5 +1990,266 @@ fn outcome(status: &str) -> &'static str {
             "The transfer is unavailable. Review the plan and create a fresh code."
         }
         _ => "Eva could not confirm the plan request. Load the current plans again.",
+    }
+}
+#[cfg(test)]
+mod preparation_tests {
+    use super::*;
+    use std::sync::{mpsc, Arc};
+    fn context() -> ContextRef {
+        ContextRef {
+            host_id: "host".into(),
+            pane_id: "pane".into(),
+            project_id: Some("project".into()),
+            task_id: None,
+            revision: 7,
+        }
+    }
+    fn host() -> (SharedHost, mpsc::Receiver<Request>) {
+        let (tx, requests) = mpsc::sync_channel(64);
+        let (_events, rx) = mpsc::sync_channel(64);
+        let mut h = SharedHost {
+            gate: crate::HostGate::new_modern(crate::Host {
+                id: "host".into(),
+                incarnation: 1,
+                surface_id: "surface".into(),
+                retirement: crate::RetirementCapability::None,
+            }),
+            tx,
+            rx,
+            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            control_wake: None,
+            failed: false,
+            metadata: Arc::new(std::sync::Mutex::new([None, None, None])),
+            dialogue: Default::default(),
+            memory: Default::default(),
+            context_access: Default::default(),
+            plans: Default::default(),
+            conversation: None,
+            conversation_transfer: None,
+            proactivity: None,
+            withdrawal_generation: 0,
+            history: Default::default(),
+            voice_text: Default::default(),
+            notices: Default::default(),
+            proposals: Default::default(),
+            handoffs: Default::default(),
+            provider_card: Default::default(),
+            owner_diagnostics: Default::default(),
+            #[cfg(target_os = "linux")]
+            wayland_challenge: None,
+            handoff_generation: 0,
+        };
+        h.gate.boot = Some("boot".into());
+        h.gate.admitted = true;
+        h.gate.connection_nonce = Some("nonce".into());
+        h.gate.proposals_supported = true;
+        h.gate.delegation_supported = true;
+        h.gate.plan_node_preparation_supported = true;
+        (h, requests)
+    }
+    fn card() -> PlanWorkCard {
+        let mut card = PlanWorkCard {
+            loaded: true,
+            catalog: vec![PlanCatalogEntry {
+                plan_id: "plan".into(),
+                label: "Plan".into(),
+                state: "ready".into(),
+                origin: context(),
+                control: None,
+                node_count: 2,
+                counts: None,
+                retirable: false,
+                detail: None,
+            }],
+            ..Default::default()
+        };
+        card.controller
+            .begin_review("plan".into(), context())
+            .unwrap();
+        let nodes = vec!["ready", "other"]
+            .into_iter()
+            .map(|id| PlanNodeView {
+                node_id: id.into(),
+                operation_id: None,
+                state: "ready".into(),
+                proof: None,
+            })
+            .collect::<Vec<_>>();
+        let tasks=vec!["ready","other"].into_iter().map(|id|serde_json::json!({"id":id,"role":"coding","description":"Intended scoped work","dependencies":[]})).collect::<Vec<_>>();
+        card.controller
+            .observe(&Reply::PlanView {
+                plan_id: "plan".into(),
+                context: context(),
+                plan_json: serde_json::json!({"schema_version":1,"tasks":tasks}).to_string(),
+                nodes: nodes.clone(),
+                evidence_digest: Some("e".repeat(64)),
+                retirement_digest: None,
+            })
+            .unwrap();
+        card.controller
+            .observe(&Reply::PlanProofPage {
+                plan_id: "plan".into(),
+                context: context(),
+                digest: "e".repeat(64),
+                offset: 0,
+                nodes,
+                next_offset: None,
+            })
+            .unwrap();
+        card
+    }
+    fn complete(card: &mut PlanWorkCard, host: &mut SharedHost, request: Request, selection: &str) {
+        let Request::PlanPrepareNode {
+            request_id,
+            context,
+            plan_id,
+            node_id,
+            evidence_digest,
+        } = request
+        else {
+            panic!("preparation only")
+        };
+        let reply = Reply::PlanNodePreparationResult {
+            request_id,
+            context,
+            plan_id,
+            node_id,
+            evidence_digest,
+            status: "plan_node_prepared".into(),
+            prepared: Some(crate::PreparedPlanNode {
+                selection_id: selection.into(),
+                proposal_id: format!("proposal-{selection}"),
+                title: "Review task".into(),
+                goal: "Exact approved composer goal".into(),
+            }),
+        };
+        let pending = card.pending.take().unwrap();
+        card.observe(host, pending, reply);
+    }
+    #[test]
+    fn prepared_binding_requires_separate_approval_without_public_proposals_and_can_replace() {
+        let (mut host, requests) = host();
+        let mut card = card();
+        card.begin(
+            &mut host,
+            context(),
+            Action::PrepareNode {
+                plan_id: "plan".into(),
+                node_id: "ready".into(),
+            },
+        )
+        .unwrap();
+        complete(
+            &mut card,
+            &mut host,
+            requests.try_recv().unwrap(),
+            "selection-one",
+        );
+        assert!(host.proposals.proposals().next().is_none());
+        let shown = card.view(&host, &context()).unwrap().binding.unwrap();
+        assert!(shown.prepared);
+        assert!(shown.text.contains("Exact approved composer goal"));
+        card.begin(
+            &mut host,
+            context(),
+            Action::PrepareNode {
+                plan_id: "plan".into(),
+                node_id: "other".into(),
+            },
+        )
+        .unwrap();
+        assert!(card
+            .begin(
+                &mut host,
+                context(),
+                Action::Approve {
+                    selection_id: "selection-one".into()
+                }
+            )
+            .is_err());
+        complete(
+            &mut card,
+            &mut host,
+            requests.try_recv().unwrap(),
+            "selection-two",
+        );
+        assert!(card
+            .begin(
+                &mut host,
+                context(),
+                Action::Approve {
+                    selection_id: "selection-one".into()
+                }
+            )
+            .is_err());
+        card.begin(
+            &mut host,
+            context(),
+            Action::Approve {
+                selection_id: "selection-two".into(),
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(requests.try_recv().unwrap(),Request::PlanApproveSelected{selection_id,..} if selection_id=="selection-two")
+        );
+        assert!(requests.try_recv().is_err());
+        assert!(host.proposals.proposals().next().is_none());
+    }
+    #[test]
+    fn prepared_binding_is_hidden_or_retired_after_scope_review_and_connection_change() {
+        for change in 0..4 {
+            let (mut host, requests) = host();
+            let mut card = card();
+            card.begin(
+                &mut host,
+                context(),
+                Action::PrepareNode {
+                    plan_id: "plan".into(),
+                    node_id: "ready".into(),
+                },
+            )
+            .unwrap();
+            complete(
+                &mut card,
+                &mut host,
+                requests.try_recv().unwrap(),
+                "selection",
+            );
+            if change == 0 {
+                let mut foreign = context();
+                foreign.revision += 1;
+                assert!(card.view(&host, &foreign).unwrap().binding.is_none());
+            }
+            if change == 1 {
+                card.begin(
+                    &mut host,
+                    context(),
+                    Action::Review {
+                        plan_id: "plan".into(),
+                    },
+                )
+                .unwrap();
+                assert!(card.binding.is_none());
+            }
+            if change == 3 {
+                host.withdrawal_generation += 1;
+                assert!(card.view(&host, &context()).unwrap().binding.is_none());
+            }
+            if change == 2 {
+                host.gate.plan_node_preparation_supported = false;
+                assert!(card.view(&host, &context()).unwrap().binding.is_none());
+                assert!(card
+                    .begin(
+                        &mut host,
+                        context(),
+                        Action::Approve {
+                            selection_id: "selection".into()
+                        }
+                    )
+                    .is_err());
+            }
+        }
     }
 }

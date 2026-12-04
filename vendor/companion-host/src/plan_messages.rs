@@ -14,6 +14,12 @@ struct Pending {
     kind: Expected,
 }
 enum Expected {
+    PrepareNode {
+        request_id: String,
+        plan_id: String,
+        node_id: String,
+        evidence_digest: String,
+    },
     Catalog,
     ReportRecovery {
         request_id: String,
@@ -94,6 +100,21 @@ impl PlanMessages {
     }
     pub fn request(&mut self, request: &Request) -> Result<(), ()> {
         let (context, kind) = match request {
+            Request::PlanPrepareNode {
+                request_id,
+                context,
+                plan_id,
+                node_id,
+                evidence_digest,
+            } => (
+                context,
+                Expected::PrepareNode {
+                    request_id: request_id.clone(),
+                    plan_id: plan_id.clone(),
+                    node_id: node_id.clone(),
+                    evidence_digest: evidence_digest.clone(),
+                },
+            ),
             Request::PlanCatalog { context } => (context, Expected::Catalog),
             Request::PlanReportRecoveryExport {
                 request_id,
@@ -319,6 +340,7 @@ impl PlanMessages {
             reply,
             Reply::PlanCatalog { .. }
                 | Reply::PlanCatalogResult { .. }
+                | Reply::PlanNodePreparationResult { .. }
                 | Reply::PlanReportCatalogPage { .. }
                 | Reply::PlanReportPage { .. }
                 | Reply::PlanReportResult { .. }
@@ -370,6 +392,20 @@ impl PlanMessages {
             return Ok(false);
         }
         let pending = match &reply {
+            Reply::PlanNodePreparationResult {
+                request_id,
+                context,
+                plan_id,
+                node_id,
+                evidence_digest,
+                ..
+            } => {
+                if !companion_protocol::valid_plan_node_preparation_result(&reply) {
+                    return Ok(false);
+                }
+                let index = self.pending.iter().position(|p| p.context==*context && matches!(&p.kind, Expected::PrepareNode {request_id:r,plan_id:id,node_id:n,evidence_digest:d} if r==request_id && id==plan_id && n==node_id && d==evidence_digest));
+                index.and_then(|i| self.pending.remove(i))
+            }
             Reply::PlanReportRecoveryOffer { request_id, .. }
             | Reply::PlanReportRecoveryResult { request_id, .. } => {
                 let matching = self.pending.iter().position(|pending| {
@@ -390,6 +426,28 @@ impl PlanMessages {
             return Ok(false);
         };
         let matching = match (&pending.kind, &reply) {
+            (
+                Expected::PrepareNode {
+                    request_id: r,
+                    plan_id: id,
+                    node_id: n,
+                    evidence_digest: d,
+                },
+                Reply::PlanNodePreparationResult {
+                    request_id,
+                    context,
+                    plan_id,
+                    node_id,
+                    evidence_digest,
+                    ..
+                },
+            ) => {
+                r == request_id
+                    && id == plan_id
+                    && n == node_id
+                    && d == evidence_digest
+                    && context == &pending.context
+            }
             (
                 Expected::ReportRecovery {
                     request_id: expected_request,
@@ -706,6 +764,70 @@ mod tests {
             status: "plan_saved".into(),
         }
     }
+    #[test]
+    fn preparation_tags_reject_wrong_tuple_without_consuming_the_exact_request() {
+        let scope = context("project");
+        let mut messages = PlanMessages::default();
+        messages.context_changed(&scope);
+        let request = Request::PlanPrepareNode {
+            request_id: "prepare-request".into(),
+            context: scope.clone(),
+            plan_id: "plan".into(),
+            node_id: "ready".into(),
+            evidence_digest: "e".repeat(64),
+        };
+        messages.request(&request).unwrap();
+        let response = Reply::PlanNodePreparationResult {
+            request_id: "prepare-request".into(),
+            context: scope.clone(),
+            plan_id: "plan".into(),
+            node_id: "ready".into(),
+            evidence_digest: "e".repeat(64),
+            status: "plan_node_prepared".into(),
+            prepared: Some(companion_protocol::PreparedPlanNode {
+                selection_id: "selection".into(),
+                proposal_id: "proposal".into(),
+                title: "Review this task".into(),
+                goal: "Perform the reviewed intended work.".into(),
+            }),
+        };
+        for wrong in 0..6 {
+            let mut stale = response.clone();
+            if let Reply::PlanNodePreparationResult {
+                request_id,
+                context,
+                plan_id,
+                node_id,
+                evidence_digest,
+                prepared,
+                ..
+            } = &mut stale
+            {
+                match wrong {
+                    0 => *request_id = "other".into(),
+                    1 => context.revision += 1,
+                    2 => *plan_id = "other".into(),
+                    3 => *node_id = "other".into(),
+                    4 => *evidence_digest = "f".repeat(64),
+                    _ => prepared.as_mut().unwrap().goal.clear(),
+                }
+            }
+            assert!(!messages.observe(stale, true).unwrap());
+            assert_eq!(messages.pending.len(), 1);
+        }
+        assert!(messages.observe(response.clone(), true).unwrap());
+        assert!(matches!(
+            messages.take(),
+            Some(Reply::PlanNodePreparationResult { .. })
+        ));
+        messages.request(&request).unwrap();
+        let mut next = scope;
+        next.revision += 1;
+        messages.context_changed(&next);
+        assert!(!messages.observe(response, true).unwrap());
+        assert!(messages.take().is_none());
+    }
+
     fn report_recovery_request(scope: &ContextRef, action: PlanReportRecoveryAction) -> Request {
         match action {
             PlanReportRecoveryAction::Export => Request::PlanReportRecoveryExport {

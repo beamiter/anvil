@@ -106,6 +106,8 @@ pub enum HostFeature {
     PlanRecoveryV1,
     /// Durable recovery tickets for exact retained report grants. Requires retained reads.
     PlanReportRecoveryV1,
+    /// Explicit ready-node preparation; requires proposals and delegation.
+    PlanNodePreparationV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
@@ -123,7 +125,9 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
     if !features.starts_with(&required) {
         return false;
     }
-    if features.contains(&PlanRecoveryV1) && !features.contains(&CognitionDelegationV1) {
+    if (features.contains(&PlanRecoveryV1) || features.contains(&PlanNodePreparationV1))
+        && !features.contains(&CognitionDelegationV1)
+    {
         return false;
     }
     if features.contains(&RetainedPlanReportsV1) && !features.contains(&CognitionDelegationV1) {
@@ -194,6 +198,7 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         PlanReportReleaseV1,
         PlanRecoveryV1,
         PlanReportRecoveryV1,
+        PlanNodePreparationV1,
     ] {
         if remaining.first() == Some(&optional) {
             remaining = &remaining[1..];
@@ -243,6 +248,54 @@ pub struct AgentHandoff {
     pub title: String,
     pub goal: String,
 }
+/// Review data for a separately explicit existing PlanApproveSelected action.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PreparedPlanNode {
+    pub selection_id: String,
+    pub proposal_id: String,
+    pub title: String,
+    pub goal: String,
+}
+
+pub fn valid_prepared_plan_node(node: &PreparedPlanNode) -> bool {
+    identifier(&node.selection_id)
+        && identifier(&node.proposal_id)
+        && notice_text(&node.title, MAX_HANDOFF_TITLE)
+        && !node.title.contains('\n')
+        && notice_text(&node.goal, MAX_HANDOFF_GOAL)
+}
+
+/// Validate the bounded reply before exposing or approving a prepared node.
+/// Matching it against the exact pending request remains the consumer's job.
+pub fn valid_plan_node_preparation_result(reply: &Reply) -> bool {
+    let Reply::PlanNodePreparationResult {
+        request_id,
+        context,
+        plan_id,
+        node_id,
+        evidence_digest,
+        status,
+        prepared,
+    } = reply
+    else {
+        return false;
+    };
+    identifier(request_id)
+        && valid_context(context)
+        && identifier(plan_id)
+        && !node_id.trim().is_empty()
+        && node_id.len() <= 192
+        && !node_id.chars().any(char::is_control)
+        && digest_hex(evidence_digest)
+        && identifier(status)
+        && if status == "plan_node_prepared" {
+            prepared.as_ref().is_some_and(valid_prepared_plan_node)
+        } else {
+            prepared.is_none()
+        }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HandoffOutcome {
@@ -1082,6 +1135,14 @@ pub enum Request {
         context: ContextRef,
         code: String,
     },
+    /// Prepare review data for one exact ready node. This is not approval.
+    PlanPrepareNode {
+        request_id: String,
+        context: ContextRef,
+        plan_id: String,
+        node_id: String,
+        evidence_digest: String,
+    },
     /// Bind this exact reviewed handoff proposal to a ready node on approval.
     PlanSelect {
         context: ContextRef,
@@ -1379,6 +1440,15 @@ pub enum Reply {
         context: ContextRef,
         plan_id: String,
         receiver: ContextRef,
+    },
+    PlanNodePreparationResult {
+        request_id: String,
+        context: ContextRef,
+        plan_id: String,
+        node_id: String,
+        evidence_digest: String,
+        status: String,
+        prepared: Option<PreparedPlanNode>,
     },
     PlanSelectionResult {
         request_id: String,
@@ -2069,6 +2139,22 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
             digest,
         } if !valid_context(context) || !identifier(plan_id) || !digest_hex(digest) => {
             return Err("invalid_plan_retirement".into());
+        }
+        Request::PlanPrepareNode {
+            request_id,
+            context,
+            plan_id,
+            node_id,
+            evidence_digest,
+        } if !identifier(request_id)
+            || !valid_context(context)
+            || !identifier(plan_id)
+            || node_id.trim().is_empty()
+            || node_id.len() > 192
+            || node_id.chars().any(char::is_control)
+            || !digest_hex(evidence_digest) =>
+        {
+            return Err("invalid_plan_node_preparation".into());
         }
         Request::PlanSelect {
             context,
@@ -3660,5 +3746,163 @@ mod host_feature_tests {
             decode(&wire(body)).is_err(),
             "metadata cannot wrap ordered control or another scope"
         );
+    }
+    #[test]
+    fn ready_node_preparation_feature_requires_proposals_and_delegation_and_downgrades() {
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            CognitionDelegationV1,
+            DialogueProgressV1,
+            PlanNodePreparationV1,
+        ];
+        assert!(valid_host_features(&features));
+        assert_eq!(
+            serde_json::to_value(PlanNodePreparationV1).unwrap(),
+            "plan_node_preparation_v1"
+        );
+        let mut missing = features.clone();
+        missing.remove(5);
+        assert!(!valid_host_features(&missing));
+        let mut missing = features.clone();
+        missing.remove(4);
+        assert!(!valid_host_features(&missing));
+        features.swap(6, 7);
+        assert!(!valid_host_features(&features));
+        features.swap(6, 7);
+        features.push(PlanNodePreparationV1);
+        assert!(!valid_host_features(&features));
+        features.pop();
+        features.pop();
+        assert!(
+            valid_host_features(&features),
+            "dropping the unsupported tail preserves legacy negotiation"
+        );
+    }
+
+    #[test]
+    fn ready_node_preparation_request_is_exact_bounded_and_not_approval() {
+        let wire = |body: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({
+                "protocol_version":1, "event_id":"prepare", "source_id":"host", "source_seq":1,
+                "boot_id":"boot", "session_id":"session", "body":body
+            }))
+            .unwrap()
+        };
+        let request = serde_json::json!({"type":"plan_prepare_node", "request_id":"request-1",
+            "context":{"host_id":"host","pane_id":"pane","task_id":null,"project_id":"project","revision":7},
+            "plan_id":"plan-1","node_id":"ready-node","evidence_digest":"a".repeat(64)});
+        let body = decode(&wire(request.clone())).unwrap().body;
+        assert!(matches!(body, Request::PlanPrepareNode { .. }));
+        assert_eq!(serde_json::to_value(body).unwrap(), request);
+        for (field, value) in [
+            ("request_id", serde_json::json!("bad request")),
+            ("plan_id", serde_json::json!("bad plan")),
+            ("node_id", serde_json::json!(" ")),
+            ("node_id", serde_json::json!("x".repeat(193))),
+            ("node_id", serde_json::json!("ready\nother")),
+            ("evidence_digest", serde_json::json!("A".repeat(64))),
+            ("evidence_digest", serde_json::json!("a".repeat(63))),
+        ] {
+            let mut invalid = request.clone();
+            invalid[field] = value;
+            assert!(decode(&wire(invalid)).is_err(), "{field}");
+        }
+        let mut invalid = request.clone();
+        invalid["context"]["host_id"] = serde_json::json!("wrong host");
+        assert!(decode(&wire(invalid)).is_err());
+        let mut invalid = request.clone();
+        invalid["selection_id"] = serde_json::json!("implicit-approval");
+        assert!(decode(&wire(invalid)).is_err());
+        let mut invalid = request;
+        invalid.as_object_mut().unwrap().remove("evidence_digest");
+        assert!(decode(&wire(invalid)).is_err());
+    }
+
+    #[test]
+    fn ready_node_preparation_reply_requires_exact_positive_payload_and_handoff_text_bounds() {
+        let context = ContextRef {
+            host_id: "host".into(),
+            pane_id: "pane".into(),
+            project_id: Some("project".into()),
+            task_id: None,
+            revision: 7,
+        };
+        let prepared = PreparedPlanNode {
+            selection_id: "selection-1".into(),
+            proposal_id: "proposal-1".into(),
+            title: "Review this ready node".into(),
+            goal: "Proposed work\nNo execution has started".into(),
+        };
+        let result = |status: &str, prepared| Reply::PlanNodePreparationResult {
+            request_id: "request-1".into(),
+            context: context.clone(),
+            plan_id: "plan-1".into(),
+            node_id: "ready-node".into(),
+            evidence_digest: "a".repeat(64),
+            status: status.into(),
+            prepared,
+        };
+        let positive = result("plan_node_prepared", Some(prepared.clone()));
+        assert!(valid_plan_node_preparation_result(&positive));
+        let encoded = serde_json::to_value(&positive).unwrap();
+        assert_eq!(encoded["type"], "plan_node_preparation_result");
+        assert_eq!(serde_json::from_value::<Reply>(encoded).unwrap(), positive);
+        assert!(!valid_plan_node_preparation_result(&result(
+            "plan_node_prepared",
+            None
+        )));
+        assert!(valid_plan_node_preparation_result(&result(
+            "plan_not_ready",
+            None
+        )));
+        assert!(!valid_plan_node_preparation_result(&result(
+            "plan_not_ready",
+            Some(prepared.clone())
+        )));
+        for node in [
+            PreparedPlanNode {
+                selection_id: "bad id".into(),
+                ..prepared.clone()
+            },
+            PreparedPlanNode {
+                proposal_id: "".into(),
+                ..prepared.clone()
+            },
+            PreparedPlanNode {
+                title: "line\nbreak".into(),
+                ..prepared.clone()
+            },
+            PreparedPlanNode {
+                title: "x".repeat(MAX_HANDOFF_TITLE + 1),
+                ..prepared.clone()
+            },
+            PreparedPlanNode {
+                goal: "x".repeat(MAX_HANDOFF_GOAL + 1),
+                ..prepared.clone()
+            },
+            PreparedPlanNode {
+                goal: "bad\0text".into(),
+                ..prepared.clone()
+            },
+        ] {
+            assert!(!valid_prepared_plan_node(&node));
+            assert!(!valid_plan_node_preparation_result(&result(
+                "plan_node_prepared",
+                Some(node)
+            )));
+        }
+        assert!(valid_prepared_plan_node(&PreparedPlanNode {
+            title: "x".repeat(MAX_HANDOFF_TITLE),
+            goal: "x".repeat(MAX_HANDOFF_GOAL),
+            ..prepared.clone()
+        }));
+        let mut unknown = serde_json::to_value(prepared).unwrap();
+        unknown["operation_id"] = serde_json::json!("not-a-handoff-yet");
+        assert!(serde_json::from_value::<PreparedPlanNode>(unknown).is_err());
     }
 }
