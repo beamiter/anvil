@@ -2393,6 +2393,7 @@ impl SimpleComponent for AppModel {
             AppMsg::ToggleSidebar => {
                 self.set_sidebar_visible(!self.sidebar_visible, true);
             }
+            AppMsg::ToggleSidebarFiles => self.toggle_sidebar_files(),
             AppMsg::ToggleInspector => {
                 let inspector_owned_focus =
                     gtk::prelude::RootExt::focus(&self.window).is_some_and(|focus| {

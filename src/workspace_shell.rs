@@ -199,10 +199,15 @@ impl DrawerControl {
         }
     }
     fn toggle_navigation(&self) {
-        if self.navigation_docked.get() || !self.navigation_available.get() {
+        self.set_navigation_drawer_visible(self.shown.get() != Some(SidebarEdge::Navigation));
+    }
+    fn set_navigation_drawer_visible(&self, open: bool) {
+        if self.navigation_docked.get()
+            || !self.navigation_available.get()
+            || open == (self.shown.get() == Some(SidebarEdge::Navigation))
+        {
             return;
         }
-        let open = self.shown.get() != Some(SidebarEdge::Navigation);
         self.navigation_requested.set(open);
         if open {
             if let Some(content) = self.navigation_content.upgrade() {
@@ -473,7 +478,7 @@ fn chrome_button(icon: &str, title: &str) -> gtk::Button {
 fn rail_action(key: &str) -> AppMsg {
     match key {
         "workspace" => AppMsg::ToggleSidebar,
-        "folder" => AppMsg::SetSidebarView(crate::config::SidebarView::Files),
+        "folder" => AppMsg::ToggleSidebarFiles,
         "terminal" => AppMsg::FocusShell,
         "agent" => AppMsg::Action(Action::ToggleTasksPanel),
         _ => AppMsg::Action(Action::ToggleSearch),
@@ -497,11 +502,15 @@ fn workspace_rail_button(
     button
 }
 
-fn button(icon: &str, title: &str, sender: &ComponentSender<AppModel>, msg: AppMsg) -> gtk::Button {
+fn chrome_click_button(icon: &str, title: &str, clicked: impl Fn() + 'static) -> gtk::Button {
     let button = chrome_button(icon, title);
-    let sender = sender.clone();
-    button.connect_clicked(move |_| sender.input(msg.clone()));
+    button.connect_clicked(move |_| clicked());
     button
+}
+
+fn button(icon: &str, title: &str, sender: &ComponentSender<AppModel>, msg: AppMsg) -> gtk::Button {
+    let sender = sender.clone();
+    chrome_click_button(icon, title, move || sender.input(msg.clone()))
 }
 
 fn action_row(
@@ -1964,6 +1973,22 @@ impl Chrome {
             tokens::MAX_INSPECTOR_WIDTH as u32,
         ));
         self.refresh_inspector_layout();
+    }
+
+    pub(crate) fn navigation_can_dock(&self) -> bool {
+        self.drawers.navigation_docked.get()
+    }
+
+    pub(crate) fn navigation_drawer_is_shown(&self) -> bool {
+        self.drawers.shown.get() == Some(SidebarEdge::Navigation)
+    }
+
+    pub(crate) fn files_in_inspector(&self) -> bool {
+        self.inspector_pages.visible_child_name().as_deref() == Some("files")
+    }
+
+    pub(crate) fn set_navigation_drawer_visible(&self, visible: bool) {
+        self.drawers.set_navigation_drawer_visible(visible);
     }
 
     pub(crate) fn set_navigation_visible(&self, visible: bool) {
@@ -3527,10 +3552,18 @@ mod tests {
     #[test]
     fn workspace_rail_toggles_visibility_instead_of_reselecting_tabs() {
         assert!(matches!(rail_action("workspace"), AppMsg::ToggleSidebar));
-        assert!(matches!(
-            rail_action("folder"),
-            AppMsg::SetSidebarView(crate::config::SidebarView::Files)
-        ));
+        assert!(matches!(rail_action("folder"), AppMsg::ToggleSidebarFiles));
+    }
+
+    #[test]
+    fn files_rail_opens_hidden_sidebar_or_switches_view_and_only_closes_visible_files() {
+        use crate::config::SidebarView::{Files, Tabs};
+        use crate::navigation_ui::sidebar_files_should_open;
+
+        assert!(sidebar_files_should_open(Tabs, false));
+        assert!(sidebar_files_should_open(Tabs, true));
+        assert!(sidebar_files_should_open(Files, false));
+        assert!(!sidebar_files_should_open(Files, true));
     }
 
     #[test]
@@ -4115,10 +4148,34 @@ mod tests {
                 .set(!toggled_widths.navigation_visible.get());
             toggled_drawers.refresh();
         });
+        let files_view = std::rc::Rc::new(std::cell::Cell::new(crate::config::SidebarView::Tabs));
+        let test_view = files_view.clone();
+        let files_drawers = drawers.clone();
+        let files_widths = widths.clone();
+        let files = chrome_click_button("folder", "Files", move || {
+            assert!(matches!(rail_action("folder"), AppMsg::ToggleSidebarFiles));
+            let docked = files_drawers.navigation_docked.get();
+            let shown = if docked {
+                files_widths.navigation_visible.get()
+            } else {
+                files_drawers.shown.get() == Some(SidebarEdge::Navigation)
+            };
+            let open = crate::navigation_ui::sidebar_files_should_open(test_view.get(), shown);
+            if open {
+                test_view.set(crate::config::SidebarView::Files);
+            }
+            if docked {
+                files_widths.navigation_visible.set(open);
+                files_drawers.refresh();
+            } else {
+                files_drawers.set_navigation_drawer_visible(open);
+            }
+        });
         let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         let rail = gtk::Box::new(gtk::Orientation::Vertical, 0);
         rail.set_width_request(tokens::RAIL_WIDTH as i32);
         rail.append(&workspace);
+        rail.append(&files);
         body.append(&rail);
         body.append(&left);
         let host = gtk::Overlay::new();
@@ -4168,11 +4225,9 @@ mod tests {
             .to_owned();
         // Exercise native pointer hit testing, press/release dispatch, and the
         // production rail button callback, not a synthetic clicked signal.
-        let click_workspace = || {
-            assert!(workspace.is_mapped());
-            let bounds = workspace
-                .compute_bounds(&window)
-                .expect("mapped rail bounds");
+        let click_rail = |button: &gtk::Button| {
+            assert!(button.is_mapped());
+            let bounds = button.compute_bounds(&window).expect("mapped rail bounds");
             let (surface_x, surface_y) = window.surface_transform();
             let x = (f64::from(bounds.x() + bounds.width() / 2.0) + surface_x)
                 .round()
@@ -4192,6 +4247,23 @@ mod tests {
                 .success());
             settle();
         };
+        let click_workspace = || click_rail(&workspace);
+        click_rail(&files);
+        assert_eq!(files_view.get(), crate::config::SidebarView::Files);
+        assert!(navigation.is_mapped(), "first click switches Tabs to Files");
+        assert!(inspector.is_mapped());
+        click_rail(&files);
+        assert!(!navigation.is_mapped(), "second click collapses Files");
+        assert!(files.is_mapped() && inspector.is_mapped() && terminal.is_mapped());
+        assert!(files.grab_focus());
+        assert!(std::process::Command::new("xdotool")
+            .args(["key", "--clearmodifiers", "space"])
+            .status()
+            .unwrap()
+            .success());
+        settle();
+        assert!(navigation.is_mapped(), "keyboard activation reopens Files");
+        files_view.set(crate::config::SidebarView::Tabs);
         click_workspace();
         assert_eq!(
             navigation_actions.get(),
@@ -4244,6 +4316,17 @@ mod tests {
             "navigation collapses after the inspector"
         );
         assert!(left.start_child().as_ref() == Some(navigation.upcast_ref()));
+        click_rail(&files);
+        assert_eq!(files_view.get(), crate::config::SidebarView::Files);
+        assert_eq!(drawers.shown.get(), Some(SidebarEdge::Navigation));
+        assert!(navigation.is_mapped());
+        click_rail(&files);
+        assert_eq!(drawers.shown.get(), None);
+        assert!(!navigation.is_mapped());
+        assert!(
+            widths.navigation_visible.get(),
+            "drawer choice must not overwrite dock preference"
+        );
         workspace.emit_clicked();
         settle();
         assert_eq!(drawers.shown.get(), Some(SidebarEdge::Navigation));

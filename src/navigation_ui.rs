@@ -5,7 +5,36 @@
 
 use super::*;
 
+/// The rail toggles an already visible Files view; a different view is a
+/// switch, even when the sidebar is currently open.
+pub(crate) fn sidebar_files_should_open(view: config::SidebarView, files_visible: bool) -> bool {
+    view != config::SidebarView::Files || !files_visible
+}
+
 impl AppModel {
+    pub(crate) fn toggle_sidebar_files(&mut self) {
+        let docked = self.shell.navigation_can_dock();
+        let shown = if docked {
+            self.sidebar_visible
+        } else {
+            self.shell.navigation_drawer_is_shown()
+        };
+        let open = sidebar_files_should_open(
+            self.sidebar_view.get(),
+            shown && !self.shell.files_in_inspector(),
+        );
+        if open {
+            self.apply_sidebar_view(config::SidebarView::Files, true);
+        }
+        if docked {
+            if self.sidebar_visible != open {
+                self.set_sidebar_visible(open, true);
+            }
+        } else {
+            self.shell.set_navigation_drawer_visible(open);
+        }
+    }
+
     /// Apply sidebar visibility and optionally persist the user's choice.
     pub(crate) fn set_sidebar_visible(&mut self, visible: bool, persist: bool) {
         if persist {
