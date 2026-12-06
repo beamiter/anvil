@@ -171,6 +171,10 @@ fn task_action_allowed(enabled: bool, action: &TaskPanelAction) -> bool {
                 | TaskPanelAction::FocusTerminal(_)
                 | TaskPanelAction::FocusValidation(_)
                 | TaskPanelAction::ReviewDiff(_)
+                | TaskPanelAction::ReviewRepair(_, _)
+                | TaskPanelAction::ApplyRepair(_, _, _)
+                | TaskPanelAction::ReviewRepairResolution(_)
+                | TaskPanelAction::ResolveRepair(_, _, _)
                 | TaskPanelAction::Archive(_)
                 | TaskPanelAction::Restore(_)
                 | TaskPanelAction::Complete(_)
@@ -253,7 +257,8 @@ impl AppModel {
             use relm4::gtk::prelude::*;
             crate::eva_companion::report_agent_tasks(
                 self.window.upcast_ref(),
-                self.task_manager.tasks(),
+                &self.task_manager,
+                &self.agent_runtime,
                 |id| self.task_interrupted(id),
             );
         }
@@ -554,6 +559,23 @@ impl AppModel {
 
     /// Stage a panel action against the live domain. Every branch resolves
     /// the task again; a stale panel snapshot can never retarget an action.
+    fn dispatch_repair_action(
+        &mut self,
+        action: TaskPanelAction,
+        sender: &ComponentSender<AppModel>,
+    ) {
+        let selected = self
+            .tasks_panel_visible
+            .get()
+            .then_some(self.selected_task)
+            .flatten();
+        if let Err(error) = dispatch_reviewed_repair(&mut self.agent_runtime, selected, action) {
+            self.show_toast(error);
+        }
+        self.ensure_agent_tasks_timer(sender);
+        self.sync_tasks_panel();
+    }
+
     pub(crate) fn execute_task_panel_action(
         &mut self,
         action: TaskPanelAction,
@@ -604,6 +626,10 @@ impl AppModel {
             }
         }
         match action {
+            action @ (TaskPanelAction::ReviewRepair(..)
+            | TaskPanelAction::ApplyRepair(..)
+            | TaskPanelAction::ReviewRepairResolution(..)
+            | TaskPanelAction::ResolveRepair(..)) => self.dispatch_repair_action(action, sender),
             TaskPanelAction::CreateFromBlock => self.create_task_from_block(sender),
             TaskPanelAction::ComposeProject => self.compose_project_task(sender),
             TaskPanelAction::CreateProject(draft) => self.create_project_task(draft, sender),
@@ -1878,6 +1904,10 @@ impl AppModel {
         let archived = task.status == TaskStatus::Archived;
         let archive_check = self.task_manager.can_archive(task_id);
         Some(TaskDetailSync {
+            repair: self
+                .agent_runtime
+                .hosted_repair_view(task_id)
+                .map(Into::into),
             id: task.id,
             provider: task.provider,
             archived,
@@ -2285,4 +2315,76 @@ mod hosted_validation_history_tests {
         assert!(!row.contains('\n'));
         assert!(!row.contains(&secret));
     }
+}
+
+fn dispatch_reviewed_repair(
+    runtime: &mut crate::agent_task::AgentRuntimeManager,
+    selected: Option<TaskId>,
+    action: TaskPanelAction,
+) -> Result<(), String> {
+    if let TaskPanelAction::ApplyRepair(_, _, token) | TaskPanelAction::ResolveRepair(_, _, token) =
+        &action
+    {
+        if !token.claim() {
+            return Err("The displayed repair approval has expired. Review it again.".into());
+        }
+    }
+    let target = match &action {
+        TaskPanelAction::ReviewRepair(id, _)
+        | TaskPanelAction::ApplyRepair(id, _, _)
+        | TaskPanelAction::ReviewRepairResolution(id)
+        | TaskPanelAction::ResolveRepair(id, _, _) => *id,
+        _ => return Err("This is not a repair action.".into()),
+    };
+    if selected != Some(target) {
+        return Err("The selected task changed. Review the repair again.".into());
+    }
+    let view = runtime
+        .hosted_repair_view(target)
+        .ok_or("Repair controls are unavailable for this task.")?;
+    if view.busy {
+        return Err("Wait for the current repair request to finish.".into());
+    }
+    match action {
+        TaskPanelAction::ReviewRepair(_, source) => {
+            if !view.can_review || !view.candidates.iter().any(|(id, _)| *id == source) {
+                return Err("Choose a current accepted repair task.".into());
+            }
+            runtime.review_hosted_repair(target, source)
+        }
+        TaskPanelAction::ApplyRepair(_, digest, _) => {
+            if view.error.is_some()
+                || !view.can_review
+                || view
+                    .review
+                    .as_ref()
+                    .is_none_or(|review| review.digest != digest)
+            {
+                return Err(
+                    "The displayed repair approval is no longer current. Review it again.".into(),
+                );
+            }
+            runtime.apply_hosted_repair(target, &digest)
+        }
+        TaskPanelAction::ReviewRepairResolution(_) => {
+            if view.pending_operation.is_none() {
+                return Err("There is no interrupted repair to review.".into());
+            }
+            runtime.review_hosted_repair_resolution(target)
+        }
+        TaskPanelAction::ResolveRepair(_, digest, _) => {
+            if view.error.is_some()
+                || view.pending_operation.is_none()
+                || view
+                    .resolution
+                    .as_ref()
+                    .is_none_or(|review| review.digest != digest)
+            {
+                return Err("The observed repair outcome changed. Review it again.".into());
+            }
+            runtime.resolve_hosted_repair(target, &digest)
+        }
+        _ => unreachable!(),
+    }
+    .map_err(|error| error.to_string())
 }

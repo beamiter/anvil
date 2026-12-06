@@ -12,6 +12,8 @@ mod wayland_owner;
 mod work_controls;
 #[path = "gtk_work_dock.rs"]
 mod work_dock;
+#[path = "gtk_work_materials.rs"]
+mod work_materials;
 #[path = "gtk_work_plans.rs"]
 mod work_plans;
 #[path = "gtk_work_wake.rs"]
@@ -227,6 +229,7 @@ struct DialogueRetry {
     resetting: bool,
     importing: bool,
     selection_granted: bool,
+    selection_pending: Option<String>,
 }
 
 impl DialogueRetry {
@@ -236,10 +239,13 @@ impl DialogueRetry {
         self.resetting = false;
         self.importing = false;
         self.selection_granted = false;
+        self.selection_pending = None;
         // Keep the draft's binding until the composer clears or stashes it.
     }
 
     fn begin_reset(&mut self) {
+        self.selection_granted = false;
+        self.selection_pending = None;
         self.clear_turn();
         self.resetting = true;
     }
@@ -295,7 +301,10 @@ impl DialogueRetry {
             self.clear_turn();
         }
         self.conversation = Some(scope);
-        self.selection_granted = selection_granted;
+        if selection_granted && exact_turn && self.selection_pending.as_deref() == turn_id {
+            self.selection_granted = true;
+            self.selection_pending = None;
+        }
         exact_turn
     }
 
@@ -330,6 +339,8 @@ struct State {
     client: host::SharedHost,
     x11_owner: x11_owner::Pin,
     plans: host::plan_work_card::PlanWorkCard,
+    plan_draft: Option<host::plan_draft::PlanDraft>,
+    materials: work_materials::Materials,
     wake: work_wake::WakeSender,
     handoff_sink: Option<HandoffSink>,
     attention_sink: Option<AttentionSink>,
@@ -343,6 +354,7 @@ struct State {
     last_task: Option<(String, u64, host::TaskStatus)>,
     shell_panes: std::collections::HashMap<String, ShellPane>,
     active_turn: Option<(String, host::ContextRef)>,
+    materials_turn: Option<String>,
     history_source_turn: Option<(String, host::ContextRef)>,
     card_menu: gtk::glib::WeakRef<gtk::ToggleButton>,
     card_dock: std::rc::Weak<work_dock::WorkDock>,
@@ -375,8 +387,20 @@ struct State {
     selection_review: Option<host::SelectionEvidence>,
     memory_context: Option<host::ContextRef>,
     memory_review: Option<(host::ContextRef, host::MemoryReview)>,
+    memory_typed_request: Option<(
+        host::ContextRef,
+        host::MemoryChange,
+        host::MemoryManagementKind,
+    )>,
+    memory_entry_kind: Option<host::MemoryManagementKind>,
     memory_entry: Option<host::MemoryEntry>,
     memory_details: gtk::glib::WeakRef<gtk::Label>,
+    memory_source_row: RefCell<Option<host::MemoryManagementEntry>>,
+    memory_source_button: gtk::glib::WeakRef<gtk::Button>,
+    memory_source_status: gtk::glib::WeakRef<gtk::Label>,
+    memory_source_text: gtk::glib::WeakRef<gtk::TextView>,
+    memory_source_scroll: gtk::glib::WeakRef<gtk::ScrolledWindow>,
+    memory_source_signature: RefCell<String>,
     memory_next: Option<i64>,
     managed_scope: Option<host::MemoryScope>,
     scope_request: Option<(host::ContextRef, host::MemoryScope)>,
@@ -609,6 +633,8 @@ fn install_bound(
     let state = Rc::new(RefCell::new(State {
         wake: wake.clone(),
         plans: Default::default(),
+        plan_draft: None,
+        materials: Default::default(),
         // Only a window that can open its task composer asks for handoffs.
         client: if handoff_sink.is_some() {
             if let Some(window_xid) = native_x11_window {
@@ -645,6 +671,7 @@ fn install_bound(
         last_task: None,
         shell_panes: std::collections::HashMap::new(),
         active_turn: None,
+        materials_turn: None,
         history_source_turn: None,
         card_menu: gtk::glib::WeakRef::new(),
         card_dock: std::rc::Weak::new(),
@@ -677,8 +704,16 @@ fn install_bound(
         selection_review: None,
         memory_context: None,
         memory_review: None,
+        memory_typed_request: None,
+        memory_entry_kind: None,
         memory_entry: None,
         memory_details: gtk::glib::WeakRef::new(),
+        memory_source_row: RefCell::new(None),
+        memory_source_button: gtk::glib::WeakRef::new(),
+        memory_source_status: gtk::glib::WeakRef::new(),
+        memory_source_text: gtk::glib::WeakRef::new(),
+        memory_source_scroll: gtk::glib::WeakRef::new(),
+        memory_source_signature: RefCell::new(String::new()),
         memory_next: None,
         managed_scope: None,
         scope_request: None,
@@ -864,6 +899,51 @@ fn install_bound(
             Ok(())
         }),
     );
+    {
+        let state = Rc::downgrade(&state);
+        plan_pane.set_draft_action(Rc::new(move |revision, goal| {
+            let state = state.upgrade().ok_or("Eva is no longer available.")?;
+            let mut s = state.borrow_mut();
+            let context = s
+                .current_context
+                .clone()
+                .filter(|c| c.revision == revision && c.project_id.is_some())
+                .ok_or("Refresh the current project before drafting.")?;
+            if s.dialogue_retry.selection_granted || s.dialogue_retry.selection_pending.is_some() {
+                return Err("Choose Stop using selected material before drafting a plan.".into());
+            }
+            if s.selection_review.is_some() || s.dialogue_retry.draft.is_some() {
+                return Err(
+                    "Clear selected material and edited-message drafts before drafting a plan."
+                        .into(),
+                );
+            }
+            if !s
+                .plans
+                .view(&s.client, &context)
+                .is_some_and(|v| v.loaded && !v.pending)
+            {
+                return Err("Load the current project plans before drafting.".into());
+            }
+            let prompt = host::plan_draft::prompt(
+                &goal,
+                jterm_core::review_input::contains_noncontrol_visual_spoofing,
+            )?;
+            s.send_dialogue_input(host::provider::ModelRole::default(), &prompt, None, true)
+                .map_err(str::to_owned)?;
+            let (turn, exact) = s
+                .active_turn
+                .clone()
+                .ok_or("Eva did not admit the draft.")?;
+            if exact != context {
+                return Err("The project scope changed.".into());
+            }
+            s.plan_draft = Some(host::plan_draft::PlanDraft::pending(context, turn));
+            s.wake.notify();
+            Ok(())
+        }));
+    }
+
     controls.append(&proposal_status);
     let management_panel = gtk::Expander::new(Some("Memory and appearance"));
     let management = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -980,6 +1060,7 @@ fn install_bound(
     }
     management.append(&contrast);
     let dialogue = work_controls::ReplyView::attach(&ask_controls, wake.clone());
+    let materials_pane = work_materials::Pane::attach(&ask_controls, &state);
     let earlier = gtk::Label::new(None);
     earlier.set_wrap(true);
     earlier.set_max_width_chars(42);
@@ -1007,6 +1088,14 @@ fn install_bound(
         let dock = Rc::downgrade(&dock);
         menu.connect_toggled(move |entry| {
             if !entry.is_active() {
+                if let Some(state) = state.upgrade() {
+                    if let Ok(mut state) = state.try_borrow_mut() {
+                        let State {
+                            materials, client, ..
+                        } = &mut *state;
+                        materials.clear(client);
+                    }
+                }
                 return;
             }
             let (Some(state), Some(dock)) = (state.upgrade(), dock.upgrade()) else {
@@ -1148,7 +1237,10 @@ fn install_bound(
         let state = state.clone();
         cancel.connect_clicked(move |_| {
             let mut s = state.borrow_mut();
-            if let Some((turn_id, _)) = s.active_turn.clone() {
+            if let Some((turn_id, context)) = s.active_turn.clone() {
+                if let Some(draft) = s.plan_draft.as_mut() {
+                    draft.cancel(&context, &turn_id);
+                }
                 s.history_source_turn = None;
                 s.client.send(Request::DialogueCancel { turn_id });
             }
@@ -1233,6 +1325,10 @@ fn install_bound(
     source_count.set_xalign(0.);
     source_count.set_visible(false);
     conversation_controls.append(&source_count);
+    let compacted_count = gtk::Label::new(None);
+    compacted_count.set_xalign(0.);
+    compacted_count.set_visible(false);
+    conversation_controls.append(&compacted_count);
     let source_list = gtk::Expander::new(Some("Earlier exchanges used"));
     source_list.set_visible(false);
     let source_text = gtk::Label::new(None);
@@ -1311,6 +1407,12 @@ fn install_bound(
                 s.history_source_turn = None;
                 s.client
                     .send(Request::ConversationControl { context, action });
+                if action == host::ConversationAction::RevokeSelection
+                    && s.client.gate.admits_work_card()
+                {
+                    s.dialogue_retry.selection_granted = false;
+                    s.dialogue_retry.selection_pending = None;
+                }
                 drop(s);
                 if clear_retry_draft {
                     input.set_text("");
@@ -1531,10 +1633,14 @@ fn install_bound(
     let mut displayed_sources = None;
     let clear_source_preview = {
         let source_count = source_count.clone();
+        let compacted_count = compacted_count.clone();
         let source_list = source_list.clone();
         let source_text = source_text.clone();
         move || {
             source_count.set_visible(false);
+            compacted_count.set_text("");
+            compacted_count.set_tooltip_text(None);
+            compacted_count.set_visible(false);
             source_list.set_visible(false);
             source_list.set_expanded(false);
             source_text.set_text("");
@@ -1649,7 +1755,14 @@ fn install_bound(
                 // A withdrawal on a live connection is not a transport restart.
                 s.reconnect_card_context = None;
             }
+            {
+                let State {
+                    materials, client, ..
+                } = &mut *s;
+                materials.clear(client);
+            }
             s.plans = Default::default();
+            s.plan_draft = None;
             s.active_turn = None;
             s.history_source_turn = None;
             s.pending_displayed = None;
@@ -1689,6 +1802,26 @@ fn install_bound(
         conversation.set_visible(has_conversation);
         grant_selection.set_visible(has_conversation);
         let current = s.current_context.clone();
+        {
+            let busy = s.active_turn.is_some()
+                || s.project_switch.return_deadline().is_some()
+                || s.project_reset.is_some();
+            let wake = s.wake.clone();
+            let State {
+                client, materials, ..
+            } = &mut *s;
+            if let Some(sent) = materials.poll(client, current.as_ref(), busy, wake) {
+                s.pending_displayed = None;
+                s.history_source_turn = Some((sent.id.clone(), sent.context.clone()));
+                s.materials_turn = Some(sent.id.clone());
+                s.active_turn = Some((sent.id.clone(), sent.context.clone()));
+                s.dialogue_save.begin(&sent.id, &sent.context, &sent.text);
+                s.dialogue_retry.draft = None;
+                s.dialogue_retry.submitted(&sent.id);
+                dialogue.set_status(host::work_card::DialogueStatus::PREPARING.text);
+            }
+            materials_pane.render(&s.materials, current.as_ref(), busy);
+        }
         s.project_switch.expire(now);
         if s.project_switch.return_deadline().is_none() {
             s.project_navigation = None;
@@ -1777,6 +1910,7 @@ fn install_bound(
             turn_id,
             used_turn_ids,
             used_turns,
+            used_compacted_turn_ids,
             ..
         }) = s.client.take_conversation()
         {
@@ -1808,6 +1942,7 @@ fn install_bound(
                     .is_some_and(|known| known != &conversation_id)
                 {
                     if !confirms_turn {
+                        s.plan_draft = None;
                         s.active_turn = None;
                         s.history_source_turn = None;
                         s.dialogue_save.clear();
@@ -1837,6 +1972,15 @@ fn install_bound(
                 if turn_id.is_none() || is_active {
                     displayed_sources = None;
                     clear_source_preview();
+                }
+                if is_active && !paused && !used_compacted_turn_ids.is_empty() {
+                    compacted_count.set_text(&format!(
+                        "Earlier exchanges compacted: {}",
+                        used_compacted_turn_ids.len()
+                    ));
+                    compacted_count.set_tooltip_text(Some(&used_compacted_turn_ids.join("\n")));
+                    compacted_count.set_visible(true);
+                    displayed_sources = turn_id.clone();
                 }
                 if is_active && !paused && !used_turn_ids.is_empty() {
                     // SharedHost supplies text only after validating the negotiated turn IDs.
@@ -1878,8 +2022,32 @@ fn install_bound(
         }) = s.client.take_dialogue()
         {
             let status = host::work_card::DialogueStatus::from_wire(&reply_status);
-            s.dialogue_save
-                .observe(&turn_id, &context, &reply_status, reply.as_deref());
+            let model_turn = s
+                .plan_draft
+                .as_ref()
+                .is_some_and(|d| d.matches(&context, &turn_id));
+            let exact_current = s.current_context.as_ref() == Some(&context)
+                && s.active_turn.as_ref() == Some(&(turn_id.clone(), context.clone()));
+            let model_summary = if model_turn && exact_current && !status.pending() {
+                s.plan_draft.as_mut().and_then(|d| {
+                    d.finish(
+                        &context,
+                        &turn_id,
+                        if reply_status == "generated" {
+                            reply.as_deref()
+                        } else {
+                            None
+                        },
+                        jterm_core::review_input::contains_noncontrol_visual_spoofing,
+                    )
+                })
+            } else {
+                None
+            };
+            if !model_turn {
+                s.dialogue_save
+                    .observe(&turn_id, &context, &reply_status, reply.as_deref());
+            }
             if s.active_turn.as_ref() == Some(&(turn_id.clone(), context.clone())) {
                 let in_current_scope = s.current_context.as_ref() == Some(&context);
                 if in_current_scope {
@@ -1889,7 +2057,11 @@ fn install_bound(
                             trace.mark(latency_trace::Metric::Cancel, 1, dialogue.status_widget());
                         }
                     }
-                    if let Some(reply) = reply.as_deref() {
+                    if model_turn {
+                        if let Some(summary) = model_summary {
+                            dialogue.receive(summary);
+                        }
+                    } else if let Some(reply) = reply.as_deref() {
                         dialogue.receive(reply);
                         s.pending_displayed = Some(turn_id.clone());
                     }
@@ -1898,7 +2070,9 @@ fn install_bound(
                     dialogue.clear();
                 }
                 if !status.pending() {
-                    let editable = in_current_scope
+                    let editable = !model_turn
+                        && s.materials_turn.as_ref() != Some(&turn_id)
+                        && in_current_scope
                         && s.dialogue_retry
                             .current_scope(Some(&context))
                             .is_some_and(|scope| {
@@ -2057,9 +2231,14 @@ fn install_bound(
             }
         }
 
-        while let Some(host::Reply::ContextAccessReview { evidence }) =
-            s.client.take_context_access()
-        {
+        while let Some(reply) = s.client.take_context_access() {
+            let host::Reply::ContextAccessReview { evidence } = reply else {
+                let State {
+                    client, materials, ..
+                } = &mut *s;
+                materials.receive(client, reply);
+                continue;
+            };
             if s.selection_request.as_ref().is_some_and(|request| {
                 request.context == evidence.context
                     && request.source_event_id == evidence.source_event_id
@@ -2129,11 +2308,42 @@ fn install_bound(
                 host::Reply::MemoryReview { context, review } => {
                     if s.memory_context.as_ref() == Some(&context)
                         && s.current_context.as_ref() == Some(&context)
+                        && s.memory_typed_request.is_none()
                     {
                         s.clear_memory_details();
                         memory.status.set_text(&format!(
-                            "Review exact change · source {} / {}\n{:#?}\nDigest {}",
-                            context.host_id, context.pane_id, review.change, review.digest
+                            "Review exact change · source {} / {}\n{}\nDigest {}",
+                            context.host_id,
+                            context.pane_id,
+                            host::work_card::memory_review_text(&review),
+                            review.digest
+                        ));
+                        s.memory_review = Some((context, review));
+                        memory.approve.set_sensitive(true);
+                    }
+                }
+                host::Reply::MemoryTypedReview {
+                    context,
+                    kind,
+                    review,
+                } => {
+                    if s.current_context.as_ref() == Some(&context)
+                        && s.memory_context.as_ref() == Some(&context)
+                        && scope_rules::accepts_typed_memory_review(
+                            s.current_context.as_ref(),
+                            s.memory_typed_request.as_ref(),
+                            &context,
+                            kind,
+                            &review,
+                        )
+                    {
+                        s.clear_memory_details();
+                        memory.status.set_text(&format!(
+                            "Review exact change · source {} / {}\n{}\nDigest {}",
+                            context.host_id,
+                            context.pane_id,
+                            host::work_card::typed_memory_review_text(kind, &review),
+                            review.digest
                         ));
                         s.memory_review = Some((context, review));
                         memory.approve.set_sensitive(true);
@@ -2153,6 +2363,7 @@ fn install_bound(
                     s.clear_memory_details();
                     memory.approve.set_sensitive(false);
                     s.memory_review = None;
+                    s.memory_typed_request = None;
                 }
                 reply => {
                     let Some(page) = host::work_card::memory_management_page(reply) else {
@@ -2164,11 +2375,21 @@ fn install_bound(
                     {
                         memory.approve.set_sensitive(false);
                         s.memory_next = page.next_before_id;
+                        s.memory_entry_kind = None;
                         s.memory_entry = page.entries.into_iter().next().map(|row| {
+                            s.memory_entry_kind =
+                                row.metadata.as_ref().map(|metadata| metadata.kind);
+                            memory.kind.set_selected(
+                                MEMORY_KINDS
+                                    .iter()
+                                    .position(|kind| Some(*kind) == s.memory_entry_kind)
+                                    .unwrap_or(0) as u32,
+                            );
                             memory
                                 .details
                                 .set_text(&host::work_card::memory_detail_lines(&row).join("\n"));
                             memory.details.set_visible(true);
+                            *s.memory_source_row.borrow_mut() = Some(row.clone());
                             row.entry
                         });
                         if let Some(entry) = &s.memory_entry {
@@ -2200,6 +2421,7 @@ fn install_bound(
             }
             s.current_context = None;
             s.plans = Default::default();
+            s.plan_draft = None;
             s.dialogue_save.clear();
             s.clear_project_conversations();
             let focused_pane = focused_context_pane(&window);
@@ -2236,6 +2458,7 @@ fn install_bound(
             }
             s.invalidate_memory_management();
             s.memory_review = None;
+            s.memory_typed_request = None;
             s.selection_request = None;
             s.selection_review = None;
             selection_details.set_visible(false);
@@ -2251,6 +2474,23 @@ fn install_bound(
             s.blocked = true;
         }
         s.sync_shell_panes(&window);
+        if s.plan_draft.as_ref().is_some_and(|d| {
+            s.current_context
+                .as_ref()
+                .is_none_or(|c| d.view(c).is_none())
+        }) || !s.client.gate.admits_work_card()
+        {
+            s.plan_draft = None;
+        }
+        plan_pane.render_model(
+            s.current_context.as_ref(),
+            s.plan_draft
+                .as_ref()
+                .and_then(|d| s.current_context.as_ref().and_then(|c| d.view(c)))
+                .cloned(),
+            s.active_turn.is_some() || !s.client.gate.admits_work_card(),
+        );
+
         {
             let State {
                 client,
@@ -2264,6 +2504,7 @@ fn install_bound(
                 current_context.clone(),
                 plans.deadline(),
                 client.proposals.revision(),
+                plans.memory_report_source_revision(),
             );
             if changed || rendered_plan_key.as_ref() != Some(&key) {
                 let view = current_context
@@ -2278,6 +2519,7 @@ fn install_bound(
             });
             proposal_approve.set_sensitive(standalone);
         }
+        s.render_memory_report_source();
         if changed {
             s.skin = atlas::Skin::from_key(s.client.gate.skin()).unwrap_or(atlas::Skin::Cat);
             s.motion = match s.client.gate.motion() {
@@ -2604,6 +2846,7 @@ fn install_bound(
                 .and_then(|reset| reset.deadline)
                 .filter(|at| *at > now),
             state.plans.deadline(),
+            state.materials.deadline(),
             (!state.pending_frames.is_empty()).then(|| now + Duration::from_millis(25)),
             state
                 .close
@@ -2845,6 +3088,32 @@ pub(crate) fn open_work_card(window: &gtk::Window, entry: WorkCardEntry) {
     });
 }
 
+pub(crate) fn review_workspace_materials(
+    window: &gtk::Window,
+    id: jterm_core::agent_workspace::ConversationId,
+    revision: u64,
+    selected: Rc<dyn Fn() -> bool>,
+) {
+    with_state(window, |state| {
+        let Some(context) = state.current_context.clone() else {
+            return;
+        };
+        if state.active_turn.is_some()
+            || state.project_reset.is_some()
+            || state.project_switch.return_deadline().is_some()
+        {
+            state.materials.status = "Wait for the current Eva reply or project change.".into();
+            return;
+        }
+        let wake = state.wake.clone();
+        let State {
+            materials, client, ..
+        } = state;
+        materials.begin(client, context, id, revision, selected, wake);
+    });
+    open_work_card(window, WorkCardEntry::Ask);
+}
+
 pub(crate) fn can_review_failed_command(pane: &gtk::Widget) -> bool {
     pane.is_mapped()
         && native_pane_id(pane).is_some()
@@ -2968,7 +3237,8 @@ fn agent_validation(status: jterm_core::agent_task::TaskValidationStatus) -> hos
 /// runtime has them. Only linked tasks are sent, and only when they change.
 pub(crate) fn report_agent_tasks(
     window: &gtk::Window,
-    tasks: &[jterm_core::agent_task::AgentTask],
+    tasks: &jterm_core::agent_task::TaskManager,
+    runtime: &jterm_core::agent_task::AgentRuntimeManager,
     interrupted: impl Fn(jterm_core::agent_task::TaskId) -> bool,
 ) {
     with_state(window, |s| {
@@ -2979,13 +3249,24 @@ pub(crate) fn report_agent_tasks(
             .map(str::to_owned)
             .collect();
         for id in linked {
-            if let Some(task) = tasks.iter().find(|t| t.id.to_string() == id) {
-                if let Some(state) = agent_report_state(task.status, interrupted(task.id)) {
+            if let Some(task) = tasks.tasks().iter().find(|t| t.id.to_string() == id) {
+                let interrupted = interrupted(task.id);
+                if let Some(state) = agent_report_state(task.status, interrupted) {
                     s.client.agent_task_status(
                         &id,
                         state,
                         agent_validation(task.validation.status),
                     );
+                    if !interrupted {
+                        if let Some(progress) = runtime.hosted_native_task_progress(task.id) {
+                            s.client.agent_task_progress(
+                                &id,
+                                &progress.runtime_epoch.to_string(),
+                                progress.cursor.epoch.get(),
+                                progress.cursor.sequence,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -3039,6 +3320,7 @@ pub(crate) fn observe_task(
                             };
                             s.register_context(context);
                             s.memory_review = None;
+                            s.memory_typed_request = None;
                             s.memory_context = None;
                         }
                         s.client.send(Request::TaskObservation {
@@ -3314,11 +3596,20 @@ fn safe_edge(
     None
 }
 
+const MEMORY_KINDS: [host::MemoryManagementKind; 5] = [
+    host::MemoryManagementKind::Note,
+    host::MemoryManagementKind::Preference,
+    host::MemoryManagementKind::ProjectKnowledge,
+    host::MemoryManagementKind::Experience,
+    host::MemoryManagementKind::Procedure,
+];
+
 struct MemoryUi {
     status: gtk::Label,
     details: gtk::Label,
     key: gtk::Entry,
     value: gtk::Entry,
+    kind: gtk::DropDown,
     approve: gtk::Button,
     discovered: gtk::DropDown,
     persisted: gtk::DropDown,
@@ -3335,6 +3626,8 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
         "Nothing is saved until you review and approve the exact change.",
     ));
     status.set_wrap(true);
+    status.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    status.set_halign(gtk::Align::Start);
     status.set_max_width_chars(42);
     status.set_selectable(true);
     panel.append(&status);
@@ -3347,6 +3640,60 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
     details.set_visible(false);
     panel.append(&details);
     state.borrow().memory_details.set(Some(&details));
+    let source_button = gtk::Button::with_label("Open accessible report source");
+    source_button.set_visible(false);
+    source_button.set_tooltip_text(Some("Reads only a report already retained for this pane. Memory provenance grants no report access."));
+    let source_status = gtk::Label::new(None);
+    source_status.set_wrap(true);
+    source_status.set_xalign(0.0);
+    source_status.set_selectable(true);
+    let source_text = gtk::TextView::builder()
+        .editable(false)
+        .cursor_visible(false)
+        .monospace(true)
+        .wrap_mode(gtk::WrapMode::WordChar)
+        .build();
+    source_text.update_property(&[gtk::accessible::Property::Label(
+        "Memory report source contents",
+    )]);
+    let source_scroll = gtk::ScrolledWindow::builder()
+        .min_content_height(160)
+        .max_content_height(320)
+        .propagate_natural_height(true)
+        .child(&source_text)
+        .visible(false)
+        .build();
+    panel.append(&source_button);
+    panel.append(&source_status);
+    panel.append(&source_scroll);
+    {
+        let s = state.borrow();
+        s.memory_source_button.set(Some(&source_button));
+        s.memory_source_status.set(Some(&source_status));
+        s.memory_source_text.set(Some(&source_text));
+        s.memory_source_scroll.set(Some(&source_scroll));
+    }
+    {
+        let state = state.clone();
+        source_button.connect_clicked(move |_| {
+            let mut s = state.borrow_mut();
+            let Some(row) = s.selected_memory_report_row() else {
+                return;
+            };
+            let Some(context) = s.current_context.clone() else {
+                return;
+            };
+            let State { plans, client, .. } = &mut *s;
+            let result = plans.open_memory_report_source(client, &context, &row, Instant::now());
+            s.render_memory_report_source();
+            if let Err(message) = result {
+                if let Some(status) = s.memory_source_status.upgrade() {
+                    status.set_text(&message);
+                }
+            }
+        });
+    }
+
     let scope = gtk::DropDown::from_strings(&[
         "Current selected task",
         "Current pane project (explicit assignment)",
@@ -3372,8 +3719,8 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
             let id=project.text().trim().to_owned();
             if !host::valid_scope(&host::MemoryScope::Project(id.clone())) { note.set_text("Enter a valid nonempty project identifier (maximum 128 bytes)."); return; }
             let mut s=state.borrow_mut();
-            let Some(mut context)=s.current_context.clone().filter(|c|uuid::Uuid::parse_str(&c.pane_id).is_ok())else{note.set_text("Focus the intended local terminal pane first, then assign its named project here.");return;};
-            if context.task_id.is_some() && context.project_id.as_ref().is_some_and(|old|old!=&id){note.set_text("This pane already has a different project. Switch pane context or use archived management instead of silent reassignment.");return;}
+            let Some(mut context)=s.current_context.clone().filter(|c|uuid::Uuid::parse_str(&c.pane_id).is_ok() || (c.pane_id=="task-card" && c.task_id.as_ref().is_some_and(|id|uuid::Uuid::parse_str(id).is_ok())))else{note.set_text("Select the intended task or focus its local terminal pane, then assign its named project here.");return;};
+            if context.task_id.is_some() && context.project_id.as_ref().is_some_and(|old|old!=&id){note.set_text("This context already has a different project. Switch context or use archived management instead of silent reassignment.");return;}
             s.assign_project(&context, id.clone());
             context.project_id=Some(id.clone());
             let context=s.register_context(context);
@@ -3545,7 +3892,7 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
             if !scope_rules::accepts_review(s.current_context.as_ref(),s.scope_request.as_ref(),&context,&scope) {status.set_text("Context changed. Review access again.");return;}
             s.client.send(Request::MemoryScopeApprove{context:context.clone(),review_id,digest});
             s.clear_memory_details();
-            s.managed_scope=Some(scope.clone()); s.memory_review=None; s.memory_entry=None; s.memory_next=None; s.memory_context=Some(context.clone()); s.listed_scope=Some(scope.clone());
+            s.managed_scope=Some(scope.clone()); s.memory_review=None;s.memory_typed_request=None; s.memory_entry=None; s.memory_next=None; s.memory_context=Some(context.clone()); s.listed_scope=Some(scope.clone());
             s.client.send(Request::MemoryList{context,scope:scope.clone(),query:String::new(),before_id:None});
             status.set_text(&format!("Managing {:?} only. View/save/edit/delete/clear below target this scope, never the active task.",scope));
         });
@@ -3573,12 +3920,17 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
         .placeholder_text("Memory key, e.g. prefer_quiet")
         .max_length(128)
         .build();
+    key.update_property(&[gtk::accessible::Property::Label("Memory key")]);
     panel.append(&key);
     let value = gtk::Entry::builder()
         .placeholder_text("Memory value / edited value")
         .max_length(8192)
         .build();
+    value.update_property(&[gtk::accessible::Property::Label("Memory value")]);
     panel.append(&value);
+    let kind = gtk::DropDown::from_strings(&MEMORY_KINDS.map(host::work_card::memory_kind_label));
+    kind.update_property(&[gtk::accessible::Property::Label("Memory kind")]);
+    panel.append(&kind);
     let selected_scope: Rc<dyn Fn() -> Option<host::MemoryScope>> = {
         let scope = scope.clone();
         let state = state.clone();
@@ -3604,12 +3956,67 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
         })
     };
 
+    let confidence = gtk::Entry::builder()
+        .placeholder_text("Confidence 0–1000 (empty clears)")
+        .max_length(4)
+        .build();
+    confidence.update_property(&[gtk::accessible::Property::Label(
+        "Memory confidence from 0 to 1000",
+    )]);
+    panel.append(&confidence);
+    let half_life = gtk::Entry::builder()
+        .placeholder_text("Confidence half-life in days (optional)")
+        .max_length(12)
+        .build();
+    half_life.update_property(&[gtk::accessible::Property::Label(
+        "Confidence half-life in days",
+    )]);
+    panel.append(&half_life);
+    let assess = gtk::Button::with_label("Review confidence of shown entry");
+    panel.append(&assess);
+    {
+        let state = state.clone();
+        let get = selected_scope.clone();
+        let status = status.clone();
+        assess.connect_clicked(move |_| {
+            let Some(scope) = get() else {
+                status.set_text("Choose the memory scope and view its entry first.");
+                return;
+            };
+            let mut s = state.borrow_mut();
+            if !s.client.gate.memory_confidence_supported() {
+                status.set_text("This coordinator does not support memory confidence reviews.");
+                return;
+            }
+            let Some(entry) = s.memory_entry.as_ref().filter(|entry| entry.scope == scope) else {
+                status.set_text("View the entry in this scope before assessing it.");
+                return;
+            };
+            let change = match host::work_card::memory_confidence_change(
+                entry,
+                &confidence.text(),
+                &half_life.text(),
+            ) {
+                Ok(change) => change,
+                Err(reason) => {
+                    status.set_text(reason);
+                    return;
+                }
+            };
+            let context = memory_context(&mut s, &scope);
+            s.memory_review = None;
+            s.memory_typed_request = None;
+            s.memory_context = Some(context.clone());
+            s.client.send(Request::MemoryPropose { context, change });
+        });
+    }
+
     for (label, next) in [("View memory", false), ("Next memory entry", true)] {
         let button = gtk::Button::with_label(label);
         let state = state.clone();
         let get = selected_scope.clone();
         let status = status.clone();
-        button.connect_clicked(move |_|{let Some(scope)=get()else{status.set_text("Select a real task, assign a named project to this pane, or explicitly choose Global.");return;};let mut s=state.borrow_mut();let context=memory_context(&mut s,&scope);s.memory_review=None;s.memory_context=Some(context.clone());s.listed_scope=Some(scope.clone());let before_id=if next{s.memory_next}else{None};s.client.send(Request::MemoryList{context,scope,query:String::new(),before_id});});
+        button.connect_clicked(move |_|{let Some(scope)=get()else{status.set_text("Select a real task, assign a named project to this pane, or explicitly choose Global.");return;};let mut s=state.borrow_mut();let context=memory_context(&mut s,&scope);s.memory_review=None;s.memory_typed_request=None;s.memory_context=Some(context.clone());s.listed_scope=Some(scope.clone());let before_id=if next{s.memory_next}else{None};s.client.send(Request::MemoryList{context,scope,query:String::new(),before_id});});
         panel.append(&button);
     }
     let propose = gtk::Button::with_label("Review save / edit");
@@ -3618,6 +4025,7 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
         let get = selected_scope.clone();
         let key = key.clone();
         let value = value.clone();
+        let kind = kind.clone();
         let status = status.clone();
         propose.connect_clicked(move |_| {
             let Some(scope) = get() else {
@@ -3633,11 +4041,23 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
             let mut s = state.borrow_mut();
             let context = memory_context(&mut s, &scope);
             s.memory_review = None;
+            s.memory_typed_request = None;
             s.memory_context = Some(context.clone());
             let existing = s
                 .memory_entry
                 .as_ref()
                 .filter(|entry| entry.key == key && entry.scope == scope);
+            let Some(kind) = MEMORY_KINDS.get(kind.selected() as usize).copied() else {
+                return;
+            };
+            let typed = kind != host::MemoryManagementKind::Note
+                || (existing.is_some()
+                    && s.memory_entry_kind
+                        .is_some_and(|kind| kind != host::MemoryManagementKind::Note));
+            if typed && !s.client.gate.memory_typed_supported() {
+                status.set_text("Update the Eva coordinator to review this memory kind.");
+                return;
+            }
             let change = host::MemoryChange::Put {
                 scope,
                 key,
@@ -3646,7 +4066,16 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
                 expected_revision: existing.map(|entry| entry.revision),
                 expires_at: existing.and_then(|entry| entry.expires_at),
             };
-            s.client.send(Request::MemoryPropose { context, change });
+            if typed {
+                s.memory_typed_request = Some((context.clone(), change.clone(), kind));
+                s.client.send(Request::MemoryProposeTyped {
+                    context,
+                    change,
+                    kind,
+                });
+            } else {
+                s.client.send(Request::MemoryPropose { context, change });
+            }
         });
     }
     panel.append(&propose);
@@ -3671,6 +4100,7 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
             match s.dialogue_save.proposal(&turn, &context, scope) {
                 Ok(change) => {
                     s.memory_review = None;
+                    s.memory_typed_request = None;
                     s.memory_context = Some(context.clone());
                     s.client.send(Request::MemoryPropose { context, change });
                     status.set_text(
@@ -3708,6 +4138,7 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
                 return;
             };
             s.memory_review = None;
+            s.memory_typed_request = None;
             s.memory_context = Some(context.clone());
             if let Err(reason) = s.client.request_voice_text_review(&context, scope) {
                 voice_status.set_text(reason);
@@ -3759,6 +4190,7 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
                 }
             };
             s.memory_review = None;
+            s.memory_typed_request = None;
             s.memory_context = Some(context.clone());
             s.client.send(Request::MemoryPropose { context, change });
         });
@@ -3773,6 +4205,7 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
             if let Some((context, review)) = s.memory_review.clone() {
                 if s.current_context.as_ref() != Some(&context) {
                     s.memory_review = None;
+                    s.memory_typed_request = None;
                     button.set_sensitive(false);
                     return;
                 }
@@ -3792,6 +4225,7 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
         let approve = approve.clone();
         cancel.connect_clicked(move |_| {
             let mut s = state.borrow_mut();
+            s.memory_typed_request = None;
             if let Some((_, review)) = s.memory_review.take() {
                 s.client.send(Request::MemoryCancel {
                     review_id: review.id,
@@ -3816,6 +4250,7 @@ fn memory_controls(controls: &gtk::Box, state: &Rc<RefCell<State>>) -> MemoryUi 
         details,
         key,
         value,
+        kind,
         approve,
         discovered,
         persisted,
@@ -4412,6 +4847,8 @@ impl State {
     }
 
     fn reset_local_conversation(&mut self) -> bool {
+        self.plan_draft = None;
+        self.materials.clear(&mut self.client);
         self.dialogue_retry.begin_reset();
         self.history_source_turn = None;
         self.dialogue_retry.draft.take().is_some()
@@ -4422,6 +4859,16 @@ impl State {
         role: host::provider::ModelRole,
         text: &str,
         selection: Option<(host::SelectionEvidence, bool)>,
+    ) -> Result<(), &'static str> {
+        self.send_dialogue_input(role, text, selection, false)
+    }
+
+    fn send_dialogue_input(
+        &mut self,
+        role: host::provider::ModelRole,
+        text: &str,
+        selection: Option<(host::SelectionEvidence, bool)>,
+        model_draft: bool,
     ) -> Result<(), &'static str> {
         if !self.client.gate.admits_work_card() {
             return Err("Eva is connecting.");
@@ -4458,6 +4905,7 @@ impl State {
                 return Err("Only one-time access is available.");
             }
         }
+        self.plan_draft = None;
         let context = active_memory_context(self);
         let turn_id = uuid::Uuid::new_v4().to_string();
         let approved_selection = selection.as_ref().map(|(evidence, _)| evidence.clone());
@@ -4472,6 +4920,7 @@ impl State {
             let context = evidence.context;
             let consent_id = evidence.consent_id;
             let request = if reusable {
+                self.dialogue_retry.selection_pending = Some(turn_id.clone());
                 Request::ConversationSelectionGrant {
                     context,
                     consent_id,
@@ -4484,17 +4933,98 @@ impl State {
             };
             self.client.send(request);
         }
+        self.materials.clear(&mut self.client);
+        self.materials_turn = None;
         self.pending_displayed = None;
         self.history_source_turn = Some((turn_id.clone(), context.clone()));
         self.active_turn = Some((turn_id.clone(), context.clone()));
-        self.dialogue_save.begin(&turn_id, &context, text);
+        if !model_draft {
+            self.dialogue_save.begin(&turn_id, &context, text);
+        }
         self.dialogue_retry.draft = None;
-        self.dialogue_retry.submitted(&turn_id);
+        if model_draft {
+            self.dialogue_retry.clear_turn();
+            self.history_source_turn = None;
+        } else {
+            self.dialogue_retry.submitted(&turn_id);
+        }
         self.client.send(dialogue);
         Ok(())
     }
 
+    fn selected_memory_report_row(&self) -> Option<host::MemoryManagementEntry> {
+        let context = self.current_context.as_ref()?;
+        if self.memory_context.as_ref() != Some(context) || !self.client.gate.admits_work_card() {
+            return None;
+        }
+        let row = self.memory_source_row.borrow().clone()?;
+        let entry = self.memory_entry.as_ref()?;
+        (entry.id == row.entry.id
+            && entry.revision == row.entry.revision
+            && self.listed_scope.as_ref() == Some(&row.entry.scope)
+            && self
+                .memory_details
+                .upgrade()
+                .is_some_and(|label| label.is_visible()))
+        .then_some(row)
+    }
+    fn render_memory_report_source(&self) {
+        let row = self.selected_memory_report_row();
+        let context = self.current_context.as_ref();
+        let can_open = context.zip(row.as_ref()).is_some_and(|(ctx, row)| {
+            self.plans
+                .can_open_memory_report_source(&self.client, ctx, row)
+        });
+        let busy = context
+            .and_then(|context| self.plans.view(&self.client, context))
+            .is_some_and(|view| view.pending);
+        let signature = serde_json::to_string(&(
+            context,
+            row.as_ref().map(|row| (row.entry.id, row.entry.revision)),
+            self.plans.memory_report_source_revision(),
+            can_open,
+            busy,
+        ))
+        .expect("memory source render identity");
+        if *self.memory_source_signature.borrow() == signature {
+            return;
+        }
+        *self.memory_source_signature.borrow_mut() = signature;
+        if let Some(button) = self.memory_source_button.upgrade() {
+            button.set_visible(can_open);
+            button.set_sensitive(can_open && !busy);
+        }
+        let view = context
+            .zip(row.as_ref())
+            .and_then(|(ctx, row)| self.plans.memory_report_source_view(&self.client, ctx, row));
+        if let Some(status) = self.memory_source_status.upgrade() {
+            status.set_text(view.map_or("", |view| view.status.as_str()));
+        }
+        if let Some(text) = self.memory_source_text.upgrade() {
+            text.buffer()
+                .set_text(view.and_then(|view| view.text.as_deref()).unwrap_or(""));
+        }
+        if let Some(scroll) = self.memory_source_scroll.upgrade() {
+            scroll.set_visible(view.is_some_and(|view| view.text.is_some()));
+        }
+    }
     fn clear_memory_details(&self) {
+        self.memory_source_row.borrow_mut().take();
+        self.memory_source_signature.borrow_mut().clear();
+        if let Some(button) = self.memory_source_button.upgrade() {
+            button.set_visible(false);
+            button.set_sensitive(false);
+        }
+        if let Some(status) = self.memory_source_status.upgrade() {
+            status.set_text("");
+        }
+        if let Some(text) = self.memory_source_text.upgrade() {
+            text.buffer().set_text("");
+        }
+        if let Some(scroll) = self.memory_source_scroll.upgrade() {
+            scroll.set_visible(false);
+        }
+
         if let Some(details) = self
             .memory_details
             .upgrade()
@@ -4511,6 +5041,7 @@ impl State {
         self.scope_request = None;
         self.scope_review = None;
         self.memory_review = None;
+        self.memory_typed_request = None;
         self.memory_context = None;
         self.memory_entry = None;
         self.memory_next = None;
@@ -4573,7 +5104,9 @@ impl State {
             .as_ref()
             .is_none_or(|old| !scope_rules::same_origin(old, &context));
         if changed {
+            self.materials.clear(&mut self.client);
             self.plans = Default::default();
+            self.plan_draft = None;
             self.invalidate_memory_management();
             self.dialogue_retry.invalidate_conversation();
             self.project_reset = None;
@@ -4743,6 +5276,33 @@ fn restore_close_focus(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn selection_grant_requires_its_exact_ordinary_send_and_never_clears_on_old_reply() {
+        let context = host::ContextRef {
+            host_id: "host".into(),
+            pane_id: "pane".into(),
+            project_id: Some("project".into()),
+            task_id: None,
+            revision: 4,
+        };
+        let mut retry = DialogueRetry::default();
+        retry.submitted("grant-turn");
+        retry.selection_pending = Some("grant-turn".into());
+        retry.observe_conversation(&context, "conversation", Some("older"), true);
+        assert!(!retry.selection_granted);
+        assert!(retry.selection_pending.is_some());
+        retry.observe_conversation(&context, "conversation", Some("grant-turn"), false);
+        assert!(retry.selection_pending.is_some());
+        retry.observe_conversation(&context, "conversation", Some("grant-turn"), true);
+        assert!(retry.selection_granted);
+        assert!(retry.selection_pending.is_none());
+        retry.observe_conversation(&context, "conversation", None, false);
+        assert!(retry.selection_granted);
+        retry.begin_reset();
+        assert!(!retry.selection_granted);
+        assert!(retry.selection_pending.is_none());
+    }
+
     use super::*;
     #[test]
     fn read_only_registered_terminal_focus_is_not_an_editor() {

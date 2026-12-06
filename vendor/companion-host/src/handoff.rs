@@ -12,9 +12,11 @@ use companion_protocol::{
     Reply, Request,
 };
 use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
 
 pub const MAX_PENDING: usize = 4;
 pub const MAX_LINKS: usize = 32;
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(15);
 
 fn ident(s: &str) -> bool {
     !s.is_empty()
@@ -28,6 +30,15 @@ struct Link {
     origin: Option<ContextRef>,
     agent_task_id: Option<String>,
     last: Option<(AgentTaskState, AgentValidation)>,
+    progress: Option<Progress>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Progress {
+    runtime_id: String,
+    epoch: u64,
+    sequence: u64,
+    sent_at: Instant,
 }
 
 #[derive(Default)]
@@ -142,11 +153,60 @@ impl HandoffBoard {
             return None;
         }
         link.last = Some((state, validation));
+        if state != AgentTaskState::Working || validation == AgentValidation::Running {
+            link.progress = None;
+        }
         Some(Request::AgentTaskStatus {
             operation_id: operation_id.clone(),
             agent_task_id: agent_task_id.into(),
             state,
             validation,
+        })
+    }
+
+    /// Coalesce accepted native cursors and send a bounded liveness heartbeat.
+    pub fn progress(
+        &mut self,
+        agent_task_id: &str,
+        runtime_id: &str,
+        epoch: u64,
+        sequence: u64,
+        now: Instant,
+    ) -> Option<Request> {
+        if !ident(runtime_id) || runtime_id.len() != 36 || epoch == 0 {
+            return None;
+        }
+        let (operation_id, link) = self
+            .links
+            .iter_mut()
+            .find(|(_, link)| link.agent_task_id.as_deref() == Some(agent_task_id))?;
+        if !matches!(
+            link.last,
+            Some((AgentTaskState::Working, validation)) if validation != AgentValidation::Running
+        ) {
+            return None;
+        }
+        if let Some(previous) = &link.progress {
+            if previous.runtime_id == runtime_id && previous.epoch == epoch {
+                if sequence < previous.sequence
+                    || now.saturating_duration_since(previous.sent_at) < PROGRESS_INTERVAL
+                {
+                    return None;
+                }
+            }
+        }
+        link.progress = Some(Progress {
+            runtime_id: runtime_id.into(),
+            epoch,
+            sequence,
+            sent_at: now,
+        });
+        Some(Request::AgentTaskProgress {
+            operation_id: operation_id.clone(),
+            agent_task_id: agent_task_id.into(),
+            runtime_id: runtime_id.into(),
+            epoch,
+            sequence,
         })
     }
 
@@ -185,6 +245,9 @@ impl HandoffBoard {
     /// Unopened handoffs are dropped (the coordinator then sees no receipt);
     /// created tasks stay linked so they are reported after reconnecting.
     pub fn disconnected(&mut self) {
+        for link in self.links.values_mut() {
+            link.progress = None;
+        }
         for h in self.pending.drain(..) {
             self.links.remove(&h.operation_id);
         }
@@ -211,6 +274,43 @@ mod tests {
                 goal: "找出失败原因。".into(),
             },
         }
+    }
+
+    #[test]
+    fn native_progress_is_linked_throttled_and_paused_while_waiting() {
+        let mut board = HandoffBoard::default();
+        let runtime = "4411f615-3742-41c3-8a4f-24b67712083f";
+        let now = Instant::now();
+        assert!(board.progress("task", runtime, 1, 0, now).is_none());
+        board.observe(&handoff("operation"));
+        board.take();
+        board.created("operation", "task");
+        board.status("task", AgentTaskState::Starting, AgentValidation::NotRun);
+        assert!(board.progress("task", runtime, 1, 0, now).is_none());
+        board.status("task", AgentTaskState::Working, AgentValidation::Running);
+        assert!(board.progress("task", runtime, 1, 0, now).is_none());
+        board.status("task", AgentTaskState::Working, AgentValidation::NotRun);
+        assert!(matches!(
+            board.progress("task", runtime, 1, 0, now),
+            Some(Request::AgentTaskProgress { operation_id, sequence: 0, .. })
+                if operation_id == "operation"
+        ));
+        assert!(board.progress("task", runtime, 1, 5, now).is_none());
+        let due = now + PROGRESS_INTERVAL;
+        assert!(board.progress("task", runtime, 1, 5, due).is_some());
+        let later = due + PROGRESS_INTERVAL;
+        assert!(board.progress("task", runtime, 1, 4, later).is_none());
+        assert!(board.progress("task", runtime, 1, 5, later).is_some());
+        board.status(
+            "task",
+            AgentTaskState::WaitingForApproval,
+            AgentValidation::NotRun,
+        );
+        assert!(board.progress("task", runtime, 1, 6, later).is_none());
+        board.status("task", AgentTaskState::Working, AgentValidation::NotRun);
+        assert!(board.progress("task", runtime, 1, 7, later).is_some());
+        board.disconnected();
+        assert!(board.progress("task", runtime, 1, 7, later).is_some());
     }
 
     #[test]

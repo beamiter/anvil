@@ -1,5 +1,7 @@
 //! Bounded, content-free coordination protocol. Same-UID peers are not a security boundary.
+pub mod workspace;
 use serde::{Deserialize, Serialize};
+pub use workspace::*;
 pub mod history;
 pub mod proactivity;
 pub mod provider;
@@ -9,6 +11,8 @@ pub use proactivity::{ProactivityAction, ProactivityStatus, ProactivityView};
 pub const VERSION: u16 = 1;
 pub const MAX_FRAME: usize = 65536;
 pub const MAX_REGIONS: usize = 64;
+pub const MAX_RETAINED_PLAN_REPORTS: usize = 128;
+pub const RETAINED_PLAN_REPORTS_PAGE_SIZE: usize = 8;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Token {
@@ -72,6 +76,48 @@ pub enum HostFeature {
     OwnerDiagnosticsV1,
     /// Register the actual native Wayland toplevel for later location lookup.
     WaylandOwnerLocationV1,
+    /// Explicit reviewed confidence changes and optional management metadata.
+    MemoryConfidenceV1,
+    /// One-use reviewed project material packets with typed source revisions.
+    WorkspaceContextV1,
+    /// Native authors can request and display an exact typed memory review.
+    /// Requires memory management metadata so edits can retain the saved kind.
+    MemoryTypedV1,
+    /// Explicit plan repair proposals from authenticated failed verification. Requires delegation.
+    PlanRepairV1,
+    /// Bounded excerpts from older exchanges with explicit source IDs.
+    /// Requires conversation sources and context.
+    ConversationCompactionV1,
+    /// Metadata heartbeats for an explicitly linked native task.
+    /// Requires delegation and proactivity controls.
+    AgentTaskProgressV1,
+    /// Local observations addressed to the current project. Requires proactivity controls.
+    ProjectNoticesV1,
+    /// Authenticated terminal process observations. Requires proactivity controls.
+    TerminalHostNoticesV1,
+    /// Validation observations bound to the exact current plan controller context.
+    /// Requires delegation and proactivity controls.
+    PlanValidationNoticesV1,
+    /// Explicit scoped reads of retained plan reports. Requires delegation.
+    RetainedPlanReportsV1,
+    /// Explicitly reviewed report sealing and retention. Requires retained report reads.
+    PlanReportRetentionV1,
+    /// Explicit reviewed release and revocation notices. Requires retained report reads.
+    PlanReportReleaseV1,
+    /// Durable explicitly issued active-plan recovery tickets. Requires delegation.
+    PlanRecoveryV1,
+    /// Durable recovery tickets for exact retained report grants. Requires retained reads.
+    PlanReportRecoveryV1,
+    /// Exact consumed-transfer working history in Context pages. Requires transfer.
+    TransferredDialogueHistoryV1,
+    /// Explicit ready-node preparation; requires proposals and delegation.
+    PlanNodePreparationV1,
+    /// Saved-goal verdicts included in scoped plan proof pages. Requires delegation.
+    PlanPreparedGoalEvidenceV1,
+    /// Review a snapshot of authenticated failures and prepare from one exact receipt.
+    PlanRepairEvidenceV1,
+    /// Prepare a project procedure review from an authorized retained plan report.
+    PlanReportProcedureV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
@@ -89,12 +135,63 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
     if !features.starts_with(&required) {
         return false;
     }
+    if (features.contains(&PlanRepairV1)
+        || features.contains(&PlanRecoveryV1)
+        || features.contains(&PlanNodePreparationV1)
+        || features.contains(&PlanPreparedGoalEvidenceV1))
+        && !features.contains(&CognitionDelegationV1)
+    {
+        return false;
+    }
+    if features.contains(&RetainedPlanReportsV1) && !features.contains(&CognitionDelegationV1) {
+        return false;
+    }
     if (features.contains(&ConversationTransferV1) || features.contains(&ConversationSourcesV1))
         && !features.contains(&ConversationContextV1)
     {
         return false;
     }
+    if features.contains(&TransferredDialogueHistoryV1)
+        && !features.contains(&ConversationTransferV1)
+    {
+        return false;
+    }
+    if features.contains(&PlanRepairEvidenceV1) && !features.contains(&PlanRepairV1) {
+        return false;
+    }
+    if features.contains(&ConversationCompactionV1) && !features.contains(&ConversationSourcesV1) {
+        return false;
+    }
+    if features.contains(&AgentTaskProgressV1)
+        && (!features.contains(&CognitionDelegationV1)
+            || !features.contains(&ProactivityControlsV1))
+    {
+        return false;
+    }
+    if (features.contains(&ProjectNoticesV1) || features.contains(&TerminalHostNoticesV1))
+        && !features.contains(&ProactivityControlsV1)
+    {
+        return false;
+    }
+    if features.contains(&PlanValidationNoticesV1)
+        && !(features.contains(&CognitionDelegationV1) && features.contains(&ProactivityControlsV1))
+    {
+        return false;
+    }
+    if (features.contains(&PlanReportRetentionV1)
+        || features.contains(&PlanReportReleaseV1)
+        || features.contains(&PlanReportRecoveryV1)
+        || features.contains(&PlanReportProcedureV1))
+        && !features.contains(&RetainedPlanReportsV1)
+    {
+        return false;
+    }
     if features.contains(&WaylandOwnerLocationV1) && !features.contains(&OwnerDiagnosticsV1) {
+        return false;
+    }
+    if (features.contains(&MemoryConfidenceV1) || features.contains(&MemoryTypedV1))
+        && !features.contains(&MemoryManagementMetadataV1)
+    {
         return false;
     }
     let mut remaining = &features[required.len()..];
@@ -110,6 +207,25 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         MemoryManagementMetadataV1,
         OwnerDiagnosticsV1,
         WaylandOwnerLocationV1,
+        MemoryConfidenceV1,
+        WorkspaceContextV1,
+        MemoryTypedV1,
+        PlanRepairV1,
+        ConversationCompactionV1,
+        AgentTaskProgressV1,
+        ProjectNoticesV1,
+        TerminalHostNoticesV1,
+        PlanValidationNoticesV1,
+        RetainedPlanReportsV1,
+        PlanReportRetentionV1,
+        PlanReportReleaseV1,
+        PlanRecoveryV1,
+        PlanReportRecoveryV1,
+        TransferredDialogueHistoryV1,
+        PlanNodePreparationV1,
+        PlanPreparedGoalEvidenceV1,
+        PlanRepairEvidenceV1,
+        PlanReportProcedureV1,
     ] {
         if remaining.first() == Some(&optional) {
             remaining = &remaining[1..];
@@ -159,6 +275,54 @@ pub struct AgentHandoff {
     pub title: String,
     pub goal: String,
 }
+/// Review data for a separately explicit existing PlanApproveSelected action.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PreparedPlanNode {
+    pub selection_id: String,
+    pub proposal_id: String,
+    pub title: String,
+    pub goal: String,
+}
+
+pub fn valid_prepared_plan_node(node: &PreparedPlanNode) -> bool {
+    identifier(&node.selection_id)
+        && identifier(&node.proposal_id)
+        && notice_text(&node.title, MAX_HANDOFF_TITLE)
+        && !node.title.contains('\n')
+        && notice_text(&node.goal, MAX_HANDOFF_GOAL)
+}
+
+/// Validate the bounded reply before exposing or approving a prepared node.
+/// Matching it against the exact pending request remains the consumer's job.
+pub fn valid_plan_node_preparation_result(reply: &Reply) -> bool {
+    let Reply::PlanNodePreparationResult {
+        request_id,
+        context,
+        plan_id,
+        node_id,
+        evidence_digest,
+        status,
+        prepared,
+    } = reply
+    else {
+        return false;
+    };
+    identifier(request_id)
+        && valid_context(context)
+        && identifier(plan_id)
+        && !node_id.trim().is_empty()
+        && node_id.len() <= 192
+        && !node_id.chars().any(char::is_control)
+        && digest_hex(evidence_digest)
+        && identifier(status)
+        && if status == "plan_node_prepared" {
+            prepared.as_ref().is_some_and(valid_prepared_plan_node)
+        } else {
+            prepared.is_none()
+        }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HandoffOutcome {
@@ -331,7 +495,7 @@ pub const MAX_NOTICE_EVIDENCE: usize = 8;
 pub struct Notice {
     pub notice_id: String,
     pub context: ContextRef,
-    /// `task:<id>` the notice is about.
+    /// Notice subject, either task:<id> or an opted-in local project:<id>.
     pub task_ref: String,
     /// Decision mode, e.g. `report_status` or `offer_help`.
     pub mode: String,
@@ -350,11 +514,25 @@ fn notice_ref(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_-.:".contains(&b))
 }
+/// Identifies notices whose authority follows an exact transferred plan context.
+pub fn is_plan_validation_notice(n: &Notice) -> bool {
+    n.evidence_refs
+        .iter()
+        .any(|reference| reference.starts_with("evt:plan-validation:"))
+}
 /// Hosts check every received notice; an invalid one is dropped, never shown.
 pub fn valid_notice(n: &Notice) -> bool {
+    let scoped_project = n.task_ref.strip_prefix("project:").is_some_and(|project| {
+        n.context.project_id.as_deref() == Some(project)
+            && n.mode == "report_status"
+            && n.offer.is_none()
+    });
+    let observed_host = n.task_ref.strip_prefix("host:").is_some_and(identifier)
+        && n.mode == "report_status"
+        && n.offer.is_none();
     identifier(&n.notice_id)
         && valid_context(&n.context)
-        && n.task_ref.strip_prefix("task:").is_some_and(identifier)
+        && (task_ref_ok(&n.task_ref) || scoped_project || observed_host)
         && identifier(&n.mode)
         && notice_text(&n.text, MAX_NOTICE_TEXT)
         && notice_text(&n.explanation, MAX_NOTICE_EXPLANATION)
@@ -496,6 +674,13 @@ pub enum MemoryChange {
         id: i64,
         expected_revision: u64,
     },
+    SetConfidence {
+        id: i64,
+        expected_revision: u64,
+        confidence_permille: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        half_life_ms: Option<u64>,
+    },
     Clear {
         scope: MemoryScope,
     },
@@ -537,6 +722,20 @@ pub struct MemoryManagementMetadata {
     pub source_refs: Vec<String>,
     /// Unix milliseconds, absent when the edit predates timestamp tracking.
     pub updated_at: Option<u64>,
+    /// User-assessed confidence, emitted only with `MemoryConfidenceV1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<MemoryConfidence>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryConfidence {
+    pub permille: u16,
+    /// Unix milliseconds of the explicit user assessment.
+    pub assessed_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub half_life_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_permille: Option<u16>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -552,6 +751,9 @@ pub struct MemoryReview {
     pub digest: String,
     pub change: MemoryChange,
     pub generation: u64,
+    /// Exact reviewed body for a confidence change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<MemoryEntry>,
 }
 pub fn valid_scope(s: &MemoryScope) -> bool {
     match s {
@@ -670,6 +872,36 @@ pub enum Request {
     },
     ContextObserved {
         context: ContextRef,
+    },
+    WorkspaceContextBegin {
+        context: ContextRef,
+        packet_id: String,
+        conversation: String,
+        revision: u64,
+        bytes: usize,
+        digest: String,
+    },
+    WorkspaceContextChunk {
+        context: ContextRef,
+        packet_id: String,
+        index: u32,
+        text: String,
+    },
+    WorkspaceContextReview {
+        context: ContextRef,
+        packet_id: String,
+    },
+    WorkspaceContextCancel {
+        context: ContextRef,
+        packet_id: String,
+    },
+    DialogueStartWorkspace {
+        turn_id: String,
+        context: ContextRef,
+        text: String,
+        packet_id: String,
+        review_id: String,
+        digest: String,
     },
     ContextAccessRequested {
         context: ContextRef,
@@ -835,11 +1067,104 @@ pub enum Request {
         digest: String,
         offset: u32,
     },
+    /// The first page identifies the complete failure snapshot. Each continuation pins it.
+    PlanRepairProofRead {
+        context: ContextRef,
+        plan_id: String,
+        digest: String,
+        offset: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repair_snapshot: Option<String>,
+    },
+    /// Persist this exact reviewed verified plan report without replaying work.
+    PlanReportSeal {
+        context: ContextRef,
+        plan_id: String,
+        evidence_digest: String,
+    },
+    /// Read immutable compact UTF-8 JSON by byte offset and pinned report digest.
+    PlanReportRead {
+        context: ContextRef,
+        plan_id: String,
+        offset: u32,
+        report_digest: Option<String>,
+    },
+    /// Page the exact scoped explicitly retained report grants.
+    PlanReportCatalog {
+        context: ContextRef,
+        offset: u32,
+        catalog_digest: Option<String>,
+    },
+    /// Review a reusable procedure from the exact retained report and project.
+    PlanReportProcedureReview {
+        context: ContextRef,
+        plan_id: String,
+        report_digest: String,
+    },
+    /// Review release of the exact durable retained report grant.
+    PlanReportReleasePreview {
+        context: ContextRef,
+        plan_id: String,
+    },
+    /// Remove only the exact scoped retained grant approved by the release digest.
+    PlanReportRelease {
+        context: ContextRef,
+        plan_id: String,
+        release_digest: String,
+    },
+    /// Preview explicit retention of the exact sealed report during retirement.
+    PlanReportRetentionPreview {
+        context: ContextRef,
+        plan_id: String,
+    },
+    /// Confirm only the fresh combined retirement and report-retention digest.
+    PlanRetireRetainingReport {
+        context: ContextRef,
+        plan_id: String,
+        retention_digest: String,
+    },
     /// Retire this exact reviewed plan and release only settled owner proof.
     PlanRetire {
         context: ContextRef,
         plan_id: String,
         digest: String,
+    },
+    PlanReportRecoveryExport {
+        request_id: String,
+        context: ContextRef,
+        plan_id: String,
+        report_digest: String,
+        catalog_digest: String,
+    },
+    PlanReportRecoveryCancel {
+        request_id: String,
+        context: ContextRef,
+        plan_id: String,
+        report_digest: String,
+        catalog_digest: String,
+    },
+    PlanReportRecoveryClaim {
+        request_id: String,
+        context: ContextRef,
+        code: String,
+    },
+    /// Explicitly issue a durable ticket for this reviewed active plan.
+    PlanRecoveryExport {
+        request_id: String,
+        context: ContextRef,
+        plan_id: String,
+        evidence_digest: String,
+    },
+    PlanRecoveryCancel {
+        request_id: String,
+        context: ContextRef,
+        plan_id: String,
+        evidence_digest: String,
+    },
+    PlanRecoveryClaim {
+        request_id: String,
+        context: ContextRef,
+        code: String,
     },
     /// Explicit one-use control transfer to an authenticated current pane.
     PlanTransferExport {
@@ -851,6 +1176,30 @@ pub enum Request {
     PlanTransferClaim {
         context: ContextRef,
         code: String,
+    },
+    /// Explicitly prepare a repair proposal from this exact reviewed plan proof.
+    /// Preparation grants no handoff, Provider call, or task execution authority.
+    PlanRepairPropose {
+        context: ContextRef,
+        plan_id: String,
+        node_id: String,
+        evidence_digest: String,
+    },
+    /// Prepare a proposal from the exact failed validation receipt in the review.
+    PlanRepairProposeReviewed {
+        context: ContextRef,
+        plan_id: String,
+        node_id: String,
+        evidence_digest: String,
+        repair_digest: String,
+    },
+    /// Prepare review data for one exact ready node. This is not approval.
+    PlanPrepareNode {
+        request_id: String,
+        context: ContextRef,
+        plan_id: String,
+        node_id: String,
+        evidence_digest: String,
     },
     /// Bind this exact reviewed handoff proposal to a ready node on approval.
     PlanSelect {
@@ -887,6 +1236,14 @@ pub enum Request {
         agent_task_id: String,
         state: AgentTaskState,
         validation: AgentValidation,
+    },
+    /// Host-confirmed native progress. Repeated cursors are liveness heartbeats.
+    AgentTaskProgress {
+        operation_id: String,
+        agent_task_id: String,
+        runtime_id: String,
+        epoch: u64,
+        sequence: u64,
     },
     /// Same-UID local plan review/retirement, with no host or device authority.
     OperatorHello,
@@ -1006,6 +1363,46 @@ pub struct PlanCatalogEntry {
     pub detail: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanReportRecoveryAction {
+    Export,
+    Cancel,
+    Claim,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanRecoveryAction {
+    Export,
+    Cancel,
+    Claim,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanReportAction {
+    Seal,
+    PreviewRetention,
+    RetireRetaining,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanReportReleaseAction {
+    Preview,
+    Release,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RetainedPlanReportEntry {
+    pub plan_id: String,
+    pub label: Option<String>,
+    pub report_digest: String,
+    pub available: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PlanReceiptView {
@@ -1033,6 +1430,32 @@ pub struct PlanNodeView {
     pub proof: Option<PlanOperationProof>,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PreparedGoalVerdict {
+    Awaiting,
+    Matched,
+    Mismatch,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PreparedGoalCheck {
+    pub node_id: String,
+    pub operation_id: String,
+    pub verdict: PreparedGoalVerdict,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PlanRepairFailure {
+    pub node_id: String,
+    pub operation_id: String,
+    pub repair_digest: String,
+    pub validation_attempt: u64,
+    pub exit_code: i32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reply {
@@ -1055,6 +1478,47 @@ pub enum Reply {
         offset: u32,
         nodes: Vec<PlanNodeView>,
         next_offset: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prepared_goal_checks: Option<Vec<PreparedGoalCheck>>,
+    },
+    PlanRepairProofPage {
+        plan_id: String,
+        context: ContextRef,
+        digest: String,
+        offset: u32,
+        nodes: Vec<PlanNodeView>,
+        next_offset: Option<u32>,
+        repair_snapshot: String,
+        repair_failures: Vec<PlanRepairFailure>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prepared_goal_checks: Option<Vec<PreparedGoalCheck>>,
+    },
+    PlanReportRecoveryOffer {
+        request_id: String,
+        context: ContextRef,
+        plan_id: String,
+        report_digest: String,
+        code: String,
+    },
+    PlanReportRecoveryResult {
+        request_id: String,
+        context: ContextRef,
+        plan_id: Option<String>,
+        action: PlanReportRecoveryAction,
+        status: String,
+    },
+    PlanRecoveryOffer {
+        request_id: String,
+        context: ContextRef,
+        plan_id: String,
+        code: String,
+    },
+    PlanRecoveryResult {
+        request_id: String,
+        context: ContextRef,
+        plan_id: Option<String>,
+        action: PlanRecoveryAction,
+        status: String,
     },
     PlanTransferOffer {
         context: ContextRef,
@@ -1075,6 +1539,15 @@ pub enum Reply {
         plan_id: String,
         receiver: ContextRef,
     },
+    PlanNodePreparationResult {
+        request_id: String,
+        context: ContextRef,
+        plan_id: String,
+        node_id: String,
+        evidence_digest: String,
+        status: String,
+        prepared: Option<PreparedPlanNode>,
+    },
     PlanSelectionResult {
         request_id: String,
         context: ContextRef,
@@ -1091,6 +1564,58 @@ pub enum Reply {
         selection_id: String,
         proposal_id: Option<String>,
         status: String,
+    },
+    /// Scoped failure for a negotiated desktop report request.
+    PlanReportResult {
+        context: ContextRef,
+        plan_id: Option<String>,
+        offset: u32,
+        status: String,
+    },
+    PlanReportCatalogPage {
+        context: ContextRef,
+        offset: u32,
+        catalog_digest: String,
+        reports: Vec<RetainedPlanReportEntry>,
+        next_offset: Option<u32>,
+    },
+    PlanReportReleaseReview {
+        context: ContextRef,
+        plan_id: String,
+        report_digest: String,
+        release_digest: String,
+    },
+    PlanReportReleaseResult {
+        context: ContextRef,
+        plan_id: String,
+        action: PlanReportReleaseAction,
+        status: String,
+    },
+    RetainedPlanReportReleased {
+        context: ContextRef,
+        plan_id: String,
+        report_digest: String,
+    },
+    PlanReportChangeResult {
+        context: ContextRef,
+        plan_id: String,
+        action: PlanReportAction,
+        status: String,
+    },
+    PlanReportRetentionReview {
+        plan_id: String,
+        context: ContextRef,
+        report_digest: String,
+        retention_digest: String,
+        retirement_digest: String,
+    },
+    PlanReportPage {
+        plan_id: String,
+        context: ContextRef,
+        digest: String,
+        offset: u32,
+        data: String,
+        next_offset: Option<u32>,
     },
     PlanResult {
         plan_id: Option<String>,
@@ -1229,6 +1754,22 @@ pub enum Reply {
         session_id: String,
         granted: bool,
     },
+    WorkspaceContextProgress {
+        context: ContextRef,
+        packet_id: String,
+        next_index: u32,
+        received_bytes: usize,
+    },
+    WorkspaceContextReview {
+        context: ContextRef,
+        packet_id: String,
+        conversation: String,
+        revision: u64,
+        review_id: String,
+        digest: String,
+        material_count: usize,
+        text_bytes: usize,
+    },
     ContextAccessReview {
         evidence: SelectionEvidence,
     },
@@ -1287,6 +1828,8 @@ pub enum Reply {
         used_turn_ids: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         used_turns: Vec<HistorySource>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        used_compacted_turn_ids: Vec<String>,
     },
     ConversationTransfer {
         context: ContextRef,
@@ -1627,12 +2170,147 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
         {
             return Err("invalid_plan_proof_request".into());
         }
+        Request::PlanRepairProofRead {
+            context,
+            plan_id,
+            digest,
+            offset,
+            repair_snapshot,
+        } if !valid_context(context)
+            || !identifier(plan_id)
+            || !digest_hex(digest)
+            || !matches!(*offset, 0 | 8 | 16 | 24)
+            || match repair_snapshot {
+                None => *offset != 0,
+                Some(snapshot) => *offset == 0 || !digest_hex(snapshot),
+            } =>
+        {
+            return Err("invalid_plan_repair_proof_request".into());
+        }
+        Request::PlanReportSeal {
+            context,
+            plan_id,
+            evidence_digest,
+        } if !valid_context(context) || !identifier(plan_id) || !digest_hex(evidence_digest) => {
+            return Err("invalid_plan_report_seal".into());
+        }
+        Request::PlanReportRead {
+            context,
+            plan_id,
+            offset,
+            report_digest,
+        } if !valid_context(context)
+            || !identifier(plan_id)
+            || *offset >= 512 * 1024
+            || report_digest
+                .as_ref()
+                .is_some_and(|digest| !digest_hex(digest))
+            || (*offset != 0 && report_digest.is_none()) =>
+        {
+            return Err("invalid_plan_report_read".into());
+        }
+        Request::PlanReportCatalog {
+            context,
+            offset,
+            catalog_digest,
+        } if !valid_context(context)
+            || *offset as usize >= MAX_RETAINED_PLAN_REPORTS
+            || !(*offset as usize).is_multiple_of(RETAINED_PLAN_REPORTS_PAGE_SIZE)
+            || (*offset == 0 && catalog_digest.is_some())
+            || (*offset != 0 && catalog_digest.is_none())
+            || catalog_digest
+                .as_ref()
+                .is_some_and(|digest| !digest_hex(digest)) =>
+        {
+            return Err("invalid_plan_report_catalog".into());
+        }
+        Request::PlanReportReleasePreview { context, plan_id }
+            if !valid_context(context) || !identifier(plan_id) =>
+        {
+            return Err("invalid_plan_report_release_preview".into());
+        }
+        Request::PlanReportProcedureReview {
+            context,
+            plan_id,
+            report_digest,
+        } if !valid_context(context)
+            || context.project_id.is_none()
+            || !identifier(plan_id)
+            || !digest_hex(report_digest) =>
+        {
+            return Err("invalid_plan_report_procedure_review".into());
+        }
+        Request::PlanReportRelease {
+            context,
+            plan_id,
+            release_digest,
+        } if !valid_context(context) || !identifier(plan_id) || !digest_hex(release_digest) => {
+            return Err("invalid_plan_report_release".into());
+        }
+        Request::PlanReportRetentionPreview { context, plan_id }
+            if !valid_context(context) || !identifier(plan_id) =>
+        {
+            return Err("invalid_plan_report_retention_preview".into());
+        }
+        Request::PlanRetireRetainingReport {
+            context,
+            plan_id,
+            retention_digest,
+        } if !valid_context(context) || !identifier(plan_id) || !digest_hex(retention_digest) => {
+            return Err("invalid_plan_report_retention".into());
+        }
         Request::PlanRetire {
             context,
             plan_id,
             digest,
         } if !valid_context(context) || !identifier(plan_id) || !digest_hex(digest) => {
             return Err("invalid_plan_retirement".into());
+        }
+        Request::PlanPrepareNode {
+            request_id,
+            context,
+            plan_id,
+            node_id,
+            evidence_digest,
+        } if !identifier(request_id)
+            || !valid_context(context)
+            || !identifier(plan_id)
+            || node_id.trim().is_empty()
+            || node_id.len() > 192
+            || node_id.chars().any(char::is_control)
+            || !digest_hex(evidence_digest) =>
+        {
+            return Err("invalid_plan_node_preparation".into());
+        }
+        Request::PlanRepairPropose {
+            context,
+            plan_id,
+            node_id,
+            evidence_digest,
+        } if !valid_context(context)
+            || !identifier(plan_id)
+            || !digest_hex(evidence_digest)
+            || node_id.trim().is_empty()
+            || node_id.len() > 192
+            || node_id.chars().any(char::is_control) =>
+        {
+            return Err("invalid_plan_repair_request".into());
+        }
+        Request::PlanRepairProposeReviewed {
+            context,
+            plan_id,
+            node_id,
+            evidence_digest,
+            repair_digest,
+        } if !valid_context(context)
+            || !identifier(plan_id)
+            || !digest_hex(evidence_digest)
+            || !digest_hex(repair_digest)
+            || node_id.trim().is_empty()
+            || node_id.len() > 192
+            || node_id.chars().any(char::is_control) =>
+        {
+            return Err("invalid_plan_repair_request".into());
         }
         Request::PlanSelect {
             context,
@@ -1657,6 +2335,59 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
             || node_id.chars().any(char::is_control) =>
         {
             return Err("invalid_plan_request".into());
+        }
+        Request::PlanReportRecoveryExport {
+            request_id,
+            context,
+            plan_id,
+            report_digest,
+            catalog_digest,
+        }
+        | Request::PlanReportRecoveryCancel {
+            request_id,
+            context,
+            plan_id,
+            report_digest,
+            catalog_digest,
+        } if !identifier(request_id)
+            || !valid_context(context)
+            || !identifier(plan_id)
+            || !digest_hex(report_digest)
+            || !digest_hex(catalog_digest) =>
+        {
+            return Err("invalid_plan_report_recovery".into());
+        }
+        Request::PlanReportRecoveryClaim {
+            request_id,
+            context,
+            code,
+        } if !identifier(request_id) || !valid_context(context) || !valid_transfer_code(code) => {
+            return Err("invalid_plan_report_recovery".into());
+        }
+        Request::PlanRecoveryExport {
+            request_id,
+            context,
+            plan_id,
+            evidence_digest,
+        }
+        | Request::PlanRecoveryCancel {
+            request_id,
+            context,
+            plan_id,
+            evidence_digest,
+        } if !identifier(request_id)
+            || !valid_context(context)
+            || !identifier(plan_id)
+            || !digest_hex(evidence_digest) =>
+        {
+            return Err("invalid_plan_recovery".into());
+        }
+        Request::PlanRecoveryClaim {
+            request_id,
+            context,
+            code,
+        } if !identifier(request_id) || !valid_context(context) || !valid_transfer_code(code) => {
+            return Err("invalid_plan_recovery".into());
         }
         Request::PlanTransferExport {
             context,
@@ -1715,6 +2446,26 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
         } if !identifier(operation_id) || !identifier(agent_task_id) => {
             return Err("invalid_handoff_receipt".into())
         }
+        Request::AgentTaskProgress {
+            operation_id,
+            agent_task_id,
+            runtime_id,
+            epoch,
+            ..
+        } if !identifier(operation_id)
+            || !identifier(agent_task_id)
+            || runtime_id.len() != 36
+            || !runtime_id.bytes().enumerate().all(|(index, byte)| {
+                if matches!(index, 8 | 13 | 18 | 23) {
+                    byte == b'-'
+                } else {
+                    byte.is_ascii_hexdigit()
+                }
+            })
+            || *epoch == 0 =>
+        {
+            return Err("invalid_task_progress".into())
+        }
         Request::MemoryScopes { after: Some(after) }
             if !(after == "global"
                 || after
@@ -1772,6 +2523,62 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
         {
             return Err("invalid_memory_scopes".into())
         }
+        Request::WorkspaceContextBegin {
+            context,
+            packet_id,
+            conversation,
+            revision,
+            bytes,
+            digest,
+        } if !valid_context(context)
+            || context.project_id.is_none()
+            || !identifier(packet_id)
+            || !workspace_conversation_id(conversation)
+            || *revision == 0
+            || *bytes == 0
+            || *bytes > MAX_WORKSPACE_UPLOAD
+            || digest.len() != 64
+            || !digest.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            return Err("invalid_workspace_context_upload".into());
+        }
+        Request::WorkspaceContextChunk {
+            context,
+            packet_id,
+            text,
+            index,
+        } if !valid_context(context)
+            || !identifier(packet_id)
+            || text.is_empty()
+            || text.len() > MAX_WORKSPACE_CHUNK
+            || *index >= MAX_WORKSPACE_UPLOAD as u32 =>
+        {
+            return Err("invalid_workspace_context_chunk".into());
+        }
+        Request::WorkspaceContextReview { context, packet_id }
+        | Request::WorkspaceContextCancel { context, packet_id }
+            if !valid_context(context) || !identifier(packet_id) =>
+        {
+            return Err("invalid_workspace_context_review".into());
+        }
+        Request::DialogueStartWorkspace {
+            turn_id,
+            context,
+            text,
+            packet_id,
+            review_id,
+            digest,
+        } if !valid_context(context)
+            || !identifier(turn_id)
+            || text.trim().is_empty()
+            || text.len() > 8192
+            || !identifier(packet_id)
+            || !identifier(review_id)
+            || digest.len() != 64
+            || !digest.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            return Err("invalid_workspace_context_submit".into());
+        }
         Request::ContextAccessRequested {
             context,
             text,
@@ -1823,6 +2630,18 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
                     id,
                     expected_revision,
                 } => *id <= 0 || *expected_revision == 0,
+                MemoryChange::SetConfidence {
+                    id,
+                    expected_revision,
+                    confidence_permille,
+                    half_life_ms,
+                } => {
+                    *id <= 0
+                        || *expected_revision == 0
+                        || confidence_permille.is_some_and(|value| value > 1000)
+                        || half_life_ms.is_some_and(|value| value == 0 || value > i64::MAX as u64)
+                        || (half_life_ms.is_some() && confidence_permille.is_none())
+                }
                 MemoryChange::Clear { scope } => !valid_scope(scope),
             } =>
         {
@@ -1940,6 +2759,388 @@ mod tests {
     use super::*;
 
     #[test]
+    fn plan_report_requests_require_exact_digest_and_consistent_byte_cursor() {
+        let wire = |body: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({
+                "protocol_version":1,"event_id":"report","source_id":"operator","source_seq":1,
+                "boot_id":"boot","session_id":"session","body":body
+            }))
+            .unwrap()
+        };
+        let context = serde_json::json!({"host_id":"host","pane_id":"pane","task_id":null,"project_id":"project","revision":7});
+        let seal = serde_json::json!({"type":"plan_report_seal","context":context,"plan_id":"plan-1","evidence_digest":"a".repeat(64)});
+        assert!(matches!(
+            decode(&wire(seal.clone())).unwrap().body,
+            Request::PlanReportSeal { .. }
+        ));
+        let read = serde_json::json!({"type":"plan_report_read","context":context,"plan_id":"plan-1","offset":0,"report_digest":null});
+        assert!(matches!(
+            decode(&wire(read.clone())).unwrap().body,
+            Request::PlanReportRead { .. }
+        ));
+        for (field, value) in [
+            ("offset", serde_json::json!(1)),
+            ("offset", serde_json::json!(512 * 1024)),
+            ("report_digest", serde_json::json!("z".repeat(64))),
+            ("plan_id", serde_json::json!("bad id")),
+        ] {
+            let mut invalid = read.clone();
+            invalid[field] = value;
+            assert!(decode(&wire(invalid)).is_err());
+        }
+        let mut next = read.clone();
+        next["offset"] = serde_json::json!(1);
+        next["report_digest"] = serde_json::json!("b".repeat(64));
+        assert!(decode(&wire(next)).is_ok());
+        let mut invalid = seal.clone();
+        invalid["evidence_digest"] = serde_json::json!("a".repeat(63));
+        assert!(decode(&wire(invalid)).is_err());
+        let mut invalid = seal;
+        invalid["context"]["host_id"] = serde_json::json!("bad host");
+        assert!(decode(&wire(invalid)).is_err());
+    }
+
+    #[test]
+    fn report_recovery_requests_require_exact_report_catalog_and_request_identity() {
+        let wire = |body: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({
+                "protocol_version":1,"event_id":"report-recovery","source_id":"host","source_seq":1,
+                "boot_id":"boot","session_id":"session","body":body
+            }))
+            .unwrap()
+        };
+        let context = serde_json::json!({"host_id":"host","pane_id":"pane","task_id":null,"project_id":"project","revision":7});
+        for kind in ["plan_report_recovery_export", "plan_report_recovery_cancel"] {
+            let request = serde_json::json!({"type":kind,"request_id":"request-1","context":context,
+                "plan_id":"plan-1","report_digest":"a".repeat(64),"catalog_digest":"b".repeat(64)});
+            assert!(decode(&wire(request.clone())).is_ok());
+            for field in ["report_digest", "catalog_digest"] {
+                let mut invalid = request.clone();
+                invalid[field] = serde_json::json!("A".repeat(64));
+                assert!(decode(&wire(invalid)).is_err());
+            }
+            let mut invalid = request;
+            invalid["request_id"] = serde_json::json!("bad request");
+            assert!(decode(&wire(invalid)).is_err());
+        }
+        let claim = serde_json::json!({"type":"plan_report_recovery_claim","request_id":"request-1","context":context,"code":"a".repeat(32)});
+        assert!(decode(&wire(claim.clone())).is_ok());
+        for code in ["", "a", &"A".repeat(32), &"a".repeat(33)] {
+            let mut invalid = claim.clone();
+            invalid["code"] = serde_json::json!(code);
+            assert!(decode(&wire(invalid)).is_err());
+        }
+        let mut invalid = claim;
+        invalid["context"]["host_id"] = serde_json::json!("bad host");
+        assert!(decode(&wire(invalid)).is_err());
+    }
+
+    #[test]
+    fn plan_recovery_requests_bind_scope_evidence_and_canonical_code() {
+        let wire = |body: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({
+                "protocol_version":1,"event_id":"recovery","source_id":"host","source_seq":1,
+                "boot_id":"boot","session_id":"session","body":body
+            }))
+            .unwrap()
+        };
+        let context = serde_json::json!({"host_id":"host","pane_id":"pane","task_id":null,"project_id":"project","revision":7});
+        for kind in ["plan_recovery_export", "plan_recovery_cancel"] {
+            let request = serde_json::json!({"type":kind,"request_id":"recovery-request","context":context,"plan_id":"plan-1","evidence_digest":"a".repeat(64)});
+            assert!(decode(&wire(request.clone())).is_ok());
+            let mut invalid_id = request.clone();
+            invalid_id["request_id"] = serde_json::json!("bad request");
+            assert!(decode(&wire(invalid_id)).is_err());
+            for digest in ["", "a", &"A".repeat(64)] {
+                let mut invalid = request.clone();
+                invalid["evidence_digest"] = serde_json::json!(digest);
+                assert!(decode(&wire(invalid)).is_err());
+            }
+            let mut invalid = request;
+            invalid["context"]["pane_id"] = serde_json::json!("bad pane");
+            assert!(decode(&wire(invalid)).is_err());
+        }
+        let claim = serde_json::json!({"type":"plan_recovery_claim","request_id":"recovery-request","context":context,"code":"a".repeat(32)});
+        assert!(matches!(
+            decode(&wire(claim.clone())).unwrap().body,
+            Request::PlanRecoveryClaim { .. }
+        ));
+        let mut invalid_request = claim.clone();
+        invalid_request["request_id"] = serde_json::json!("bad request");
+        assert!(decode(&wire(invalid_request)).is_err());
+        for code in ["", "a", &"A".repeat(32), &"a".repeat(33)] {
+            let mut invalid = claim.clone();
+            invalid["code"] = serde_json::json!(code);
+            assert!(decode(&wire(invalid)).is_err());
+        }
+        assert_eq!(
+            serde_json::to_value(PlanRecoveryAction::Export).unwrap(),
+            "export"
+        );
+        assert_eq!(
+            serde_json::to_value(PlanRecoveryAction::Cancel).unwrap(),
+            "cancel"
+        );
+        assert_eq!(
+            serde_json::to_value(PlanRecoveryAction::Claim).unwrap(),
+            "claim"
+        );
+    }
+
+    #[test]
+    fn report_release_requests_require_explicit_plan_scope_and_canonical_approval() {
+        let wire = |body: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({
+                "protocol_version":1,"event_id":"release","source_id":"operator","source_seq":1,
+                "boot_id":"boot","session_id":"session","body":body
+            }))
+            .unwrap()
+        };
+        let context = serde_json::json!({"host_id":"host","pane_id":"pane","task_id":null,"project_id":"project","revision":7});
+        let preview = serde_json::json!({"type":"plan_report_release_preview","plan_id":"plan-1","context":context});
+        assert!(matches!(
+            decode(&wire(preview)).unwrap().body,
+            Request::PlanReportReleasePreview { .. }
+        ));
+        let request = serde_json::json!({"type":"plan_report_release","plan_id":"plan-1","context":context,"release_digest":"a".repeat(64)});
+        assert!(matches!(
+            decode(&wire(request.clone())).unwrap().body,
+            Request::PlanReportRelease { .. }
+        ));
+        for invalid_digest in ["", "a", &"A".repeat(64), &"a".repeat(65)] {
+            let mut invalid = request.clone();
+            invalid["release_digest"] = serde_json::json!(invalid_digest);
+            assert!(decode(&wire(invalid)).is_err());
+        }
+        let mut invalid = request;
+        invalid["context"]["pane_id"] = serde_json::json!("bad pane");
+        assert!(decode(&wire(invalid)).is_err());
+    }
+
+    #[test]
+    fn report_retention_wire_is_explicit_and_requires_canonical_scope_and_digest() {
+        let wire = |body: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({
+                "protocol_version":1,"event_id":"retain","source_id":"operator","source_seq":1,
+                "boot_id":"boot","session_id":"session","body":body
+            }))
+            .unwrap()
+        };
+        let context = serde_json::json!({"host_id":"host","pane_id":"pane","task_id":null,"project_id":"project","revision":7});
+        let preview = serde_json::json!({"type":"plan_report_retention_preview","plan_id":"plan-1","context":context});
+        assert!(matches!(
+            decode(&wire(preview.clone())).unwrap().body,
+            Request::PlanReportRetentionPreview { .. }
+        ));
+        let confirm = serde_json::json!({"type":"plan_retire_retaining_report","plan_id":"plan-1","context":context,"retention_digest":"a".repeat(64)});
+        assert!(matches!(
+            decode(&wire(confirm.clone())).unwrap().body,
+            Request::PlanRetireRetainingReport { .. }
+        ));
+        for bad in ["", "abc", &"A".repeat(64), &"a".repeat(65)] {
+            let mut value = confirm.clone();
+            value["retention_digest"] = serde_json::json!(bad);
+            assert!(decode(&wire(value)).is_err());
+        }
+        for mut value in [preview, confirm] {
+            value["context"]["pane_id"] = serde_json::json!("bad pane");
+            assert!(decode(&wire(value)).is_err());
+        }
+        let mut missing = serde_json::to_value(Request::PlanRetireRetainingReport {
+            plan_id: "plan-1".into(),
+            context: serde_json::from_value(context).unwrap(),
+            retention_digest: "a".repeat(64),
+        })
+        .unwrap();
+        missing.as_object_mut().unwrap().remove("retention_digest");
+        assert!(decode(&wire(missing)).is_err());
+    }
+
+    #[test]
+    fn retained_report_reads_validate_identity_digest_and_byte_cursor() {
+        let wire = |body: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({
+                "protocol_version":1,"event_id":"report","source_id":"host","source_seq":1,
+                "boot_id":"boot","session_id":"session","body":body
+            }))
+            .unwrap()
+        };
+        let context = serde_json::json!({"host_id":"host","pane_id":"pane","task_id":null,"project_id":"project","revision":7});
+        let read = serde_json::json!({"type":"plan_report_read","context":context,"plan_id":"plan-1","offset":0,"report_digest":"a".repeat(64)});
+        assert!(matches!(
+            decode(&wire(read.clone())).unwrap().body,
+            Request::PlanReportRead { .. }
+        ));
+        for (field, value) in [
+            ("offset", serde_json::json!(512 * 1024)),
+            ("report_digest", serde_json::json!("z".repeat(64))),
+            ("plan_id", serde_json::json!("bad id")),
+        ] {
+            let mut invalid = read.clone();
+            invalid[field] = value;
+            assert!(decode(&wire(invalid)).is_err());
+        }
+        let mut next = read.clone();
+        next["offset"] = serde_json::json!(1);
+        assert!(decode(&wire(next.clone())).is_ok());
+        next["report_digest"] = serde_json::Value::Null;
+        assert!(decode(&wire(next)).is_err());
+        let mut invalid = read;
+        invalid["context"]["host_id"] = serde_json::json!("bad host");
+        assert!(decode(&wire(invalid)).is_err());
+    }
+
+    #[test]
+    fn retained_report_catalog_requests_require_bounded_digest_pagination() {
+        let wire = |body: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({
+                "protocol_version":1,"event_id":"catalog","source_id":"operator","source_seq":1,
+                "boot_id":"boot","session_id":"session","body":body
+            }))
+            .unwrap()
+        };
+        let context = serde_json::json!({"host_id":"host","pane_id":"pane","task_id":null,"project_id":"project","revision":7});
+        let first = serde_json::json!({"type":"plan_report_catalog","context":context,"offset":0,"catalog_digest":null});
+        let next = serde_json::json!({"type":"plan_report_catalog","context":context,"offset":8,"catalog_digest":"a".repeat(64)});
+        assert!(matches!(
+            decode(&wire(first.clone())).unwrap().body,
+            Request::PlanReportCatalog { offset: 0, .. }
+        ));
+        assert!(matches!(
+            decode(&wire(next.clone())).unwrap().body,
+            Request::PlanReportCatalog { offset: 8, .. }
+        ));
+        for offset in [1, 7, 9, 128, u32::MAX] {
+            let mut invalid = next.clone();
+            invalid["offset"] = serde_json::json!(offset);
+            assert!(decode(&wire(invalid)).is_err());
+        }
+        for digest in [
+            serde_json::Value::Null,
+            serde_json::json!("A".repeat(64)),
+            serde_json::json!("a".repeat(63)),
+        ] {
+            let mut invalid = next.clone();
+            invalid["catalog_digest"] = digest;
+            assert!(decode(&wire(invalid)).is_err());
+        }
+        let mut invalid = first;
+        invalid["catalog_digest"] = serde_json::json!("a".repeat(64));
+        assert!(decode(&wire(invalid)).is_err());
+        let mut invalid = next;
+        invalid["context"]["pane_id"] = serde_json::json!("bad pane");
+        assert!(decode(&wire(invalid)).is_err());
+    }
+
+    #[test]
+    fn half_life_is_optional_reviewed_data_with_signed_storage_bounds() {
+        let plain = MemoryChange::SetConfidence {
+            id: 1,
+            expected_revision: 1,
+            confidence_permille: Some(750),
+            half_life_ms: None,
+        };
+        assert!(serde_json::to_value(plain)
+            .unwrap()
+            .get("half_life_ms")
+            .is_none());
+        for (score, half_life, valid) in [
+            (serde_json::json!(900), serde_json::json!(0), false),
+            (serde_json::json!(900), serde_json::json!(1), true),
+            (serde_json::json!(900), serde_json::json!(i64::MAX), true),
+            (
+                serde_json::json!(900),
+                serde_json::json!(i64::MAX as u64 + 1),
+                false,
+            ),
+            (serde_json::Value::Null, serde_json::json!(100), false),
+        ] {
+            let wire =
+                serde_json::to_vec(&serde_json::json!({"protocol_version":1,"event_id":"decay",
+                "source_id":"host","source_seq":1,"boot_id":"boot","session_id":"session",
+                "body":{"type":"memory_propose","context":{"host_id":"host","pane_id":"pane",
+                    "task_id":null,"project_id":null,"revision":1},
+                    "change":{"operation":"set_confidence","id":1,"expected_revision":1,
+                        "confidence_permille":score,"half_life_ms":half_life}}}))
+                .unwrap();
+            assert_eq!(decode(&wire).is_ok(), valid);
+        }
+    }
+
+    #[test]
+    fn confidence_uses_existing_review_and_explicit_metadata_negotiation() {
+        let mut features = vec![
+            HostFeature::WithdrawalResumeV1,
+            HostFeature::DialogueHistoryV1,
+            HostFeature::VoiceTextV1,
+            HostFeature::CognitionNoticeV1,
+            HostFeature::CognitionProposalV1,
+        ];
+        features.push(HostFeature::MemoryConfidenceV1);
+        assert!(!valid_host_features(&features));
+        features.insert(5, HostFeature::MemoryManagementMetadataV1);
+        assert!(valid_host_features(&features));
+        features.push(HostFeature::MemoryConfidenceV1);
+        assert!(!valid_host_features(&features));
+        for score in [
+            serde_json::Value::Null,
+            serde_json::json!(0),
+            serde_json::json!(1000),
+            serde_json::json!(1001),
+        ] {
+            let wire = serde_json::to_vec(&serde_json::json!({"protocol_version":1,
+            "event_id":"confidence", "source_id":"host", "source_seq":1,
+            "boot_id":"boot", "session_id":"session", "body":{
+                "type":"memory_propose", "context":{"host_id":"host","pane_id":"pane",
+                    "task_id":null,"project_id":null,"revision":1},
+                "change":{"operation":"set_confidence","id":1,"expected_revision":1,
+                    "confidence_permille":score}
+            }}))
+            .unwrap();
+            assert_eq!(decode(&wire).is_ok(), score != serde_json::json!(1001));
+        }
+        let mut metadata = MemoryManagementMetadata {
+            kind: MemoryManagementKind::Note,
+            origin: MemoryManagementOrigin::User,
+            source_refs: vec![],
+            updated_at: Some(10),
+            confidence: None,
+        };
+        assert!(serde_json::to_value(&metadata)
+            .unwrap()
+            .get("confidence")
+            .is_none());
+        metadata.confidence = Some(MemoryConfidence {
+            permille: 750,
+            assessed_at: 20,
+            half_life_ms: None,
+            effective_permille: None,
+        });
+        assert_eq!(
+            serde_json::to_value(&metadata).unwrap()["confidence"]["permille"],
+            750
+        );
+    }
+
+    #[test]
+    fn typed_memory_feature_requires_ordered_management_metadata() {
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            MemoryTypedV1,
+        ];
+        assert!(!valid_host_features(&features));
+        features.insert(5, MemoryManagementMetadataV1);
+        assert!(valid_host_features(&features));
+        features.push(WorkspaceContextV1);
+        assert!(!valid_host_features(&features));
+    }
+
+    #[test]
     fn reviewed_plan_selection_requires_both_digests_and_a_separate_confirmation() {
         let wire = |body: serde_json::Value| {
             serde_json::to_vec(&serde_json::json!({
@@ -2029,6 +3230,260 @@ mod tests {
 #[cfg(test)]
 mod host_feature_tests {
     use super::*;
+
+    #[test]
+    fn report_procedure_requires_retained_reports_and_an_exact_scoped_digest() {
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            CognitionDelegationV1,
+            RetainedPlanReportsV1,
+            PlanReportProcedureV1,
+        ];
+        assert!(valid_host_features(&features));
+        assert!(valid_host_features(&features[..7]));
+        features.swap(6, 7);
+        assert!(!valid_host_features(&features));
+        features.pop();
+        assert!(!valid_host_features(&features));
+
+        let wire = |body: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({
+                "protocol_version":1, "event_id":"procedure", "source_id":"host", "source_seq":1,
+                "boot_id":"boot", "session_id":"session", "body":body
+            }))
+            .unwrap()
+        };
+        let valid = serde_json::json!({
+            "type":"plan_report_procedure_review",
+            "context":{"host_id":"host","pane_id":"pane","task_id":null,
+                "project_id":"project","revision":7},
+            "plan_id":"plan", "report_digest":"c".repeat(64)
+        });
+        let request = decode(&wire(valid.clone())).unwrap().body;
+        assert!(matches!(request, Request::PlanReportProcedureReview { .. }));
+        assert_eq!(serde_json::to_value(request).unwrap(), valid);
+        for (field, value) in [
+            ("/context/project_id", serde_json::Value::Null),
+            ("/plan_id", "plan/other".into()),
+            ("/report_digest", "c".repeat(63).into()),
+            ("/report_digest", "C".repeat(64).into()),
+        ] {
+            let mut invalid = valid.clone();
+            *invalid.pointer_mut(field).unwrap() = value;
+            assert_eq!(
+                decode(&wire(invalid)).unwrap_err(),
+                "invalid_plan_report_procedure_review"
+            );
+        }
+    }
+
+    #[test]
+    fn transferred_history_requires_transfer_and_preserves_legacy_negotiation() {
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            ConversationContextV1,
+            ConversationTransferV1,
+        ];
+        assert!(valid_host_features(&features));
+        assert!(!features.contains(&TransferredDialogueHistoryV1));
+        features.push(TransferredDialogueHistoryV1);
+        assert!(valid_host_features(&features));
+        assert_eq!(
+            serde_json::to_string(&TransferredDialogueHistoryV1).unwrap(),
+            "\"transferred_dialogue_history_v1\""
+        );
+        let mut reordered = features.clone();
+        let last = reordered.len() - 1;
+        reordered.swap(last - 1, last);
+        assert!(!valid_host_features(&reordered));
+        let mut duplicated = features.clone();
+        duplicated.push(TransferredDialogueHistoryV1);
+        assert!(!valid_host_features(&duplicated));
+        features.retain(|feature| *feature != ConversationTransferV1);
+        assert!(!valid_host_features(&features));
+    }
+
+    #[test]
+    fn report_recovery_requires_retained_reads_and_can_skip_active_recovery() {
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            CognitionDelegationV1,
+            RetainedPlanReportsV1,
+            PlanReportRecoveryV1,
+        ];
+        assert!(valid_host_features(&features));
+        assert!(valid_host_features(&features[..features.len() - 1]));
+        features.retain(|feature| *feature != RetainedPlanReportsV1);
+        assert!(!valid_host_features(&features));
+        features.insert(6, RetainedPlanReportsV1);
+        features.swap(6, 7);
+        assert!(!valid_host_features(&features));
+    }
+
+    #[test]
+    fn plan_recovery_requires_delegation_and_preserves_feature_order() {
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            CognitionDelegationV1,
+            PlanRecoveryV1,
+        ];
+        assert!(valid_host_features(&features));
+        assert!(valid_host_features(&features[..features.len() - 1]));
+        features.retain(|feature| *feature != CognitionDelegationV1);
+        assert!(!valid_host_features(&features));
+        features.insert(5, CognitionDelegationV1);
+        features.push(PlanRecoveryV1);
+        assert!(!valid_host_features(&features));
+    }
+
+    #[test]
+    fn report_release_requires_read_capability_and_can_skip_retention_capability() {
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            CognitionDelegationV1,
+            RetainedPlanReportsV1,
+            PlanReportReleaseV1,
+        ];
+        assert!(valid_host_features(&features));
+        assert!(valid_host_features(&features[..features.len() - 1]));
+        features.retain(|feature| *feature != RetainedPlanReportsV1);
+        assert!(!valid_host_features(&features));
+        features.insert(6, RetainedPlanReportsV1);
+        features.swap(6, 7);
+        assert!(!valid_host_features(&features));
+        assert_eq!(
+            serde_json::to_value(PlanReportReleaseAction::Preview).unwrap(),
+            "preview"
+        );
+        assert_eq!(
+            serde_json::to_value(PlanReportReleaseAction::Release).unwrap(),
+            "release"
+        );
+    }
+
+    #[test]
+    fn plan_report_retention_requires_read_negotiation_and_ordered_tail() {
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            CognitionDelegationV1,
+            RetainedPlanReportsV1,
+            PlanReportRetentionV1,
+        ];
+        assert!(valid_host_features(&features));
+        assert!(valid_host_features(&features[..features.len() - 1]));
+        features.retain(|feature| *feature != RetainedPlanReportsV1);
+        assert!(!valid_host_features(&features));
+        features.insert(6, RetainedPlanReportsV1);
+        features.retain(|feature| *feature != CognitionDelegationV1);
+        assert!(!valid_host_features(&features));
+        features.insert(5, CognitionDelegationV1);
+        features.swap(6, 7);
+        assert!(!valid_host_features(&features));
+        assert_eq!(
+            serde_json::to_value(PlanReportAction::PreviewRetention).unwrap(),
+            "preview_retention"
+        );
+        assert_eq!(
+            serde_json::to_value(PlanReportAction::RetireRetaining).unwrap(),
+            "retire_retaining"
+        );
+    }
+
+    #[test]
+    fn retained_plan_report_reads_require_delegation_and_ordered_tail_negotiation() {
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            CognitionDelegationV1,
+            RetainedPlanReportsV1,
+        ];
+        assert!(valid_host_features(&features));
+        let old = &features[..features.len() - 1];
+        assert!(valid_host_features(old));
+        features.retain(|feature| *feature != CognitionDelegationV1);
+        assert!(!valid_host_features(&features));
+        features.insert(5, CognitionDelegationV1);
+        features.push(RetainedPlanReportsV1);
+        assert!(!valid_host_features(&features));
+        features.pop();
+        features.swap(5, 6);
+        assert!(!valid_host_features(&features));
+    }
+
+    #[test]
+    fn compaction_requires_context_and_sources_in_negotiated_order() {
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            ConversationContextV1,
+            ConversationCompactionV1,
+        ];
+        assert!(!valid_host_features(&features));
+        features.insert(6, ConversationSourcesV1);
+        assert!(valid_host_features(&features));
+        features.swap(6, 7);
+        assert!(!valid_host_features(&features));
+    }
+
+    #[test]
+    fn plan_validation_notices_require_delegation_and_proactivity() {
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            CognitionDelegationV1,
+            ProactivityControlsV1,
+            PlanValidationNoticesV1,
+        ];
+        assert!(valid_host_features(&features));
+        features.retain(|f| *f != CognitionDelegationV1);
+        assert!(!valid_host_features(&features));
+        features.insert(5, CognitionDelegationV1);
+        features.retain(|f| *f != ProactivityControlsV1);
+        assert!(!valid_host_features(&features));
+    }
+
     #[test]
     fn notice_feature_extends_the_ordered_chain_only() {
         use HostFeature::*;
@@ -2073,6 +3528,65 @@ mod host_feature_tests {
             offer: Some("交给 Agent 检查".into()),
         }
     }
+    #[test]
+    fn terminal_host_notice_references_are_bounded_and_observation_only() {
+        let mut terminal = notice();
+        terminal.task_ref = "host:previous-terminal".into();
+        terminal.offer = None;
+        assert!(valid_notice(&terminal));
+        for reference in [
+            "host:".to_owned(),
+            "host:foreign terminal".to_owned(),
+            format!("host:{}", "h".repeat(129)),
+        ] {
+            terminal.task_ref = reference;
+            assert!(!valid_notice(&terminal));
+        }
+        terminal.task_ref = "host:previous-terminal".into();
+        terminal.offer = Some("Restart".into());
+        assert!(!valid_notice(&terminal));
+        terminal.offer = None;
+        terminal.mode = "offer_help".into();
+        assert!(!valid_notice(&terminal));
+    }
+
+    #[test]
+    fn terminal_host_notice_feature_requires_proactivity_and_preserves_order() {
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            TerminalHostNoticesV1,
+        ];
+        assert!(!valid_host_features(&features));
+        features.insert(5, ProactivityControlsV1);
+        assert!(valid_host_features(&features));
+        features.push(ProjectNoticesV1);
+        assert!(!valid_host_features(&features));
+    }
+
+    #[test]
+    fn project_notices_require_the_current_project_and_observation_only_mode() {
+        let mut project = notice();
+        project.task_ref = "project:alpha".into();
+        project.offer = None;
+        assert!(valid_notice(&project));
+        project.task_ref = "project:foreign".into();
+        assert!(!valid_notice(&project));
+        project.task_ref = "project:alpha".into();
+        project.mode = "offer_help".into();
+        assert!(!valid_notice(&project));
+        project.mode = "report_status".into();
+        project.offer = Some("Run a command".into());
+        assert!(!valid_notice(&project));
+        project.offer = None;
+        project.context.project_id = None;
+        assert!(!valid_notice(&project));
+    }
+
     #[test]
     fn notices_are_bounded_and_carry_no_control_bytes() {
         assert!(valid_notice(&notice()));
@@ -2470,5 +3984,376 @@ mod host_feature_tests {
             decode(&wire(body)).is_err(),
             "metadata cannot wrap ordered control or another scope"
         );
+    }
+    #[test]
+    fn ready_node_preparation_feature_requires_proposals_and_delegation_and_downgrades() {
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            CognitionDelegationV1,
+            DialogueProgressV1,
+            PlanNodePreparationV1,
+        ];
+        assert!(valid_host_features(&features));
+        assert_eq!(
+            serde_json::to_value(PlanNodePreparationV1).unwrap(),
+            "plan_node_preparation_v1"
+        );
+        let mut missing = features.clone();
+        missing.remove(5);
+        assert!(!valid_host_features(&missing));
+        let mut missing = features.clone();
+        missing.remove(4);
+        assert!(!valid_host_features(&missing));
+        features.swap(6, 7);
+        assert!(!valid_host_features(&features));
+        features.swap(6, 7);
+        features.push(PlanNodePreparationV1);
+        assert!(!valid_host_features(&features));
+        features.pop();
+        features.pop();
+        assert!(
+            valid_host_features(&features),
+            "dropping the unsupported tail preserves legacy negotiation"
+        );
+    }
+
+    #[test]
+    fn reviewed_repairs_require_legacy_repair_capability_before_the_evidence_tail() {
+        use HostFeature::*;
+        let capabilities = [
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            CognitionDelegationV1,
+            PlanRepairV1,
+            PlanPreparedGoalEvidenceV1,
+            PlanRepairEvidenceV1,
+        ];
+        assert!(valid_host_features(&capabilities));
+        assert!(valid_host_features(&capabilities[..8]));
+        let mut missing = capabilities.to_vec();
+        missing.remove(6);
+        assert!(!valid_host_features(&missing));
+        let mut unordered = capabilities;
+        unordered.swap(7, 8);
+        assert!(!valid_host_features(&unordered));
+        assert_eq!(
+            serde_json::to_value(PlanRepairEvidenceV1).unwrap(),
+            "plan_repair_evidence_v1"
+        );
+    }
+
+    #[test]
+    fn repair_proof_continuations_and_reviewed_proposals_require_exact_digests() {
+        let wire = |body: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({
+                "protocol_version":1, "event_id":"repair", "source_id":"host", "source_seq":1,
+                "boot_id":"boot", "session_id":"session", "body":body
+            }))
+            .unwrap()
+        };
+        let context = serde_json::json!({
+            "host_id":"host","pane_id":"pane","task_id":null,"project_id":"project","revision":7
+        });
+        let page = serde_json::json!({"type":"plan_repair_proof_read","context":context,
+            "plan_id":"plan","digest":"c".repeat(64),"offset":0});
+        let initial = decode(&wire(page.clone())).unwrap().body;
+        assert!(matches!(
+            initial,
+            Request::PlanRepairProofRead {
+                repair_snapshot: None,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(initial).unwrap(), page);
+        for (offset, snapshot) in [
+            (0, Some("f".repeat(64))),
+            (8, None),
+            (1, Some("f".repeat(64))),
+            (32, Some("f".repeat(64))),
+            (16, Some("f".repeat(63))),
+        ] {
+            let mut invalid = page.clone();
+            invalid["offset"] = offset.into();
+            invalid["repair_snapshot"] = serde_json::json!(snapshot);
+            assert!(decode(&wire(invalid)).is_err());
+        }
+        let mut continuation = page;
+        continuation["offset"] = 8.into();
+        continuation["repair_snapshot"] = "d".repeat(64).into();
+        assert!(decode(&wire(continuation)).is_ok());
+
+        let mut prepare = serde_json::json!({"type":"plan_repair_propose_reviewed",
+            "context":context,"plan_id":"plan","node_id":"verify",
+            "evidence_digest":"c".repeat(64),"repair_digest":"e".repeat(64)});
+        let request = decode(&wire(prepare.clone())).unwrap().body;
+        assert!(matches!(request, Request::PlanRepairProposeReviewed { .. }));
+        assert_eq!(serde_json::to_value(request).unwrap(), prepare);
+        prepare["repair_digest"] = "f".repeat(63).into();
+        assert!(decode(&wire(prepare)).is_err());
+    }
+
+    #[test]
+    fn prepared_goal_evidence_feature_requires_delegation_in_the_negotiated_tail() {
+        use HostFeature::*;
+        let features = [
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            CognitionDelegationV1,
+            PlanNodePreparationV1,
+            PlanPreparedGoalEvidenceV1,
+        ];
+        assert!(valid_host_features(&features));
+        assert!(valid_host_features(&features[..7]));
+        assert_eq!(
+            serde_json::to_value(PlanPreparedGoalEvidenceV1).unwrap(),
+            "plan_prepared_goal_evidence_v1"
+        );
+        let mut unscoped = features.to_vec();
+        unscoped.remove(5);
+        assert!(!valid_host_features(&unscoped));
+        let mut out_of_order = features;
+        out_of_order.swap(6, 7);
+        assert!(!valid_host_features(&out_of_order));
+    }
+
+    #[test]
+    fn prepared_goal_proof_page_preserves_legacy_wire_shape_and_omits_goal_material() {
+        let legacy = serde_json::json!({
+            "type": "plan_proof_page",
+            "plan_id": "plan",
+            "context": {"host_id":"host","pane_id":"pane","project_id":"project","task_id":null,"revision":3},
+            "digest": "f".repeat(64),
+            "offset": 0,
+            "nodes": [{"node_id":"build","operation_id":"operation","state":"unknown"}],
+            "next_offset": null,
+        });
+        let page = serde_json::from_value::<Reply>(legacy.clone()).unwrap();
+        assert!(matches!(
+            page,
+            Reply::PlanProofPage {
+                prepared_goal_checks: None,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(page).unwrap(), legacy);
+
+        let mut current = legacy;
+        current["prepared_goal_checks"] = serde_json::json!([
+            {"node_id":"build","operation_id":"operation","verdict":"mismatch"}
+        ]);
+        let page = serde_json::from_value::<Reply>(current.clone()).unwrap();
+        assert!(matches!(
+            &page,
+            Reply::PlanProofPage { prepared_goal_checks: Some(checks), .. }
+                if checks.len() == 1 && checks[0].verdict == PreparedGoalVerdict::Mismatch
+        ));
+        assert_eq!(serde_json::to_value(page).unwrap(), current);
+
+        let mut invalid = current.clone();
+        invalid["prepared_goal_checks"][0]["saved_goal_digest"] = "digest".into();
+        assert!(serde_json::from_value::<Reply>(invalid).is_err());
+        current["prepared_goal_checks"][0]["verdict"] = "accepted".into();
+        assert!(serde_json::from_value::<Reply>(current).is_err());
+    }
+
+    #[test]
+    fn ready_node_preparation_request_is_exact_bounded_and_not_approval() {
+        let wire = |body: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({
+                "protocol_version":1, "event_id":"prepare", "source_id":"host", "source_seq":1,
+                "boot_id":"boot", "session_id":"session", "body":body
+            }))
+            .unwrap()
+        };
+        let request = serde_json::json!({"type":"plan_prepare_node", "request_id":"request-1",
+            "context":{"host_id":"host","pane_id":"pane","task_id":null,"project_id":"project","revision":7},
+            "plan_id":"plan-1","node_id":"ready-node","evidence_digest":"a".repeat(64)});
+        let body = decode(&wire(request.clone())).unwrap().body;
+        assert!(matches!(body, Request::PlanPrepareNode { .. }));
+        assert_eq!(serde_json::to_value(body).unwrap(), request);
+        for (field, value) in [
+            ("request_id", serde_json::json!("bad request")),
+            ("plan_id", serde_json::json!("bad plan")),
+            ("node_id", serde_json::json!(" ")),
+            ("node_id", serde_json::json!("x".repeat(193))),
+            ("node_id", serde_json::json!("ready\nother")),
+            ("evidence_digest", serde_json::json!("A".repeat(64))),
+            ("evidence_digest", serde_json::json!("a".repeat(63))),
+        ] {
+            let mut invalid = request.clone();
+            invalid[field] = value;
+            assert!(decode(&wire(invalid)).is_err(), "{field}");
+        }
+        let mut invalid = request.clone();
+        invalid["context"]["host_id"] = serde_json::json!("wrong host");
+        assert!(decode(&wire(invalid)).is_err());
+        let mut invalid = request.clone();
+        invalid["selection_id"] = serde_json::json!("implicit-approval");
+        assert!(decode(&wire(invalid)).is_err());
+        let mut invalid = request;
+        invalid.as_object_mut().unwrap().remove("evidence_digest");
+        assert!(decode(&wire(invalid)).is_err());
+    }
+
+    #[test]
+    fn ready_node_preparation_reply_requires_exact_positive_payload_and_handoff_text_bounds() {
+        let context = ContextRef {
+            host_id: "host".into(),
+            pane_id: "pane".into(),
+            project_id: Some("project".into()),
+            task_id: None,
+            revision: 7,
+        };
+        let prepared = PreparedPlanNode {
+            selection_id: "selection-1".into(),
+            proposal_id: "proposal-1".into(),
+            title: "Review this ready node".into(),
+            goal: "Proposed work\nNo execution has started".into(),
+        };
+        let result = |status: &str, prepared| Reply::PlanNodePreparationResult {
+            request_id: "request-1".into(),
+            context: context.clone(),
+            plan_id: "plan-1".into(),
+            node_id: "ready-node".into(),
+            evidence_digest: "a".repeat(64),
+            status: status.into(),
+            prepared,
+        };
+        let positive = result("plan_node_prepared", Some(prepared.clone()));
+        assert!(valid_plan_node_preparation_result(&positive));
+        let encoded = serde_json::to_value(&positive).unwrap();
+        assert_eq!(encoded["type"], "plan_node_preparation_result");
+        assert_eq!(serde_json::from_value::<Reply>(encoded).unwrap(), positive);
+        assert!(!valid_plan_node_preparation_result(&result(
+            "plan_node_prepared",
+            None
+        )));
+        assert!(valid_plan_node_preparation_result(&result(
+            "plan_not_ready",
+            None
+        )));
+        assert!(!valid_plan_node_preparation_result(&result(
+            "plan_not_ready",
+            Some(prepared.clone())
+        )));
+        for node in [
+            PreparedPlanNode {
+                selection_id: "bad id".into(),
+                ..prepared.clone()
+            },
+            PreparedPlanNode {
+                proposal_id: "".into(),
+                ..prepared.clone()
+            },
+            PreparedPlanNode {
+                title: "line\nbreak".into(),
+                ..prepared.clone()
+            },
+            PreparedPlanNode {
+                title: "x".repeat(MAX_HANDOFF_TITLE + 1),
+                ..prepared.clone()
+            },
+            PreparedPlanNode {
+                goal: "x".repeat(MAX_HANDOFF_GOAL + 1),
+                ..prepared.clone()
+            },
+            PreparedPlanNode {
+                goal: "bad\0text".into(),
+                ..prepared.clone()
+            },
+        ] {
+            assert!(!valid_prepared_plan_node(&node));
+            assert!(!valid_plan_node_preparation_result(&result(
+                "plan_node_prepared",
+                Some(node)
+            )));
+        }
+        assert!(valid_prepared_plan_node(&PreparedPlanNode {
+            title: "x".repeat(MAX_HANDOFF_TITLE),
+            goal: "x".repeat(MAX_HANDOFF_GOAL),
+            ..prepared.clone()
+        }));
+        let mut unknown = serde_json::to_value(prepared).unwrap();
+        unknown["operation_id"] = serde_json::json!("not-a-handoff-yet");
+        assert!(serde_json::from_value::<PreparedPlanNode>(unknown).is_err());
+    }
+}
+
+#[cfg(test)]
+mod reviewed_repair_tests {
+    use super::*;
+    #[test]
+    fn plan_repair_feature_requires_delegation_and_stays_last() {
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            MemoryManagementMetadataV1,
+            MemoryTypedV1,
+            PlanRepairV1,
+        ];
+        assert!(!valid_host_features(&features));
+        features.insert(5, CognitionDelegationV1);
+        assert!(valid_host_features(&features));
+        let n = features.len();
+        features.swap(n - 2, n - 1);
+        assert!(!valid_host_features(&features));
+        features.swap(n - 2, n - 1);
+        features.pop();
+        assert!(valid_host_features(&features));
+    }
+
+    #[test]
+    fn plan_repair_proposal_is_bounded_explicit_and_not_an_approval() {
+        let wire = |body: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({
+                "protocol_version":1, "event_id":"repair", "source_id":"host", "source_seq":1,
+                "boot_id":"boot", "session_id":"session", "body":body
+            }))
+            .unwrap()
+        };
+        let request = serde_json::json!({"type":"plan_repair_propose",
+            "context":{"host_id":"host","pane_id":"pane","task_id":null,"project_id":"project","revision":7},
+            "plan_id":"plan-1", "node_id":"verify", "evidence_digest":"a".repeat(64)});
+        let decoded = decode(&wire(request.clone())).unwrap();
+        assert!(matches!(decoded.body, Request::PlanRepairPropose { .. }));
+        assert_eq!(serde_json::to_value(decoded.body).unwrap(), request);
+        for (field, value) in [
+            ("plan_id", serde_json::json!("foreign plan")),
+            ("node_id", serde_json::json!(" ")),
+            ("node_id", serde_json::json!("v".repeat(193))),
+            ("node_id", serde_json::json!("verify\nother")),
+            ("evidence_digest", serde_json::json!("a".repeat(63))),
+            ("evidence_digest", serde_json::json!("z".repeat(64))),
+        ] {
+            let mut invalid = request.clone();
+            invalid[field] = value;
+            assert!(decode(&wire(invalid)).is_err());
+        }
+        let mut invalid = request.clone();
+        invalid["context"]["host_id"] = serde_json::json!("foreign host");
+        assert!(decode(&wire(invalid)).is_err());
+        for field in ["goal", "approval", "operation_id", "proposal_id"] {
+            let mut invalid = request.clone();
+            invalid[field] = serde_json::json!("not granted");
+            assert!(decode(&wire(invalid)).is_err());
+        }
+        let mut oversized = request.clone();
+        oversized["node_id"] = serde_json::json!("v".repeat(192));
+        assert!(decode(&wire(oversized)).is_ok());
     }
 }

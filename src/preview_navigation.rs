@@ -137,6 +137,36 @@ impl ImageZoom {
             Self::Percent(percent) => Some(f32::from(percent) / 100.0),
         }
     }
+
+    pub fn index(self) -> usize {
+        Self::OPTIONS
+            .iter()
+            .position(|option| *option == self)
+            .unwrap_or(0)
+    }
+
+    pub fn zoom_in(self) -> Self {
+        match self {
+            Self::Fit => Self::Percent(100),
+            Self::Percent(current) => Self::OPTIONS
+                .iter()
+                .copied()
+                .find(|opt| matches!(opt, Self::Percent(p) if *p > current))
+                .unwrap_or(Self::Percent(400)),
+        }
+    }
+
+    pub fn zoom_out(self) -> Self {
+        match self {
+            Self::Fit => Self::Percent(75),
+            Self::Percent(current) => Self::OPTIONS
+                .iter()
+                .rev()
+                .copied()
+                .find(|opt| matches!(opt, Self::Percent(p) if *p < current))
+                .unwrap_or(Self::Fit),
+        }
+    }
 }
 
 impl fmt::Display for ImageZoom {

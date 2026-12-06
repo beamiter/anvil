@@ -10,6 +10,7 @@ mod plan_messages;
 pub mod proposal;
 mod provider_card;
 pub use companion_client::plan_selection;
+pub mod plan_draft;
 pub mod plan_work_card;
 pub use companion_client::plans as plan_review;
 pub mod pty_session;
@@ -18,6 +19,7 @@ pub mod voice_text;
 #[cfg(target_os = "linux")]
 pub mod wayland_owner;
 pub mod work_card;
+pub mod workspace_review;
 pub use companion_core::geometry::{choose, Placement};
 pub use companion_protocol::*;
 pub use dialogue_save::DialogueSave;
@@ -143,17 +145,36 @@ pub struct HostGate {
     night: bool,
     operation_error: Option<String>,
     history_supported: bool,
+    transferred_dialogue_history_supported: bool,
     voice_text_supported: bool,
     notices_supported: bool,
     proposals_supported: bool,
     delegation_supported: bool,
+    agent_task_progress_supported: bool,
+    project_notices_supported: bool,
+    terminal_host_notices_supported: bool,
+    plan_validation_notices_supported: bool,
+    retained_plan_reports_supported: bool,
+    plan_report_retention_supported: bool,
+    plan_report_release_supported: bool,
+    plan_recovery_supported: bool,
+    plan_report_recovery_supported: bool,
     conversation_supported: bool,
     conversation_sources_supported: bool,
+    conversation_compaction_supported: bool,
     provider_controls_supported: bool,
     proactivity_supported: bool,
     conversation_transfer_supported: bool,
     dialogue_progress_supported: bool,
     memory_management_metadata_supported: bool,
+    memory_confidence_supported: bool,
+    memory_typed_supported: bool,
+    plan_repair_supported: bool,
+    plan_node_preparation_supported: bool,
+    plan_prepared_goal_evidence_supported: bool,
+    plan_repair_evidence_supported: bool,
+    plan_report_procedure_supported: bool,
+    workspace_context_supported: bool,
     owner_diagnostics_supported: bool,
     #[cfg(target_os = "linux")]
     wayland_owner_supported: bool,
@@ -190,17 +211,36 @@ impl HostGate {
             night: false,
             operation_error: None,
             history_supported: false,
+            transferred_dialogue_history_supported: false,
             voice_text_supported: false,
             notices_supported: false,
             proposals_supported: false,
             delegation_supported: false,
+            agent_task_progress_supported: false,
+            project_notices_supported: false,
+            terminal_host_notices_supported: false,
+            plan_validation_notices_supported: false,
+            retained_plan_reports_supported: false,
+            plan_report_retention_supported: false,
+            plan_report_release_supported: false,
+            plan_recovery_supported: false,
+            plan_report_recovery_supported: false,
             conversation_supported: false,
             conversation_sources_supported: false,
+            conversation_compaction_supported: false,
             provider_controls_supported: false,
             proactivity_supported: false,
             conversation_transfer_supported: false,
             dialogue_progress_supported: false,
             memory_management_metadata_supported: false,
+            memory_confidence_supported: false,
+            memory_typed_supported: false,
+            plan_repair_supported: false,
+            plan_node_preparation_supported: false,
+            plan_prepared_goal_evidence_supported: false,
+            plan_repair_evidence_supported: false,
+            plan_report_procedure_supported: false,
+            workspace_context_supported: false,
             owner_diagnostics_supported: false,
             #[cfg(target_os = "linux")]
             wayland_owner_supported: false,
@@ -226,6 +266,24 @@ impl HostGate {
     pub fn proactivity_supported(&self) -> bool {
         self.proactivity_supported
     }
+    pub fn plan_report_recovery_supported(&self) -> bool {
+        self.plan_report_recovery_supported
+    }
+    pub fn plan_recovery_supported(&self) -> bool {
+        self.plan_recovery_supported
+    }
+    pub fn plan_report_release_supported(&self) -> bool {
+        self.plan_report_release_supported
+    }
+    pub fn plan_report_retention_supported(&self) -> bool {
+        self.plan_report_retention_supported
+    }
+    pub fn retained_plan_reports_supported(&self) -> bool {
+        self.retained_plan_reports_supported
+    }
+    pub fn agent_task_progress_supported(&self) -> bool {
+        self.agent_task_progress_supported
+    }
     /// The current connection negotiated `CognitionNoticeV1`.
     pub fn notices_supported(&self) -> bool {
         self.notices_supported
@@ -237,6 +295,38 @@ impl HostGate {
     /// The current connection negotiated `DialogueHistoryV1`.
     pub fn history_supported(&self) -> bool {
         self.history_supported
+    }
+    pub fn transferred_dialogue_history_supported(&self) -> bool {
+        self.transferred_dialogue_history_supported
+    }
+    /// Whether the current connection can review confidence assessments.
+    pub fn memory_confidence_supported(&self) -> bool {
+        self.memory_confidence_supported
+    }
+    /// Whether the current coordinator supports reviewed typed memory edits.
+    pub fn memory_typed_supported(&self) -> bool {
+        self.memory_typed_supported
+    }
+    /// Explicit procedure reviews from opened retained reports are negotiated.
+    pub fn plan_report_procedure_supported(&self) -> bool {
+        self.plan_report_procedure_supported
+    }
+    /// Attempt-bound repair proof is available on this negotiated connection.
+    pub fn plan_repair_evidence_supported(&self) -> bool {
+        self.plan_repair_evidence_supported
+    }
+    /// Explicit ready-node preparation on this negotiated connection.
+    pub fn plan_prepared_goal_evidence_supported(&self) -> bool {
+        self.plan_prepared_goal_evidence_supported
+    }
+    pub fn plan_repair_supported(&self) -> bool {
+        self.plan_repair_supported
+    }
+    pub fn plan_node_preparation_supported(&self) -> bool {
+        self.plan_node_preparation_supported
+    }
+    pub fn workspace_context_supported(&self) -> bool {
+        self.workspace_context_supported
     }
     pub fn withdrawal_accepted(&self) -> bool {
         if self.modern {
@@ -430,17 +520,36 @@ impl HostGate {
     }
     pub fn disconnect(&mut self) {
         self.history_supported = false;
+        self.transferred_dialogue_history_supported = false;
         self.voice_text_supported = false;
         self.notices_supported = false;
         self.proposals_supported = false;
         self.proactivity_supported = false;
         self.delegation_supported = false;
+        self.plan_repair_supported = false;
+        self.plan_node_preparation_supported = false;
+        self.plan_prepared_goal_evidence_supported = false;
+        self.plan_repair_evidence_supported = false;
+        self.plan_report_procedure_supported = false;
+        self.agent_task_progress_supported = false;
+        self.project_notices_supported = false;
+        self.terminal_host_notices_supported = false;
+        self.plan_validation_notices_supported = false;
+        self.retained_plan_reports_supported = false;
+        self.plan_report_retention_supported = false;
+        self.plan_report_release_supported = false;
+        self.plan_recovery_supported = false;
+        self.plan_report_recovery_supported = false;
         self.conversation_supported = false;
         self.conversation_sources_supported = false;
+        self.conversation_compaction_supported = false;
         self.provider_controls_supported = false;
         self.conversation_transfer_supported = false;
         self.dialogue_progress_supported = false;
         self.memory_management_metadata_supported = false;
+        self.memory_confidence_supported = false;
+        self.memory_typed_supported = false;
+        self.workspace_context_supported = false;
         self.owner_diagnostics_supported = false;
         #[cfg(target_os = "linux")]
         {
@@ -478,23 +587,57 @@ impl HostGate {
                     return None;
                 }
                 self.history_supported = features.contains(&HostFeature::DialogueHistoryV1);
+                self.transferred_dialogue_history_supported =
+                    features.contains(&HostFeature::TransferredDialogueHistoryV1);
                 self.voice_text_supported = features.contains(&HostFeature::VoiceTextV1);
                 self.notices_supported = features.contains(&HostFeature::CognitionNoticeV1);
                 self.proposals_supported = features.contains(&HostFeature::CognitionProposalV1);
                 self.proactivity_supported = features.contains(&HostFeature::ProactivityControlsV1);
                 self.delegation_supported = features.contains(&HostFeature::CognitionDelegationV1);
+                self.plan_report_recovery_supported =
+                    features.contains(&HostFeature::PlanReportRecoveryV1);
+                self.plan_recovery_supported = features.contains(&HostFeature::PlanRecoveryV1);
+                self.plan_report_release_supported =
+                    features.contains(&HostFeature::PlanReportReleaseV1);
+                self.plan_report_retention_supported =
+                    features.contains(&HostFeature::PlanReportRetentionV1);
+                self.retained_plan_reports_supported =
+                    features.contains(&HostFeature::RetainedPlanReportsV1);
+                self.agent_task_progress_supported =
+                    features.contains(&HostFeature::AgentTaskProgressV1);
+                self.project_notices_supported = features.contains(&HostFeature::ProjectNoticesV1);
+                self.terminal_host_notices_supported =
+                    features.contains(&HostFeature::TerminalHostNoticesV1);
+                self.plan_validation_notices_supported =
+                    features.contains(&HostFeature::PlanValidationNoticesV1);
                 self.provider_controls_supported =
                     features.contains(&HostFeature::ProviderControlsV1);
                 self.conversation_supported =
                     features.contains(&HostFeature::ConversationContextV1);
                 self.conversation_sources_supported =
                     features.contains(&HostFeature::ConversationSourcesV1);
+                self.conversation_compaction_supported =
+                    features.contains(&HostFeature::ConversationCompactionV1);
                 self.conversation_transfer_supported =
                     features.contains(&HostFeature::ConversationTransferV1);
                 self.dialogue_progress_supported =
                     features.contains(&HostFeature::DialogueProgressV1);
                 self.memory_management_metadata_supported =
                     features.contains(&HostFeature::MemoryManagementMetadataV1);
+                self.memory_confidence_supported =
+                    features.contains(&HostFeature::MemoryConfidenceV1);
+                self.memory_typed_supported = features.contains(&HostFeature::MemoryTypedV1);
+                self.plan_repair_supported = features.contains(&HostFeature::PlanRepairV1);
+                self.plan_node_preparation_supported =
+                    features.contains(&HostFeature::PlanNodePreparationV1);
+                self.plan_report_procedure_supported =
+                    features.contains(&HostFeature::PlanReportProcedureV1);
+                self.plan_repair_evidence_supported =
+                    features.contains(&HostFeature::PlanRepairEvidenceV1);
+                self.plan_prepared_goal_evidence_supported =
+                    features.contains(&HostFeature::PlanPreparedGoalEvidenceV1);
+                self.workspace_context_supported =
+                    features.contains(&HostFeature::WorkspaceContextV1);
                 self.owner_diagnostics_supported =
                     features.contains(&HostFeature::OwnerDiagnosticsV1);
                 #[cfg(target_os = "linux")]
@@ -838,14 +981,20 @@ impl<W: Fn()> HostWorker<W> {
                     .join("jcompanion/eva.sock")
             });
         let mut disconnected_notice = false;
-        let mut level = FEATURES.len() + COMMON_EXTENSIONS.len() - usize::from(!self.delegates)
-            + usize::from(self.native_x11_window.is_some());
+        let mut level =
+            worker_features(usize::MAX, self.delegates, self.native_x11_window.is_some()).len();
         while !self.stopped() {
+            let attempted_level = level;
             if self
                 .connected(&path, &session, &mut level, &mut disconnected_notice)
                 .is_ok()
             {
                 break;
+            }
+            if level < attempted_level {
+                // The daemon explicitly rejected this newer feature prefix.
+                // Each retry shortens it, so negotiate without transport backoff.
+                continue;
             }
             if !disconnected_notice {
                 // If delivery fails, terminate and let the GUI observe channel closure.
@@ -898,9 +1047,7 @@ impl<W: Fn()> HostWorker<W> {
                 client.wait_for_activity(self.control.0.as_fd())?;
                 continue;
             }
-            if *level > 1 && predates_features(&replies, accepted) {
-                *level -= 1;
-            }
+            let try_older_features = *level > 1 && predates_features(&replies, accepted);
             if self.stopped() {
                 return Ok(());
             }
@@ -922,6 +1069,9 @@ impl<W: Fn()> HostWorker<W> {
             *disconnected_notice = false;
             (self.wake)();
             if reconnect {
+                if try_older_features {
+                    *level -= 1;
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::ConnectionAborted,
                     "daemon rejected session; reconnect required",
@@ -980,6 +1130,7 @@ pub struct SharedHost {
     withdrawal_generation: u64,
     /// Read-only history page for this window; see [`history::HistoryView`].
     pub history: history::HistoryView,
+    history_context: Option<ContextRef>,
     /// Outcome of explicit voice-text requests; see [`voice_text::VoiceTextStatus`].
     pub voice_text: voice_text::VoiceTextStatus,
     /// Proactive notices for this window's context; see [`notice::NoticeBoard`].
@@ -1020,6 +1171,9 @@ const COMMON_EXTENSIONS: &[HostFeature] = &[
     HostFeature::OwnerDiagnosticsV1,
     #[cfg(target_os = "linux")]
     HostFeature::WaylandOwnerLocationV1,
+    HostFeature::MemoryConfidenceV1,
+    HostFeature::WorkspaceContextV1,
+    HostFeature::MemoryTypedV1,
 ];
 /// The first `level` features a modern host asks for. An older coordinator
 /// rejects a longer list as a schema error before admission; the worker then
@@ -1031,6 +1185,22 @@ fn worker_features(level: usize, delegates: bool, native_x11: bool) -> Vec<HostF
         .filter(|feature| delegates || *feature != HostFeature::CognitionDelegationV1)
         .chain(native_x11.then_some(HostFeature::X11LossV1))
         .chain(COMMON_EXTENSIONS.iter().copied())
+        .chain(delegates.then_some(HostFeature::PlanRepairV1))
+        .chain(std::iter::once(HostFeature::ConversationCompactionV1))
+        .chain(delegates.then_some(HostFeature::AgentTaskProgressV1))
+        .chain(std::iter::once(HostFeature::ProjectNoticesV1))
+        .chain(std::iter::once(HostFeature::TerminalHostNoticesV1))
+        .chain(delegates.then_some(HostFeature::PlanValidationNoticesV1))
+        .chain(delegates.then_some(HostFeature::RetainedPlanReportsV1))
+        .chain(delegates.then_some(HostFeature::PlanReportRetentionV1))
+        .chain(delegates.then_some(HostFeature::PlanReportReleaseV1))
+        .chain(delegates.then_some(HostFeature::PlanRecoveryV1))
+        .chain(delegates.then_some(HostFeature::PlanReportRecoveryV1))
+        .chain(std::iter::once(HostFeature::TransferredDialogueHistoryV1))
+        .chain(delegates.then_some(HostFeature::PlanNodePreparationV1))
+        .chain(delegates.then_some(HostFeature::PlanPreparedGoalEvidenceV1))
+        .chain(delegates.then_some(HostFeature::PlanRepairEvidenceV1))
+        .chain(delegates.then_some(HostFeature::PlanReportProcedureV1))
         .take(level.max(1))
         .collect()
 }
@@ -1192,6 +1362,7 @@ impl SharedHost {
             proactivity: None,
             withdrawal_generation: 0,
             history: Default::default(),
+            history_context: None,
             voice_text: Default::default(),
             notices: Default::default(),
             proposals: Default::default(),
@@ -1237,6 +1408,26 @@ impl SharedHost {
     ) {
         let r = self.handoffs.status(agent_task_id, state, validation);
         self.send_handoff(r);
+    }
+    /// Report the live host cursor for a task created from an approved handoff.
+    pub fn agent_task_progress(
+        &mut self,
+        agent_task_id: &str,
+        runtime_id: &str,
+        epoch: u64,
+        sequence: u64,
+    ) {
+        if !self.gate.agent_task_progress_supported || !self.gate.admits_work_card() {
+            return;
+        }
+        let request = self.handoffs.progress(
+            agent_task_id,
+            runtime_id,
+            epoch,
+            sequence,
+            std::time::Instant::now(),
+        );
+        self.send_handoff(request);
     }
     /// The user approved the exact proposal shown.
     pub fn approve_proposal(&mut self, proposal_id: &str) {
@@ -1356,6 +1547,8 @@ impl SharedHost {
                 Ok(WorkerEvent::Reply(mut r)) => {
                     changed = true;
                     if matches!(&r, Reply::HostAccepted { .. }) {
+                        self.history.withdraw_transferred_history();
+                        self.history_context = None;
                         self.plans.disconnected();
                         self.owner_diagnostics = Default::default();
                         #[cfg(target_os = "linux")]
@@ -1403,6 +1596,7 @@ impl SharedHost {
                         turn_id,
                         used_turn_ids,
                         used_turns,
+                        used_compacted_turn_ids,
                         ..
                     } = &mut r
                     {
@@ -1417,11 +1611,34 @@ impl SharedHost {
                             {
                                 used_turns.clear();
                             }
+                            if !self.gate.conversation_compaction_supported
+                                || turn_id.is_none()
+                                || used_compacted_turn_ids.len() > 16
+                                || used_compacted_turn_ids
+                                    .iter()
+                                    .enumerate()
+                                    .any(|(index, id)| {
+                                        !identifier(id)
+                                            || used_compacted_turn_ids[..index].contains(id)
+                                            || used_turn_ids.contains(id)
+                                    })
+                            {
+                                used_compacted_turn_ids.clear();
+                            }
                             self.conversation = Some(r);
                         }
                         continue;
                     }
-                    if matches!(r, Reply::ConversationTransfer { .. }) {
+                    if let Reply::ConversationTransfer {
+                        context, status, ..
+                    } = &r
+                    {
+                        if self.gate.transferred_dialogue_history_supported()
+                            && self.gate.admits_work_card()
+                            && self.history_context.as_ref() == Some(context)
+                        {
+                            self.history.observe_transfer(context, status);
+                        }
                         if self.gate.conversation_transfer_supported {
                             self.conversation_transfer = Some(r);
                         }
@@ -1480,6 +1697,12 @@ impl SharedHost {
                         if self.gate.notices_supported
                             && (!matches!(&r, Reply::CognitionNoticeRevoked { .. })
                                 || self.gate.proactivity_supported)
+                            && (!matches!(&r, Reply::CognitionNotice { notice } if notice.task_ref.starts_with("project:"))
+                                || self.gate.project_notices_supported)
+                            && (!matches!(&r, Reply::CognitionNotice { notice } if notice.task_ref.starts_with("host:"))
+                                || self.gate.terminal_host_notices_supported)
+                            && (!matches!(&r, Reply::CognitionNotice { notice } if is_plan_validation_notice(notice))
+                                || self.gate.plan_validation_notices_supported)
                         {
                             self.notices.observe(&r);
                         }
@@ -1488,7 +1711,46 @@ impl SharedHost {
                     if plan_messages::PlanMessages::is_reply(&r) {
                         let enabled = self.gate.admits_work_card()
                             && self.gate.proposals_supported
-                            && self.gate.delegation_supported;
+                            && self.gate.delegation_supported
+                            && (!matches!(
+                                &r,
+                                Reply::PlanReportPage { .. }
+                                    | Reply::PlanReportCatalogPage { .. }
+                                    | Reply::PlanReportResult { .. }
+                            ) || self.gate.retained_plan_reports_supported())
+                            && (!matches!(
+                                &r,
+                                Reply::PlanReportRetentionReview { .. }
+                                    | Reply::PlanReportChangeResult { .. }
+                            ) || self.gate.plan_report_retention_supported())
+                            && (!matches!(
+                                &r,
+                                Reply::PlanReportReleaseReview { .. }
+                                    | Reply::PlanReportReleaseResult { .. }
+                                    | Reply::RetainedPlanReportReleased { .. }
+                            ) || self.gate.plan_report_release_supported())
+                            && (!matches!(
+                                &r,
+                                Reply::PlanRecoveryOffer { .. } | Reply::PlanRecoveryResult { .. }
+                            ) || self.gate.plan_recovery_supported())
+                            && (!matches!(
+                                &r,
+                                Reply::PlanReportRecoveryOffer { .. }
+                                    | Reply::PlanReportRecoveryResult { .. }
+                            ) || self.gate.plan_report_recovery_supported())
+                            && (!matches!(&r, Reply::PlanNodePreparationResult { .. })
+                                || self.gate.plan_node_preparation_supported());
+                        let enabled = enabled
+                            && (!matches!(
+                                &r,
+                                Reply::PlanProofPage {
+                                    prepared_goal_checks: Some(_),
+                                    ..
+                                }
+                            ) || self.gate.plan_prepared_goal_evidence_supported());
+                        let enabled = enabled
+                            && (!matches!(&r, Reply::PlanRepairProofPage { .. })
+                                || self.gate.plan_repair_evidence_supported());
                         let selection_reply = matches!(
                             &r,
                             Reply::PlanSelectionResult { .. } | Reply::PlanApprovalResult { .. }
@@ -1528,7 +1790,12 @@ impl SharedHost {
                         }
                         continue;
                     }
-                    if matches!(&r, Reply::ContextAccessReview { .. }) {
+                    if matches!(
+                        &r,
+                        Reply::ContextAccessReview { .. }
+                            | Reply::WorkspaceContextReview { .. }
+                            | Reply::WorkspaceContextProgress { .. }
+                    ) {
                         if self.context_access.len() >= 8 {
                             self.gate.disconnect();
                             self.failed = true;
@@ -1548,6 +1815,31 @@ impl SharedHost {
                         self.dialogue.push_back(r);
                         continue;
                     }
+                    if let Reply::MemoryReview { review, .. } = &r {
+                        if matches!(review.change, MemoryChange::SetConfidence { .. })
+                            && (!self.gate.memory_confidence_supported()
+                                || !work_card::valid_memory_confidence_review(review))
+                        {
+                            self.gate.disconnect();
+                            self.gate.status =
+                                "Invalid memory confidence review; reconnect and review again"
+                                    .into();
+                            self.failed = true;
+                            self.stop_worker();
+                            return true;
+                        }
+                    }
+                    if matches!(&r, Reply::MemoryTypedReview { review, .. }
+                        if !self.gate.memory_typed_supported()
+                            || !matches!(review.change, MemoryChange::Put { .. }))
+                    {
+                        self.gate.disconnect();
+                        self.gate.status =
+                            "Invalid typed memory review; reconnect and review again".into();
+                        self.failed = true;
+                        self.stop_worker();
+                        return true;
+                    }
                     if matches!(&r, Reply::MemoryListWithMetadata { .. })
                         && !self.gate.memory_management_metadata_supported
                     {
@@ -1558,6 +1850,7 @@ impl SharedHost {
                         Reply::MemoryList { .. }
                             | Reply::MemoryListWithMetadata { .. }
                             | Reply::MemoryReview { .. }
+                            | Reply::MemoryTypedReview { .. }
                             | Reply::MemoryResult { .. }
                             | Reply::MemoryScopeReview { .. }
                             | Reply::TaskScopes { .. }
@@ -1601,6 +1894,7 @@ impl SharedHost {
             self.provider_card.disconnect();
         }
         if !self.gate.admits_work_card() || self.failed {
+            self.history.hide_transferred_history();
             self.plans.withdrawn();
             self.owner_diagnostics.dismiss();
         }
@@ -1632,6 +1926,10 @@ impl SharedHost {
         changed
     }
     fn clear_work_card(&mut self) {
+        self.history.hide_transferred_history();
+        if !self.gate.history_supported || self.failed {
+            self.history_context = None;
+        }
         self.withdrawal_generation = self.withdrawal_generation.wrapping_add(1);
         self.conversation = None;
         self.conversation_transfer = None;
@@ -1788,8 +2086,70 @@ impl SharedHost {
         self.memory.pop_front()
     }
     pub fn send(&mut self, request: Request) {
-        if self.failed {
+        if self.failed
+            || (matches!(request, Request::PlanPrepareNode { .. })
+                && !self.gate.plan_node_preparation_supported())
+            || (matches!(
+                request,
+                Request::PlanReportRecoveryExport { .. }
+                    | Request::PlanReportRecoveryCancel { .. }
+                    | Request::PlanReportRecoveryClaim { .. }
+            ) && !self.gate.plan_report_recovery_supported())
+            || (matches!(
+                request,
+                Request::PlanRecoveryExport { .. }
+                    | Request::PlanRecoveryCancel { .. }
+                    | Request::PlanRecoveryClaim { .. }
+            ) && !self.gate.plan_recovery_supported())
+            || (matches!(
+                request,
+                Request::PlanReportReleasePreview { .. } | Request::PlanReportRelease { .. }
+            ) && !self.gate.plan_report_release_supported())
+            || (matches!(
+                request,
+                Request::PlanReportSeal { .. }
+                    | Request::PlanReportRetentionPreview { .. }
+                    | Request::PlanRetireRetainingReport { .. }
+            ) && !self.gate.plan_report_retention_supported())
+            || (matches!(
+                request,
+                Request::PlanReportCatalog { .. } | Request::PlanReportRead { .. }
+            ) && !self.gate.retained_plan_reports_supported())
+            || (matches!(request, Request::PlanReportProcedureReview { .. })
+                && !self.gate.plan_report_procedure_supported())
+            || (matches!(
+                request,
+                Request::PlanRepairProofRead { .. } | Request::PlanRepairProposeReviewed { .. }
+            ) && !self.gate.plan_repair_evidence_supported())
+            || (matches!(request, Request::AgentTaskProgress { .. })
+                && !self.gate.agent_task_progress_supported())
+            || (matches!(request, Request::MemoryProposeTyped { .. })
+                && !self.gate.memory_typed_supported())
+        {
             return;
+        }
+        if matches!(&request, Request::PlanRepairPropose { .. })
+            && !self.gate.plan_repair_supported()
+        {
+            return;
+        }
+        if self.gate.transferred_dialogue_history_supported() && self.gate.admits_work_card() {
+            match &request {
+                Request::ConversationTransferImport { context, .. }
+                    if self.history_context.as_ref() == Some(context) =>
+                {
+                    self.history.begin_transfer_import(context);
+                }
+                Request::ConversationControl {
+                    context,
+                    action:
+                        companion_protocol::ConversationAction::New
+                        | companion_protocol::ConversationAction::Clear,
+                } if self.history_context.as_ref() == Some(context) => {
+                    self.history.reset_transferred_context(context);
+                }
+                _ => {}
+            }
         }
         if self.plans.request(&request).is_err() {
             self.gate.disconnect();
@@ -1804,6 +2164,8 @@ impl SharedHost {
         }
         match request {
             Request::Withdraw => {
+                self.history.withdraw_transferred_history();
+                self.history_context = None;
                 self.plans.withdrawn();
                 self.gate.begin_withdrawal();
                 self.flush_controls();
@@ -1824,6 +2186,16 @@ impl SharedHost {
                 exclusions,
             }),
             Request::ContextObserved { context } => {
+                if self.gate.admits_work_card()
+                    && context.host_id == self.gate.host_id()
+                    && companion_protocol::valid_context(&context)
+                {
+                    self.history.context_changed(Some(&context));
+                    self.history_context = Some(context.clone());
+                } else {
+                    self.history.withdraw_transferred_history();
+                    self.history_context = None;
+                }
                 self.plans.context_changed(&context);
                 self.notices.context_changed(&context);
                 self.proposals.context_changed(&context);
@@ -2172,6 +2544,7 @@ mod tests {
             proactivity: None,
             withdrawal_generation: 0,
             history: Default::default(),
+            history_context: None,
             voice_text: Default::default(),
             notices: Default::default(),
             proposals: Default::default(),
@@ -2229,6 +2602,7 @@ mod tests {
             proactivity: None,
             withdrawal_generation: 0,
             history: Default::default(),
+            history_context: None,
             voice_text: Default::default(),
             notices: Default::default(),
             proposals: Default::default(),
@@ -2327,6 +2701,7 @@ mod tests {
             proactivity: None,
             withdrawal_generation: 0,
             history: Default::default(),
+            history_context: None,
             voice_text: Default::default(),
             notices: Default::default(),
             proposals: Default::default(),
@@ -2495,6 +2870,7 @@ mod modern_admission_tests {
             proactivity: None,
             withdrawal_generation: 0,
             history: Default::default(),
+            history_context: None,
             voice_text: Default::default(),
             notices: Default::default(),
             proposals: Default::default(),
@@ -2507,6 +2883,134 @@ mod modern_admission_tests {
         };
         (host, requests, events)
     }
+    #[test]
+    fn confidence_reviews_require_negotiation_and_exact_body_before_reaching_ui() {
+        let entry = MemoryEntry {
+            id: 12,
+            revision: 3,
+            scope: MemoryScope::Global,
+            key: "build".into(),
+            value: "cargo test".into(),
+            source_event_id: "verified".into(),
+            consent_status: "confirmed".into(),
+            created_at: 1,
+            expires_at: None,
+        };
+        for (negotiated, target, valid) in [
+            (true, Some(entry.clone()), true),
+            (false, Some(entry.clone()), false),
+            (true, None, false),
+            (
+                true,
+                Some(MemoryEntry {
+                    revision: 4,
+                    ..entry.clone()
+                }),
+                false,
+            ),
+            (
+                true,
+                Some(MemoryEntry {
+                    id: 13,
+                    ..entry.clone()
+                }),
+                false,
+            ),
+        ] {
+            let (mut host, _requests, events) = unthreaded_native_host();
+            host.gate.memory_confidence_supported = negotiated;
+            events
+                .try_send(WorkerEvent::Reply(Reply::MemoryReview {
+                    context: ContextRef {
+                        host_id: "test".into(),
+                        pane_id: "pane".into(),
+                        task_id: None,
+                        project_id: None,
+                        revision: 1,
+                    },
+                    review: MemoryReview {
+                        id: 1,
+                        digest: "digest".into(),
+                        generation: 1,
+                        change: work_card::memory_confidence_change(&entry, "750", "30").unwrap(),
+                        target,
+                    },
+                }))
+                .unwrap();
+            assert!(host.poll());
+            assert_eq!(host.take_memory().is_some(), valid);
+            assert_eq!(host.failed, !valid);
+        }
+    }
+
+    #[test]
+    fn typed_memory_review_routes_only_negotiated_puts() {
+        for (negotiated, put) in [(true, true), (false, true), (true, false)] {
+            let (mut host, requests, events) = unthreaded_native_host();
+            host.gate.memory_typed_supported = negotiated;
+            let context = ContextRef {
+                host_id: "test".into(),
+                pane_id: "pane".into(),
+                task_id: None,
+                project_id: Some("project".into()),
+                revision: 1,
+            };
+            let scope = MemoryScope::Project("project".into());
+            let change = MemoryChange::Put {
+                scope: scope.clone(),
+                key: "build".into(),
+                value: "cargo test --locked".into(),
+                source_event_id: "verified".into(),
+                expected_revision: None,
+                expires_at: None,
+            };
+            let kind = MemoryManagementKind::Procedure;
+            host.send(Request::MemoryProposeTyped {
+                context: context.clone(),
+                change: change.clone(),
+                kind,
+            });
+            assert_eq!(requests.try_recv().is_ok(), negotiated);
+            events
+                .try_send(WorkerEvent::Reply(Reply::MemoryTypedReview {
+                    context: context.clone(),
+                    kind,
+                    review: MemoryReview {
+                        id: 1,
+                        digest: "digest".into(),
+                        generation: 1,
+                        change: if put {
+                            change
+                        } else {
+                            MemoryChange::Clear { scope }
+                        },
+                        target: None,
+                    },
+                }))
+                .unwrap();
+            assert!(host.poll());
+            if negotiated && put {
+                let Some(Reply::MemoryTypedReview {
+                    context: received,
+                    kind: received_kind,
+                    review,
+                }) = host.take_memory()
+                else {
+                    panic!("typed review was not delivered");
+                };
+                assert_eq!(received, context);
+                assert_eq!(received_kind, kind);
+                let text = work_card::typed_memory_review_text(kind, &review);
+                assert!(text.contains("Memory kind · Procedure"));
+                assert!(text.contains("build = cargo test --locked"));
+                assert!(!host.failed);
+            } else {
+                assert!(host.take_memory().is_none());
+                assert!(host.failed);
+            }
+        }
+    }
+
     #[test]
     fn native_surface_stop_is_terminal_and_preserves_retirement_fence() {
         let (mut h, requests, events) = unthreaded_native_host();
@@ -2633,6 +3137,616 @@ mod modern_admission_tests {
         }
     }
     #[test]
+    fn plan_repair_old_coordinator_fallback_preserves_all_previous_features() {
+        let latest = worker_features(usize::MAX, true, true);
+        let all = worker_features(
+            latest
+                .iter()
+                .position(|feature| *feature == HostFeature::PlanRepairV1)
+                .expect("current host feature")
+                + 1,
+            true,
+            true,
+        );
+        assert_eq!(all.last(), Some(&HostFeature::PlanRepairV1));
+        for reason in ["invalid_schema", "invalid_host_features"] {
+            assert!(predates_features(
+                &[Reply::Rejected {
+                    reason: reason.into()
+                }],
+                false
+            ));
+        }
+        let legacy = worker_features(all.len() - 1, true, true);
+        assert_eq!(legacy, &all[..all.len() - 1]);
+        assert!(legacy.contains(&HostFeature::CognitionDelegationV1));
+        assert_eq!(legacy.last(), Some(&HostFeature::MemoryTypedV1));
+        assert!(valid_host_features(&legacy));
+        let mut gate = HostGate::new_modern(host());
+        let mut accepted_all = accepted("new", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut accepted_all {
+            *features = all;
+        }
+        gate.receive(accepted_all);
+        assert!(gate.plan_repair_supported());
+        gate.disconnect();
+        assert!(!gate.plan_repair_supported());
+        let mut accepted_old = accepted("old", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut accepted_old {
+            *features = legacy;
+        }
+        gate.receive(accepted_old);
+        assert!(!gate.plan_repair_supported());
+        assert!(gate.memory_typed_supported() && gate.delegation_supported());
+        assert!(!worker_features(usize::MAX, false, true).contains(&HostFeature::PlanRepairV1));
+    }
+
+    #[test]
+    fn report_procedure_capability_is_last_optional_and_resets() {
+        let features = worker_features(usize::MAX, true, false);
+        assert_eq!(features.last(), Some(&HostFeature::PlanReportProcedureV1));
+        assert_eq!(
+            worker_features(features.len() - 1, true, false).last(),
+            Some(&HostFeature::PlanRepairEvidenceV1)
+        );
+        assert!(!worker_features(usize::MAX, false, false)
+            .contains(&HostFeature::PlanReportProcedureV1));
+        let mut gate = HostGate::new_modern(host());
+        let mut reply = accepted("new", "boot");
+        if let Reply::HostAccepted {
+            features: actual, ..
+        } = &mut reply
+        {
+            *actual = features;
+        }
+        gate.receive(reply);
+        assert!(gate.plan_report_procedure_supported());
+        gate.disconnect();
+        assert!(!gate.plan_report_procedure_supported());
+    }
+
+    #[test]
+    fn repair_evidence_is_last_delegating_feature_and_resets() {
+        let latest = worker_features(usize::MAX, true, false);
+        let features = worker_features(latest.len() - 1, true, false);
+        assert_eq!(features.last(), Some(&HostFeature::PlanRepairEvidenceV1));
+        assert_eq!(
+            worker_features(features.len() - 1, true, false).last(),
+            Some(&HostFeature::PlanPreparedGoalEvidenceV1)
+        );
+        assert!(
+            !worker_features(usize::MAX, false, false).contains(&HostFeature::PlanRepairEvidenceV1)
+        );
+        let mut gate = HostGate::new_modern(host());
+        let mut reply = accepted("new", "boot");
+        if let Reply::HostAccepted {
+            features: actual, ..
+        } = &mut reply
+        {
+            *actual = features;
+        }
+        gate.receive(reply);
+        assert!(gate.plan_repair_evidence_supported());
+        gate.disconnect();
+        assert!(!gate.plan_repair_evidence_supported());
+    }
+
+    #[test]
+    fn prepared_goal_evidence_negotiation_appends_and_resets_without_changing_old_tail() {
+        let full = worker_features(usize::MAX, true, false);
+        let latest = worker_features(
+            full.iter()
+                .position(|feature| *feature == HostFeature::PlanPreparedGoalEvidenceV1)
+                .expect("current host feature")
+                + 1,
+            true,
+            false,
+        );
+        assert_eq!(
+            latest.last(),
+            Some(&HostFeature::PlanPreparedGoalEvidenceV1)
+        );
+        let fallback = worker_features(latest.len() - 1, true, false);
+        assert_eq!(fallback.last(), Some(&HostFeature::PlanNodePreparationV1));
+        assert!(!worker_features(usize::MAX, false, false)
+            .contains(&HostFeature::PlanPreparedGoalEvidenceV1));
+        let mut gate = HostGate::new_modern(host());
+        let mut reply = accepted("new", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut reply {
+            *features = latest;
+        }
+        gate.receive(reply);
+        assert!(gate.plan_prepared_goal_evidence_supported());
+        gate.disconnect();
+        assert!(!gate.plan_prepared_goal_evidence_supported());
+    }
+
+    #[test]
+    fn transferred_history_capability_requires_transfer_and_downgrades_without_authority() {
+        let all = worker_features(usize::MAX, true, false);
+        let index = all
+            .iter()
+            .position(|f| *f == HostFeature::TransferredDialogueHistoryV1)
+            .unwrap();
+        assert_eq!(all[index - 1], HostFeature::PlanReportRecoveryV1);
+        assert_eq!(all[index + 1], HostFeature::PlanNodePreparationV1);
+        let mut gate = HostGate::new_modern(host());
+        let mut welcome = accepted("new", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut welcome {
+            *features = all[..=index].to_vec();
+        }
+        gate.receive(welcome);
+        assert!(gate.transferred_dialogue_history_supported());
+        gate.disconnect();
+        assert!(!gate.transferred_dialogue_history_supported());
+        let mut welcome = accepted("old", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut welcome {
+            *features = all[..index].to_vec();
+        }
+        gate.receive(welcome);
+        assert!(!gate.transferred_dialogue_history_supported());
+    }
+
+    #[test]
+    fn shared_queue_only_displays_transferred_context_after_negotiated_matching_import() {
+        use companion_protocol::history::{End, Entry, Route, Scope, Text};
+        for negotiated in [false, true] {
+            let (mut h, requests, events) = unthreaded_native_host();
+            h.gate.history_supported = true;
+            h.gate.conversation_transfer_supported = true;
+            h.gate.transferred_dialogue_history_supported = negotiated;
+            let context = ContextRef {
+                host_id: "h".into(),
+                pane_id: "receiver".into(),
+                task_id: None,
+                project_id: Some("project".into()),
+                revision: 1,
+            };
+            h.send(Request::ContextObserved {
+                context: context.clone(),
+            });
+            h.send(Request::ConversationTransferImport {
+                context: context.clone(),
+                code: "a".repeat(32),
+            });
+            assert!(requests
+                .try_iter()
+                .any(|r| matches!(r, Request::ConversationTransferImport { .. })));
+            events
+                .send(WorkerEvent::Reply(Reply::ConversationTransfer {
+                    context: context.clone(),
+                    status: "imported".into(),
+                    code: None,
+                }))
+                .unwrap();
+            h.poll();
+            // Clearing ordinary dialogue display after Import must retain the exact grant.
+            h.history.clear();
+            let entry = Entry {
+                cursor: "a".repeat(64),
+                turn_id: "imported-turn".into(),
+                created_at_ms: 1,
+                route: Route::Text,
+                source: Some(ContextRef {
+                    host_id: "source-host".into(),
+                    pane_id: "source-pane".into(),
+                    ..context.clone()
+                }),
+                text: Text::Shown,
+                input: Some("reviewed question".into()),
+                reply: Some("reviewed answer".into()),
+                generated: true,
+                displayed: true,
+                interrupted: false,
+                finished: true,
+                end: Some(End::ResponseComplete),
+                recovered_after_restart: false,
+                generated_samples: None,
+                confirmed_played_samples: None,
+                receipts: None,
+            };
+            {
+                let page = |h: &mut SharedHost| {
+                    h.request_history(&context, false).unwrap();
+                    let request = requests
+                        .try_iter()
+                        .find(|r| matches!(r, Request::DialogueHistory { .. }))
+                        .unwrap();
+                    let Request::DialogueHistory { request_id, .. } = request else {
+                        unreachable!()
+                    };
+                    events
+                        .send(WorkerEvent::Reply(Reply::DialogueHistory {
+                            request_id,
+                            context: context.clone(),
+                            scope: Scope::Context,
+                            status: "ok".into(),
+                            entries: vec![entry.clone()],
+                            next_before: None,
+                        }))
+                        .unwrap();
+                    h.poll();
+                    !h.history.entries().is_empty()
+                };
+                assert_eq!(page(&mut h), negotiated);
+                events
+                    .send(WorkerEvent::Reply(Reply::DialogueHistoryWithdrawn {
+                        reason: "desktop_locked_or_unknown".into(),
+                    }))
+                    .unwrap();
+                h.poll();
+                assert!(h.history.entries().is_empty());
+                assert_eq!(page(&mut h), negotiated);
+            }
+            h.send(Request::ConversationControl {
+                context: context.clone(),
+                action: companion_protocol::ConversationAction::New,
+            });
+            h.request_history(&context, false).unwrap();
+            let request = requests
+                .try_iter()
+                .find(|r| matches!(r, Request::DialogueHistory { .. }))
+                .unwrap();
+            let Request::DialogueHistory { request_id, .. } = request else {
+                unreachable!()
+            };
+            events
+                .send(WorkerEvent::Reply(Reply::DialogueHistory {
+                    request_id,
+                    context,
+                    scope: Scope::Context,
+                    status: "ok".into(),
+                    entries: vec![entry],
+                    next_before: None,
+                }))
+                .unwrap();
+            h.poll();
+            assert!(h.history.entries().is_empty());
+        }
+    }
+
+    #[test]
+    fn node_preparation_is_an_appended_delegating_capability_and_resets() {
+        let full = worker_features(usize::MAX, true, false);
+        let all = worker_features(
+            full.iter()
+                .position(|feature| *feature == HostFeature::PlanNodePreparationV1)
+                .expect("current host feature")
+                + 1,
+            true,
+            false,
+        );
+        assert_eq!(all.last(), Some(&HostFeature::PlanNodePreparationV1));
+        let old = worker_features(all.len() - 1, true, false);
+        assert_eq!(old.last(), Some(&HostFeature::TransferredDialogueHistoryV1));
+        assert!(valid_host_features(&all));
+        assert!(!worker_features(usize::MAX, false, false)
+            .contains(&HostFeature::PlanNodePreparationV1));
+        let mut gate = HostGate::new_modern(host());
+        let mut reply = accepted("prepare", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut reply {
+            *features = all;
+        }
+        gate.receive(reply);
+        assert!(gate.plan_node_preparation_supported());
+        gate.disconnect();
+        assert!(!gate.plan_node_preparation_supported());
+        let mut reply = accepted("old", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut reply {
+            *features = old;
+        }
+        gate.receive(reply);
+        assert!(!gate.plan_node_preparation_supported());
+    }
+
+    #[test]
+    fn report_recovery_capability_resets_and_falls_back_to_active_recovery() {
+        let all = worker_features(usize::MAX, true, false);
+        let latest = worker_features(
+            all.iter()
+                .position(|feature| *feature == HostFeature::PlanReportRecoveryV1)
+                .expect("current host feature")
+                + 1,
+            true,
+            false,
+        );
+        assert_eq!(latest.last(), Some(&HostFeature::PlanReportRecoveryV1));
+        let fallback = worker_features(latest.len() - 1, true, false);
+        assert_eq!(fallback.last(), Some(&HostFeature::PlanRecoveryV1));
+        assert!(
+            !worker_features(usize::MAX, false, false).contains(&HostFeature::PlanReportRecoveryV1)
+        );
+        let mut gate = HostGate::new_modern(host());
+        let mut reply = accepted("report-recovery", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut reply {
+            *features = latest;
+        }
+        gate.receive(reply);
+        assert!(gate.plan_report_recovery_supported());
+        gate.disconnect();
+        assert!(!gate.plan_report_recovery_supported());
+        let mut reply = accepted("active-recovery", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut reply {
+            *features = fallback;
+        }
+        gate.receive(reply);
+        assert!(!gate.plan_report_recovery_supported());
+        assert!(gate.plan_recovery_supported());
+    }
+
+    #[test]
+    fn recovery_capability_resets_and_falls_back_to_prior_report_features() {
+        let all = worker_features(usize::MAX, true, false);
+        let latest = worker_features(
+            all.iter()
+                .position(|feature| *feature == HostFeature::PlanRecoveryV1)
+                .expect("current host feature")
+                + 1,
+            true,
+            false,
+        );
+        assert_eq!(latest.last(), Some(&HostFeature::PlanRecoveryV1));
+        let fallback = worker_features(latest.len() - 1, true, false);
+        assert_eq!(fallback.last(), Some(&HostFeature::PlanReportReleaseV1));
+        assert!(!worker_features(usize::MAX, false, false).contains(&HostFeature::PlanRecoveryV1));
+        let mut gate = HostGate::new_modern(host());
+        let mut reply = accepted("recovery", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut reply {
+            *features = latest;
+        }
+        gate.receive(reply);
+        assert!(gate.plan_recovery_supported());
+        gate.disconnect();
+        assert!(!gate.plan_recovery_supported());
+        let mut reply = accepted("reports", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut reply {
+            *features = fallback;
+        }
+        gate.receive(reply);
+        assert!(!gate.plan_recovery_supported());
+        assert!(gate.plan_report_release_supported());
+    }
+
+    #[test]
+    fn report_release_capability_resets_and_falls_back_without_changing_retention() {
+        let all = worker_features(usize::MAX, true, false);
+        let latest = worker_features(
+            all.iter()
+                .position(|feature| *feature == HostFeature::PlanReportReleaseV1)
+                .expect("current host feature")
+                + 1,
+            true,
+            false,
+        );
+        assert_eq!(latest.last(), Some(&HostFeature::PlanReportReleaseV1));
+        let fallback = worker_features(latest.len() - 1, true, false);
+        assert_eq!(fallback.last(), Some(&HostFeature::PlanReportRetentionV1));
+        assert!(
+            !worker_features(usize::MAX, false, false).contains(&HostFeature::PlanReportReleaseV1)
+        );
+        let mut gate = HostGate::new_modern(host());
+        let mut reply = accepted("release", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut reply {
+            *features = latest;
+        }
+        gate.receive(reply);
+        assert!(gate.plan_report_release_supported());
+        gate.disconnect();
+        assert!(!gate.plan_report_release_supported());
+        let mut reply = accepted("retention", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut reply {
+            *features = fallback;
+        }
+        gate.receive(reply);
+        assert!(!gate.plan_report_release_supported());
+        assert!(gate.plan_report_retention_supported());
+        assert!(gate.retained_plan_reports_supported());
+    }
+
+    #[test]
+    fn report_retention_capability_resets_and_falls_back_to_report_reads() {
+        let all = worker_features(usize::MAX, true, false);
+        let latest = worker_features(
+            all.iter()
+                .position(|feature| *feature == HostFeature::PlanReportRetentionV1)
+                .expect("current host feature")
+                + 1,
+            true,
+            false,
+        );
+        assert_eq!(latest.last(), Some(&HostFeature::PlanReportRetentionV1));
+        let fallback = worker_features(latest.len() - 1, true, false);
+        assert_eq!(fallback.last(), Some(&HostFeature::RetainedPlanReportsV1));
+        assert!(!worker_features(usize::MAX, false, false)
+            .contains(&HostFeature::PlanReportRetentionV1));
+        let mut gate = HostGate::new_modern(host());
+        let mut reply = accepted("retention", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut reply {
+            *features = latest;
+        }
+        gate.receive(reply);
+        assert!(gate.plan_report_retention_supported());
+        gate.disconnect();
+        assert!(!gate.plan_report_retention_supported());
+        let mut reply = accepted("read-only", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut reply {
+            *features = fallback;
+        }
+        gate.receive(reply);
+        assert!(!gate.plan_report_retention_supported());
+        assert!(gate.retained_plan_reports_supported());
+    }
+
+    #[test]
+    fn retained_report_capability_falls_back_and_resets_with_the_connection() {
+        let all = worker_features(usize::MAX, true, false);
+        let latest = worker_features(
+            all.iter()
+                .position(|feature| *feature == HostFeature::RetainedPlanReportsV1)
+                .expect("current host feature")
+                + 1,
+            true,
+            false,
+        );
+        assert_eq!(latest.last(), Some(&HostFeature::RetainedPlanReportsV1));
+        let fallback = worker_features(latest.len() - 1, true, false);
+        assert_eq!(fallback.last(), Some(&HostFeature::PlanValidationNoticesV1));
+        assert!(!worker_features(usize::MAX, false, false)
+            .contains(&HostFeature::RetainedPlanReportsV1));
+        let mut gate = HostGate::new_modern(host());
+        let mut reply = accepted("reports", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut reply {
+            *features = latest;
+        }
+        gate.receive(reply);
+        assert!(gate.retained_plan_reports_supported());
+        gate.disconnect();
+        assert!(!gate.retained_plan_reports_supported());
+        let mut reply = accepted("previous", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut reply {
+            *features = fallback;
+        }
+        gate.receive(reply);
+        assert!(!gate.retained_plan_reports_supported());
+        assert!(gate.plan_validation_notices_supported);
+    }
+
+    #[test]
+    fn plan_validation_capability_falls_back_without_losing_existing_features() {
+        let all = worker_features(usize::MAX, true, false);
+        let latest = worker_features(
+            all.iter()
+                .position(|feature| *feature == HostFeature::PlanValidationNoticesV1)
+                .expect("current host feature")
+                + 1,
+            true,
+            false,
+        );
+        assert_eq!(latest.last(), Some(&HostFeature::PlanValidationNoticesV1));
+        let fallback = worker_features(latest.len() - 1, true, false);
+        assert!(fallback.contains(&HostFeature::TerminalHostNoticesV1));
+        assert!(fallback.contains(&HostFeature::ProjectNoticesV1));
+        assert!(fallback.contains(&HostFeature::CognitionDelegationV1));
+        let mut gate = HostGate::new_modern(host());
+        let mut reply = accepted("n1", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut reply {
+            *features = latest;
+        }
+        gate.receive(reply);
+        assert!(gate.plan_validation_notices_supported);
+        gate.disconnect();
+        assert!(!gate.plan_validation_notices_supported);
+        let mut reply = accepted("n2", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut reply {
+            *features = fallback;
+        }
+        gate.receive(reply);
+        assert!(!gate.plan_validation_notices_supported);
+        assert!(gate.terminal_host_notices_supported);
+    }
+
+    #[test]
+    fn terminal_host_notices_require_current_negotiation_and_fall_back_to_project_notices() {
+        let mut gate = HostGate::new_modern(host());
+        gate.receive(accepted("old", "boot"));
+        assert!(!gate.terminal_host_notices_supported);
+        let latest = worker_features(usize::MAX, true, true);
+        let all = worker_features(
+            latest
+                .iter()
+                .position(|feature| *feature == HostFeature::TerminalHostNoticesV1)
+                .expect("current host feature")
+                + 1,
+            true,
+            true,
+        );
+        assert_eq!(all.last(), Some(&HostFeature::TerminalHostNoticesV1));
+        let fallback = worker_features(all.len() - 1, true, true);
+        assert_eq!(fallback.last(), Some(&HostFeature::ProjectNoticesV1));
+        assert!(fallback.contains(&HostFeature::AgentTaskProgressV1));
+        assert!(valid_host_features(&fallback));
+        let mut modern = accepted("modern", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut modern {
+            *features = all;
+        }
+        gate.receive(modern);
+        assert!(gate.terminal_host_notices_supported);
+        gate.disconnect();
+        assert!(!gate.terminal_host_notices_supported);
+        gate.receive(accepted("reconnected-old", "boot"));
+        assert!(!gate.terminal_host_notices_supported);
+    }
+
+    #[test]
+    fn project_notices_are_opted_in_per_connection_and_fallback_preserves_prior_capabilities() {
+        let mut gate = HostGate::new_modern(host());
+        gate.receive(accepted("legacy", "boot"));
+        assert!(!gate.project_notices_supported);
+        let latest = worker_features(usize::MAX, true, true);
+        let all = worker_features(
+            latest
+                .iter()
+                .position(|feature| *feature == HostFeature::ProjectNoticesV1)
+                .expect("current host feature")
+                + 1,
+            true,
+            true,
+        );
+        assert_eq!(all.last(), Some(&HostFeature::ProjectNoticesV1));
+        let fallback = worker_features(all.len() - 1, true, true);
+        assert_eq!(fallback.last(), Some(&HostFeature::AgentTaskProgressV1));
+        assert!(valid_host_features(&fallback));
+        let mut modern = accepted("modern", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut modern {
+            *features = all;
+        }
+        gate.receive(modern);
+        assert!(gate.project_notices_supported);
+        gate.disconnect();
+        assert!(!gate.project_notices_supported);
+        gate.receive(accepted("reconnected-legacy", "boot"));
+        assert!(!gate.project_notices_supported);
+    }
+
+    #[test]
+    fn confidence_controls_require_current_connection_negotiation() {
+        let mut gate = HostGate::new_modern(host());
+        gate.receive(accepted("n1", "boot"));
+        assert!(!gate.memory_confidence_supported());
+        let mut extended = accepted("n2", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut extended {
+            *features = worker_features(usize::MAX, false, false);
+        }
+        gate.receive(extended);
+        assert!(gate.memory_confidence_supported());
+        gate.disconnect();
+        assert!(!gate.memory_confidence_supported());
+        gate.receive(accepted("n3", "boot"));
+        assert!(!gate.memory_confidence_supported());
+    }
+
+    #[test]
+    fn typed_memory_controls_require_current_connection_negotiation() {
+        let mut gate = HostGate::new_modern(host());
+        let mut extended = accepted("typed", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut extended {
+            *features = worker_features(usize::MAX, false, false);
+            let typed = features
+                .iter()
+                .position(|f| *f == HostFeature::MemoryTypedV1)
+                .unwrap();
+            let legacy = &features[..typed];
+            assert!(valid_host_features(legacy));
+            assert!(!legacy.contains(&HostFeature::MemoryTypedV1));
+        }
+        gate.receive(extended);
+        assert!(gate.memory_typed_supported());
+        gate.disconnect();
+        gate.receive(accepted("legacy", "boot"));
+        assert!(!gate.memory_typed_supported());
+    }
+
+    #[test]
     fn history_is_available_only_on_a_connection_that_negotiated_it() {
         let mut gate = HostGate::new_modern(host());
         gate.receive(accepted("n1", "boot"));
@@ -2674,7 +3788,36 @@ mod modern_admission_tests {
             for native_x11 in [true, false] {
                 let all = worker_features(usize::MAX, delegates, native_x11);
                 assert_eq!(all.contains(&HostFeature::CognitionDelegationV1), delegates);
-                assert!(all.ends_with(COMMON_EXTENSIONS));
+                let compaction = all
+                    .iter()
+                    .position(|f| *f == HostFeature::ConversationCompactionV1)
+                    .unwrap();
+                let without_progress = &all[..=compaction];
+                let common =
+                    &without_progress[..without_progress.len() - 1 - usize::from(delegates)];
+                assert!(common.ends_with(COMMON_EXTENSIONS));
+                assert_eq!(
+                    without_progress.contains(&HostFeature::PlanRepairV1),
+                    delegates
+                );
+                assert_eq!(
+                    without_progress.last(),
+                    Some(&HostFeature::ConversationCompactionV1)
+                );
+                assert_eq!(all.contains(&HostFeature::AgentTaskProgressV1), delegates);
+                assert_eq!(all.contains(&HostFeature::RetainedPlanReportsV1), delegates);
+                assert_eq!(all.contains(&HostFeature::PlanReportRetentionV1), delegates);
+                assert_eq!(all.contains(&HostFeature::PlanReportReleaseV1), delegates);
+                assert_eq!(all.contains(&HostFeature::PlanRecoveryV1), delegates);
+                assert_eq!(all.contains(&HostFeature::PlanReportRecoveryV1), delegates);
+                assert_eq!(
+                    all.last(),
+                    Some(if delegates {
+                        &HostFeature::PlanReportProcedureV1
+                    } else {
+                        &HostFeature::TransferredDialogueHistoryV1
+                    })
+                );
                 let fallback = worker_features(all.len() - 1, delegates, native_x11);
                 assert_eq!(fallback.contains(&HostFeature::X11LossV1), native_x11);
                 assert_eq!(fallback.last(), all.get(all.len() - 2));

@@ -87,6 +87,7 @@ mod palette;
 mod pane_header;
 mod persistence;
 mod preview_navigation;
+mod preview_syntax;
 mod process;
 mod pty;
 mod pty_pair;

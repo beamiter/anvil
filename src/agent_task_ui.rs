@@ -115,6 +115,29 @@ pub(crate) fn native_follow_up_can_send(text: &str, completed_turns: usize) -> b
 /// application layer, so a concurrent terminal exit or tab removal cannot
 /// redirect an action to an unrelated task. Mirrors ember's
 /// `TaskSidebarAction`.
+/// One displayed approval, retired when its UI evidence or selection changes.
+#[derive(Clone, Debug)]
+pub(crate) struct RepairConfirmationToken(std::sync::Arc<std::sync::atomic::AtomicBool>);
+impl RepairConfirmationToken {
+    pub(crate) fn new() -> Self {
+        Self(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            true,
+        )))
+    }
+    pub(crate) fn claim(&self) -> bool {
+        self.0.swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+    pub(crate) fn retire(&self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+impl PartialEq for RepairConfirmationToken {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for RepairConfirmationToken {}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TaskPanelAction {
     /// Create a task from the active pane's selected block evidence.
@@ -135,6 +158,10 @@ pub(crate) enum TaskPanelAction {
     Complete(TaskId),
     AcceptReviewed(TaskId),
     ReviewDiff(TaskId),
+    ReviewRepair(TaskId, TaskId),
+    ApplyRepair(TaskId, String, RepairConfirmationToken),
+    ReviewRepairResolution(TaskId),
+    ResolveRepair(TaskId, String, RepairConfirmationToken),
     Archive(TaskId),
     /// Return a hidden task to the state it had when hidden.
     Restore(TaskId),
@@ -2011,5 +2038,20 @@ mod issue_feedback_tests {
         assert_eq!(details[&a], "transport stopped");
         assert_eq!(details[&b], "preparation policy changed");
         assert!(merge_task_issue_feedback(&mut Vec::new(), &[]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod repair_confirmation_tests {
+    use super::RepairConfirmationToken;
+    #[test]
+    fn displayed_repair_consent_is_one_use_and_can_retire_queued_click() {
+        let original = RepairConfirmationToken::new();
+        let queued = original.clone();
+        original.retire();
+        assert!(!queued.claim());
+        let confirmed = RepairConfirmationToken::new();
+        assert!(confirmed.claim());
+        assert!(!confirmed.claim());
     }
 }

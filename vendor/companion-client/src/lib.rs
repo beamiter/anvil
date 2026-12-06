@@ -1,4 +1,5 @@
 //! Unix IPC only: no network, model, audio, or autonomous fallback body.
+pub mod plan_reports;
 pub mod plan_selection;
 pub mod plans;
 use companion_protocol::*;
@@ -9,6 +10,24 @@ use std::{
     os::unix::net::UnixStream,
     path::Path,
 };
+
+/// Render reviewed data as JSON while escaping Unicode terminal controls.
+pub fn terminal_safe_json(value: &serde_json::Value) -> String {
+    let text = serde_json::to_string_pretty(value).expect("serializable review value");
+    let mut output = String::new();
+    for character in text.chars() {
+        if character.escape_debug().to_string().starts_with("\\u{") {
+            use std::fmt::Write;
+            let mut units = [0; 2];
+            for unit in character.encode_utf16(&mut units) {
+                write!(&mut output, "\\u{unit:04x}").expect("string write");
+            }
+        } else {
+            output.push(character);
+        }
+    }
+    output
+}
 fn connect_checked(path: &Path) -> io::Result<UnixStream> {
     use std::os::unix::{
         fs::{FileTypeExt, MetadataExt},

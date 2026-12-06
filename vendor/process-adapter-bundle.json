@@ -21,14 +21,15 @@
     "vendor/companion-process/Cargo.toml": "46cfd243bd73a0b8d0c94e10a4c456e719123d153008b02f043ad122ee7c66e2",
     "vendor/companion-process/LICENSE": "df864a86870c22b4a37004850372cd147b82495362f64676fecbe28f27f58d42",
     "vendor/companion-process/src/lib.rs": "f1ef41de8ba3f4646e43c5ddd4dad41b098bcd49ff46322e96f6c0fcb61854a5",
-    "vendor/companion-process/src/pty_session.rs": "8b2e4c259e38fad84cdede5c74b0a63b5760469d061a9f4788d7c1939c176d66",
+    "vendor/companion-process/src/pty_session.rs": "0856c57c341189b21b1104d2b00e2bd7461bf0e73bd4d5bcaf8a3b529ae56b2d",
     "vendor/companion-process/src/shell_identity.rs": "cff15f40ec159f8c099a74335d51bc236d524e4166088f9d1bf785ebff28435f"
   },
   "frontend_adaptations": {
     "src/gtk_process.rs": "Frontend shared-runtime lifecycle integration and explicit historical-oracle cfg isolation; this hash identifies the adapted consumer source, not an unchanged upstream export.",
-    "src/gtk_spawn.rs": "Frontend ordinary legacy spawn controller isolated as a historical oracle; original adapter source base retained."
+    "src/gtk_spawn.rs": "Frontend ordinary legacy spawn controller isolated as a historical oracle; original adapter source base retained.",
+    "vendor/companion-process/src/pty_session.rs": "Preserves completed empty process scans across bounded exit-drain retries and skips procfs records for processes that disappear during a member scan."
   },
-  "public_core_base": "f05a4e51859eda9b40c27833166e474898f79e30",
+  "public_core_base": "aeecbb58f3a06b6686af983256e443bb0e6c200a",
   "schema": 1,
   "scope": "Versioned process observer and GTK launch ownership. The GTK adapter also tracks child drain in the opt-in shared runtime. The file hashes identify these exact adapter sources.",
   "version": "0.1.0"

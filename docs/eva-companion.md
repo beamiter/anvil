@@ -56,3 +56,21 @@ Focused render/unit fixtures are not physical display, voice, or live API accept
 
 Shared terminal core is pinned to `beamiter/jterm_core` commit `589a26658f548ec96ff60a53ea65804901ed5c7b`; normal and dev/fixture dependency identities are aligned.
 Nix Git-source NAR hashes are derived from the exact published source trees; Flatpak Cargo source manifests were regenerated with the repository's checksum-pinned generator. Full Nix/Flatpak sandbox builds were not executed in this environment and are not certified by Cargo checks.
+
+## Reviewed memory confidence
+
+The memory panel also supports an explicit confidence assessment when the
+coordinator negotiates `MemoryConfidenceV1`. View the entry, enter an integer
+from 0 to 1000 and optionally a positive whole number of half-life days, then
+request its confidence review. Leave both fields empty to clear the assessment.
+The review includes the exact memory body, revision, source and assessment.
+Approve that displayed change separately. The source details show the original
+assessment and the coordinator's decayed value when available.
+
+In a saved native task's Context page, choose **Review saved materials with Eva**.
+Assign the task's saved Workspace Mission as the current pane's Eva project first.
+The review shows the complete saved fields and selected materials, with source
+revisions and excerpt coverage. Enter a question and choose **Send reviewed
+materials**. Cancel dismisses the packet. A changed task selection, packet,
+project membership, source revision or Eva context requires a fresh review.
+The materials are included for that question only.

@@ -107,17 +107,13 @@ fn write_agent_snapshot(
     .map_err(|error| AgentSnapshotError::Encode(format!("write {}: {error}", path.display())))
 }
 
-fn remove_agent_snapshot(path: &Path) {
-    let Ok(_parent_lock) = crate::config_store::PrivateParentLock::acquire(path) else {
-        return;
-    };
-    // Validate before unlinking so a planted link, FIFO, or oversized evidence
-    // file is retained rather than acted on.
-    if let Ok(Some(_)) =
-        crate::config_store::read_private_bytes(path, MAX_AGENT_SNAPSHOT_JSON_BYTES as u64)
-    {
-        if std::fs::remove_file(path).is_ok() {
-            let _ = crate::config_store::sync_config_parent(path);
+fn persist_agent_snapshot(path: &Path, snapshot: Option<&AgentSessionSnapshot>) {
+    // Every window shares this path. An empty or cancelled local session has
+    // no ownership of a checkpoint another window may have published. Opening
+    // the Agent already consumes its predecessor through an exclusive claim.
+    if let Some(snapshot) = snapshot {
+        if let Err(error) = write_agent_snapshot(path, snapshot) {
+            log::warn!("agent: could not persist session: {error}");
         }
     }
 }
@@ -613,14 +609,7 @@ impl AppModel {
             let guard = self.active_agent.borrow();
             guard.as_ref().and_then(|session| session.snapshot())
         };
-        match snapshot {
-            Some(snapshot) => {
-                if let Err(error) = write_agent_snapshot(&path, &snapshot) {
-                    log::warn!("agent: could not persist session: {error}");
-                }
-            }
-            None => remove_agent_snapshot(&path),
-        }
+        persist_agent_snapshot(&path, snapshot.as_ref());
     }
 
     /// Submit one user turn. The state machine rejects concurrent sends while
@@ -1479,6 +1468,36 @@ mod snapshot_tests {
         let oversized = root.join("oversized.json");
         std::fs::write(&oversized, vec![b'x'; MAX_AGENT_SNAPSHOT_JSON_BYTES + 1]).unwrap();
         assert!(read_agent_snapshot(&oversized).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn empty_or_cancelled_window_preserves_another_windows_checkpoint() {
+        let root = test_directory("foreign-checkpoint");
+        let path = root.join("agent_session.json");
+        let snapshot = snapshot_fixture();
+        persist_agent_snapshot(&path, Some(&snapshot));
+        let saved = std::fs::read(&path).unwrap();
+
+        // A second window can quit without ever opening Agent, or after its
+        // own task was cancelled. Neither owns the first window's snapshot.
+        persist_agent_snapshot(&path, None);
+        let mut cancelled = jterm_core::agent::AgentSession::new(4);
+        cancelled.submit_user("discard this local task").unwrap();
+        cancelled.cancel();
+        assert!(cancelled.snapshot().is_none());
+        persist_agent_snapshot(&path, cancelled.snapshot().as_ref());
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+
+        // Explicitly opening Agent still consumes that checkpoint once. A
+        // later empty close cannot resurrect it, and fresh work can be saved.
+        assert!(restore_agent_snapshot_once(&path).is_some());
+        assert!(!path.exists());
+        persist_agent_snapshot(&path, None);
+        assert!(!path.exists());
+        assert!(restore_agent_snapshot_once(&path).is_none());
+        persist_agent_snapshot(&path, Some(&snapshot));
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
         std::fs::remove_dir_all(root).unwrap();
     }
 

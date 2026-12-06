@@ -151,7 +151,13 @@ mod linux {
             }
             let state = match read_process(root, pid) {
                 Ok(state) => state,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                // A task can exit after opening its procfs stat file.
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound
+                        || error.raw_os_error() == Some(libc::ESRCH) =>
+                {
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
             if state.live && state.session == session.pid {
@@ -416,6 +422,51 @@ mod linux {
                 (77, 77, 900, true)
             );
             assert!(parse("77 (truncated) S 1").is_none());
+        }
+
+        #[test]
+        fn disappearing_member_is_skipped_but_disappearing_anchor_fails() {
+            let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+            let stat = File::open(format!("/proc/{}/stat", child.id()));
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let stat = stat.unwrap();
+
+            let root = std::env::temp_dir().join(format!("eva-pty-proc-{}", uuid::Uuid::new_v4()));
+            for pid in [77, 78] {
+                std::fs::create_dir_all(root.join(pid.to_string())).unwrap();
+            }
+            let leader = root.join("77/stat");
+            let member = root.join("78/stat");
+            let reaped = format!("/proc/self/fd/{}", stat.as_raw_fd());
+            std::fs::write(
+                &leader,
+                format!("77 (name) S 1 77 77 {} 900", "0 ".repeat(15)),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&reaped, &member).unwrap();
+            let identity = PtySession {
+                pid: 77,
+                start: Some(900),
+                previous_exit_scan_empty: AtomicBool::new(false),
+            };
+
+            let vanished_member = read_process(&root, 78);
+            let scan = members(&identity, &root, false);
+            std::fs::remove_file(&leader).unwrap();
+            std::os::unix::fs::symlink(&reaped, &leader).unwrap();
+            let vanished_anchor = members(&identity, &root, false);
+            std::fs::remove_dir_all(root).unwrap();
+
+            assert_eq!(
+                vanished_member.unwrap_err().raw_os_error(),
+                Some(libc::ESRCH)
+            );
+            assert!(scan.unwrap().is_empty());
+            assert_eq!(
+                vanished_anchor.unwrap_err().raw_os_error(),
+                Some(libc::ESRCH)
+            );
         }
 
         #[test]
