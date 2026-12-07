@@ -468,12 +468,10 @@ fn chrome_button(icon: &str, title: &str) -> gtk::Button {
     button
 }
 
-// Keep the rail on the same visibility/persistence path as the titlebar and
-// keyboard shortcut. Selecting Tabs again cannot collapse a docked sidebar.
 fn rail_action(key: &str) -> AppMsg {
     match key {
         "workspace" => AppMsg::ToggleSidebar,
-        "folder" => AppMsg::SetSidebarView(crate::config::SidebarView::Files),
+        "folder" => AppMsg::ToggleFileTree,
         "terminal" => AppMsg::FocusShell,
         "agent" => AppMsg::Action(Action::ToggleTasksPanel),
         _ => AppMsg::Action(Action::ToggleSearch),
@@ -1969,6 +1967,14 @@ impl Chrome {
     pub(crate) fn set_navigation_visible(&self, visible: bool) {
         self.sidebar_widths.navigation_visible.set(visible);
         self.refresh_inspector_layout();
+    }
+
+    pub(crate) fn navigation_can_dock(&self) -> bool {
+        self.drawers.navigation_docked.get()
+    }
+
+    pub(crate) fn toggle_navigation_drawer(&self) {
+        self.drawers.toggle_navigation();
     }
 
     pub(crate) fn refresh_inspector_layout(&self) {
@@ -3525,12 +3531,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn workspace_rail_toggles_visibility_instead_of_reselecting_tabs() {
+    fn workspace_and_files_rail_use_their_visibility_actions() {
         assert!(matches!(rail_action("workspace"), AppMsg::ToggleSidebar));
-        assert!(matches!(
-            rail_action("folder"),
-            AppMsg::SetSidebarView(crate::config::SidebarView::Files)
-        ));
+        assert!(matches!(rail_action("folder"), AppMsg::ToggleFileTree));
     }
 
     #[test]

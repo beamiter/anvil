@@ -24,6 +24,29 @@ impl AppModel {
         }
     }
 
+    pub(crate) fn toggle_file_tree(&mut self) {
+        let files_open =
+            self.file_tree_view.is_mapped() && self.file_tree_view.is_ancestor(&self.sidebar_box);
+        let docked = self.shell.navigation_can_dock();
+        if !files_open {
+            if docked && !self.sidebar_visible {
+                self.set_sidebar_visible(true, false);
+                // Save visibility and the selected page together.
+                self.config.borrow_mut().sidebar_visible = true;
+            }
+            self.apply_sidebar_view(config::SidebarView::Files, true);
+        } else if docked {
+            self.set_sidebar_visible(false, true);
+        }
+
+        if !docked && self.sidebar_box.is_mapped() == files_open {
+            self.shell.toggle_navigation_drawer();
+            if !files_open {
+                self.file_tree_revalidate_due();
+            }
+        }
+    }
+
     pub(crate) fn persist_sidebar_widths_debounced(&self, sender: &ComponentSender<AppModel>) {
         let generation = self.sidebar_width_persist_generation.get().wrapping_add(1);
         self.sidebar_width_persist_generation.set(generation);

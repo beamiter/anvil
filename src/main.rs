@@ -1236,9 +1236,6 @@ impl SimpleComponent for AppModel {
                 top_bar::TopBarOutput::Quit => AppMsg::Quit,
             });
 
-        let toggle_row = sidebar_toggle.widget();
-        toggle_row.set_visible(false);
-
         // "tabs" page: filter entry, the tab strip's sidebar holder, and the
         // mirror list. Exactly one of the two holders is visible at a time —
         // the real strip when tabs are docked here, the mirror when they live
@@ -1311,7 +1308,7 @@ impl SimpleComponent for AppModel {
         sidebar_box.set_hexpand(false);
         sidebar_box.add_css_class("tab-strip");
         sidebar_box.add_css_class("anvil-ui-font");
-        sidebar_box.append(toggle_row);
+        sidebar_box.append(sidebar_toggle.widget());
         sidebar_box.append(&sidebar_stack);
 
         // The outer divider owns the file/tab sidebar. The inner divider owns
@@ -2393,6 +2390,7 @@ impl SimpleComponent for AppModel {
             AppMsg::ToggleSidebar => {
                 self.set_sidebar_visible(!self.sidebar_visible, true);
             }
+            AppMsg::ToggleFileTree => self.toggle_file_tree(),
             AppMsg::ToggleInspector => {
                 let inspector_owned_focus =
                     gtk::prelude::RootExt::focus(&self.window).is_some_and(|focus| {

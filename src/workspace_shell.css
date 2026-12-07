@@ -522,7 +522,9 @@ button.eva-companion-dock,
 .workspace-navigation .shell-navigation-row:not(.shell-selected):hover { background:#1e2d45; color:#dce7fa; }
 .workspace-navigation .shell-navigation-row:not(.shell-selected):active { background:#253858; }
 .workspace-navigation .shell-navigation-row.shell-selected:hover { background:#304982; }
-.workspace-navigation .sidebar-toggle:hover { background:#1e2d45; color:#d8e4f8; border-radius:5px; }
+.workspace-navigation .sidebar-toggle:not(:checked):hover { background:#1e2d45; color:#d8e4f8; border-radius:5px; }
+.workspace-navigation .sidebar-toggle:checked { background:#283d6f; color:#e3ecff; }
+.workspace-navigation .sidebar-toggle:checked:hover { background:#304982; }
 .workspace-navigation .tab-strip-btn:not(:checked):hover { background:rgba(145,164,191,0.11); color:#d8e4f8; }
 .workspace-navigation .tab-strip-btn:checked { box-shadow:inset 2px 0 0 #5c7ef0; }
 .workspace-navigation .tab-strip-btn:checked:hover { background:#2d4370; }
