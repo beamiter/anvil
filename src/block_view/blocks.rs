@@ -7710,24 +7710,46 @@ impl ActiveBlock {
     }
 
     #[cfg(anvil_shared_terminal)]
+    pub(super) fn shared_scrollbar_width(&self) -> i32 {
+        self.live_scrollbar.measure(Orientation::Horizontal, -1).1
+    }
+
+    #[cfg(anvil_shared_terminal)]
+    pub(super) fn shared_composer_width_inset(&self) -> i32 {
+        self.live_clip.margin_start()
+            + self.live_clip.margin_end()
+            + super::chat::COMPOSER_HORIZONTAL_CHROME
+    }
+
+    #[cfg(anvil_shared_terminal)]
+    pub(super) fn shared_unified_grid(
+        &self,
+        terminal: &super::shared_active::SharedActiveTerminal,
+        viewport_width: i32,
+        viewport_height: i32,
+    ) -> Option<(i32, (u16, u16))> {
+        if !self.widget.is_mapped() || viewport_height <= 1 {
+            return None;
+        }
+        // Keep the same grid when the first archived row makes the scrollbar
+        // interactive. Its reserved width does not depend on scroll position.
+        let gutter = self.shared_scrollbar_width();
+        let width = self.widget.width().min(viewport_width) - gutter;
+        if width <= 1 {
+            return None;
+        }
+        Some((width, terminal.fit_grid(width, viewport_height)))
+    }
+
+    #[cfg(anvil_shared_terminal)]
     pub(super) fn layout_shared_unified(
         &self,
         terminal: &super::shared_active::SharedActiveTerminal,
         viewport_width: i32,
         viewport_height: i32,
     ) -> Option<(u16, u16)> {
-        if !self.widget.is_mapped() || viewport_height <= 1 {
-            return None;
-        }
-        // Keep the same grid when the first archived row makes the scrollbar
-        // interactive. Its reserved width does not depend on scroll position.
-        let gutter = self.live_scrollbar.measure(Orientation::Horizontal, -1).1;
-        let width = self.widget.width().min(viewport_width) - gutter;
-        if width <= 1 {
-            return None;
-        }
+        let (width, grid) = self.shared_unified_grid(terminal, viewport_width, viewport_height)?;
         let (_, top, _, cell_height) = terminal.cell_metrics();
-        let grid = terminal.fit_grid(width, viewport_height);
         let height = live_rows_height_px(cell_height, i64::from(grid.1), top * 2);
         self.set_shared_geometry((width, height, height));
         Some(grid)
@@ -7742,10 +7764,9 @@ impl ActiveBlock {
         state: BlockState,
         force_full: bool,
     ) -> Option<(u16, u16)> {
-        let inset = self.live_clip.margin_start() + self.live_clip.margin_end();
         // The inset belongs to the composer. Keep its rail budget during
         // native takeover so moving the clip cannot reflow the live grid.
-        let width = canvas_width - inset - super::chat::COMPOSER_HORIZONTAL_CHROME;
+        let width = canvas_width - self.shared_composer_width_inset();
         if width <= 1 || canvas_height <= 1 {
             return None;
         }

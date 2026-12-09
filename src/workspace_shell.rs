@@ -5,7 +5,7 @@
 use crate::{
     app_msg::AppMsg,
     config::{Config, TerminalMode},
-    keybindings::Action,
+    keybindings::{Action, KeybindingMap},
     AppModel,
 };
 use gtk::prelude::*;
@@ -28,6 +28,14 @@ fn set_tooltip_if_changed(widget: &impl IsA<gtk::Widget>, text: &str) {
     }
 }
 
+struct WorkspaceMenuEntry {
+    tab_id: u64,
+    title: String,
+    selected: bool,
+    button: gtk::Button,
+    title_label: gtk::Label,
+}
+
 pub(crate) struct Chrome {
     pub top: gtk::Overlay,
     pub rail: gtk::Box,
@@ -48,7 +56,7 @@ pub(crate) struct Chrome {
     context_value: std::rc::Rc<std::cell::RefCell<String>>,
     workspace_menu: gtk::Box,
     workspace_popover: gtk::Popover,
-    workspace_entries: std::cell::RefCell<Vec<(u64, String, bool)>>,
+    workspace_entries: std::cell::RefCell<Vec<WorkspaceMenuEntry>>,
     overview_host: gtk::Box,
     overview_model: std::cell::RefCell<Option<jterm_core::reference_conversation::Inspector>>,
     overview_actions: gtk::Box,
@@ -60,6 +68,7 @@ pub(crate) struct Chrome {
     main_workspace: gtk::Stack,
     presentation_navigation: gtk::Label,
     search: gtk::Button,
+    search_keycap: gtk::Label,
     inspector_control: std::rc::Rc<InspectorControl>,
     inspector_pages: gtk::Stack,
     sidebar_widths: std::rc::Rc<SidebarWidths>,
@@ -508,6 +517,15 @@ fn action_row(
     sender: &ComponentSender<AppModel>,
     msg: AppMsg,
 ) -> gtk::Button {
+    action_row_with_title(icon, text, sender, msg).0
+}
+
+fn action_row_with_title(
+    icon: &str,
+    text: &str,
+    sender: &ComponentSender<AppModel>,
+    msg: AppMsg,
+) -> (gtk::Button, gtk::Label) {
     let row = button(icon, text, sender, msg);
     let content = gtk::Box::new(gtk::Orientation::Horizontal, 9);
     content.append(&self::icon(icon_for_name(icon)));
@@ -521,7 +539,7 @@ fn action_row(
     row.add_css_class("shell-navigation-row");
     // Row height and inter-row gap are separate shared measurements.
     row.set_height_request(tokens::NAVIGATION_ROW_HEIGHT as i32);
-    row
+    (row, title)
 }
 
 /// Subtitle role names: `block` becomes `Block`, matching Forge's header.
@@ -947,14 +965,17 @@ impl Chrome {
         search.add_css_class("shell-search");
         search.set_hexpand(true);
         search.set_focus_on_click(false);
-        search.set_tooltip_text(Some("Open command center (Ctrl+Shift+P)"));
         let search_content = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         search_content.append(&icon(jterm_core::reference_icons::Icon::Search));
         let search_text = label("Search commands, files, sessions…", "shell-muted");
         search_text.set_hexpand(true);
         search_text.set_ellipsize(gtk::pango::EllipsizeMode::End);
         search_content.append(&search_text);
-        search_content.append(&label("Ctrl ⇧ P", "shell-keycap"));
+        let search_keycap = label("", "shell-keycap");
+        search_keycap.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        search_keycap.set_max_width_chars(24);
+        search_keycap.set_visible(false);
+        search_content.append(&search_keycap);
         search.set_child(Some(&search_content));
         let search_sender = sender.clone();
         search.connect_clicked(move |_| {
@@ -1645,6 +1666,7 @@ impl Chrome {
             presentation_navigation: presentation_navigation
                 .expect("presentation navigation label"),
             search,
+            search_keycap,
             inspector_control,
             drawers,
             inspector_pages: panel,
@@ -1731,23 +1753,56 @@ impl Chrome {
     }
 
     pub(crate) fn sync_workspace_entries(&self, entries: &[(u64, String, bool)]) {
-        if self.workspace_entries.borrow().as_slice() == entries {
+        let mut rows = self.workspace_entries.borrow_mut();
+        if rows.len() == entries.len()
+            && rows
+                .iter()
+                .zip(entries)
+                .all(|(row, (id, _, _))| row.tab_id == *id)
+        {
+            // OSC title changes are frequent. Keep the buttons so a user
+            // traversing or clicking the open picker retains the same target.
+            for (row, (_, title, selected)) in rows.iter_mut().zip(entries) {
+                if row.title != *title {
+                    row.title.clone_from(title);
+                    row.title_label.set_text(title);
+                    row.button.set_tooltip_text(Some(title));
+                    row.button
+                        .update_property(&[gtk::accessible::Property::Label(title)]);
+                }
+                if row.selected != *selected {
+                    row.selected = *selected;
+                    if *selected {
+                        row.button.add_css_class("shell-selected");
+                    } else {
+                        row.button.remove_css_class("shell-selected");
+                    }
+                }
+            }
             return;
         }
-        *self.workspace_entries.borrow_mut() = entries.to_vec();
+        rows.clear();
         while let Some(child) = self.workspace_menu.first_child() {
             self.workspace_menu.remove(&child);
         }
         self.workspace_menu
             .append(&label("OPEN SESSIONS", "shell-section"));
         for (id, title, selected) in entries {
-            let row = action_row("terminal", title, &self.sender, AppMsg::SelectTab(*id));
+            let (button, title_label) =
+                action_row_with_title("terminal", title, &self.sender, AppMsg::SelectTab(*id));
             if *selected {
-                row.add_css_class("shell-selected");
+                button.add_css_class("shell-selected");
             }
             let popover = self.workspace_popover.clone();
-            row.connect_clicked(move |_| popover.popdown());
-            self.workspace_menu.append(&row);
+            button.connect_clicked(move |_| popover.popdown());
+            self.workspace_menu.append(&button);
+            rows.push(WorkspaceMenuEntry {
+                tab_id: *id,
+                title: title.clone(),
+                selected: *selected,
+                button,
+                title_label,
+            });
         }
         for (title, msg) in [
             ("New session", AppMsg::NewTab),
@@ -1977,11 +2032,39 @@ impl Chrome {
         self.drawers.toggle_navigation();
     }
 
+    pub(crate) fn show_navigation_drawer(&self) {
+        if self.drawers.shown.get() != Some(SidebarEdge::Navigation) {
+            self.drawers.toggle_navigation();
+        }
+    }
+
     pub(crate) fn refresh_inspector_layout(&self) {
         let refresh = self.inspector_control.refresh.borrow().clone();
         if let Some(refresh) = refresh {
             refresh();
         }
+    }
+
+    pub(crate) fn set_command_palette_shortcut(&self, keybindings: &KeybindingMap) {
+        let shortcut = keybindings.menu_binding_display(&Action::ToggleCommandPalette);
+        let tooltip = if shortcut.is_empty() {
+            self.search
+                .reset_property(gtk::AccessibleProperty::KeyShortcuts);
+            "Open command center".to_owned()
+        } else {
+            self.search
+                .update_property(&[gtk::accessible::Property::KeyShortcuts(&shortcut)]);
+            format!("Open command center ({shortcut})")
+        };
+        self.search_keycap.set_label(
+            &shortcut
+                .replace("Ctrl+", "Ctrl ")
+                .replace("Shift+", "⇧ ")
+                .replace("Alt+", "Alt ")
+                .replace("Super+", "Super "),
+        );
+        self.search_keycap.set_visible(!shortcut.is_empty());
+        set_tooltip_if_changed(&self.search, &tooltip);
     }
 
     pub(crate) fn sync(&self, title: &str, path: &str, mode: TerminalMode, private: bool) {

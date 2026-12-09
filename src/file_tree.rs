@@ -2406,7 +2406,94 @@ pub(crate) fn new_view(
     column.pack_start(&text, true);
     column.add_attribute(&text, "text", COL_NAME as i32);
     view.append_column(&column);
+    watch_filtered_rows(store, &view, &filter_model, filter);
+    view.connect_row_collapsed({
+        let filter = filter.clone();
+        move |view, iter, _| remember_filtered_collapse(view, iter, &filter, true)
+    });
+    view.connect_row_expanded({
+        let filter = filter.clone();
+        move |view, iter, _| remember_filtered_collapse(view, iter, &filter, false)
+    });
     (filter_model, view)
+}
+
+fn remember_filtered_collapse(
+    view: &TreeView,
+    iter: &TreeIter,
+    filter: &RefCell<TreeFilter>,
+    collapsed: bool,
+) {
+    let mut state = filter.borrow_mut();
+    if !state.is_active() {
+        return;
+    }
+    let Some(identity) = view
+        .model()
+        .and_then(|model| model.get_value(iter, COL_PATH as i32).get::<String>().ok())
+        .filter(|identity| !identity.is_empty())
+    else {
+        return;
+    };
+    if collapsed {
+        state.collapsed_during_query.insert(identity);
+    } else {
+        state.collapsed_during_query.remove(&identity);
+    }
+}
+
+fn watch_filtered_rows(
+    store: &TreeStore,
+    view: &TreeView,
+    filter_model: &TreeModelFilter,
+    filter: &Rc<RefCell<TreeFilter>>,
+) {
+    let refresh = {
+        let store = store.downgrade();
+        let view = view.downgrade();
+        let filter_model = filter_model.downgrade();
+        let filter = Rc::downgrade(filter);
+        let pending = Rc::new(Cell::new(false));
+        move || {
+            let Some(active_filter) = filter.upgrade() else {
+                return;
+            };
+            if !active_filter.borrow().is_active() || pending.replace(true) {
+                return;
+            }
+            let (store, view, filter_model, filter, pending) = (
+                store.clone(),
+                view.clone(),
+                filter_model.clone(),
+                filter.clone(),
+                pending.clone(),
+            );
+            // A directory scan can change many rows at once. Recompute
+            // after the batch and outside GTK's model-change callbacks.
+            glib::idle_add_local_once(move || {
+                pending.set(false);
+                let (Some(store), Some(view), Some(filter_model), Some(filter)) = (
+                    store.upgrade(),
+                    view.upgrade(),
+                    filter_model.upgrade(),
+                    filter.upgrade(),
+                ) else {
+                    return;
+                };
+                let query = filter.borrow().query.clone();
+                update_tree_filter(&store, &view, &filter_model, &filter, &query, false);
+            });
+        }
+    };
+    store.connect_row_inserted({
+        let refresh = refresh.clone();
+        move |_, _, _| refresh()
+    });
+    store.connect_row_changed({
+        let refresh = refresh.clone();
+        move |_, _, _| refresh()
+    });
+    store.connect_row_deleted(move |_, _| refresh());
 }
 
 /// Insert one entry row under `parent` at `position` (None = append), with
@@ -2919,6 +3006,7 @@ pub(crate) struct TreeFilter {
     query: String,
     visible: std::collections::HashSet<String>,
     saved_expansion: Option<std::collections::HashSet<String>>,
+    collapsed_during_query: std::collections::HashSet<String>,
     show_hidden: bool,
 }
 
@@ -2928,6 +3016,7 @@ impl TreeFilter {
             query: String::new(),
             visible: std::collections::HashSet::new(),
             saved_expansion: None,
+            collapsed_during_query: std::collections::HashSet::new(),
             show_hidden: false,
         }
     }
@@ -2945,16 +3034,27 @@ impl TreeFilter {
     }
 }
 
-/// Change the dotfile policy over already-loaded rows. No filesystem work is
-/// needed, so expansion state and remote authority remain untouched.
+/// Change the dotfile policy over loaded rows. An active query follows the
+/// same visibility and expansion rules as a text edit.
 pub(crate) fn set_tree_show_hidden(
+    store: &TreeStore,
+    view: &TreeView,
     filter_model: &TreeModelFilter,
-    state: &mut TreeFilter,
+    filter: &RefCell<TreeFilter>,
     show_hidden: bool,
 ) {
-    if state.show_hidden != show_hidden {
+    let query = {
+        let mut state = filter.borrow_mut();
+        if state.show_hidden == show_hidden {
+            return;
+        }
         state.show_hidden = show_hidden;
+        state.query.clone()
+    };
+    if query.is_empty() {
         filter_model.refilter();
+    } else {
+        apply_tree_filter(store, view, filter_model, filter, &query);
     }
 }
 
@@ -2966,16 +3066,16 @@ pub(crate) struct FilterRow {
     pub(crate) parent: Option<usize>,
 }
 
-/// Rows whose name contains `query` (case-insensitive) plus every ancestor
-/// of a match. An empty query keeps everything.
-pub(crate) fn filter_visible(rows: &[FilterRow], query: &str) -> Vec<bool> {
+/// Rows allowed by the file visibility policy whose name contains `query`
+/// (case-insensitive), plus their ancestors.
+fn filter_visible(rows: &[FilterRow], query: &str, shows_name: impl Fn(&str) -> bool) -> Vec<bool> {
     let query = query.to_lowercase();
-    if query.is_empty() {
-        return vec![true; rows.len()];
-    }
+    let mut eligible = Vec::with_capacity(rows.len());
     let mut visible = vec![false; rows.len()];
     for (index, row) in rows.iter().enumerate() {
-        if row.name.to_lowercase().contains(&query) {
+        let can_show = shows_name(&row.name) && row.parent.is_none_or(|parent| eligible[parent]);
+        eligible.push(can_show);
+        if can_show && (query.is_empty() || row.name.to_lowercase().contains(&query)) {
             visible[index] = true;
             let mut parent = row.parent;
             while let Some(index) = parent {
@@ -2990,110 +3090,164 @@ pub(crate) fn filter_visible(rows: &[FilterRow], query: &str) -> Vec<bool> {
     visible
 }
 
-/// All loaded rows in depth-first order with their store paths.
-fn collect_filter_rows(store: &TreeStore) -> (Vec<FilterRow>, Vec<gtk::TreePath>) {
+/// Loaded rows in depth-first order, with store paths for rows that can expand.
+fn collect_filter_rows(store: &TreeStore) -> (Vec<FilterRow>, Vec<Option<gtk::TreePath>>) {
     fn walk(
         store: &TreeStore,
-        parent: Option<&TreeIter>,
+        mut iter: TreeIter,
         parent_index: Option<usize>,
+        mut path: gtk::TreePath,
         rows: &mut Vec<FilterRow>,
-        paths: &mut Vec<gtk::TreePath>,
+        paths: &mut Vec<Option<gtk::TreePath>>,
     ) {
-        let mut index = 0;
-        while let Some(iter) = store.iter_nth_child(parent, index) {
+        loop {
             let identity: String = store
                 .get_value(&iter, COL_PATH as i32)
                 .get()
                 .unwrap_or_default();
-            if identity.is_empty() {
-                index += 1;
-                continue; // placeholders are not filterable rows
+            if !identity.is_empty() {
+                let name: String = store
+                    .get_value(&iter, COL_NAME as i32)
+                    .get()
+                    .unwrap_or_default();
+                let row_index = rows.len();
+                rows.push(FilterRow {
+                    identity,
+                    name,
+                    parent: parent_index,
+                });
+                let child = store.iter_children(Some(&iter));
+                paths.push(child.as_ref().map(|_| path.clone()));
+                if let Some(child) = child {
+                    let mut child_path = path.clone();
+                    child_path.append_index(0);
+                    walk(store, child, Some(row_index), child_path, rows, paths);
+                }
             }
-            let name: String = store
-                .get_value(&iter, COL_NAME as i32)
-                .get()
-                .unwrap_or_default();
-            let row_index = rows.len();
-            rows.push(FilterRow {
-                identity,
-                name,
-                parent: parent_index,
-            });
-            paths.push(store.path(&iter));
-            walk(store, Some(&iter), Some(row_index), rows, paths);
-            index += 1;
+            if !store.iter_next(&mut iter) {
+                break;
+            }
+            // Advance store coordinates even for skipped placeholder rows.
+            path.next();
         }
     }
     let mut rows = Vec::new();
     let mut paths = Vec::new();
-    walk(store, None, None, &mut rows, &mut paths);
+    if let Some(first) = store.iter_children(None) {
+        walk(
+            store,
+            first,
+            None,
+            gtk::TreePath::new_first(),
+            &mut rows,
+            &mut paths,
+        );
+    }
     (rows, paths)
 }
 
 /// Apply or update the filter: recompute visibility over the loaded rows,
 /// refilter, and auto-expand ancestors of matches. On clear, restore the
-/// expansion snapshot from when filtering began. Pure lookup — never scans.
+/// expansion snapshot from when filtering began.
 pub(crate) fn apply_tree_filter(
     store: &TreeStore,
     view: &TreeView,
     filter_model: &TreeModelFilter,
-    state: &mut TreeFilter,
+    filter: &RefCell<TreeFilter>,
     query: &str,
 ) {
-    let was_active = state.is_active();
-    if !was_active && !query.is_empty() {
-        state.saved_expansion = Some(collect_expanded_identities(store, view, filter_model));
+    update_tree_filter(store, view, filter_model, filter, query, true);
+}
+
+fn update_tree_filter(
+    store: &TreeStore,
+    view: &TreeView,
+    filter_model: &TreeModelFilter,
+    filter: &RefCell<TreeFilter>,
+    query: &str,
+    explicit_change: bool,
+) {
+    let was_active = filter.borrow().is_active();
+    if !was_active && query.is_empty() {
+        return;
     }
-    state.query.clear();
-    state.query.push_str(query);
-    if state.is_active() {
-        let (rows, _) = collect_filter_rows(store);
-        let visible = filter_visible(&rows, query);
-        state.visible = rows
+    let (rows, paths) = collect_filter_rows(store);
+    if !query.is_empty() {
+        let saved = (!was_active).then(|| collect_expanded_identities(view, filter_model));
+        let visible = {
+            let state = filter.borrow();
+            filter_visible(&rows, query, |name| state.shows_name(name))
+        };
+        let matching_identities = rows
             .iter()
-            .zip(visible.iter())
+            .zip(&visible)
             .filter(|(_, visible)| **visible)
             .map(|(row, _)| row.identity.clone())
             .collect();
-    } else {
-        state.visible.clear();
-    }
-    filter_model.refilter();
-    if state.is_active() {
-        // Expand every ancestor of a visible row. Those rows are all fully
-        // loaded (a loaded descendant implies a loaded chain), so this never
-        // triggers a scan.
-        let (rows, paths) = collect_filter_rows(store);
+        let (refilter, collapsed) = {
+            let mut state = filter.borrow_mut();
+            let refilter = explicit_change || state.visible != matching_identities;
+            if explicit_change {
+                state.query.clear();
+                state.query.push_str(query);
+                state.collapsed_during_query.clear();
+            }
+            if let Some(saved) = saved {
+                state.saved_expansion = Some(saved);
+            }
+            state.visible = matching_identities;
+            (refilter, state.collapsed_during_query.clone())
+        };
+        // GTK calls the visibility predicate synchronously during refilter.
+        if refilter {
+            filter_model.refilter();
+        }
+        // Only directories with loaded children can be ancestors of matches.
         let mut expand = vec![false; rows.len()];
-        for index in 0..rows.len() {
-            if !state.visible.contains(&rows[index].identity) {
+        for (row, visible) in rows.iter().zip(visible) {
+            if !visible {
                 continue;
             }
-            let mut parent = rows[index].parent;
+            let mut parent = row.parent;
             while let Some(p) = parent {
+                if expand[p] {
+                    break;
+                }
                 expand[p] = true;
                 parent = rows[p].parent;
             }
         }
-        for (index, _) in rows.iter().enumerate() {
-            if !expand[index] {
+        for ((row, path), expand) in rows.iter().zip(&paths).zip(expand) {
+            // GTK can collapse a branch implicitly while its old matching
+            // children are replaced. Respect only an explicit collapse.
+            if !expand || collapsed.contains(&row.identity) {
                 continue;
             }
-            if let Some(filter_path) = filter_model.convert_child_path_to_path(&paths[index]) {
+            if let Some(filter_path) = path
+                .as_ref()
+                .and_then(|path| filter_model.convert_child_path_to_path(path))
+            {
                 view.expand_row(&filter_path, false);
             }
         }
-    } else if was_active {
+    } else {
+        let saved = {
+            let mut state = filter.borrow_mut();
+            state.query.clear();
+            state.visible.clear();
+            state.collapsed_during_query.clear();
+            state.saved_expansion.take().unwrap_or_default()
+        };
+        filter_model.refilter();
         view.collapse_all();
-        if let Some(saved) = state.saved_expansion.take() {
-            let (rows, paths) = collect_filter_rows(store);
-            for (index, row) in rows.iter().enumerate() {
-                if !saved.contains(&row.identity) {
-                    continue;
-                }
-                if let Some(filter_path) = filter_model.convert_child_path_to_path(&paths[index]) {
-                    view.expand_row(&filter_path, false);
-                }
+        for (row, path) in rows.iter().zip(paths) {
+            if !saved.contains(&row.identity) {
+                continue;
+            }
+            if let Some(filter_path) =
+                path.and_then(|path| filter_model.convert_child_path_to_path(&path))
+            {
+                view.expand_row(&filter_path, false);
             }
         }
     }
@@ -3101,20 +3255,21 @@ pub(crate) fn apply_tree_filter(
 
 /// Identities of every currently expanded row, for the clear-time restore.
 fn collect_expanded_identities(
-    store: &TreeStore,
     view: &TreeView,
     filter_model: &TreeModelFilter,
 ) -> std::collections::HashSet<String> {
-    let (rows, paths) = collect_filter_rows(store);
     let mut expanded = std::collections::HashSet::new();
-    for (index, row) in rows.iter().enumerate() {
-        let expanded_now = filter_model
-            .convert_child_path_to_path(&paths[index])
-            .is_some_and(|filter_path| view.row_expanded(&filter_path));
-        if expanded_now {
-            expanded.insert(row.identity.clone());
+    view.map_expanded_rows(|_, path| {
+        let identity = filter_model.iter(path).and_then(|iter| {
+            filter_model
+                .get_value(&iter, COL_PATH as i32)
+                .get::<String>()
+                .ok()
+        });
+        if let Some(identity) = identity.filter(|identity| !identity.is_empty()) {
+            expanded.insert(identity);
         }
-    }
+    });
     expanded
 }
 
@@ -3122,11 +3277,10 @@ fn collect_expanded_identities(
 /// model row and is intentionally supplied by the caller. Sorting makes bulk
 /// refresh admission deterministic before its hard cap is applied.
 pub(crate) fn expanded_directory_paths(
-    store: &TreeStore,
     view: &TreeView,
     filter_model: &TreeModelFilter,
 ) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = collect_expanded_identities(store, view, filter_model)
+    let mut paths: Vec<PathBuf> = collect_expanded_identities(view, filter_model)
         .into_iter()
         .filter_map(|identity| decode_path_identity(&identity))
         .collect();
@@ -4593,7 +4747,7 @@ mod tests {
 
     fn visible_names<'a>(rows: &'a [FilterRow], query: &str) -> Vec<&'a str> {
         rows.iter()
-            .zip(filter_visible(rows, query))
+            .zip(filter_visible(rows, query, |_| true))
             .filter(|(_, visible)| *visible)
             .map(|(row, _)| row.name.as_str())
             .collect()
@@ -4622,8 +4776,8 @@ mod tests {
         // No match → nothing visible.
         assert!(visible_names(&rows, "zzz").is_empty());
         // Empty query is the identity.
-        assert_eq!(filter_visible(&rows, ""), vec![true; rows.len()]);
-        assert_eq!(filter_visible(&rows, "  "), vec![false; 6]); // "  " matches nothing
+        assert_eq!(filter_visible(&rows, "", |_| true), vec![true; rows.len()]);
+        assert_eq!(filter_visible(&rows, "  ", |_| true), vec![false; 6]);
     }
 
     #[test]
@@ -4636,6 +4790,128 @@ mod tests {
         state.show_hidden = true;
         assert!(state.shows_name(".git"));
         assert!(!state.is_active(), "dotfile visibility is not a text query");
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn filter_changes_can_refilter_the_live_model() {
+        gtk::init().expect("GTK display");
+        let store = new_store();
+        for name in ["visible.rs", "other.txt", ".secret.rs"] {
+            insert_entry_row(
+                &store,
+                None,
+                None,
+                &entry(&format!("/fixture/{name}"), false),
+            );
+        }
+        let filter = Rc::new(RefCell::new(TreeFilter::new()));
+        let (model, view) = new_view(&store, &filter);
+        let count = || model.iter_n_children(None);
+        assert_eq!(count(), 2);
+        apply_tree_filter(&store, &view, &model, &filter, ".rs");
+        assert_eq!(count(), 1);
+        set_tree_show_hidden(&store, &view, &model, &filter, true);
+        assert_eq!(count(), 2);
+        apply_tree_filter(&store, &view, &model, &filter, "missing");
+        assert_eq!(count(), 0);
+        apply_tree_filter(&store, &view, &model, &filter, "");
+        assert_eq!(count(), 3);
+        set_tree_show_hidden(&store, &view, &model, &filter, false);
+        assert_eq!(count(), 2);
+
+        for name in ["public", ".private", "expanded"] {
+            insert_entry_row(&store, None, None, &entry(&format!("/fixture/{name}"), true));
+        }
+        let public = store.iter_nth_child(None, 3).unwrap();
+        let private = store.iter_nth_child(None, 4).unwrap();
+        let expanded = store.iter_nth_child(None, 5).unwrap();
+        for (dir, children) in [
+            (
+                &public,
+                ["/fixture/public/.needle.txt", "/fixture/public/ordinary.txt"].as_slice(),
+            ),
+            (&private, ["/fixture/.private/needle.txt"].as_slice()),
+            (&expanded, ["/fixture/expanded/ordinary.txt"].as_slice()),
+        ] {
+            store.remove(&store.iter_children(Some(dir)).unwrap());
+            for child in children {
+                insert_entry_row(&store, Some(dir), None, &entry(child, false));
+            }
+        }
+        let visible_path = |dir| model.convert_child_path_to_path(&store.path(dir));
+        for name in [".hidden", "nested"] {
+            insert_entry_row(
+                &store,
+                Some(&expanded),
+                None,
+                &entry(&format!("/fixture/expanded/{name}"), true),
+            );
+        }
+        let nested = store.iter_nth_child(Some(&expanded), 2).unwrap();
+        store.remove(&store.iter_children(Some(&nested)).unwrap());
+        insert_entry_row(
+            &store,
+            Some(&nested),
+            None,
+            &entry("/fixture/expanded/nested/deep-target.txt", false),
+        );
+        let expanded_paths = || expanded_directory_paths(&view, &model);
+        let expected = ["/fixture/expanded", "/fixture/expanded/nested"].map(PathBuf::from);
+        assert!(view.expand_row(&visible_path(&expanded).unwrap(), false));
+        assert!(view.expand_row(&visible_path(&nested).unwrap(), false));
+        assert_eq!(expanded_paths(), expected);
+        apply_tree_filter(&store, &view, &model, &filter, "needle");
+        assert_eq!(count(), 0, "hidden matches do not retain a public parent");
+        assert!(expanded_paths().is_empty());
+        set_tree_show_hidden(&store, &view, &model, &filter, true);
+        assert_eq!(count(), 2);
+        assert!(view.row_expanded(&visible_path(&public).unwrap()));
+        assert!(view.row_expanded(&visible_path(&private).unwrap()));
+        set_tree_show_hidden(&store, &view, &model, &filter, false);
+        assert_eq!(count(), 0);
+        apply_tree_filter(&store, &view, &model, &filter, "");
+        assert!(!view.row_expanded(&visible_path(&public).unwrap()));
+        assert_eq!(expanded_paths(), expected);
+        view.collapse_all();
+        apply_tree_filter(&store, &view, &model, &filter, "deep-target");
+        assert_eq!(expanded_paths(), expected);
+        apply_tree_filter(&store, &view, &model, &filter, "");
+        assert!(expanded_paths().is_empty());
+
+        let finish_store_update = || {
+            let context = glib::MainContext::default();
+            while context.pending() {
+                context.iteration(false);
+            }
+        };
+        apply_tree_filter(&store, &view, &model, &filter, "live-refresh");
+        assert_eq!(count(), 0);
+        let first_match = "/fixture/expanded/nested/live-refresh.txt";
+        insert_entry_row(&store, Some(&nested), None, &entry(first_match, false));
+        insert_entry_row(&store, None, None, &entry("/fixture/.live-refresh", false));
+        finish_store_update();
+        assert_eq!(count(), 1, "a new match reveals its ancestors, including only public rows");
+        assert_eq!(expanded_paths(), expected);
+
+        let replacement = "/fixture/expanded/nested/replacement-live-refresh.txt";
+        store.remove(&find_row_by_identity(&store, &identity_of(first_match)).unwrap());
+        insert_entry_row(&store, Some(&nested), None, &entry(replacement, false));
+        finish_store_update();
+        assert_eq!(expanded_paths(), expected, "replacing the only visible child leaves the branch open");
+
+        let second_match = "/fixture/expanded/nested/other-live-refresh.txt";
+        assert!(view.collapse_row(&visible_path(&expanded).unwrap()));
+        insert_entry_row(&store, Some(&nested), None, &entry(second_match, false));
+        finish_store_update();
+        assert!(!view.row_expanded(&visible_path(&expanded).unwrap()));
+        for path in [replacement, second_match] {
+            store.remove(&find_row_by_identity(&store, &identity_of(path)).unwrap());
+        }
+        finish_store_update();
+        assert_eq!(count(), 0, "the last removed match hides its now-unmatched ancestors");
+        apply_tree_filter(&store, &view, &model, &filter, "");
+        assert!(expanded_paths().is_empty());
     }
 
     // -- merge refresh (in-place directory update) ----------------------------

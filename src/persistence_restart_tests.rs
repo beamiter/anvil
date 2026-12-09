@@ -62,6 +62,7 @@ fn snapshot(title: &str) -> crate::session::SavedSession {
             custom_title: true,
             pinned: false,
             private_title: false,
+            focused_leaf: None,
             layout: crate::session::PaneLayout::empty_leaf(),
         }],
         ai_conversation: None,

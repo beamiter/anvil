@@ -1149,7 +1149,6 @@ impl AppModel {
             let mut dirs = vec![root.clone()];
             dirs.extend(
                 file_tree::expanded_directory_paths(
-                    &self.file_tree_store,
                     &self.file_tree_view,
                     &self.file_tree_filter_model,
                 )
@@ -1311,23 +1310,26 @@ impl AppModel {
     /// Apply the header filter entry's query to the loaded tree rows.
     #[allow(deprecated)]
     pub(crate) fn file_tree_apply_filter(&self, query: &str) {
-        let mut state = self.file_tree_filter.borrow_mut();
         file_tree::apply_tree_filter(
             &self.file_tree_store,
             &self.file_tree_view,
             &self.file_tree_filter_model,
-            &mut state,
+            &self.file_tree_filter,
             query,
         );
     }
 
-    /// Apply the hidden-file policy to the loaded model in place. This is a
-    /// presentation preference, not navigation, so it does not invalidate
-    /// pending filesystem operations or trigger remote probes.
+    /// Apply the hidden-file policy in place, preserving the current location
+    /// and pending filesystem operations.
     #[allow(deprecated)]
     pub(crate) fn file_tree_set_show_hidden(&self, show_hidden: bool) {
-        let mut state = self.file_tree_filter.borrow_mut();
-        file_tree::set_tree_show_hidden(&self.file_tree_filter_model, &mut state, show_hidden);
+        file_tree::set_tree_show_hidden(
+            &self.file_tree_store,
+            &self.file_tree_view,
+            &self.file_tree_filter_model,
+            &self.file_tree_filter,
+            show_hidden,
+        );
     }
 
     /// Selector moved: resolve the new location's start directory off-thread,
@@ -2664,7 +2666,6 @@ impl AppModel {
         let mut candidates = vec![root.clone()];
         candidates.extend(
             file_tree::expanded_directory_paths(
-                &self.file_tree_store,
                 &self.file_tree_view,
                 &self.file_tree_filter_model,
             )

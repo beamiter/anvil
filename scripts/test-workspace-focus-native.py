@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""Verify workspace picker focus, shortcuts, history recall, and Files editing after tab exit."""
+import argparse
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import tempfile
+import time
+
+from native import Atspi, accessible_text, application_nodes, start_accessibility, wait_for
+from native_jsh import application, window_for, xdotool
+
+
+def run(binary, root, mode):
+    shell = root / 'shell'
+    shell.write_text(
+        '#!/usr/bin/python3\n'
+        'from pathlib import Path\n'
+        'import os\n'
+        'import signal\n'
+        'root = Path(__file__).parent\n'
+        "slot = 'second' if (root / 'first.pid').exists() else 'first'\n"
+        'def retitle(*_):\n'
+        "    title = (root / f'{slot}.title').read_text()\n"
+        "    print(f'\\x1b]0;{title}\\x07', end='', flush=True)\n"
+        'signal.signal(signal.SIGUSR1, retitle)\n'
+        "(root / f'{slot}.pid').write_text(str(os.getpid()))\n"
+        "print(f'\\x1b]0;workspace-tab-{slot}\\x07workspace-focus-probe {slot}', flush=True)\n"
+        "(root / f'{slot}.input').write_text(input())\n"
+        "(root / f'{slot}.history-input').write_text(input())\n"
+        "(root / f'{slot}.clipboard-input').write_text(input())\n"
+        'input()\n'
+    )
+    shell.chmod(0o700)
+    recalled = 'echo palette-retained-review-marker'
+    history = root / 'history.jsonl'
+    history.write_text(json.dumps({'command': recalled, 'exit_code': 0}) + '\n')
+    history.chmod(0o600)
+    config = root / 'anvil.toml'
+    config.write_text(
+        f'shell = {json.dumps(str(shell))}\nterminal_mode = {json.dumps(mode)}\n'
+        f'command_history_path = {json.dumps(str(history))}\n'
+        'sidebar_visible = true\nsidebar_view = "tabs"\n'
+        'agent_workspace_enabled = false\nagent_tasks_enabled = true\n'
+        'eva_companion_enabled = false\njsh_update_check = "never"\n'
+        '[keybindings]\ntoggle_command_palette = "F9"\ntoggle_tasks_panel = "F8"\n'
+    )
+    config.chmod(0o600)
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(('JSH_', 'JTERM_SHARED_'))
+           and key not in ('ANVIL_SHELL', 'ANVIL_HISTORY_PATH', 'ANVIL_COMMAND_HISTORY_PATH', 'BASH_ENV')}
+    for key in ('HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'XDG_RUNTIME_DIR'):
+        directory = root / key
+        directory.mkdir(mode=0o700)
+        env[key] = str(directory)
+    env.update(GDK_BACKEND='x11', GSK_RENDERER='cairo', GTK_A11Y='atspi')
+
+    with application(binary, config, env, root / 'anvil.log', restore=False) as process:
+        pid = process.pid
+        window = window_for(pid)
+        xdotool('windowsize', '--sync', window, '1200', '720')
+
+        def screen(slot, state=Atspi.StateType.SHOWING):
+            return next((node for node in application_nodes(pid)
+                         if node.get_name() == 'Shared terminal screen'
+                         and node.get_state_set().contains(state)
+                         and f'workspace-focus-probe {slot}' in accessible_text(node)), None)
+
+        def filter_entry(state=Atspi.StateType.FOCUSED):
+            return next((node for node in application_nodes(pid)
+                         if node.get_name() == 'Filter loaded files by name'
+                         and node.get_state_set().contains(state)
+                         and node.get_text_iface() is not None), None)
+
+        def showing(name, role=None):
+            return any(node.get_name() == name and (role is None or node.get_role() == role)
+                       and node.get_state_set().contains(Atspi.StateType.SHOWING)
+                       for node in application_nodes(pid))
+
+        def session_search(state=Atspi.StateType.FOCUSED):
+            return next((node for node in application_nodes(pid)
+                         if node.get_role() == Atspi.Role.ENTRY
+                         and node.get_state_set().contains(state)
+                         and node.get_attributes().get('placeholder-text') == 'Search…'), None)
+
+        def search_fully_visible():
+            field = session_search()
+            if not field:
+                return False
+            # Navigation reparents between the dock and drawer. Query its
+            # current ancestors instead of AT-SPI's cached docked parent.
+            dynamic = Atspi.Cache.STATES | Atspi.Cache.CHILDREN | Atspi.Cache.NAME | Atspi.Cache.PARENT
+            field.get_application().set_cache_mask(Atspi.Cache(Atspi.Cache.DEFAULT & ~dynamic))
+            bounds = field.get_component_iface().get_extents(Atspi.CoordType.WINDOW)
+            parent = field.get_parent()
+            while parent:
+                if parent.get_role() in (Atspi.Role.SCROLL_PANE, Atspi.Role.VIEWPORT):
+                    view = parent.get_component_iface().get_extents(Atspi.CoordType.WINDOW)
+                    if bounds.y < view.y - 1 or bounds.y + bounds.height > view.y + view.height + 1:
+                        return False
+                parent = parent.get_parent()
+            return bounds.height > 0
+
+        def activate(name):
+            button = wait_for(name, lambda: next((node for node in application_nodes(pid)
+                              if node.get_name() == name
+                              and node.get_role() in (Atspi.Role.PUSH_BUTTON, Atspi.Role.TOGGLE_BUTTON)
+                              and node.get_state_set().contains(Atspi.StateType.SHOWING)), None))
+            assert button.do_action(0), name
+
+        wait_for('first tab has its own terminal transcript', lambda: screen('first', Atspi.StateType.FOCUSED))
+
+        def palette_entry():
+            return next((node for node in application_nodes(pid)
+                         if node.get_role() == Atspi.Role.ENTRY
+                         and node.get_state_set().contains(Atspi.StateType.FOCUSED)
+                         and node.get_text_iface() is not None
+                         and node.get_attributes().get('placeholder-text', '').startswith('Search everything')), None)
+
+        wait_for('command center advertises the configured F9 chord',
+                 lambda: any(node.get_name() == 'F9' and node.get_role() == Atspi.Role.LABEL
+                             and node.get_state_set().contains(Atspi.StateType.SHOWING)
+                             for node in application_nodes(pid)))
+        xdotool('key', '--clearmodifiers', 'F9')
+        wait_for('configured F9 opens the command palette', palette_entry)
+        xdotool('key', '--clearmodifiers', 'ctrl+shift+p')
+        xdotool('type', '--clearmodifiers', 'palette keyboard probe')
+        wait_for('the former shortcut leaves input in the palette',
+                 lambda: accessible_text(palette_entry()) == 'palette keyboard probe')
+        xdotool('key', '--clearmodifiers', 'F9')
+        wait_for('configured F9 closes the palette onto its original PTY',
+                 lambda: screen('first', Atspi.StateType.FOCUSED))
+        assert not (root / 'first.input').exists()
+        print('Anvil command center showed F9 and restored terminal focus after the same chord closed it.')
+
+        xdotool('key', '--clearmodifiers', 'ctrl+shift+t')
+        wait_for('second tab is active', lambda: screen('second', Atspi.StateType.FOCUSED))
+        first = int((root / 'first.pid').read_text())
+        second = int((root / 'second.pid').read_text())
+        tty = Path(f'/proc/{first}/fd/0').readlink()
+        assert tty != Path(f'/proc/{second}/fd/0').readlink()
+
+        xdotool('key', '--clearmodifiers', 'ctrl+Page_Up')
+        wait_for('the first terminal is active before opening the picker',
+                 lambda: screen('first', Atspi.StateType.FOCUSED))
+        picker = wait_for('workspace session picker', lambda: next((node for node in application_nodes(pid)
+                          if node.get_description() == 'Switch active workspace session'
+                          and node.get_state_set().contains(Atspi.StateType.SHOWING)), None))
+        anchor = picker.get_component_iface().get_extents(Atspi.CoordType.WINDOW)
+        xdotool('mousemove', '--window', window, str(anchor.x + anchor.width // 2),
+                str(anchor.y + anchor.height // 2), 'click', '1')
+        wait_for('open native session picker', lambda: showing('OPEN SESSIONS'))
+
+        def focused_picker_row(title):
+            return next((node for node in application_nodes(pid) if node.get_name() == title
+                         and node.get_role() == Atspi.Role.PUSH_BUTTON
+                         and node.get_state_set().contains(Atspi.StateType.FOCUSED)), None)
+
+        for _ in range(6):
+            if focused_picker_row('workspace-tab-second'):
+                break
+            xdotool('key', '--clearmodifiers', 'Tab')
+            time.sleep(.1)
+        wait_for('keyboard traversal selects the second picker row',
+                 lambda: focused_picker_row('workspace-tab-second'))
+        renamed = 'workspace-tab-second-retitled'
+        (root / 'second.title').write_text(renamed)
+        os.kill(second, signal.SIGUSR1)
+        wait_for('real PTY title updates the opened picker', lambda: showing(renamed, Atspi.Role.PUSH_BUTTON))
+        assert focused_picker_row(renamed)
+        xdotool('key', '--clearmodifiers', 'Return')
+        wait_for('Enter still selects the focused original tab',
+                 lambda: not showing('OPEN SESSIONS') and screen('second', Atspi.StateType.FOCUSED))
+        assert not (root / 'first.input').exists() and not (root / 'second.input').exists()
+        print('Anvil session picker kept keyboard focus on the same live row through its PTY title update.')
+
+        xdotool('key', '--clearmodifiers', 'ctrl+Page_Up')
+        wait_for('return to the first terminal', lambda: screen('first', Atspi.StateType.FOCUSED))
+        xdotool('windowsize', '--sync', window, '700', '640')
+        wait_for('compact navigation is initially closed', lambda: not showing('Agent Workspace'))
+        for dismissal in ('ctrl+backslash', 'Escape'):
+            xdotool('key', '--clearmodifiers', 'ctrl+backslash')
+            wait_for('sidebar shortcut opens and focuses the compact drawer',
+                     lambda: showing('Close sidebar drawer') and showing('Agent Workspace')
+                     and not screen('first', Atspi.StateType.FOCUSED))
+            xdotool('key', '--clearmodifiers', dismissal)
+            wait_for('drawer dismissal returns to the opening terminal',
+                     lambda: not showing('Close sidebar drawer') and not showing('Agent Workspace')
+                     and screen('first', Atspi.StateType.FOCUSED))
+
+        xdotool('windowsize', '--sync', window, '390', '455')
+        xdotool('key', '--clearmodifiers', 'ctrl+alt+shift+g')
+        wait_for('Saved Agent Sessions opens and focuses its search in compact navigation',
+                 lambda: showing('Close sidebar drawer') and search_fully_visible())
+        xdotool('type', '--clearmodifiers', 'provider:codex')
+        wait_for('the saved session search owns typed query',
+                 lambda: accessible_text(session_search()) == 'provider:codex')
+        xdotool('key', '--clearmodifiers', 'ctrl+alt+shift+g')
+        xdotool('type', '--clearmodifiers', 'tag:review')
+        wait_for('reopening Saved Agent Sessions selects the existing query without closing',
+                 lambda: showing('Close sidebar drawer') and search_fully_visible()
+                 and accessible_text(session_search()) == 'tag:review')
+        xdotool('key', '--clearmodifiers', 'ctrl+backslash')
+        wait_for('closing Saved Agent Sessions restores the same terminal',
+                 lambda: not showing('Close sidebar drawer') and screen('first', Atspi.StateType.FOCUSED))
+        xdotool('windowsize', '--sync', window, '1200', '720')
+        wait_for('the saved docked sidebar is visible after returning to desktop width',
+                 lambda: showing('Agent Workspace') and not showing('Close sidebar drawer'))
+        assert not (root / 'first.input').exists()
+        print('Anvil keyboard shortcuts preserved the docked sidebar setting and focused Saved Agent Sessions in the compact drawer.')
+
+        xdotool('key', '--clearmodifiers', 'ctrl+Page_Down')
+        wait_for('second tab is active', lambda: screen('second', Atspi.StateType.FOCUSED))
+        activate('Files')
+        activate('Filter files')
+        wait_for('Files filter has keyboard focus', filter_entry)
+        xdotool('type', '--clearmodifiers', 'kept')
+        wait_for('initial filter text', lambda: accessible_text(filter_entry()) == 'kept')
+        os.kill(second, signal.SIGTERM)
+        wait_for('the active tab exits and its replacement maps', lambda: screen('first') and not screen('second'))
+
+        receipt = root / 'first.input'
+        xdotool('type', '--clearmodifiers', ' suffix')
+        xdotool('key', '--clearmodifiers', 'Return')
+        wait_for('filter refinement or wrong PTY input',
+                 lambda: accessible_text(filter_entry()) == 'kept suffix' or receipt.exists())
+        assert not receipt.exists(), receipt.read_bytes()
+
+        xdotool('key', '--clearmodifiers', 'Escape')
+        terminal = wait_for('surviving terminal', lambda: screen('first'))
+        bounds = terminal.get_component_iface().get_extents(Atspi.CoordType.WINDOW)
+        xdotool('mousemove', '--window', window, str(bounds.x + bounds.width // 2),
+                str(bounds.y + bounds.height // 2), 'click', '1')
+        wait_for('deliberate terminal focus', lambda: screen('first', Atspi.StateType.FOCUSED))
+        xdotool('type', '--clearmodifiers', 'intentional-input')
+        xdotool('key', '--clearmodifiers', 'Return')
+        wait_for('surviving PTY receives deliberate input',
+                 lambda: receipt.is_file() and receipt.read_bytes() == b'intentional-input')
+        assert Path(f'/proc/{first}/fd/0').readlink() == tty
+        print(f'Anvil {mode} active tab exit preserved Files editing and the surviving PTY.')
+
+        xdotool('windowsize', '--sync', window, '390', '690')
+        xdotool('key', '--clearmodifiers', 'F8')
+        wait_for('Agent Tasks hides the surviving terminal', lambda: not screen('first'))
+        xdotool('key', '--clearmodifiers', 'ctrl+shift+h')
+        wait_for('retained command in History', lambda: showing(recalled))
+        xdotool('key', '--clearmodifiers', 'Escape')
+        wait_for('cancelling History keeps Agent Tasks visible',
+                 lambda: not showing(recalled) and not screen('first'))
+        xdotool('key', '--clearmodifiers', 'ctrl+shift+h')
+        wait_for('retained command after reopening History', lambda: showing(recalled))
+        xdotool('key', '--clearmodifiers', 'Return')
+        wait_for('history recall reveals and focuses the original terminal',
+                 lambda: screen('first', Atspi.StateType.FOCUSED) and not showing(recalled))
+        recalled_receipt = root / 'first.history-input'
+        assert not recalled_receipt.exists()
+        xdotool('type', '--clearmodifiers', ' for review')
+        xdotool('key', '--clearmodifiers', 'Return')
+        wait_for('the recalled text is editable and submits only on a deliberate second Enter',
+                 lambda: recalled_receipt.is_file() and recalled_receipt.read_text() == recalled + ' for review')
+        assert Path(f'/proc/{first}/fd/0').readlink() == tty
+        print('Anvil History recalled the saved command into the original visible PTY for review.')
+
+        def clipboard(text):
+            subprocess.run(['xclip', '-selection', 'clipboard', '-i'], input=text.encode(),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=5)
+
+        xdotool('key', '--clearmodifiers', 'F8')
+        wait_for('Agent Tasks takes ownership again', lambda: not screen('first'))
+        clipboard('hidden clipboard marker ')
+        xdotool('key', '--clearmodifiers', 'ctrl+shift+v')
+        time.sleep(.35)
+        assert not screen('first')
+        xdotool('key', '--clearmodifiers', 'ctrl+1')
+        wait_for('deliberately returning to the terminal restores its keyboard focus',
+                 lambda: screen('first', Atspi.StateType.FOCUSED))
+        visible_clipboard = '可见 Ω'
+        clipboard(visible_clipboard)
+        xdotool('key', '--clearmodifiers', 'ctrl+shift+v')
+        wait_for('visible terminal echoes the deliberate paste',
+                 lambda: visible_clipboard in accessible_text(screen('first', Atspi.StateType.FOCUSED)))
+        xdotool('key', '--clearmodifiers', 'Return')
+        clipboard_receipt = root / 'first.clipboard-input'
+        wait_for('the PTY submits its edited line', clipboard_receipt.is_file)
+        assert clipboard_receipt.read_text() == visible_clipboard, clipboard_receipt.read_text()
+        assert Path(f'/proc/{first}/fd/0').readlink() == tty
+        print('Anvil clipboard shortcuts left the hidden terminal untouched and pasted after it was revealed.')
+
+        def tab_filter():
+            return next((node for node in application_nodes(pid)
+                         if node.get_role() == Atspi.Role.ENTRY
+                         and node.get_state_set().contains(Atspi.StateType.FOCUSED)
+                         and node.get_attributes().get('placeholder-text') == 'Filter tabs…'), None)
+
+        xdotool('key', '--clearmodifiers', 'ctrl+shift+l')
+        wait_for('Filter Tabs opens the compact drawer and focuses its entry',
+                 lambda: showing('Close sidebar drawer') and tab_filter())
+        xdotool('type', '--clearmodifiers', 'missing-workspace-tab')
+        wait_for('the filter hides nonmatching rows while typing stays in its editor',
+                 lambda: accessible_text(tab_filter()) == 'missing-workspace-tab'
+                 and not showing('workspace-tab-first', Atspi.Role.TOGGLE_BUTTON))
+        xdotool('key', '--clearmodifiers', 'ctrl+a')
+        xdotool('type', '--clearmodifiers', 'WORKSPACE-TAB-FIRST')
+        wait_for('the case-insensitive query reveals the matching tab',
+                 lambda: showing('workspace-tab-first', Atspi.Role.TOGGLE_BUTTON) and tab_filter())
+        xdotool('key', '--clearmodifiers', 'ctrl+backslash')
+        wait_for('closing the filter drawer restores the same terminal',
+                 lambda: not showing('Close sidebar drawer') and screen('first', Atspi.StateType.FOCUSED))
+        print('Anvil Filter Tabs reveals its editor in compact navigation and filters the live tab list.')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('binary', type=Path)
+    parser.add_argument('--mode', choices=('unified', 'vte'), default='unified')
+    args = parser.parse_args()
+    start_accessibility()
+    with tempfile.TemporaryDirectory(prefix='anvil-workspace-focus-') as directory:
+        run(args.binary.resolve(strict=True), Path(directory), args.mode)

@@ -145,10 +145,11 @@ impl Row {
             )
     }
     fn matches_query(&self, query: &jterm_core::agent_workspace::WorkspaceQuery) -> bool {
-        self.source.as_ref().map_or_else(
-            || query.matches(&self.search_row()),
-            |row| query.matches(row),
-        )
+        query.is_empty()
+            || self.source.as_ref().map_or_else(
+                || query.matches(&self.search_row()),
+                |row| query.matches(row),
+            )
     }
     fn shared_id(&self) -> Option<&jterm_core::agent_workspace::ConversationId> {
         match &self.action {
@@ -563,8 +564,10 @@ impl Navigation {
             gtk::gdk::Key::Page_Up => current.unwrap_or(0).saturating_sub(10),
             _ => return false,
         };
-        self.list
-            .select_row(self.list.row_at_index(next as i32).as_ref());
+        if let Some(row) = self.list.row_at_index(next as i32) {
+            self.list.select_row(Some(&row));
+            crate::navigation_ui::reveal_widget(row.upcast_ref(), false);
+        }
         true
     }
 
@@ -607,11 +610,9 @@ impl Navigation {
         } else {
             format!("Missions · {attention} need review")
         });
-        self.review
-            .sync(rows.iter().filter_map(|row| row.source.clone()).collect());
         let catalog: Vec<_> = self
             .review
-            .catalog_rows()
+            .sync(rows.iter().filter_map(|row| row.source.clone()).collect())
             .into_iter()
             .filter(|row| !retired.contains(&row.id))
             .collect();
@@ -693,12 +694,7 @@ impl Navigation {
                 .filter(|row| filter.matches_scope(row, query) && row.matches_query(query))
                 .collect()
         };
-        visible.sort_by(|a, b| {
-            b.pinned
-                .cmp(&a.pinned)
-                .then(b.updated.cmp(&a.updated))
-                .then_with(|| format!("{:?}", a.action).cmp(&format!("{:?}", b.action)))
-        });
+        sort_workspace_rows(&mut visible);
         let total = visible.len();
         let all_attention = visible.iter().filter(|row| row.attention).count();
         let old_order: Vec<RowIdentity> = self.rows.borrow().iter().map(Row::identity).collect();
@@ -1034,6 +1030,18 @@ pub(crate) fn wrap_button_labels(root: &impl IsA<gtk::Widget>) {
 /// Preserve existing identities while the user is reading or interacting.
 /// Newly discovered rows remain reachable, after the retained rows, until an
 /// explicit refresh or an idle-at-top update applies the chronological order.
+fn sort_workspace_rows(rows: &mut [Row]) {
+    let priority = |row: &Row| std::cmp::Reverse((row.pinned, row.updated));
+    rows.sort_by_key(priority);
+    // Imports can give a whole batch the same timestamp. Format the stable
+    // action tie-break at most once per tied row instead of on every comparison.
+    for tied in rows.chunk_by_mut(|left, right| priority(left) == priority(right)) {
+        if tied.len() > 1 {
+            tied.sort_by_cached_key(|row| format!("{:?}", row.action));
+        }
+    }
+}
+
 fn stable_reading_order(rows: &mut [Row], previous: &[RowIdentity], freeze: bool) -> bool {
     if !freeze {
         return false;
@@ -1504,6 +1512,36 @@ mod tests {
         api.pinned = true;
         api.archived = false;
         assert!(!filter.matches(&api));
+    }
+
+    #[test]
+    fn workspace_row_sort_preserves_pin_recency_and_lexical_action_ties() {
+        let mut rows: Vec<_> = [
+            (2, false, 100),
+            (10, false, 100),
+            (8, true, 1),
+            (9, false, 101),
+        ]
+        .into_iter()
+        .map(|(id, pinned, updated)| {
+            let mut row = row();
+            row.action = Action::Api(id);
+            row.pinned = pinned;
+            row.updated = updated;
+            row
+        })
+        .collect();
+
+        sort_workspace_rows(&mut rows);
+        assert_eq!(
+            rows.into_iter().map(|row| row.action).collect::<Vec<_>>(),
+            [
+                Action::Api(8),
+                Action::Api(9),
+                Action::Api(10),
+                Action::Api(2)
+            ]
+        );
     }
 
     #[test]

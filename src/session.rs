@@ -241,6 +241,9 @@ pub(crate) struct SavedTab {
     pub pinned: bool,
     #[serde(default)]
     pub private_title: bool,
+    /// Zero-based leaf index in start/end traversal order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focused_leaf: Option<usize>,
     pub layout: PaneLayout,
 }
 
@@ -250,6 +253,7 @@ impl SavedTab {
         custom_title: bool,
         pinned: bool,
         private_title: bool,
+        focused_leaf: Option<usize>,
         layout: PaneLayout,
     ) -> Self {
         Self {
@@ -257,6 +261,7 @@ impl SavedTab {
             custom_title,
             pinned,
             private_title,
+            focused_leaf,
             layout,
         }
     }
@@ -1268,6 +1273,7 @@ impl<'de> serde::de::Visitor<'de> for SavedTabSeed<'_> {
         let mut custom_title = None;
         let mut pinned = None;
         let mut private_title = None;
+        let mut focused_leaf = None;
         let mut layout = None;
         let mut tab_panes = MAX_RESTORED_PANES_PER_TAB;
         while let Some(key) = map.next_key::<String>()? {
@@ -1281,6 +1287,7 @@ impl<'de> serde::de::Visitor<'de> for SavedTabSeed<'_> {
                 "custom_title" => custom_title = Some(map.next_value::<bool>()?),
                 "pinned" => pinned = Some(map.next_value::<bool>()?),
                 "private_title" => private_title = Some(map.next_value::<bool>()?),
+                "focused_leaf" => focused_leaf = map.next_value::<Option<usize>>()?,
                 "layout" => {
                     layout = Some(map.next_value_seed(PaneLayoutSeed {
                         budget: &mut *budget,
@@ -1298,6 +1305,8 @@ impl<'de> serde::de::Visitor<'de> for SavedTabSeed<'_> {
             custom_title: custom_title.ok_or_else(|| A::Error::missing_field("custom_title"))?,
             pinned: pinned.unwrap_or_default(),
             private_title: private_title.unwrap_or_default(),
+            focused_leaf: focused_leaf
+                .filter(|&index| index < MAX_RESTORED_PANES_PER_TAB - tab_panes),
             layout: layout.ok_or_else(|| A::Error::missing_field("layout"))?,
         })
     }
@@ -3098,6 +3107,7 @@ mod tests {
                 custom_title: true,
                 pinned: false,
                 private_title: false,
+                focused_leaf: None,
                 layout: PaneLayout::Leaf {
                     mode: "block".to_string(),
                     cwd: None,
@@ -3401,6 +3411,26 @@ mod tests {
     }
 
     #[test]
+    fn saved_pane_focus_defaults_and_round_trips_within_the_split_tree() {
+        let mut session = saved_session("nested splits");
+        session.tabs[0].layout = layout_with_leaves(3);
+
+        let legacy = serde_json::to_string(&session).unwrap();
+        assert!(!legacy.contains("focused_leaf"));
+        assert_eq!(
+            decode_saved_session(&legacy).unwrap().tabs[0].focused_leaf,
+            None
+        );
+
+        for (index, expected) in [(0, Some(0)), (2, Some(2)), (3, None), (usize::MAX, None)] {
+            session.tabs[0].focused_leaf = Some(index);
+            let encoded = serde_json::to_string(&session).unwrap();
+            let restored = decode_saved_session(&encoded).unwrap();
+            assert_eq!(restored.tabs[0].focused_leaf, expected);
+        }
+    }
+
+    #[test]
     fn restore_limits_bound_tabs_panes_and_user_visible_fields() {
         let base = saved_session("bounded").tabs.remove(0);
         let mut maximum = SavedSession {
@@ -3529,7 +3559,7 @@ mod tests {
         assert!(matches!(invalid_sid, PaneLayout::Leaf { sid: None, .. }));
 
         let title = "界".repeat(MAX_RESTORED_TITLE_BYTES / "界".len() + 2);
-        let tab = SavedTab::captured(title, true, false, false, layout);
+        let tab = SavedTab::captured(title, true, false, false, None, layout);
         assert!(tab.title.len() <= MAX_RESTORED_TITLE_BYTES);
         assert!(tab.title.is_char_boundary(tab.title.len()));
         let mut captured = SavedSession::captured(0, vec![tab], Some("not a chat snapshot".into()));
@@ -3900,6 +3930,7 @@ mod tests {
                 custom_title: false,
                 pinned: false,
                 private_title: false,
+                focused_leaf: None,
                 layout: PaneLayout::Leaf {
                     mode: "block".to_string(),
                     cwd: None,
@@ -4019,8 +4050,15 @@ mod tests {
             let session = SavedSession::captured(
                 1,
                 vec![
-                    SavedTab::captured("Split".into(), false, false, false, layout(end)),
-                    SavedTab::captured("Other".into(), false, false, false, leaf(Some(unrelated))),
+                    SavedTab::captured("Split".into(), false, false, false, None, layout(end)),
+                    SavedTab::captured(
+                        "Other".into(),
+                        false,
+                        false,
+                        false,
+                        None,
+                        leaf(Some(unrelated)),
+                    ),
                 ],
                 None,
             );

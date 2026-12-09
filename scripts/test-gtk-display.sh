@@ -73,6 +73,8 @@ tests=(
     block_view::chat_layout_tests::chat_bubbles_keep_alignment_through_resize_and_font_changes
     workspace_conversation::tests::user_capsules_follow_reading_edge_and_wrap_in_narrow_windows
     sidebar::layout_tests::sidebar_resize_and_vertical_scroll_keep_the_leading_edge_visible
+    file_tree::tests::filter_changes_can_refilter_the_live_model
+    native_editor_clipboard_tests::editor_signals_keep_the_terminal_stack_on_its_own_route
     block_view::chat::tests::chat_completion_never_expands_between_shell_markers
     block_view::scroll::canvas_native_tests::capped_output_hands_remaining_pixels_to_retained_canvas
     block_view::scroll::canvas_native_tests::retained_canvas_scrolls_through_frames_and_yields_to_reading

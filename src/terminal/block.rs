@@ -1215,6 +1215,17 @@ impl Component for BlockTerminal {
                 };
                 let _ = sender.output(VteOutput::SearchStatus(self.search_status.clone()));
             }
+            VteInput::SearchRepaintAfterReveal => {
+                #[cfg(anvil_shared_terminal)]
+                if let Some(((_, use_regex, _), progress)) = self
+                    .search_query
+                    .as_ref()
+                    .zip(view.repaint_remounted_find())
+                {
+                    self.search_status = progress_status(progress, *use_regex);
+                    let _ = sender.output(VteOutput::SearchStatus(self.search_status.clone()));
+                }
+            }
             VteInput::SearchNext | VteInput::SearchPrev => {
                 view.clear_unified_navigation_cursor();
                 let step: isize = if matches!(msg, VteInput::SearchNext) {

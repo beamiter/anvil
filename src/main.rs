@@ -203,6 +203,85 @@ fn widget_is_within(mut current: gtk::Widget, ancestor: &gtk::Widget) -> bool {
     }
 }
 
+fn handle_native_editor_clipboard(
+    action: Action,
+    focused: &gtk::Widget,
+    terminal_stack: Option<&gtk::Widget>,
+) -> bool {
+    if !matches!(action, Action::Copy | Action::Paste) {
+        return false;
+    }
+    if let Some(text) = focused.downcast_ref::<gtk::Text>() {
+        if action == Action::Copy {
+            text.emit_copy_clipboard();
+        } else {
+            text.emit_paste_clipboard();
+        }
+        return true;
+    }
+    let Some(view) = focused.downcast_ref::<gtk::TextView>() else {
+        return false;
+    };
+    // The shared terminal uses a TextView too. Its stack owns clipboard
+    // policies such as terminal selection and reviewed PTY paste.
+    if terminal_stack.is_some_and(|stack| widget_is_within(focused.clone(), stack)) {
+        return false;
+    }
+    if action == Action::Copy {
+        view.emit_copy_clipboard();
+    } else if view.is_editable() {
+        view.emit_paste_clipboard();
+    }
+    true
+}
+
+#[cfg(test)]
+mod native_editor_clipboard_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn editor_signals_keep_the_terminal_stack_on_its_own_route() {
+        gtk::init().expect("GTK display");
+        let stack = gtk::Stack::new();
+        let screen = gtk::TextView::new();
+        stack.add_named(&screen, Some("terminal"));
+        let editor = gtk::TextView::new();
+        let copied = Rc::new(Cell::new(0));
+        let pasted = Rc::new(Cell::new(0));
+        editor.connect_copy_clipboard({
+            let copied = copied.clone();
+            move |_| copied.set(copied.get() + 1)
+        });
+        editor.connect_paste_clipboard({
+            let pasted = pasted.clone();
+            move |_| pasted.set(pasted.get() + 1)
+        });
+        let terminal_stack = Some(stack.upcast_ref());
+        for action in [Action::Copy, Action::Paste] {
+            assert!(!handle_native_editor_clipboard(
+                action,
+                screen.upcast_ref(),
+                terminal_stack
+            ));
+            assert!(handle_native_editor_clipboard(
+                action,
+                editor.upcast_ref(),
+                terminal_stack
+            ));
+        }
+        assert_eq!((copied.get(), pasted.get()), (1, 1));
+        editor.set_editable(false);
+        assert!(handle_native_editor_clipboard(
+            Action::Paste,
+            editor.upcast_ref(),
+            terminal_stack
+        ));
+        assert_eq!(pasted.get(), 1);
+    }
+}
+
 fn file_tree_f5_should_refresh(
     key: gtk::gdk::Key,
     state: gtk::gdk::ModifierType,
@@ -412,6 +491,7 @@ struct AppModel {
     session_sidebar: agent_sessions::Sidebar,
     workspace_navigation: workspace_navigation::Navigation,
     agent_workspace_expander: gtk::Expander,
+    terminals_expander: gtk::Expander,
     tab_strip: gtk::Box,
     tab_rows: FactoryVecDeque<tab_strip::TabRow>,
     /// Second, always-vertical tab list living in the sidebar's "tabs" page.
@@ -421,6 +501,7 @@ struct AppModel {
     /// reachable while the strip is docked to the top bar.
     sidebar_tab_strip: gtk::Box,
     sidebar_tab_rows: FactoryVecDeque<tab_strip::TabRow>,
+    tab_row_reveal: navigation_ui::TabRowReveal,
     window: adw::ApplicationWindow,
     remote_desktop_window: Rc<glib::WeakRef<gtk::Window>>,
     toast_overlay: adw::ToastOverlay,
@@ -971,6 +1052,11 @@ impl AppModel {
             .map(|p| &p.terminal)
     }
 
+    fn clipboard_terminal(&self) -> Option<&TermCtl> {
+        self.active_terminal()
+            .filter(|terminal| terminal.widget().is_mapped())
+    }
+
     fn active_pane_id(&self) -> Option<u64> {
         self.tabs
             .get(self.active)
@@ -1173,7 +1259,14 @@ impl SimpleComponent for AppModel {
                     },
                     search::SearchOutput::Next => AppMsg::SearchNext,
                     search::SearchOutput::Previous => AppMsg::SearchPrev,
-                    search::SearchOutput::Closed => AppMsg::SearchClose,
+                    search::SearchOutput::RepaintAfterReveal(target) => {
+                        AppMsg::SearchRepaintAfterReveal(target)
+                    }
+                    search::SearchOutput::Closed {
+                        restore_terminal_focus,
+                    } => AppMsg::SearchClose {
+                        restore_terminal_focus,
+                    },
                 });
 
         let tab_filter_control = sidebar::TabFilterModel::builder().launch(()).forward(
@@ -1523,8 +1616,8 @@ impl SimpleComponent for AppModel {
                     pane_id,
                     expanded,
                 ) => AppMsg::SetVteCompanionExpanded(pane_id, expanded),
-                dialogs::command_palette::PaletteOutput::TypeCommand(command) => {
-                    AppMsg::PaletteTypeCommand(command)
+                dialogs::command_palette::PaletteOutput::TypeCommand(command, pane_id) => {
+                    AppMsg::PaletteTypeCommand(command, pane_id)
                 }
                 dialogs::command_palette::PaletteOutput::AskAi(query) => {
                     AppMsg::PaletteAskAi(query)
@@ -1592,6 +1685,7 @@ impl SimpleComponent for AppModel {
                 parent: root.clone(),
                 safe_mode: init.safe_mode,
                 configured_shell: shell_argv.as_ref().clone(),
+                keybindings: kbmap.clone(),
             })
             .detach();
         let agent_panel = agent::AgentPanelModel::builder()
@@ -1665,6 +1759,7 @@ impl SimpleComponent for AppModel {
             &side_stack,
             &config.borrow(),
         );
+        shell.set_command_palette_shortcut(&kbmap.borrow());
         #[cfg(anvil_shared_terminal)]
         if !init.safe_mode {
             shell.install_shared_terminal_action(&sender);
@@ -1689,6 +1784,11 @@ impl SimpleComponent for AppModel {
         navigation_scroll
             .set_width_request(jterm_core::developer_workspace::MIN_NAVIGATION_WIDTH as i32);
         navigation_scroll.set_vexpand(true);
+        let tab_row_reveal = navigation_ui::TabRowReveal::new(
+            [&tab_strip, &sidebar_tab_strip],
+            [&tab_strip_scroll, &sidebar_tab_scroll],
+            &navigation_scroll,
+        );
         let navigation_column = gtk::Box::new(gtk::Orientation::Vertical, 0);
         navigation_column
             .set_width_request(jterm_core::developer_workspace::MIN_NAVIGATION_WIDTH as i32);
@@ -1764,10 +1864,12 @@ impl SimpleComponent for AppModel {
             session_sidebar,
             workspace_navigation,
             agent_workspace_expander,
+            terminals_expander: terminals,
             tab_strip: tab_strip.clone(),
             tab_rows,
             sidebar_tab_strip: sidebar_tab_strip.clone(),
             sidebar_tab_rows,
+            tab_row_reveal,
             window: root.clone(),
             toast_overlay: toast_overlay.clone(),
             remote_desktop_window: Default::default(),
@@ -1985,6 +2087,7 @@ impl SimpleComponent for AppModel {
             let ksender = sender.clone();
             let window = root.clone();
             let ai_panel_root = model.ai_panel.widget().clone().upcast::<gtk::Widget>();
+            let terminal_stack = model.stack.clone().upcast::<gtk::Widget>();
             let file_tree_header_root = model.file_header.widget().clone().upcast::<gtk::Widget>();
             let file_tree_root = model.file_tree_view.clone().upcast::<gtk::Widget>();
             let file_tree_status_root = model
@@ -2014,10 +2117,10 @@ impl SimpleComponent for AppModel {
                 let ai_panel_focused = focused
                     .clone()
                     .is_some_and(|focus| widget_is_within(focus, &ai_panel_root));
-                let file_tree_focused = focused.is_some_and(|focus| {
+                let file_tree_focused = focused.as_ref().is_some_and(|focus| {
                     widget_is_within(focus.clone(), &file_tree_header_root)
                         || widget_is_within(focus.clone(), &file_tree_root)
-                        || widget_is_within(focus, &file_tree_status_root)
+                        || widget_is_within(focus.clone(), &file_tree_status_root)
                 });
                 if file_tree_f5_should_refresh(
                     keyval,
@@ -2083,6 +2186,13 @@ impl SimpleComponent for AppModel {
                     return glib::Propagation::Proceed;
                 };
                 if let Some(action) = action {
+                    if !ai_panel_focused
+                        && focused.as_ref().is_some_and(|focus| {
+                            handle_native_editor_clipboard(action, focus, Some(&terminal_stack))
+                        })
+                    {
+                        return glib::Propagation::Stop;
+                    }
                     ksender.input(AppMsg::Action(action));
                     return glib::Propagation::Stop;
                 }
@@ -2387,9 +2497,7 @@ impl SimpleComponent for AppModel {
                     self.persist_config();
                 }
             }
-            AppMsg::ToggleSidebar => {
-                self.set_sidebar_visible(!self.sidebar_visible, true);
-            }
+            AppMsg::ToggleSidebar => self.toggle_sidebar(),
             AppMsg::ToggleFileTree => self.toggle_file_tree(),
             AppMsg::ToggleInspector => {
                 let inspector_owned_focus =
@@ -2492,7 +2600,7 @@ impl SimpleComponent for AppModel {
             AppMsg::JshUpdateChecked(status) => self.offer_jsh_update(&status, &sender),
             AppMsg::WorkflowRefreshFinished(result) => self.finish_workflow_refresh(result),
             AppMsg::CopyOutputOnly => {
-                if let Some(t) = self.active_terminal() {
+                if let Some(t) = self.clipboard_terminal() {
                     t.emit(VteInput::CopyOutputOnly);
                 }
             }
@@ -2834,9 +2942,7 @@ impl SimpleComponent for AppModel {
                 if let Some((idx, pane_index)) = self.find_pane(pane_id) {
                     self.tabs[idx].panes[pane_index].title =
                         (!title.is_empty()).then(|| title.clone());
-                    if self.tabs[idx].panes.len() > 1 {
-                        self.refresh_pane_headers(idx);
-                    }
+                    self.refresh_pane_header_title(idx, pane_index);
                     let id = self.tabs[idx].id;
                     // A tab shows its selected pane. A background pane in a
                     // split reports OSC titles too, and letting those through
@@ -2994,8 +3100,9 @@ impl SimpleComponent for AppModel {
                         self.refresh_pane_headers(ti);
                         self.retitle_tab_from_active_pane(ti, &sender);
                         self.refresh_bottom_bar();
+                        self.search.emit(search::SearchMsg::ActivePaneChanged);
                     }
-                    self.search.emit(search::SearchMsg::Open);
+                    self.search.emit(search::SearchMsg::FocusFromPane);
                 }
             }
             AppMsg::SearchChanged {
@@ -3011,6 +3118,13 @@ impl SimpleComponent for AppModel {
                     }
                 }
             }
+            AppMsg::SearchRepaintAfterReveal(pane_id) => {
+                if self.active_pane_id() == Some(pane_id) {
+                    if let Some(terminal) = self.active_terminal().filter(|t| t.widget().is_mapped()) {
+                        terminal.emit(VteInput::SearchRepaintAfterReveal);
+                    }
+                }
+            }
             AppMsg::SearchNext => {
                 if let Some(t) = self.active_terminal() {
                     t.emit(VteInput::SearchNext);
@@ -3021,10 +3135,14 @@ impl SimpleComponent for AppModel {
                     t.emit(VteInput::SearchPrev);
                 }
             }
-            AppMsg::SearchClose => {
+            AppMsg::SearchClose {
+                restore_terminal_focus,
+            } => {
                 if let Some(terminal) = self.active_terminal() {
                     terminal.emit(VteInput::SearchClear);
-                    terminal.emit(VteInput::GrabFocus);
+                    if restore_terminal_focus {
+                        terminal.emit(VteInput::GrabFocus);
+                    }
                 }
             }
             AppMsg::SearchStatus(pane_id, status) => {
@@ -3211,8 +3329,8 @@ impl SimpleComponent for AppModel {
                 self.agent_execution_start_failed(execution);
             }
             AppMsg::AgentClose => self.agent_close(),
-            AppMsg::PaletteTypeCommand(cmd) => {
-                self.insert_review_text(&cmd);
+            AppMsg::PaletteTypeCommand(cmd, pane_id) => {
+                self.recall_palette_history(pane_id, &cmd, &sender);
             }
             AppMsg::PaletteAskAi(query) => {
                 self.handle_palette_ask_ai(query, &sender);

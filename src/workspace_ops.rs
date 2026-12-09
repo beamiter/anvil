@@ -10,6 +10,12 @@ use std::os::fd::BorrowedFd;
 
 const PERSISTENCE_FAILURE_NOTICE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
 
+#[derive(Default)]
+struct LayoutFocus {
+    leaf_count: usize,
+    focused_leaf: Option<usize>,
+}
+
 /// What marks a freshly spawned pane as belonging to an agent task.
 ///
 /// Both halves are stamped on the same pane in the same breath, and neither is
@@ -85,6 +91,77 @@ fn pane_axis_span(widget: &gtk::Widget, axis: gtk::Orientation) -> u32 {
     )
 }
 
+fn pane_axis_extent(widget: &gtk::Widget, axis: gtk::Orientation) -> i32 {
+    if axis == gtk::Orientation::Horizontal {
+        widget.width()
+    } else {
+        widget.height()
+    }
+}
+
+fn keyboard_pane_minimum(tab: &Tab, widget: &gtk::Widget, axis: gtk::Orientation) -> i32 {
+    const MIN_COLS: i32 = 8;
+    const MIN_ROWS: i32 = 3;
+
+    if let Some(paned) = widget.downcast_ref::<gtk::Paned>() {
+        if let (Some(start), Some(end)) = (paned.start_child(), paned.end_child()) {
+            let first = keyboard_pane_minimum(tab, &start, axis);
+            let last = keyboard_pane_minimum(tab, &end, axis);
+            if paned.orientation() != axis {
+                return first.max(last);
+            }
+            let divider = pane_axis_extent(widget, axis)
+                - pane_axis_extent(&start, axis)
+                - pane_axis_extent(&end, axis);
+            return first + divider.max(1) + last;
+        }
+    }
+    if let Some(pane) = tab.panes.iter().find(|pane| pane.widget() == *widget) {
+        let grid_minimum = if let Some(view) = pane.terminal.term_view() {
+            Some((view.widget(), view.keyboard_grid_minimum(MIN_COLS, MIN_ROWS)))
+        } else {
+            match &pane.terminal {
+                #[cfg(anvil_shared_terminal)]
+                TermCtl::Shared(terminal) => terminal
+                    .keyboard_grid_minimum(MIN_COLS, MIN_ROWS)
+                    .map(|size| (terminal.widget.clone(), size)),
+                _ => None,
+            }
+        };
+        if let Some((surface, (width, height))) = grid_minimum {
+            let chrome = (pane_axis_extent(widget, axis) - pane_axis_extent(&surface, axis)).max(0);
+            return chrome + if axis == gtk::Orientation::Horizontal { width } else { height };
+        }
+    }
+    // Legacy and other pane types still get a visible GTK allocation.
+    widget.measure(axis, -1).0.max(1)
+}
+
+fn keyboard_divider_position(
+    position: i32,
+    delta: i32,
+    available: i32,
+    limits: std::ops::RangeInclusive<i32>,
+    minimum_start: i32,
+    minimum_end: i32,
+) -> Option<i32> {
+    if available < 2 {
+        return None;
+    }
+    // When both preferred grids cannot fit, give each side up to half the
+    // available area. This keeps compact windows reachable without collapse.
+    let mut start = minimum_start.max(1);
+    let mut end = minimum_end.max(1);
+    if start.saturating_add(end) > available {
+        let half = available / 2;
+        start = start.min(half);
+        end = end.min(half);
+    }
+    let min = start.max(*limits.start());
+    let max = (available - end).min(*limits.end());
+    (min <= max).then(|| position.clamp(min, max).saturating_add(delta).clamp(min, max))
+}
+
 fn balanced_split_position(extent: i32, start_span: u32, end_span: u32) -> Option<i32> {
     if extent <= 1 || start_span == 0 || end_span == 0 {
         return None;
@@ -157,11 +234,13 @@ pub(super) fn schedule_pane_rebalance(root: gtk::Widget) {
     schedule_two_pass_tree_walk(root, rebalance_pane_tree);
 }
 
-/// GTK keeps per-container focus history across child removal. Clear the root
-/// while the leaf still belongs to its old tree so a later focus traversal
-/// cannot jump back to a widget that was reparented elsewhere.
-fn clear_root_focus_before_reparent(widget: &gtk::Widget) {
-    if let Some(root) = widget.root() {
+/// GTK keeps per-container focus history across child removal. Clear the
+/// root's focus if it belongs to the subtree that is about to be moved.
+fn clear_root_focus_before_reparent(subtree: &gtk::Widget) {
+    if let Some(root) = subtree.root().filter(|root| {
+        root.focus()
+            .is_some_and(|focus| widget_is_within(focus, subtree))
+    }) {
         root.set_focus(None::<&gtk::Widget>);
     }
 }
@@ -188,7 +267,7 @@ fn detach_leaf_and_promote(holder: &gtk::Box, leaf: &gtk::Widget) -> Option<gtk:
     // foreign tree and then be removed from the model that did not own it.
     let destination = LeafSlot::of(holder, &parent_widget)?;
 
-    clear_root_focus_before_reparent(leaf);
+    clear_root_focus_before_reparent(&parent_widget);
     parent.set_start_child(None::<&gtk::Widget>);
     parent.set_end_child(None::<&gtk::Widget>);
     match destination {
@@ -200,6 +279,60 @@ fn detach_leaf_and_promote(holder: &gtk::Box, leaf: &gtk::Widget) -> Option<gtk:
         }
     }
     Some(sibling)
+}
+
+/// Collapse a hidden leaf without remapping the pane that currently fills the tab.
+fn detach_hidden_zoom_leaf(state: &mut Option<ZoomState>, leaf: &gtk::Widget) -> Option<()> {
+    let zoom = state.as_mut()?;
+    let saved_slot = if zoom.was_start {
+        zoom.parent.start_child()
+    } else {
+        zoom.parent.end_child()
+    };
+    if saved_slot.is_some() || zoom.tree_root.parent().is_some() {
+        return None;
+    }
+
+    // Use the ordinary validated collapse on an unmounted tree. A placeholder
+    // follows the zoomed pane's saved slot if its immediate sibling exits.
+    let staging = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    staging.append(&zoom.tree_root);
+    if LeafSlot::of(&staging, zoom.parent.upcast_ref()).is_none() {
+        staging.remove(&zoom.tree_root);
+        return None;
+    }
+    let placeholder = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    if zoom.was_start {
+        zoom.parent.set_start_child(Some(&placeholder));
+    } else {
+        zoom.parent.set_end_child(Some(&placeholder));
+    }
+
+    let removed = detach_leaf_and_promote(&staging, leaf).is_some();
+    let slot = LeafSlot::of(&staging, placeholder.upcast_ref())
+        .expect("collapse preserves the placeholder in the validated zoom tree");
+    let (parent, was_start) = match slot {
+        LeafSlot::PanedStart(parent) => {
+            parent.set_start_child(None::<&gtk::Widget>);
+            (parent, true)
+        }
+        LeafSlot::PanedEnd(parent) => {
+            parent.set_end_child(None::<&gtk::Widget>);
+            (parent, false)
+        }
+        LeafSlot::Holder(holder) => {
+            // Only the visible pane remains, already mounted in the tab.
+            holder.remove(&placeholder);
+            *state = None;
+            return removed.then_some(());
+        }
+    };
+    let root = staging.first_child().expect("split still owns the saved slot");
+    staging.remove(&root);
+    zoom.tree_root = root;
+    zoom.parent = parent;
+    zoom.was_start = was_start;
+    removed.then_some(())
 }
 
 /// Validated location of a pane leaf in one tab's widget tree. Resolve this
@@ -1174,10 +1307,14 @@ impl AppModel {
         holder.append(&root_widget);
         restored_dividers.schedule(&root_widget);
         self.stack.add_named(&holder, Some(&id.to_string()));
+        let active_pane = saved
+            .focused_leaf
+            .filter(|&index| index < panes.len())
+            .unwrap_or_default();
         let tab = Tab {
             holder,
             panes,
-            active_pane: 0,
+            active_pane,
             title: saved.title.clone(),
             custom_title: saved.custom_title,
             bell: false,
@@ -1388,26 +1525,30 @@ impl AppModel {
     /// Serialize a tab's live `Paned` widget tree into a persistable `PaneLayout`.
     /// When the tab is pane-zoomed the real tree is detached into `ZoomState`, so
     /// we serialize from there and refill the removed pane's slot.
-    pub(crate) fn serialize_layout(&self, tab: &Tab) -> session::PaneLayout {
+    fn serialize_layout(&self, tab: &Tab) -> (session::PaneLayout, Option<usize>) {
         let root = tab
             .zoom
             .as_ref()
             .map(|z| z.tree_root.clone())
             .or_else(|| tab.holder.first_child());
-        match root {
-            Some(w) => self.serialize_widget(tab, &w),
-            None => session::PaneLayout::empty_leaf(),
-        }
+        let mut focus = LayoutFocus::default();
+        let layout = self.serialize_widget(tab, root.as_ref(), &mut focus);
+        (layout, focus.focused_leaf)
     }
 
-    pub(crate) fn serialize_widget(&self, tab: &Tab, widget: &gtk::Widget) -> session::PaneLayout {
-        if let Some(paned) = widget.downcast_ref::<gtk::Paned>() {
+    fn serialize_widget(
+        &self,
+        tab: &Tab,
+        widget: Option<&gtk::Widget>,
+        focus: &mut LayoutFocus,
+    ) -> session::PaneLayout {
+        if let Some(paned) = widget.and_then(|widget| widget.downcast_ref::<gtk::Paned>()) {
             let orientation = match paned.orientation() {
                 gtk::Orientation::Vertical => 'v',
                 _ => 'h',
             };
-            let start = self.resolve_child(tab, paned, paned.start_child(), true);
-            let end = self.resolve_child(tab, paned, paned.end_child(), false);
+            let start = self.resolve_child(tab, paned, paned.start_child(), true, focus);
+            let end = self.resolve_child(tab, paned, paned.end_child(), false, focus);
             session::PaneLayout::Split {
                 orientation,
                 position: paned.position(),
@@ -1415,9 +1556,20 @@ impl AppModel {
                 end: Box::new(end),
             }
         } else {
-            let pane = tab.panes.iter().find(|p| p.widget() == *widget);
+            // Count every emitted leaf, including placeholders, in the same
+            // order that build_pane_layout_node will recreate the panes.
+            let index = focus.leaf_count;
+            focus.leaf_count += 1;
+            let pane = widget.and_then(|widget| tab.panes.iter().find(|p| p.widget() == *widget));
             let (mode, cwd, cwd_external, remote_name, sid, history_id, cmds) = match pane {
                 Some(p) => {
+                    if tab
+                        .panes
+                        .get(tab.active_pane)
+                        .is_some_and(|active| active.id == p.id)
+                    {
+                        focus.focused_leaf = Some(index);
+                    }
                     let remote = tab.remote.as_ref().filter(|remote| remote.pane_id == p.id);
                     if remote.is_some_and(RemoteConn::is_temporary) {
                         return session::PaneLayout::empty_leaf();
@@ -1467,22 +1619,21 @@ impl AppModel {
     }
 
     /// A `Paned` child, substituting the zoomed-out pane when its slot is empty.
-    pub(crate) fn resolve_child(
+    fn resolve_child(
         &self,
         tab: &Tab,
         paned: &gtk::Paned,
         child: Option<gtk::Widget>,
         want_start: bool,
+        focus: &mut LayoutFocus,
     ) -> session::PaneLayout {
-        if let Some(c) = child {
-            return self.serialize_widget(tab, &c);
-        }
-        if let Some(z) = &tab.zoom {
-            if &z.parent == paned && z.was_start == want_start {
-                return self.serialize_widget(tab, &z.pane_widget);
-            }
-        }
-        session::PaneLayout::empty_leaf()
+        let widget = child.as_ref().or_else(|| {
+            tab.zoom
+                .as_ref()
+                .filter(|z| &z.parent == paned && z.was_start == want_start)
+                .map(|z| &z.pane_widget)
+        });
+        self.serialize_widget(tab, widget, focus)
     }
 
     /// Capture the current tab list as a persistable snapshot, including each
@@ -1513,6 +1664,7 @@ impl AppModel {
             .map(|index| {
                 let t = &self.tabs[index];
                 let temporary = t.remote.as_ref().is_some_and(RemoteConn::is_temporary);
+                let (layout, focused_leaf) = self.serialize_layout(t);
                 session::SavedTab::captured(
                     if temporary {
                         default_tab_title(index as u32 + 1, None)
@@ -1522,7 +1674,8 @@ impl AppModel {
                     t.custom_title && !temporary,
                     t.pinned,
                     t.private_title,
-                    self.serialize_layout(t),
+                    focused_leaf,
+                    layout,
                 )
             })
             .collect();
@@ -2088,6 +2241,7 @@ impl AppModel {
             }
         };
         // Swap the dead pane widget for a fresh remote pane.
+        let restore_pane_focus = self.should_restore_pane_focus(idx);
         let focus_transfer = if self.active == idx {
             self.begin_organism_focus_transfer(None, true)
         } else {
@@ -2137,7 +2291,7 @@ impl AppModel {
             c.spawn_at = std::time::Instant::now();
         }
         self.finish_organism_focus_transfer(focus_transfer);
-        if self.active == idx {
+        if restore_pane_focus {
             self.tabs[idx].panes[0].terminal.emit(VteInput::GrabFocus);
         }
         self.rebuild_tab_strip(sender);
@@ -2198,7 +2352,7 @@ impl AppModel {
 
     pub(crate) fn select_tab(&mut self, id: u64, sender: &ComponentSender<AppModel>) {
         self.show_terminal_workspace();
-        self.select_tab_from_pane(id, sender, self.active_pane_id());
+        self.select_tab_from_pane(id, sender, self.active_pane_id(), true);
     }
 
     pub(crate) fn focus_eva_project_pane(
@@ -2241,7 +2395,7 @@ impl AppModel {
         } else {
             let previous_pane = self.active_pane_id();
             self.tabs[tab].active_pane = pane;
-            self.select_tab_from_pane(self.tabs[tab].id, sender, previous_pane);
+            self.select_tab_from_pane(self.tabs[tab].id, sender, previous_pane, true);
         }
         true
     }
@@ -2253,8 +2407,11 @@ impl AppModel {
         id: u64,
         sender: &ComponentSender<AppModel>,
         previous_pane_id: Option<u64>,
+        take_terminal_focus: bool,
     ) {
         let Some(idx) = self.index_of(id) else { return };
+        let find_has_focus = gtk::prelude::RootExt::focus(&self.window)
+            .is_some_and(|focus| widget_is_within(focus, self.search.widget().upcast_ref()));
         let next_pane_id = self.tabs[idx]
             .panes
             .get(self.tabs[idx].active_pane)
@@ -2291,7 +2448,13 @@ impl AppModel {
             self.sync_organism_focus();
         }
         let tab = &self.tabs[idx];
-        if let Some(pane) = tab.panes.get(tab.active_pane) {
+        // The window's Find bar stays open across tabs. Keep its keyboard
+        // focus while the unchanged query moves to the newly selected pane.
+        if let Some(pane) = tab
+            .panes
+            .get(tab.active_pane)
+            .filter(|_| take_terminal_focus && !find_has_focus)
+        {
             pane.terminal.emit(VteInput::GrabFocus);
         }
         if active_pane_changed {
@@ -2353,6 +2516,7 @@ impl AppModel {
                 .filter_map(|pane| pane.child_cleanup())
                 .collect(),
         );
+        let restore_pane_focus = self.should_restore_pane_focus(idx);
         let tab = self.tabs.remove(idx);
         self.stack.remove(&tab.holder);
         drop(tab);
@@ -2374,7 +2538,7 @@ impl AppModel {
             return;
         }
         let new_id = self.tabs[new_idx].id;
-        self.select_tab_from_pane(new_id, sender, previous_pane_id);
+        self.select_tab_from_pane(new_id, sender, previous_pane_id, restore_pane_focus);
     }
 
     /// Re-label a tab from the pane it currently has selected.
@@ -2435,6 +2599,9 @@ impl AppModel {
             };
             pane.frame.set_header_visible(split);
             pane.frame.set_focused(pane_index == tab.active_pane);
+            if let Some(view) = pane.terminal.term_view() {
+                view.set_unified_navigation_split(split);
+            }
             if !split {
                 continue;
             }
@@ -2447,6 +2614,22 @@ impl AppModel {
                 pane.foreground_process().as_deref(),
             );
         }
+    }
+
+    /// OSC title spinners only change this pane's text. The regular header
+    /// refresh handles foreground jobs, layout changes and focus separately.
+    pub(crate) fn refresh_pane_header_title(&self, tab_index: usize, pane_index: usize) {
+        let Some(tab) = self.tabs.get(tab_index).filter(|tab| tab.panes.len() > 1) else {
+            return;
+        };
+        let Some(position) = visual_pane_order(tab).iter().position(|&index| index == pane_index)
+        else {
+            return;
+        };
+        let pane = &tab.panes[pane_index];
+        let title = pane_header_title(pane.title.as_deref(), pane.cwd.as_deref(), position);
+        let cwd = pane.cwd.as_deref().map(abbreviate_home);
+        pane.frame.set_title_and_cwd(&title, cwd.as_deref());
     }
 
     /// Refresh the headers of the tab the user is looking at. Background tabs
@@ -2856,6 +3039,7 @@ impl AppModel {
             return;
         };
         let active_id = self.tabs.get(self.active).map(|tab| tab.id);
+        let restore_pane_focus = self.should_restore_pane_focus(self.active);
         let mut index = 0;
         while index < self.tabs.len() {
             if selected.contains(&self.tabs[index].id) {
@@ -2897,7 +3081,12 @@ impl AppModel {
             self.refresh_bottom_bar();
             return;
         }
-        self.select_tab_from_pane(self.tabs[new_idx].id, sender, previous_pane_id);
+        self.select_tab_from_pane(
+            self.tabs[new_idx].id,
+            sender,
+            previous_pane_id,
+            restore_pane_focus,
+        );
     }
 
     pub(crate) fn find_pane(&self, pane_id: u64) -> Option<(usize, usize)> {
@@ -3150,12 +3339,17 @@ impl AppModel {
         if closes_agent {
             self.agent_close();
         }
-        let focus_transfer = if ti == self.active {
+        let hidden_by_zoom = self.tabs[ti]
+            .zoom
+            .as_ref()
+            .is_some_and(|zoom| self.tabs[ti].panes[pi].widget() != zoom.pane_widget);
+        let restore_pane_focus = !hidden_by_zoom && self.should_restore_pane_focus(ti);
+        let focus_transfer = if ti == self.active && !hidden_by_zoom {
             self.begin_organism_focus_transfer(None, true)
         } else {
             false
         };
-        if self.tabs[ti].zoom.is_some() {
+        if self.tabs[ti].zoom.is_some() && !hidden_by_zoom {
             self.toggle_pane_zoom_for(ti);
         }
         if self.tabs[ti].panes.len() == 1 {
@@ -3205,10 +3399,20 @@ impl AppModel {
         // Numbering shifted, and dropping back to one pane hides the headers.
         self.refresh_pane_headers(ti);
         self.finish_organism_focus_transfer(focus_transfer);
-        if ti == self.active {
+        if restore_pane_focus {
             let ap = self.tabs[ti].active_pane;
             self.tabs[ti].panes[ap].terminal.emit(VteInput::GrabFocus);
         }
+    }
+
+    /// Reparenting can clear focus owned by the pane tree. If keyboard focus
+    /// belongs outside that tree, the layout change must leave it there.
+    fn should_restore_pane_focus(&self, tab_index: usize) -> bool {
+        self.active == tab_index
+            && self.tabs.get(tab_index).is_some_and(|tab| {
+                gtk::prelude::RootExt::focus(&self.window)
+                    .is_none_or(|focus| widget_is_within(focus, tab.holder.upcast_ref()))
+            })
     }
 
     /// Retire the old backend search before changing the selected pane. A
@@ -3230,6 +3434,24 @@ impl AppModel {
         }
     }
 
+    pub(crate) fn cycle_visible_pane_focus(&mut self, direction: i32) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let mut order = visual_pane_order(tab);
+        // Zoom detaches the other leaves without removing their sessions.
+        order.retain(|&index| tab.panes[index].widget().is_mapped());
+        if order.len() <= 1 {
+            return;
+        }
+        let Some(current) = order.iter().position(|&index| index == tab.active_pane) else {
+            return;
+        };
+        let next = (current as i32 + direction).rem_euclid(order.len() as i32) as usize;
+        self.cycle_pane_focus(order[next] as i32 - tab.active_pane as i32);
+    }
+
+    /// Move by a pane index delta for callers that already resolved an exact session.
     pub(crate) fn cycle_pane_focus(&mut self, delta: i32) {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
@@ -3306,12 +3528,38 @@ impl AppModel {
             return;
         };
         let api = tab.active_pane;
+        let holder: &gtk::Widget = tab.holder.upcast_ref();
         let mut widget = tab.panes[api].widget().parent();
         while let Some(cur) = widget {
+            if cur == *holder {
+                return;
+            }
             if let Ok(paned) = cur.clone().downcast::<gtk::Paned>() {
                 if paned.orientation() == target {
-                    let new_pos = (paned.position() + delta).max(0);
-                    paned.set_position(new_pos);
+                    let (Some(start), Some(end)) = (paned.start_child(), paned.end_child()) else {
+                        return;
+                    };
+                    let extent = pane_axis_extent(&cur, target);
+                    let max_position = paned.max_position();
+                    // A child's minimum allocation can extend past the split's
+                    // visible edge. For a shrinkable end child, GTK's endpoint
+                    // is the available split extent excluding the handle.
+                    let available = if paned.shrinks_end_child() {
+                        max_position
+                    } else {
+                        pane_axis_extent(&start, target) + pane_axis_extent(&end, target)
+                    }
+                    .min(extent);
+                    if let Some(position) = keyboard_divider_position(
+                        paned.position(),
+                        delta,
+                        available,
+                        paned.min_position()..=max_position,
+                        keyboard_pane_minimum(tab, &start, target),
+                        keyboard_pane_minimum(tab, &end, target),
+                    ) {
+                        paned.set_position(position);
+                    }
                     return;
                 }
             }
@@ -3382,6 +3630,7 @@ impl AppModel {
         }) {
             return;
         }
+        let restore_pane_focus = self.should_restore_pane_focus(ti);
         let Some(tab) = self.tabs.get_mut(ti) else {
             return;
         };
@@ -3393,8 +3642,6 @@ impl AppModel {
                 z.parent.set_end_child(Some(&z.pane_widget));
             }
             tab.holder.append(&z.tree_root);
-            let ap = tab.active_pane;
-            tab.panes[ap].terminal.emit(VteInput::GrabFocus);
         } else {
             if tab.panes.len() <= 1 {
                 return;
@@ -3424,7 +3671,9 @@ impl AppModel {
                 parent: parent_paned,
                 was_start,
             });
-            tab.panes[api].terminal.emit(VteInput::GrabFocus);
+        }
+        if restore_pane_focus {
+            tab.panes[tab.active_pane].terminal.emit(VteInput::GrabFocus);
         }
         // Zooming leaves only one leaf in the tree, so pane numbering has to
         // be recomputed in both directions.
@@ -3561,15 +3810,17 @@ impl AppModel {
     /// Keeping these mutations together prevents either representation from
     /// advancing when structural validation fails.
     fn detach_pane_from_tab(&mut self, tab_index: usize, pane_index: usize) -> Option<Pane> {
-        let tab = self.tabs.get(tab_index)?;
+        let tab = self.tabs.get_mut(tab_index)?;
         if tab.panes.len() <= 1 || pane_index >= tab.panes.len() {
             return None;
         }
 
         let leaf = tab.panes[pane_index].widget();
-        detach_leaf_and_promote(&tab.holder, &leaf)?;
-
-        let tab = self.tabs.get_mut(tab_index)?;
+        if tab.zoom.is_some() {
+            detach_hidden_zoom_leaf(&mut tab.zoom, &leaf)?;
+        } else {
+            detach_leaf_and_promote(&tab.holder, &leaf)?;
+        }
         let removed = tab.panes.remove(pane_index);
         tab.active_pane = active_index_after_remove(tab.active_pane, pane_index, tab.panes.len());
         Some(removed)
@@ -3638,6 +3889,7 @@ mod pane_tree_tests {
     use super::{
         abbreviate_prefix, active_index_after_remove, balanced_split_position,
         close_marked_tabs_notice, combined_axis_span, detach_leaf_and_promote, equalize_pane_tree,
+        keyboard_divider_position,
         format_running_process_summary, move_tab_edge_notice, move_tab_need_two_notice,
         pane_header_title, persistence_failure_notice, pinned_reorder_destination,
         plan_pane_into_tab, plan_tab_into_pane, prepare_then_commit, reconnect_target_is_valid,
@@ -3796,6 +4048,23 @@ mod pane_tree_tests {
         assert_eq!(balanced_split_position(1, 1, 1), None);
         assert_eq!(balanced_split_position(100, 0, 1), None);
         assert_eq!(balanced_split_position(100, 1, 0), None);
+    }
+
+    #[test]
+    fn keyboard_divider_stops_at_both_minimums_and_reverses_immediately() {
+        assert_eq!(keyboard_divider_position(899, 40, 1_000, 0..=1_000, 100, 80), Some(920));
+        assert_eq!(keyboard_divider_position(5_000, -40, 1_000, 0..=1_000, 100, 80), Some(880));
+        assert_eq!(keyboard_divider_position(115, -40, 1_000, 0..=1_000, 100, 80), Some(100));
+        assert_eq!(keyboard_divider_position(-50, 40, 1_000, 0..=1_000, 100, 80), Some(140));
+    }
+
+    #[test]
+    fn keyboard_divider_respects_compact_and_native_limits() {
+        assert_eq!(keyboard_divider_position(4, -40, 70, 0..=70, 100, 80), Some(35));
+        assert_eq!(keyboard_divider_position(160, -40, 200, 0..=200, 150, 40), Some(150));
+        assert_eq!(keyboard_divider_position(50, 40, 200, 60..=100, 80, 50), Some(100));
+        assert_eq!(keyboard_divider_position(1, 40, 1, 0..=1, 100, 80), None);
+        assert_eq!(keyboard_divider_position(50, 40, 200, 175..=180, 80, 50), None);
     }
 
     #[test]

@@ -3,8 +3,11 @@
 #![allow(dead_code, unused_imports)]
 use std::{
     cell::{Cell, RefCell},
-    rc::Rc,
+    rc::{Rc, Weak},
 };
+mod block_view {
+    pub struct TermView;
+}
 mod gtk {
     pub mod accessible {
         pub enum Property<'a> {
@@ -48,14 +51,29 @@ impl Button {
     }
 }
 #[derive(Default)]
-struct Root(Cell<bool>);
+struct Root {
+    search_mode: Cell<bool>,
+    pending_reveal: Cell<Option<u64>>,
+    search_has_focus: Cell<bool>,
+}
 impl Root {
     fn is_search_mode(&self) -> bool {
-        self.0.get()
+        self.search_mode.get()
     }
     fn set_search_mode(&self, v: bool) {
-        self.0.set(v)
+        self.search_mode.set(v)
     }
+}
+fn search_has_focus(root: &Root) -> bool {
+    root.search_has_focus.get()
+}
+fn replay_after_reveal(
+    root: &Root,
+    _: ComponentSender<SearchModel>,
+    generation: u64,
+    _: Option<(u64, Weak<block_view::TermView>)>,
+) {
+    root.pending_reveal.set(Some(generation));
 }
 #[derive(Default)]
 struct SearchModelWidgets {
@@ -113,13 +131,20 @@ fn setup() -> (
         SearchModel {
             case_sensitive: false,
             submitted: None,
+            open_generation: 0,
+            remap_steps: None,
+            repaint_after_remap: false,
         },
         SearchModelWidgets::default(),
         ComponentSender {
             outputs: Rc::new(RefCell::new(Vec::new())),
             marker: std::marker::PhantomData,
         },
-        Root(Cell::new(true)),
+        Root {
+            search_mode: Cell::new(true),
+            pending_reveal: Cell::new(None),
+            search_has_focus: Cell::new(false),
+        },
     )
 }
 fn apply(
@@ -138,7 +163,7 @@ fn delayed_change_after_close_does_not_restart_hidden_search() {
     apply(&mut m, &mut w, &s, &r, SearchMsg::Close);
     assert!(matches!(
         s.outputs.borrow().last(),
-        Some(SearchOutput::Closed)
+        Some(SearchOutput::Closed { .. })
     ));
     s.outputs.borrow_mut().clear();
     apply(&mut m, &mut w, &s, &r, SearchMsg::Changed("needle".into()));
@@ -147,6 +172,27 @@ fn delayed_change_after_close_does_not_restart_hidden_search() {
         "a delayed GTK search-changed restarted a closed search"
     );
     assert!(w.status_label.text.borrow().is_empty());
+}
+#[test]
+fn closing_find_restores_the_terminal_only_when_find_owned_focus() {
+    for close in [SearchMsg::Close, SearchMsg::Toggle] {
+        for owns_focus in [false, true] {
+            let (mut m, mut w, s, r) = setup();
+            r.search_has_focus.set(owns_focus);
+            let msg = if matches!(close, SearchMsg::Close) {
+                SearchMsg::Close
+            } else {
+                SearchMsg::Toggle
+            };
+            apply(&mut m, &mut w, &s, &r, msg);
+            assert!(!r.is_search_mode());
+            assert!(matches!(
+                s.outputs.borrow().as_slice(),
+                [SearchOutput::Closed { restore_terminal_focus }]
+                    if *restore_terminal_focus == owns_focus
+            ));
+        }
+    }
 }
 #[test]
 fn delayed_change_after_toggle_close_does_not_restart_hidden_search() {
@@ -176,10 +222,120 @@ fn reopening_replays_retained_query() {
     apply(&mut m, &mut w, &s, &r, SearchMsg::Close);
     s.outputs.borrow_mut().clear();
     apply(&mut m, &mut w, &s, &r, SearchMsg::Toggle);
+    assert!(s.outputs.borrow().is_empty());
+    let generation = r.pending_reveal.take().expect("reopen schedules replay");
+    apply(&mut m, &mut w, &s, &r, SearchMsg::ReplayAfterReveal(generation));
     assert!(
         matches!(s.outputs.borrow().as_slice(),[SearchOutput::Changed{query,case_sensitive:false}] if query=="needle")
     );
     assert_eq!(*w.status_label.text.borrow(), "Searching…");
+}
+#[test]
+fn refocusing_an_open_bar_preserves_the_selected_hit() {
+    let (mut m, mut w, s, r) = setup();
+    w.entry.set_text("needle");
+    apply(&mut m, &mut w, &s, &r, SearchMsg::Changed("needle".into()));
+    apply(&mut m, &mut w, &s, &r, SearchMsg::Status(SearchStatus::results(2, 2)));
+    s.outputs.borrow_mut().clear();
+
+    apply(&mut m, &mut w, &s, &r, SearchMsg::FocusFromPane);
+    assert_eq!(*w.status_label.text.borrow(), "2 of 2");
+    assert!(r.pending_reveal.get().is_none());
+    assert!(s.outputs.borrow().is_empty());
+}
+#[test]
+fn retargeting_then_refocusing_an_open_bar_submits_once() {
+    let (mut m, mut w, s, r) = setup();
+    w.entry.set_text("needle");
+    apply(&mut m, &mut w, &s, &r, SearchMsg::ActivePaneChanged);
+    apply(&mut m, &mut w, &s, &r, SearchMsg::FocusFromPane);
+    assert!(matches!(s.outputs.borrow().as_slice(),
+        [SearchOutput::Changed { query, case_sensitive: false }] if query == "needle"));
+    assert!(r.pending_reveal.get().is_none());
+}
+#[test]
+fn revealing_the_workspace_reinstalls_the_query_even_with_find_already_open() {
+    let (mut m, mut w, s, r) = setup();
+    w.entry.set_text("needle");
+    apply(&mut m, &mut w, &s, &r, SearchMsg::Changed("needle".into()));
+    s.outputs.borrow_mut().clear();
+
+    apply(&mut m, &mut w, &s, &r, SearchMsg::Open(None));
+    let generation = r.pending_reveal.take().expect("workspace reveal schedules replay");
+    apply(&mut m, &mut w, &s, &r, SearchMsg::ReplayAfterReveal(generation));
+    assert!(matches!(s.outputs.borrow().as_slice(),
+        [SearchOutput::Changed { query, case_sensitive: false }] if query == "needle"));
+}
+#[test]
+fn workspace_remount_passes_the_latest_query_and_navigation_after_the_grid_is_ready() {
+    let (mut m, mut w, s, r) = setup();
+    let view = Rc::new(block_view::TermView);
+    w.entry.set_text("old");
+    apply(&mut m, &mut w, &s, &r, SearchMsg::Open(Some((42, Rc::downgrade(&view)))));
+    let generation = r.pending_reveal.take().expect("workspace reveal schedules replay");
+    w.entry.set_text("new");
+    apply(&mut m, &mut w, &s, &r, SearchMsg::Changed("new".into()));
+    apply(&mut m, &mut w, &s, &r, SearchMsg::CaseSensitive(true));
+    apply(&mut m, &mut w, &s, &r, SearchMsg::Previous);
+    assert!(s.outputs.borrow().is_empty());
+
+    apply(&mut m, &mut w, &s, &r, SearchMsg::ReplayAfterReveal(generation));
+    assert!(matches!(s.outputs.borrow().as_slice(),
+        [SearchOutput::Changed { query, case_sensitive: true }, SearchOutput::Previous] if query == "new"));
+}
+#[test]
+fn pending_workspace_remount_never_steers_a_replacement_pane() {
+    let (mut m, mut w, s, r) = setup();
+    let view = Rc::new(block_view::TermView);
+    w.entry.set_text("needle");
+    apply(&mut m, &mut w, &s, &r, SearchMsg::Open(Some((42, Rc::downgrade(&view)))));
+    let generation = r.pending_reveal.take().expect("workspace reveal schedules replay");
+    apply(&mut m, &mut w, &s, &r, SearchMsg::Next);
+    apply(&mut m, &mut w, &s, &r, SearchMsg::ActivePaneChanged);
+    assert!(matches!(s.outputs.borrow().as_slice(), [SearchOutput::Changed { .. }]));
+    s.outputs.borrow_mut().clear();
+
+    apply(&mut m, &mut w, &s, &r, SearchMsg::ReplayAfterReveal(generation));
+    assert!(s.outputs.borrow().is_empty());
+}
+#[test]
+fn late_workspace_grid_repaint_stops_after_the_user_navigates() {
+    let (mut m, mut w, s, r) = setup();
+    let view = Rc::new(block_view::TermView);
+    let target = Rc::downgrade(&view);
+    r.search_has_focus.set(true);
+    w.entry.set_text("needle");
+    apply(&mut m, &mut w, &s, &r, SearchMsg::Open(Some((42, target))));
+    let generation = r.pending_reveal.take().expect("workspace reveal schedules replay");
+    apply(&mut m, &mut w, &s, &r, SearchMsg::ReplayAfterReveal(generation));
+    s.outputs.borrow_mut().clear();
+
+    apply(&mut m, &mut w, &s, &r, SearchMsg::RepaintAfterReveal(generation, 42));
+    assert!(matches!(s.outputs.borrow().as_slice(), [SearchOutput::RepaintAfterReveal(42)]));
+    apply(&mut m, &mut w, &s, &r, SearchMsg::Previous);
+    s.outputs.borrow_mut().clear();
+    apply(&mut m, &mut w, &s, &r, SearchMsg::RepaintAfterReveal(generation, 42));
+    assert!(s.outputs.borrow().is_empty());
+}
+#[test]
+fn stale_reveal_and_already_submitted_queries_do_not_replay() {
+    let (mut m, mut w, s, r) = setup();
+    w.entry.set_text("needle");
+    apply(&mut m, &mut w, &s, &r, SearchMsg::Close);
+    apply(&mut m, &mut w, &s, &r, SearchMsg::Open(None));
+    let old = r.pending_reveal.take().expect("first reopen schedules replay");
+    apply(&mut m, &mut w, &s, &r, SearchMsg::Close);
+    apply(&mut m, &mut w, &s, &r, SearchMsg::Open(None));
+    let current = r.pending_reveal.take().expect("second reopen schedules replay");
+    s.outputs.borrow_mut().clear();
+    apply(&mut m, &mut w, &s, &r, SearchMsg::ReplayAfterReveal(old));
+    assert!(s.outputs.borrow().is_empty());
+    apply(&mut m, &mut w, &s, &r, SearchMsg::Next);
+    assert!(matches!(s.outputs.borrow().as_slice(),
+        [SearchOutput::Changed { query, .. }, SearchOutput::Next] if query == "needle"));
+    s.outputs.borrow_mut().clear();
+    apply(&mut m, &mut w, &s, &r, SearchMsg::ReplayAfterReveal(current));
+    assert!(s.outputs.borrow().is_empty());
 }
 #[test]
 fn closed_pane_transition_stays_idle() {
@@ -222,6 +378,8 @@ fn queued_controls_after_either_close_path_leave_search_idle() {
         }
         // The queued option is retained, but only reopening may apply it.
         apply(&mut m, &mut w, &s, &r, SearchMsg::Toggle);
+        let generation = r.pending_reveal.take().expect("reopen schedules replay");
+        apply(&mut m, &mut w, &s, &r, SearchMsg::ReplayAfterReveal(generation));
         assert!(matches!(s.outputs.borrow().as_slice(),
             [SearchOutput::Changed { query, case_sensitive: true }] if query == "needle"));
         assert_eq!(*w.status_label.text.borrow(), "Searching…");

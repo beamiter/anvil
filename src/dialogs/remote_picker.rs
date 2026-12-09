@@ -6,6 +6,7 @@ use relm4::factory::{DynamicIndex, FactoryComponent, FactorySender, FactoryVecDe
 use relm4::gtk;
 use relm4::prelude::*;
 
+use super::scroll_row_into_view;
 use crate::config::RemoteHost;
 
 /// An ephemeral selection snapshot. Keep profile fields out of message/debug
@@ -124,7 +125,7 @@ impl FactoryComponent for RemoteRow {
 #[derive(Debug)]
 pub(crate) enum RemotePickerMsg {
     Toggle(Vec<(usize, RemoteHost)>),
-    Search(String),
+    Search,
     Activate(usize),
     Move(i32),
     Accept,
@@ -191,8 +192,8 @@ impl Component for RemotePickerModel {
                         set_placeholder_text: Some("Search hosts…"),
                         set_hexpand: true,
                         set_margin_all: 12,
-                        connect_search_changed[sender] => move |entry| {
-                            sender.input(RemotePickerMsg::Search(entry.text().to_string()));
+                        connect_search_changed[sender] => move |_| {
+                            sender.input(RemotePickerMsg::Search);
                         },
                     },
 
@@ -323,10 +324,10 @@ impl Component for RemotePickerModel {
                 root.present(Some(&self.parent));
                 widgets.filter_entry.grab_focus();
             }
-            RemotePickerMsg::Search(query) => {
-                self.query = query;
-                self.rebuild_rows();
-                self.select_first(widgets);
+            RemotePickerMsg::Search => {
+                if root.parent().is_some() {
+                    self.refresh_filter(widgets);
+                }
             }
             RemotePickerMsg::Activate(index) => {
                 if let Some(host) = captured_picker_host(&self.hosts, index) {
@@ -337,6 +338,7 @@ impl Component for RemotePickerModel {
                 }
             }
             RemotePickerMsg::Move(delta) => {
+                self.refresh_filter(widgets);
                 let len = self.rows.len() as i32;
                 if len == 0 {
                     return;
@@ -353,6 +355,7 @@ impl Component for RemotePickerModel {
                 }
             }
             RemotePickerMsg::Accept => {
+                self.refresh_filter(widgets);
                 let Some(row) = widgets.list_box.selected_row() else {
                     return;
                 };
@@ -376,6 +379,18 @@ impl Component for RemotePickerModel {
 }
 
 impl RemotePickerModel {
+    // GtkSearchEntry debounces search-changed. Explicit navigation and
+    // activation need the current text, and the later signal must keep the row.
+    fn refresh_filter(&mut self, widgets: &RemotePickerModelWidgets) {
+        let query = widgets.filter_entry.text();
+        if self.query == query.as_str() {
+            return;
+        }
+        self.query = query.to_string();
+        self.rebuild_rows();
+        self.select_first(widgets);
+    }
+
     fn rebuild_rows(&mut self) {
         let query = self.query.trim().to_lowercase();
         let mut rows = self.rows.guard();
@@ -411,26 +426,6 @@ impl RemotePickerModel {
             .list_scroll
             .vadjustment()
             .set_value(widgets.list_scroll.vadjustment().lower());
-    }
-}
-
-fn scroll_row_into_view(
-    scroll: &gtk::ScrolledWindow,
-    list_box: &gtk::ListBox,
-    row: &gtk::ListBoxRow,
-) {
-    let Some(bounds) = row.compute_bounds(list_box) else {
-        return;
-    };
-    let adj = scroll.vadjustment();
-    let top = f64::from(bounds.y());
-    let bottom = f64::from(bounds.y() + bounds.height());
-    let view_top = adj.value();
-    let view_bottom = view_top + adj.page_size();
-    if top < view_top {
-        adj.set_value(top);
-    } else if bottom > view_bottom {
-        adj.set_value((bottom - adj.page_size()).max(adj.lower()));
     }
 }
 

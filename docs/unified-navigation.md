@@ -1,11 +1,11 @@
 # Unified navigation
 
 Unified keeps one persistent VTE for the prompt, running output, and retained
-scrollback. Its navigation row is a separate, compact layout row above that
-surface. It never covers terminal text. At narrow pane widths, Find, Browse,
-and Live use icons with tooltips and accessible names. The controls remain
-keyboard-focusable; clicking them does not take keyboard focus merely because
-the button was pressed.
+scrollback. Its toolbar occupies its own space above the terminal. At narrow
+pane widths, Find, Browse, and Live use icons with tooltips and accessible
+names. The controls wrap to additional rows in narrow split panes. They
+support keyboard focus. A pointer press leaves focus with its current owner
+until the action runs.
 
 ## Read history and return to input
 

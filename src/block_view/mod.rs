@@ -14565,6 +14565,10 @@ impl TermView {
         let unified_layout_active_surface: Rc<dyn Fn()> = {
             #[cfg(anvil_shared_terminal)]
             let sent = pty_winsize.sent.clone();
+            #[cfg(anvil_shared_terminal)]
+            let pending = Rc::new(Cell::new(false));
+            #[cfg(anvil_shared_terminal)]
+            let applied = Rc::new(Cell::new(None));
             let holder = active.borrow().widget().downgrade();
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             let vte = active_vte.as_ref().map(Terminal::downgrade);
@@ -14583,11 +14587,60 @@ impl TermView {
                 if let Ok(active) = active_block.try_borrow() {
                     if let Some(terminal) = active.shared_terminal() {
                         holder.set_visible(true);
-                        if let Some(grid) =
-                            active.layout_shared_unified(terminal, scroll.width(), scroll.height())
+                        let sample = |holder: &gtk::Box,
+                                      scroll: &gtk::ScrolledWindow,
+                                      terminal: &SharedActiveTerminal| {
+                            (
+                                holder.width(),
+                                scroll.width(),
+                                scroll.height(),
+                                terminal.cell_metrics(),
+                            )
+                        };
+                        if applied.get() == Some(sample(&holder, &scroll, terminal))
+                            || pending.replace(true)
                         {
-                            publish_shared_winsize(terminal, &sent, grid);
+                            return;
                         }
+                        let scroll = scroll.downgrade();
+                        let active = Rc::downgrade(&active_block);
+                        let sent = sent.clone();
+                        let pending = pending.clone();
+                        let applied = applied.clone();
+                        let previous = Cell::new(None);
+                        // GTK can allocate the viewport before the sidebars and
+                        // toolbar finish reflowing. A temporary grid can discard
+                        // terminal text, so confirm the allocation on another frame.
+                        holder.add_tick_callback(move |holder, _| {
+                            let (Some(scroll), Some(active)) = (scroll.upgrade(), active.upgrade())
+                            else {
+                                pending.set(false);
+                                return glib::ControlFlow::Break;
+                            };
+                            let Ok(active) = active.try_borrow() else {
+                                return glib::ControlFlow::Continue;
+                            };
+                            let Some(terminal) = active.shared_terminal() else {
+                                pending.set(false);
+                                return glib::ControlFlow::Break;
+                            };
+                            let current = sample(holder, &scroll, terminal);
+                            if previous.replace(Some(current)) != Some(current) {
+                                return glib::ControlFlow::Continue;
+                            }
+                            pending.set(false);
+                            if let Some(grid) = active.layout_shared_unified(
+                                terminal,
+                                scroll.width(),
+                                scroll.height(),
+                            ) {
+                                publish_shared_winsize(terminal, &sent, grid);
+                                if sent.get() == grid {
+                                    applied.set(Some(current));
+                                }
+                            }
+                            glib::ControlFlow::Break
+                        });
                         return;
                     }
                 };
@@ -18001,12 +18054,29 @@ impl TermView {
     /// removes paste markers from the body unconditionally and returns the whole
     /// payload as one buffer, so there is no longer a body write to attack.
     pub fn paste_from_clipboard(&self) {
-        let selection_feed_hold = self.selection_feed_hold.clone();
         let widget = self.active.borrow().focus_widget();
+        if !widget.is_mapped() {
+            return;
+        }
+        let selection_feed_hold = self.selection_feed_hold.clone();
         let clipboard = widget.clipboard();
         let sink = self.paste_sink();
         let notify = paste_feedback::notifier(&widget);
-        clipboard.read_text_async(None::<&gtk::gio::Cancellable>, move |result| {
+        // The clipboard owner may answer after a workspace or tab switch.
+        // Unmapping ends this read even if the same pane maps again first.
+        let request = gtk::gio::Cancellable::new();
+        let cancel_on_unmap = request.clone();
+        let unmap = widget.connect_unmap(move |_| cancel_on_unmap.cancel());
+        let origin = widget.downgrade();
+        let cancellation = request.clone();
+        clipboard.read_text_async(Some(&request), move |result| {
+            let Some(widget) = origin.upgrade() else {
+                return;
+            };
+            widget.disconnect(unmap);
+            if cancellation.is_cancelled() || !widget.is_mapped() {
+                return;
+            }
             let Some(text) =
                 paste_feedback::read_text_before_paste(result, notify.as_ref(), || {
                     selection_feed_hold.flush_now()
@@ -19327,6 +19397,69 @@ impl TermView {
                 (terminal.column_count(), terminal.row_count())
             }
         }
+    }
+
+    /// Keep enough room for a small terminal grid as well as the surrounding
+    /// toolbar, scroll rail, and composer when moving a split with the keyboard.
+    pub(crate) fn keyboard_grid_minimum(&self, columns: i32, rows: i32) -> (i32, i32) {
+        let active = self.active.borrow();
+        let unified = self.is_unified();
+        let (horizontal_padding, vertical_padding, cell_width, cell_height) = match &active.surface {
+            #[cfg(anvil_shared_terminal)]
+            blocks::ActiveSurface::Shared(terminal) => {
+                let (left, top, width, height) = terminal.cell_metrics();
+                let inset = if unified {
+                    active.shared_scrollbar_width()
+                } else {
+                    active.shared_composer_width_inset()
+                };
+                (left * 2 + inset, top * 2, width, height)
+            }
+            #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
+            blocks::ActiveSurface::Legacy(terminal) => {
+                let width = terminal.char_width().max(1) as i32;
+                let height = terminal.char_height().max(1) as i32;
+                (width, blocks::terminal_vertical_insets(terminal), width, height)
+            }
+        };
+        let (viewport_width, viewport_height) = if unified {
+            (
+                active.widget().width().min(self.block_scroll.width()),
+                self.block_scroll.height(),
+            )
+        } else {
+            // The live clip can move to the composer, leaving the history
+            // holder empty. Use the same canvas that supplies the PTY grid.
+            (
+                chat::canvas_widget(&self.block_scroll)
+                    .map_or(self.root.width(), |canvas| canvas.width()),
+                chat::canvas_height(&self.block_scroll).unwrap_or(self.root.height()),
+            )
+        };
+        let horizontal_chrome = (self.root.width() - viewport_width).max(0);
+        let vertical_chrome = (self.root.height() - viewport_height).max(0);
+        (
+            horizontal_chrome + horizontal_padding + columns * cell_width,
+            vertical_chrome + vertical_padding + rows * cell_height,
+        )
+    }
+
+    /// The remounted Find query must use the grid for the current allocation,
+    /// after both the pane and its engine have applied that grid.
+    pub(crate) fn published_find_reveal_grid(&self) -> Option<(u16, u16)> {
+        if !self.root.is_mapped() {
+            return None;
+        }
+        #[cfg(anvil_shared_terminal)]
+        {
+            let active = self.active.borrow();
+            if let Some(terminal) = active.shared_terminal().filter(|_| self.is_unified()) {
+                return active
+                    .shared_unified_grid(terminal, self.block_scroll.width(), self.block_scroll.height())
+                    .and_then(|(_, grid)| terminal.has_published_grid(grid).then_some(grid));
+            }
+        }
+        Some((0, 0))
     }
 
     /// Collect a snapshot of internal runtime state for the debug dashboard.

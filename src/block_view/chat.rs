@@ -99,21 +99,24 @@ fn footer_height(widget: &gtk::Widget) -> Option<i32> {
 /// stable while the composer changes height; using history page_size here
 /// would repeatedly shrink the PTY as each new composer allocation settles.
 pub(super) fn canvas_height(scroll: &gtk::ScrolledWindow) -> Option<i32> {
+    let canvas = canvas_widget(scroll)?;
+    let chrome = if canvas.has_css_class("chat-native-surface") {
+        0
+    } else {
+        // Reserve the same measured footer and history minimum in Prompt and
+        // Running. These are size requests, not the shrinking history viewport.
+        footer_height(&canvas).unwrap_or(CONTROLS_HEIGHT)
+            + 14
+            + scroll.measure(gtk::Orientation::Vertical, -1).0
+    };
+    Some((canvas.height() - chrome).max(1))
+}
+
+pub(super) fn canvas_widget(scroll: &gtk::ScrolledWindow) -> Option<gtk::Widget> {
     let mut widget = scroll.parent();
     while let Some(current) = widget {
         if current.has_css_class("chat-canvas") {
-            let chrome = if current.has_css_class("chat-native-surface") {
-                0
-            } else {
-                // Reserve the same measured footer and history minimum in
-                // Prompt and Running. GtkBox must still allocate the scroller's
-                // minimum (including scrollbar chrome) when the editor is full.
-                // These are size requests, never the shrinking history page_size.
-                footer_height(&current).unwrap_or(CONTROLS_HEIGHT)
-                    + 14
-                    + scroll.measure(gtk::Orientation::Vertical, -1).0
-            };
-            return Some((current.height() - chrome).max(1));
+            return Some(current);
         }
         widget = current.parent();
     }

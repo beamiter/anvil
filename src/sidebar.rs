@@ -174,6 +174,7 @@ impl Component for FileHeaderModel {
                 gtk::DropDown {
                     set_widget_name: "file-tree-location",
                     set_hexpand: false,
+                    set_factory: Some(&file_location_button_factory()),
                     set_tooltip_text: Some("Choose which filesystem the tree browses"),
                     connect_selected_notify[sender, suppress_location_signal] => move |dropdown| {
                         if suppress_location_signal.get() {
@@ -182,6 +183,24 @@ impl Component for FileHeaderModel {
                         sender.input(FileHeaderMsg::LocationActivated(dropdown.selected() as usize));
                     },
                 },
+
+                #[name(root_label)]
+                gtk::Label {
+                    set_label: "~",
+                    set_xalign: 0.0,
+                    set_hexpand: true,
+                    set_ellipsize: gtk::pango::EllipsizeMode::Start,
+                },
+            },
+
+            #[name(actions)]
+            gtk::FlowBox {
+                set_selection_mode: gtk::SelectionMode::None,
+                set_activate_on_single_click: false,
+                set_min_children_per_line: 1,
+                set_max_children_per_line: 8,
+                set_column_spacing: 2,
+                set_row_spacing: 2,
 
                 #[name(back_button)]
                 gtk::Button {
@@ -242,14 +261,6 @@ impl Component for FileHeaderModel {
                     },
                 },
 
-                #[name(root_label)]
-                gtk::Label {
-                    set_label: "~",
-                    set_xalign: 0.0,
-                    set_hexpand: true,
-                    set_ellipsize: gtk::pango::EllipsizeMode::Start,
-                },
-
                 #[name(terminal_button)]
                 gtk::Button {
                     set_widget_name: "file-tree-open-terminal",
@@ -268,6 +279,9 @@ impl Component for FileHeaderModel {
                 gtk::ToggleButton {
                     set_icon_name: "edit-find-symbolic",
                     set_tooltip_text: Some("Filter the loaded rows"),
+                    update_property: &[
+                        gtk::accessible::Property::Label("Filter files"),
+                    ],
                     connect_toggled[sender] => move |_| {
                         sender.input(FileHeaderMsg::ToggleFilter);
                     },
@@ -308,6 +322,9 @@ impl Component for FileHeaderModel {
             gtk::Entry {
                 set_widget_name: "file-tree-path-entry",
                 set_placeholder_text: Some("Enter an absolute path…"),
+                update_property: &[
+                    gtk::accessible::Property::Label("Open filesystem path"),
+                ],
                 set_max_length: 4096,
                 set_visible: false,
                 connect_activate[sender] => move |entry| {
@@ -318,6 +335,9 @@ impl Component for FileHeaderModel {
             #[name(filter_entry)]
             gtk::Entry {
                 set_placeholder_text: Some("Filter loaded rows…"),
+                update_property: &[
+                    gtk::accessible::Property::Label("Filter loaded files by name"),
+                ],
                 set_visible: false,
                 connect_changed[sender] => move |entry| {
                     sender.input(FileHeaderMsg::FilterEdited(entry.text().to_string()));
@@ -347,6 +367,12 @@ impl Component for FileHeaderModel {
             show_hidden: false,
         };
         let widgets = view_output!();
+        // The commands own focus, rather than their flow layout wrappers.
+        let mut action = widgets.actions.first_child();
+        while let Some(wrapper) = action {
+            wrapper.set_focusable(false);
+            action = wrapper.next_sibling();
+        }
         let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
         model.suppress_location_signal.set(true);
         widgets
@@ -367,6 +393,7 @@ impl Component for FileHeaderModel {
             key_controller.connect_key_pressed(move |_, key, _, _| {
                 if key == gtk::gdk::Key::Escape {
                     sender.input(FileHeaderMsg::CloseFilter);
+                    return gtk::glib::Propagation::Stop;
                 }
                 gtk::glib::Propagation::Proceed
             });
@@ -522,6 +549,17 @@ impl Component for FileHeaderModel {
             }
             FileHeaderMsg::ToggleFilter => {
                 self.filter_open = widgets.filter_button.is_active();
+                if !self.filter_open
+                    && widgets
+                        .filter_entry
+                        .root()
+                        .and_then(|root| root.focus())
+                        .is_some_and(|focus| {
+                            crate::widget_is_within(focus, widgets.filter_entry.upcast_ref())
+                        })
+                {
+                    widgets.filter_button.grab_focus();
+                }
                 widgets.filter_entry.set_visible(self.filter_open);
                 if self.filter_open {
                     widgets.filter_entry.grab_focus();
@@ -545,6 +583,31 @@ impl Component for FileHeaderModel {
             }
         }
     }
+}
+
+fn file_location_button_factory() -> gtk::SignalListItemFactory {
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(|_, item| {
+        let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let label = gtk::Label::new(None);
+        label.set_max_width_chars(22);
+        label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        item.set_child(Some(&label));
+    });
+    factory.connect_bind(|_, item| {
+        let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        if let (Some(label), Some(value)) = (
+            item.child().and_downcast::<gtk::Label>(),
+            item.item().and_downcast::<gtk::StringObject>(),
+        ) {
+            label.set_label(&value.string());
+        }
+    });
+    factory
 }
 
 #[cfg(test)]

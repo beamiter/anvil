@@ -77,8 +77,21 @@ impl AppModel {
         self.toast_overlay.add_toast(toast);
     }
 
+    fn workspace_find_view(&self) -> Option<(u64, std::rc::Weak<block_view::TermView>)> {
+        let view = self.active_terminal()
+            .and_then(TermCtl::term_view)
+            .filter(|view| view.is_unified() && view.uses_shared_active_terminal())?;
+        Some((self.active_pane_id()?, Rc::downgrade(&view)))
+    }
+
     pub(crate) fn toggle_search(&mut self) {
-        self.search.emit(search::SearchMsg::Toggle);
+        let action = if self.workspace_stack.visible_child_name().as_deref() == Some("terminal") {
+            search::SearchMsg::Toggle
+        } else {
+            self.show_terminal_workspace();
+            search::SearchMsg::Open(self.workspace_find_view())
+        };
+        self.search.emit(action);
     }
 
     fn ai_panel_contains_focus(&self) -> bool {
@@ -240,8 +253,8 @@ impl AppModel {
             }
             Action::SplitHorizontal => self.split_active(gtk::Orientation::Horizontal, sender),
             Action::SplitVertical => self.split_active(gtk::Orientation::Vertical, sender),
-            Action::CyclePaneFocusForward => self.cycle_pane_focus(1),
-            Action::CyclePaneFocusBackward => self.cycle_pane_focus(-1),
+            Action::CyclePaneFocusForward => self.cycle_visible_pane_focus(1),
+            Action::CyclePaneFocusBackward => self.cycle_visible_pane_focus(-1),
             Action::FocusPaneLeft => self.focus_pane_directional(Direction::Left),
             Action::FocusPaneRight => self.focus_pane_directional(Direction::Right),
             Action::FocusPaneUp => self.focus_pane_directional(Direction::Up),
@@ -258,7 +271,7 @@ impl AppModel {
                 if self.ai_panel_contains_focus() {
                     self.ai_panel
                         .emit(dialogs::ai_panel::AiPanelMsg::CopyFocused);
-                } else if let Some(t) = self.active_terminal() {
+                } else if let Some(t) = self.clipboard_terminal() {
                     t.emit(VteInput::Copy);
                 }
             }
@@ -266,7 +279,7 @@ impl AppModel {
                 if self.ai_panel_contains_focus() {
                     self.ai_panel
                         .emit(dialogs::ai_panel::AiPanelMsg::PasteFocused);
-                } else if let Some(t) = self.active_terminal() {
+                } else if let Some(t) = self.clipboard_terminal() {
                     t.emit(VteInput::Paste);
                 }
             }
@@ -293,9 +306,7 @@ impl AppModel {
                 self.apply_settings_opacity(o);
                 self.show_opacity_toast();
             }
-            Action::ToggleSidebar => {
-                self.set_sidebar_visible(!self.sidebar_visible, true);
-            }
+            Action::ToggleSidebar => self.toggle_sidebar(),
             Action::OpenVim9Ide => {
                 if self.safe_mode {
                     self.show_toast("Vim9 IDE is unavailable in safe mode.");
@@ -509,13 +520,7 @@ impl AppModel {
             }
             Action::ToggleTabPlacement => self.toggle_tab_placement(),
             Action::CloseSelectedTabs => self.close_marked_tabs(sender),
-            Action::FilterTabs => {
-                // The tab list is reachable from the sidebar in both
-                // placements, so filtering can always take the user there.
-                self.set_sidebar_visible(true, true);
-                self.apply_sidebar_view(config::SidebarView::Tabs, true);
-                self.tab_filter_control.emit(sidebar::TabFilterMsg::Focus);
-            }
+            Action::FilterTabs => self.open_tab_filter(),
             Action::PrevTab => self.switch_tab(-1, sender),
             Action::NextTab => self.switch_tab(1, sender),
             Action::ScrollUp => {
@@ -677,11 +682,7 @@ impl AppModel {
                     "AI context for a finished block",
                 );
             }
-            Action::OpenAgentSessions => {
-                self.set_sidebar_visible(true, false);
-                self.apply_sidebar_view(config::SidebarView::Tabs, false);
-                self.session_sidebar.focus_search();
-            }
+            Action::OpenAgentSessions => self.open_agent_sessions(),
             Action::OpenAgent => {
                 self.open_agent_panel(sender);
             }

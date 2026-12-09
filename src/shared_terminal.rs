@@ -938,6 +938,20 @@ impl SharedTerminal {
         self.pane.as_ref().map_or((0, 0), |pane| pane.grid_size())
     }
 
+    pub(crate) fn keyboard_grid_minimum(&self, columns: i32, rows: i32) -> Option<(i32, i32)> {
+        let pane = self.pane.as_ref()?;
+        let (left, top, cell_width, cell_height) = pane.cell_metrics();
+        let (width, height) = (pane.screen().width(), pane.screen().height());
+        // Embedded screens can keep allocating past the clipped frame edge.
+        // Preserve the GTK minimum for the mounted terminal and its controls.
+        let gtk_width = self.widget.measure(gtk::Orientation::Horizontal, -1).0;
+        let gtk_height = self.widget.measure(gtk::Orientation::Vertical, -1).0;
+        Some((
+            ((self.widget.width() - width).max(0) + left * 2 + columns * cell_width).max(gtk_width),
+            ((self.widget.height() - height).max(0) + top * 2 + rows * cell_height).max(gtk_height),
+        ))
+    }
+
     pub(crate) fn close_blocker(&self) -> Option<String> {
         let pane = self.pane.as_ref()?;
         #[cfg(target_os = "linux")]

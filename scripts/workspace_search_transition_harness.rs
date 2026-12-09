@@ -21,6 +21,8 @@ enum Event {
     Retained(Vec<u64>),
     HistorySaveQueued(u64),
     Replay,
+    OpenFind,
+    ToggleFind,
     Removed(u64),
     Quit,
 }
@@ -50,6 +52,8 @@ impl Terminal {
 mod search {
     pub enum SearchMsg {
         ActivePaneChanged,
+        Open(Option<()>),
+        Toggle,
     }
     // @changed
 }
@@ -57,16 +61,55 @@ struct Search {
     events: Events,
 }
 impl Search {
-    fn emit(&self, _: search::SearchMsg) {
-        self.events.borrow_mut().push(Event::Replay);
+    fn emit(&self, msg: search::SearchMsg) {
+        self.events.borrow_mut().push(match msg {
+            search::SearchMsg::ActivePaneChanged => Event::Replay,
+            search::SearchMsg::Open(_) => Event::OpenFind,
+            search::SearchMsg::Toggle => Event::ToggleFind,
+        });
+    }
+
+    fn widget(&self) -> gtk::Widget {
+        gtk::Widget(gtk::FIND_BAR)
     }
 }
 mod gtk {
-    #[derive(Clone)]
+    use std::cell::RefCell;
+
+    pub const FIND_BAR: u64 = 100;
+    pub const FIND_ENTRY: u64 = 101;
+
+    thread_local! {
+        static HIDDEN: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub fn set_hidden(ids: &[u64]) {
+        HIDDEN.with_borrow_mut(|hidden| *hidden = ids.to_vec());
+    }
+
+    pub mod prelude {
+        pub trait RootExt {
+            fn focus(&self) -> Option<super::Widget>;
+        }
+
+        impl RootExt for crate::Window {
+            fn focus(&self) -> Option<super::Widget> {
+                self.focus.clone()
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
     pub struct Widget(pub u64);
     impl Widget {
         pub fn is_mapped(&self) -> bool {
-            true
+            !HIDDEN.with_borrow(|hidden| hidden.contains(&self.0))
+        }
+        pub fn parent(&self) -> Option<Self> {
+            (self.0 == FIND_ENTRY).then_some(Self(FIND_BAR))
+        }
+        pub fn upcast_ref(&self) -> &Self {
+            self
         }
         pub fn upcast<T>(self) -> T
         where
@@ -94,6 +137,7 @@ mod gtk {
         }
     }
 }
+// @focus_tree
 // The native editor owns its asynchronous close confirmation. Model that
 // external boundary while executing the unchanged workspace methods below.
 mod vim9_ide {
@@ -135,6 +179,7 @@ impl Pane {
 // their ordering relative to destruction; no operating-system child is spawned.
 struct Window {
     events: Events,
+    focus: Option<gtk::Widget>,
 }
 impl Window {
     fn upcast_ref(&self) -> &Self {
@@ -152,6 +197,9 @@ mod gtk_process {
 struct Remote {
     pane_id: u64,
 }
+struct ZoomState {
+    pane_widget: gtk::Widget,
+}
 struct Tab {
     bell: bool,
     activity: bool,
@@ -159,8 +207,12 @@ struct Tab {
     id: u64,
     active_pane: usize,
     panes: Vec<Pane>,
-    zoom: Option<()>,
+    visual_order: Option<Vec<usize>>,
+    zoom: Option<ZoomState>,
     remote: Option<Remote>,
+}
+fn visual_pane_order(tab: &Tab) -> Vec<usize> {
+    tab.visual_order.clone().unwrap_or_else(|| (0..tab.panes.len()).collect())
 }
 struct Agent {
     bound_tab: u64,
@@ -181,6 +233,10 @@ struct WorkspaceStack {
     events: Events,
 }
 impl WorkspaceStack {
+    fn visible_child_name(&self) -> Option<String> {
+        Some(self.visible.borrow().clone())
+    }
+
     fn set_visible_child_name(&self, name: &str) {
         *self.visible.borrow_mut() = name.to_owned();
         self.events
@@ -204,6 +260,9 @@ struct AppModel {
 // @index
 impl AppModel {
     // @methods
+    fn workspace_find_view(&self) -> Option<()> {
+        None
+    }
     fn active_pane_id(&self) -> Option<u64> {
         self.tabs
             .get(self.active)?
@@ -250,6 +309,7 @@ impl AppModel {
 }
 fn model() -> (AppModel, Events) {
     vim9_ide::configure(&[]);
+    gtk::set_hidden(&[]);
     let events = Events::default();
     let panes = (1..=3)
         .map(|id| Pane {
@@ -265,6 +325,7 @@ fn model() -> (AppModel, Events) {
         AppModel {
             window: Window {
                 events: events.clone(),
+                focus: None,
             },
             stack: Stack {
                 events: events.clone(),
@@ -282,6 +343,7 @@ fn model() -> (AppModel, Events) {
                 id: 10,
                 active_pane: 0,
                 panes,
+                visual_order: None,
                 zoom: None,
                 remote: None,
             }],
@@ -324,6 +386,20 @@ fn identity_stable_cycle_does_not_clear_or_replay() {
     m.cycle_pane_focus(3);
     assert_eq!(*e.borrow(), vec![Event::Terminal(1, VteInput::GrabFocus)]);
 }
+#[cfg(visible_pane_cycle)]
+#[test]
+fn keyboard_cycle_follows_visual_order_and_skips_hidden_panes() {
+    let (mut m, e) = model();
+    m.tabs[0].visual_order = Some(vec![0, 2, 1]);
+    m.cycle_visible_pane_focus(1);
+    assert_eq!(*e.borrow(), expected(1, 3));
+    e.borrow_mut().clear();
+    gtk::set_hidden(&[1, 2]);
+    m.cycle_visible_pane_focus(1);
+    m.cycle_visible_pane_focus(-1);
+    assert_eq!(m.active_pane_id(), Some(3));
+    assert!(e.borrow().is_empty());
+}
 #[test]
 fn closing_active_split_replays_after_removal() {
     let (mut m, e) = model();
@@ -353,6 +429,26 @@ fn closing_inactive_split_does_not_clear_search() {
             Event::Terminal(1, VteInput::GrabFocus)
         ]
     );
+}
+#[test]
+fn closing_inactive_split_preserves_focus_outside_panes() {
+    let (mut m, e) = model();
+    m.window.focus = Some(gtk::Widget(gtk::FIND_ENTRY));
+    m.close_pane(2, &ComponentSender(PhantomData));
+    assert_eq!(m.active_pane_id(), Some(1));
+    assert_eq!(m.window.focus, Some(gtk::Widget(gtk::FIND_ENTRY)));
+    assert_eq!(*e.borrow(), vec![Event::Retained(vec![2]), Event::HistorySaveQueued(2)]);
+}
+#[test]
+fn closing_hidden_zoomed_split_leaves_the_visible_pane_and_focus_untouched() {
+    let (mut m, e) = model();
+    let pane_widget = m.tabs[0].panes[0].widget();
+    m.window.focus = Some(pane_widget.clone());
+    m.tabs[0].zoom = Some(ZoomState { pane_widget });
+    m.close_pane(2, &ComponentSender(PhantomData));
+    assert_eq!(m.active_pane_id(), Some(1));
+    assert!(m.tabs[0].zoom.is_some());
+    assert_eq!(*e.borrow(), vec![Event::Retained(vec![2]), Event::HistorySaveQueued(2)]);
 }
 #[test]
 fn embedded_editor_close_preserves_pane_and_search_until_confirmation() {
@@ -419,6 +515,7 @@ fn tabs_model() -> (AppModel, Events) {
             activity: false,
             zoom: None,
             remote: None,
+            visual_order: None,
             panes: (0..2)
                 .map(|i| {
                     let id = n * 10 + i;
@@ -453,6 +550,26 @@ fn closing_selected_first_tab_clears_destroyed_owner_and_replays_once() {
             Event::Replay
         ]
     );
+}
+#[test]
+fn closing_the_selected_tab_preserves_focus_in_the_files_editor() {
+    for close_batch in [false, true] {
+        let (mut m, e) = tabs_model();
+        let files_editor = gtk::Widget(102);
+        m.window.focus = Some(files_editor.clone());
+        let sender = ComponentSender(PhantomData);
+        if close_batch {
+            m.close_tabs(vec![10, 30], &sender);
+        } else {
+            m.close_tab(10, &sender);
+        }
+        assert_eq!(m.active_pane_id(), Some(21));
+        assert_eq!(m.window.focus, Some(files_editor));
+        assert!(matches!(e.borrow().last(), Some(Event::Replay)));
+        assert!(!e.borrow().iter().any(|event| {
+            matches!(event, Event::Terminal(_, VteInput::GrabFocus))
+        }));
+    }
 }
 #[test]
 fn embedded_editor_close_preserves_tab_and_search_until_confirmation() {
@@ -593,6 +710,15 @@ fn normal_tab_selection_clears_exact_original_controller() {
 }
 
 #[test]
+fn switching_tabs_rebinds_search_without_grabbing_the_focused_entry() {
+    let (mut m, e) = tabs_model();
+    m.window.focus = Some(gtk::Widget(gtk::FIND_ENTRY));
+    m.select_tab(30, &ComponentSender(PhantomData));
+    assert_eq!(m.active_pane_id(), Some(31));
+    assert_eq!(*e.borrow(), vec![Event::Surface("terminal".into()), Event::Terminal(11, VteInput::SearchClear), Event::Replay]);
+}
+
+#[test]
 fn selecting_a_terminal_reveals_the_center_before_transferring_focus() {
     for previous in ["chats", "tasks"] {
         let (mut m, e) = tabs_model();
@@ -635,6 +761,31 @@ fn returning_to_the_same_terminal_reveals_it_without_replaying_search() {
             Event::Terminal(11, VteInput::GrabFocus),
         ]
     );
+}
+
+#[test]
+fn find_opens_after_revealing_the_terminal_from_tasks_or_chats() {
+    for previous in ["tasks", "chats"] {
+        let (mut m, e) = tabs_model();
+        *m.workspace_stack.visible.borrow_mut() = previous.into();
+        m.ai_panel_visible.set(previous == "chats");
+        m.tasks_panel_visible.set(previous == "tasks");
+        let pane = m.active_pane_id();
+
+        m.toggle_search();
+
+        assert_eq!(m.active_pane_id(), pane);
+        assert!(!m.ai_panel_visible.get());
+        assert!(!m.tasks_panel_visible.get());
+        assert_eq!(
+            *e.borrow(),
+            vec![Event::Surface("terminal".into()), Event::OpenFind]
+        );
+
+        e.borrow_mut().clear();
+        m.toggle_search();
+        assert_eq!(*e.borrow(), vec![Event::ToggleFind]);
+    }
 }
 
 #[test]

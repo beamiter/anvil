@@ -131,6 +131,8 @@ impl AppModel {
         }
 
         *self.kbmap.borrow_mut() = new_kb;
+        self.shell
+            .set_command_palette_shortcut(&self.kbmap.borrow());
         self.themes = Rc::new(themes);
         self.apply_dynamic_css();
         self.sync_tab_strip();

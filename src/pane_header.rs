@@ -255,6 +255,17 @@ impl PaneFrame {
         command: Option<&str>,
     ) {
         self.index.set_text(&(position + 1).to_string());
+        self.set_title_and_cwd(title, cwd);
+        match command {
+            Some(command) => {
+                self.command.set_text(&format!("▶ {command}"));
+                self.command.set_visible(true);
+            }
+            None => self.command.set_visible(false),
+        }
+    }
+
+    pub(crate) fn set_title_and_cwd(&self, title: &str, cwd: Option<&str>) {
         self.title.set_text(title);
         match cwd {
             // The title is usually the directory's last component; repeating
@@ -264,13 +275,6 @@ impl PaneFrame {
                 self.cwd.set_visible(true);
             }
             _ => self.cwd.set_visible(false),
-        }
-        match command {
-            Some(command) => {
-                self.command.set_text(&format!("▶ {command}"));
-                self.command.set_visible(true);
-            }
-            None => self.command.set_visible(false),
         }
     }
 

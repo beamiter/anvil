@@ -3,6 +3,7 @@
 use relm4::gtk;
 use relm4::gtk::prelude::*;
 use relm4::prelude::*;
+use std::rc::Weak;
 
 /// Find-bar text larger than this is rejected before VTE regex compilation
 /// or the block find scan ever sees it.
@@ -132,8 +133,13 @@ pub(crate) fn invalid_regex_message(error: impl std::fmt::Display) -> String {
 #[derive(Debug)]
 pub(crate) enum SearchMsg {
     Toggle,
-    /// Explicit pane-owned affordances open Find without toggling it closed.
-    Open,
+    /// Reveal Find from another workspace and restore its backend query.
+    Open(Option<(u64, Weak<crate::block_view::TermView>)>),
+    /// Refocus a mapped pane's Find bar, opening it if needed.
+    FocusFromPane,
+    ReplayAfterReveal(u64),
+    RepaintAfterReveal(u64, u64),
+    CancelReveal(u64),
     Changed(String),
     /// `Aa` in the find bar: match the query's exact case.
     CaseSensitive(bool),
@@ -150,14 +156,18 @@ pub(crate) enum SearchMsg {
 #[derive(Debug)]
 pub(crate) enum SearchOutput {
     Changed { query: String, case_sensitive: bool },
+    RepaintAfterReveal(u64),
     Next,
     Previous,
-    Closed,
+    Closed { restore_terminal_focus: bool },
 }
 
 pub(crate) struct SearchModel {
     case_sensitive: bool,
     submitted: Option<(String, bool)>,
+    open_generation: u64,
+    remap_steps: Option<Vec<SearchOutput>>,
+    repaint_after_remap: bool,
 }
 
 #[relm4::component(pub(crate))]
@@ -172,120 +182,145 @@ impl Component for SearchModel {
             set_search_mode: false,
 
             #[wrap(Some)]
-            set_child = &gtk::Box {
-                set_orientation: gtk::Orientation::Horizontal,
-                set_spacing: 6,
+            set_child = &gtk::FlowBox {
+                set_selection_mode: gtk::SelectionMode::None,
+                set_activate_on_single_click: false,
+                set_min_children_per_line: 1,
+                set_max_children_per_line: 2,
+                set_column_spacing: 6,
+                set_row_spacing: 2,
                 set_margin_start: 8,
                 set_margin_end: 8,
-                set_margin_top: 6,
-                set_margin_bottom: 6,
+                set_margin_top: 4,
+                set_margin_bottom: 4,
 
-                #[name(entry)]
-                gtk::SearchEntry {
-                    set_placeholder_text: Some("Find… (/regex/ for regex)"),
-                    set_hexpand: true,
-                    update_property: &[
-                        gtk::accessible::Property::Label("Find in terminal output"),
-                    ],
-                    connect_search_changed[sender] => move |entry| {
-                        sender.input(SearchMsg::Changed(entry.text().to_string()));
-                    },
-                    connect_activate => SearchMsg::Next,
+                gtk::FlowBoxChild {
+                    set_focusable: false,
+                    #[wrap(Some)]
+                    #[name(entry)]
+                    set_child = &gtk::SearchEntry {
+                        set_placeholder_text: Some("Find… (/regex/ for regex)"),
+                        set_hexpand: true,
+                        set_width_chars: 16,
+                        update_property: &[
+                            gtk::accessible::Property::Label("Find in terminal output"),
+                        ],
+                        connect_search_changed[sender] => move |entry| {
+                            sender.input(SearchMsg::Changed(entry.text().to_string()));
+                        },
+                        connect_activate => SearchMsg::Next,
 
-                    add_controller = gtk::EventControllerKey {
-                        set_propagation_phase: gtk::PropagationPhase::Capture,
-                        connect_key_pressed[sender] => move |_, key, _, state| {
-                            use gtk::gdk::{Key, ModifierType};
-                            let message = if key == Key::Escape {
-                                Some(SearchMsg::Close)
-                            } else if matches!(key, Key::Return | Key::KP_Enter)
-                                && state.contains(ModifierType::SHIFT_MASK)
-                            {
-                                Some(SearchMsg::Previous)
-                            } else {
-                                None
-                            };
-                            if let Some(message) = message {
-                                sender.input(message);
-                                gtk::glib::Propagation::Stop
-                            } else {
-                                gtk::glib::Propagation::Proceed
-                            }
+                        add_controller = gtk::EventControllerKey {
+                            set_propagation_phase: gtk::PropagationPhase::Capture,
+                            connect_key_pressed[sender] => move |_, key, _, state| {
+                                use gtk::gdk::{Key, ModifierType};
+                                if matches!(key, Key::Return | Key::KP_Enter)
+                                    && state.contains(ModifierType::SHIFT_MASK)
+                                {
+                                    sender.input(SearchMsg::Previous);
+                                    gtk::glib::Propagation::Stop
+                                } else {
+                                    gtk::glib::Propagation::Proceed
+                                }
+                            },
                         },
                     },
                 },
 
-                #[name(regex_mode)]
-                gtk::Label {
-                    set_text: "regex",
-                    set_visible: false,
-                    add_css_class: "dim-label",
-                    set_tooltip_text: Some("Wrapped in /slashes/: this query is a regular expression"),
-                    update_property: &[
-                        gtk::accessible::Property::Label("Regular expression mode"),
-                    ],
-                },
+                gtk::FlowBoxChild {
+                    set_focusable: false,
+                    #[wrap(Some)]
+                    set_child = &gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 6,
 
-                #[name(case_mode)]
-                gtk::ToggleButton {
-                    set_label: "Aa",
-                    set_focus_on_click: false,
-                    add_css_class: "flat",
-                    set_tooltip_text: Some("Match case"),
-                    update_property: &[
-                        gtk::accessible::Property::Label("Match case"),
-                    ],
-                    connect_toggled[sender] => move |button| {
-                        sender.input(SearchMsg::CaseSensitive(button.is_active()));
+                        #[name(regex_mode)]
+                        gtk::Label {
+                            set_text: "regex",
+                            set_visible: false,
+                            add_css_class: "dim-label",
+                            set_tooltip_text: Some("Wrapped in /slashes/: this query is a regular expression"),
+                            update_property: &[
+                                gtk::accessible::Property::Label("Regular expression mode"),
+                            ],
+                        },
+
+                        #[name(case_mode)]
+                        gtk::ToggleButton {
+                            set_label: "Aa",
+                            set_focus_on_click: false,
+                            add_css_class: "flat",
+                            set_tooltip_text: Some("Match case"),
+                            update_property: &[
+                                gtk::accessible::Property::Label("Match case"),
+                            ],
+                            connect_toggled[sender] => move |button| {
+                                sender.input(SearchMsg::CaseSensitive(button.is_active()));
+                            },
+                        },
+
+                        #[name(status_label)]
+                        gtk::Label {
+                            set_width_chars: 6,
+                            set_max_width_chars: 24,
+                            set_hexpand: true,
+                            set_ellipsize: gtk::pango::EllipsizeMode::End,
+                            set_xalign: 1.0,
+                            add_css_class: "dim-label",
+                        },
+
+                        #[name(previous_button)]
+                        gtk::Button {
+                            set_icon_name: "go-up-symbolic",
+                            set_focus_on_click: false,
+                            set_tooltip_text: Some("Previous match (Shift+Enter)"),
+                            set_sensitive: false,
+                            add_css_class: "flat",
+                            update_property: &[
+                                gtk::accessible::Property::Label("Previous match"),
+                                gtk::accessible::Property::KeyShortcuts("Shift+Enter"),
+                            ],
+                            connect_clicked => SearchMsg::Previous,
+                        },
+
+                        #[name(next_button)]
+                        gtk::Button {
+                            set_icon_name: "go-down-symbolic",
+                            set_focus_on_click: false,
+                            set_tooltip_text: Some("Next match (Enter)"),
+                            set_sensitive: false,
+                            add_css_class: "flat",
+                            update_property: &[
+                                gtk::accessible::Property::Label("Next match"),
+                                gtk::accessible::Property::KeyShortcuts("Enter"),
+                            ],
+                            connect_clicked => SearchMsg::Next,
+                        },
+
+                        gtk::Button {
+                            set_icon_name: "window-close-symbolic",
+                            set_focus_on_click: false,
+                            set_tooltip_text: Some("Close search (Escape)"),
+                            add_css_class: "flat",
+                            update_property: &[
+                                gtk::accessible::Property::Label("Close search"),
+                                gtk::accessible::Property::KeyShortcuts("Escape"),
+                            ],
+                            connect_clicked => SearchMsg::Close,
+                        },
                     },
                 },
+            },
 
-                #[name(status_label)]
-                gtk::Label {
-                    set_width_chars: 14,
-                    set_max_width_chars: 36,
-                    set_ellipsize: gtk::pango::EllipsizeMode::End,
-                    set_xalign: 1.0,
-                    add_css_class: "dim-label",
-                },
-
-                #[name(previous_button)]
-                gtk::Button {
-                    set_icon_name: "go-up-symbolic",
-                    set_focus_on_click: false,
-                    set_tooltip_text: Some("Previous match (Shift+Enter)"),
-                    set_sensitive: false,
-                    add_css_class: "flat",
-                    update_property: &[
-                        gtk::accessible::Property::Label("Previous match"),
-                        gtk::accessible::Property::KeyShortcuts("Shift+Enter"),
-                    ],
-                    connect_clicked => SearchMsg::Previous,
-                },
-
-                #[name(next_button)]
-                gtk::Button {
-                    set_icon_name: "go-down-symbolic",
-                    set_focus_on_click: false,
-                    set_tooltip_text: Some("Next match (Enter)"),
-                    set_sensitive: false,
-                    add_css_class: "flat",
-                    update_property: &[
-                        gtk::accessible::Property::Label("Next match"),
-                        gtk::accessible::Property::KeyShortcuts("Enter"),
-                    ],
-                    connect_clicked => SearchMsg::Next,
-                },
-
-                gtk::Button {
-                    set_icon_name: "window-close-symbolic",
-                    set_tooltip_text: Some("Close search (Escape)"),
-                    add_css_class: "flat",
-                    update_property: &[
-                        gtk::accessible::Property::Label("Close search"),
-                        gtk::accessible::Property::KeyShortcuts("Escape"),
-                    ],
-                    connect_clicked => SearchMsg::Close,
+            add_controller = gtk::EventControllerKey {
+                set_propagation_phase: gtk::PropagationPhase::Capture,
+                connect_key_pressed[sender] => move |_, key, _, _| {
+                    if key == gtk::gdk::Key::Escape {
+                        sender.input(SearchMsg::Close);
+                        gtk::glib::Propagation::Stop
+                    } else {
+                        gtk::glib::Propagation::Proceed
+                    }
                 },
             },
         }
@@ -299,20 +334,12 @@ impl Component for SearchModel {
         let model = Self {
             case_sensitive: false,
             submitted: None,
+            open_generation: 0,
+            remap_steps: None,
+            repaint_after_remap: false,
         };
         let search_root = root.clone();
         let widgets = view_output!();
-        // A concealed GtkSearchBar still measures its revealer's child. It
-        // must not impose Find's desktop width on every workspace page.
-        if let Some(content) = search_root.child() {
-            search_root.set_child(None::<&gtk::Widget>);
-            let scroll = gtk::ScrolledWindow::new();
-            scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
-            scroll.set_min_content_width(1);
-            scroll.set_propagate_natural_width(false);
-            scroll.set_child(Some(&content));
-            search_root.set_child(Some(&scroll));
-        }
         search_root.set_visible(search_root.is_search_mode());
         search_root.connect_search_mode_enabled_notify(|bar| bar.set_visible(bar.is_search_mode()));
         ComponentParts { model, widgets }
@@ -326,22 +353,78 @@ impl Component for SearchModel {
         root: &Self::Root,
     ) {
         match msg {
-            SearchMsg::Toggle | SearchMsg::Open => {
-                let open = matches!(msg, SearchMsg::Open) || !root.is_search_mode();
+            SearchMsg::FocusFromPane if root.is_search_mode() => {
+                // A different pane already rebinds through ActivePaneChanged.
+                widgets.entry.grab_focus();
+                if self.submitted.is_none()
+                    && self.remap_steps.is_none()
+                    && !widgets.entry.text().is_empty()
+                {
+                    apply_status(widgets, &SearchStatus::Searching);
+                    replay_after_reveal(root, sender, self.open_generation, None);
+                }
+            }
+            SearchMsg::Toggle | SearchMsg::Open(_) | SearchMsg::FocusFromPane | SearchMsg::Close => {
+                let open = matches!(msg, SearchMsg::Open(_) | SearchMsg::FocusFromPane)
+                    || (matches!(msg, SearchMsg::Toggle) && !root.is_search_mode());
+                let target = match msg {
+                    SearchMsg::Open(target) => target,
+                    _ => None,
+                };
+                self.open_generation = self.open_generation.wrapping_add(1);
                 self.submitted = None;
-                root.set_search_mode(open);
+                self.remap_steps = target.as_ref().map(|_| Vec::new());
+                self.repaint_after_remap = false;
                 if open {
+                    root.set_search_mode(true);
                     widgets.entry.grab_focus();
                     let query = widgets.entry.text().to_string();
                     sync_regex_mode(widgets, &query);
                     if !query.is_empty() {
                         apply_status(widgets, &SearchStatus::Searching);
+                    }
+                    if !query.is_empty() || target.is_some() {
+                        replay_after_reveal(root, sender, self.open_generation, target);
+                    }
+                } else {
+                    let restore_terminal_focus = search_has_focus(root);
+                    apply_status(widgets, &SearchStatus::Idle);
+                    root.set_search_mode(false);
+                    let _ = sender.output(SearchOutput::Closed {
+                        restore_terminal_focus,
+                    });
+                }
+            }
+            SearchMsg::ReplayAfterReveal(generation) => {
+                if generation == self.open_generation
+                    && root.is_search_mode()
+                    && self.submitted.is_none()
+                {
+                    let steps = self.remap_steps.take();
+                    self.repaint_after_remap = steps.is_some();
+                    let steps = steps.unwrap_or_default();
+                    let query = widgets.entry.text().to_string();
+                    if !query.is_empty() || !steps.is_empty() {
                         self.submitted = Some((query.clone(), self.case_sensitive));
                         emit_changed(&sender, query, self.case_sensitive);
                     }
-                } else {
+                    for step in steps {
+                        let _ = sender.output(step);
+                    }
+                }
+            }
+            SearchMsg::RepaintAfterReveal(generation, target) => {
+                if generation == self.open_generation
+                    && self.repaint_after_remap
+                    && root.is_search_mode()
+                    && search_has_focus(root)
+                {
+                    let _ = sender.output(SearchOutput::RepaintAfterReveal(target));
+                }
+            }
+            SearchMsg::CancelReveal(generation) => {
+                if generation == self.open_generation && self.remap_steps.take().is_some() {
                     apply_status(widgets, &SearchStatus::Idle);
-                    let _ = sender.output(SearchOutput::Closed);
                 }
             }
             SearchMsg::Changed(query) => {
@@ -350,7 +433,8 @@ impl Component for SearchModel {
                 // not reinstall highlights after SearchOutput::Closed.
                 if !root.is_search_mode()
                     || query != widgets.entry.text().as_str()
-                    || !submit_query(&mut self.submitted, &query, self.case_sensitive)
+                    || (self.remap_steps.is_none()
+                        && !submit_query(&mut self.submitted, &query, self.case_sensitive))
                 {
                     return;
                 }
@@ -363,26 +447,34 @@ impl Component for SearchModel {
                         &SearchStatus::Searching
                     },
                 );
-                emit_changed(&sender, query, self.case_sensitive);
+                if self.remap_steps.is_none() {
+                    self.repaint_after_remap = false;
+                    emit_changed(&sender, query, self.case_sensitive);
+                }
             }
             SearchMsg::CaseSensitive(case_sensitive) => {
                 if self.case_sensitive == case_sensitive {
                     return;
                 }
                 self.case_sensitive = case_sensitive;
+                self.repaint_after_remap = false;
                 // A queued toggle can arrive after Close. Retain the option
                 // for reopening, but never restart a hidden backend search.
                 if !root.is_search_mode() {
                     return;
                 }
                 let query = widgets.entry.text().to_string();
-                if !query.is_empty() {
+                if !query.is_empty() && self.remap_steps.is_none() {
                     apply_status(widgets, &SearchStatus::Searching);
                     self.submitted = Some((query.clone(), case_sensitive));
                     emit_changed(&sender, query, case_sensitive);
                 }
             }
             SearchMsg::ActivePaneChanged => {
+                self.repaint_after_remap = false;
+                if self.remap_steps.take().is_some() {
+                    self.open_generation = self.open_generation.wrapping_add(1);
+                }
                 self.submitted = None;
                 let query = widgets.entry.text().to_string();
                 let (status, replay) = pane_transition(root.is_search_mode(), &query);
@@ -394,12 +486,22 @@ impl Component for SearchModel {
                 }
             }
             SearchMsg::Status(status) => {
-                if root.is_search_mode() {
+                if root.is_search_mode() && self.remap_steps.is_none() {
                     apply_status(widgets, &status);
                 }
             }
             SearchMsg::Next | SearchMsg::Previous => {
                 if root.is_search_mode() {
+                    let output = if matches!(msg, SearchMsg::Next) {
+                        SearchOutput::Next
+                    } else {
+                        SearchOutput::Previous
+                    };
+                    if let Some(steps) = self.remap_steps.as_mut() {
+                        steps.push(output);
+                        return;
+                    }
+                    self.repaint_after_remap = false;
                     // Enter and Shift+Enter can precede GTK's delayed search-changed.
                     // Flush the visible query before navigation, then ignore its
                     // eventual duplicate notification so it cannot reset the hit.
@@ -409,22 +511,64 @@ impl Component for SearchModel {
                         apply_status(widgets, &SearchStatus::Searching);
                         emit_changed(&sender, query, self.case_sensitive);
                     }
-                    let output = if matches!(msg, SearchMsg::Next) {
-                        SearchOutput::Next
-                    } else {
-                        SearchOutput::Previous
-                    };
                     let _ = sender.output(output);
                 }
             }
-            SearchMsg::Close => {
-                self.submitted = None;
-                apply_status(widgets, &SearchStatus::Idle);
-                root.set_search_mode(false);
-                let _ = sender.output(SearchOutput::Closed);
-            }
         }
     }
+}
+
+fn search_has_focus(bar: &gtk::SearchBar) -> bool {
+    bar.root()
+        .and_then(|root| root.focus())
+        .is_some_and(|focus| focus.is_ancestor(bar))
+}
+
+fn replay_after_reveal(
+    root: &gtk::SearchBar,
+    sender: ComponentSender<SearchModel>,
+    generation: u64,
+    target: Option<(u64, Weak<crate::block_view::TermView>)>,
+) {
+    let revealer = root.first_child().and_downcast::<gtk::Revealer>();
+    let previous_grid = std::cell::Cell::new(None);
+    let replay_grid = std::cell::Cell::new(None);
+    let began = std::time::Instant::now();
+    // GtkSearchBar grows over several frames. Give the terminal one more
+    // layout tick after the reveal ends before capturing the Find grid.
+    root.add_tick_callback(move |bar, _| {
+        if !bar.is_search_mode() {
+            return gtk::glib::ControlFlow::Break;
+        }
+        let revealed = revealer.as_ref().is_none_or(gtk::Revealer::is_child_revealed);
+        let grid = if let Some((_, target)) = target.as_ref() {
+            let Some(view) = target.upgrade().filter(|_| search_has_focus(bar)) else {
+                sender.input(SearchMsg::CancelReveal(generation));
+                return gtk::glib::ControlFlow::Break;
+            };
+            if began.elapsed() > std::time::Duration::from_secs(2) {
+                if replay_grid.get().is_none() {
+                    sender.input(SearchMsg::CancelReveal(generation));
+                }
+                return gtk::glib::ControlFlow::Break;
+            }
+            revealed.then(|| view.published_find_reveal_grid()).flatten()
+        } else {
+            revealed.then_some((0, 0))
+        };
+        if previous_grid.replace(grid) == grid && grid.is_some() && replay_grid.get() != grid {
+            let old = replay_grid.replace(grid);
+            if old.is_none() {
+                sender.input(SearchMsg::ReplayAfterReveal(generation));
+                if target.is_none() {
+                    return gtk::glib::ControlFlow::Break;
+                }
+            } else if let Some((pane_id, _)) = target.as_ref() {
+                sender.input(SearchMsg::RepaintAfterReveal(generation, *pane_id));
+            }
+        }
+        gtk::glib::ControlFlow::Continue
+    });
 }
 
 /// Deduplicate only within the current open pane. Closing or changing panes

@@ -144,6 +144,7 @@ pub enum TerminalInput {
     /// query as a regex; otherwise it is matched literally. `case_sensitive`
     /// is off by default (`Aa` in the find bar).
     SearchSet(String, bool, bool),
+    SearchRepaintAfterReveal,
     SearchNext,
     SearchPrev,
     SearchClear,

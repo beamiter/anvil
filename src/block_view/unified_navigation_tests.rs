@@ -303,15 +303,16 @@ fn unified_navigation_preserves_native_ownership_and_follows_live() {
 
     // The toolbar has its own allocation at every width, above the VTE. Use
     // the existing optional native screenshot pattern for visual review.
-    for (name, width) in [("wide", 900), ("narrow", 360)] {
+    for (name, width) in [("wide", 900), ("narrow", 360), ("split-width", 128)] {
+        view.set_unified_navigation_split(name == "split-width");
         window.set_default_size(width, 600);
         wait_until(|| window.width() <= width + 8 && grid_matches_pty(&view));
         let nav = bar.root.compute_bounds(&window).expect("mapped navigation");
         let terminal = view.vte().compute_bounds(&window).expect("mapped VTE");
-        assert!(
-            nav.height() > 0.0 && nav.height() < 60.0,
-            "compact independent row: {nav:?}"
-        );
+        assert!(nav.height() > 0.0, "allocated toolbar: {nav:?}");
+        if name != "split-width" {
+            assert!(nav.height() < 60.0, "compact toolbar: {nav:?}");
+        }
         assert!(
             nav.y() + nav.height() <= terminal.y() + 1.0,
             "toolbar must not overlay terminal text"
@@ -323,7 +324,7 @@ fn unified_navigation_preserves_native_ownership_and_follows_live() {
             bar.root.measure(gtk::Orientation::Horizontal, -1),
             view.root.measure(gtk::Orientation::Horizontal, -1), view.block_scroll.measure(gtk::Orientation::Horizontal, -1)
         );
-        for button in [
+        let bounds = [
             &bar.previous,
             &bar.next,
             &bar.find,
@@ -331,9 +332,17 @@ fn unified_navigation_preserves_native_ownership_and_follows_live() {
             &bar.copy,
             &bar.compare,
             &bar.live,
-        ] {
-            let bounds = button.compute_bounds(&window).unwrap();
-            assert!(bounds.x() >= 0.0 && bounds.x() + bounds.width() <= window.width() as f32);
+        ]
+        .map(|button| button.compute_bounds(&window).expect("mapped action"));
+        for action in &bounds {
+            assert!(action.x() >= 0.0 && action.x() + action.width() <= window.width() as f32);
+            assert!(action.y() >= nav.y() && action.y() + action.height() <= terminal.y());
+        }
+        if name == "wide" {
+            assert!(bounds.iter().all(|action| action.y() == bounds[0].y()));
+        } else if name == "split-width" {
+            assert!(bounds.last().unwrap().y() > bounds[0].y());
+            assert!(bar.find.grab_focus() && owns_focus(&window, &bar.find));
         }
         assert_eq!(
             view.pty.test_slave_winsize(),

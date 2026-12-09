@@ -4,8 +4,208 @@
 //! helpers out of the component lifecycle implementation.
 
 use super::*;
+use std::cell::Cell;
+
+#[derive(Clone)]
+pub(crate) struct TabRowReveal {
+    strips: [glib::WeakRef<gtk::Box>; 2],
+    navigation: glib::WeakRef<gtk::ScrolledWindow>,
+    active: Rc<Cell<Option<u64>>>,
+    pending: Rc<Cell<bool>>,
+}
+
+impl TabRowReveal {
+    pub(crate) fn new(
+        strips: [&gtk::Box; 2],
+        tab_scrollers: [&gtk::ScrolledWindow; 2],
+        navigation: &gtk::ScrolledWindow,
+    ) -> Self {
+        let reveal = Self {
+            strips: strips.map(|strip| strip.downgrade()),
+            navigation: navigation.downgrade(),
+            active: Rc::new(Cell::new(None)),
+            pending: Rc::new(Cell::new(false)),
+        };
+        for strip in strips {
+            let reveal = reveal.clone();
+            strip.connect_map(move |_| reveal.schedule());
+        }
+        for scroller in tab_scrollers.into_iter().chain([navigation]) {
+            let adjustment = scroller.vadjustment();
+            let page = Cell::new(adjustment.page_size());
+            let reveal = reveal.clone();
+            adjustment.connect_changed(move |adjustment| {
+                // A new viewport height can clip the active row. Scrolling
+                // itself must leave the user's reading position alone.
+                if page.replace(adjustment.page_size()) != adjustment.page_size() {
+                    reveal.schedule();
+                }
+            });
+        }
+        reveal
+    }
+
+    fn update(&self, active: Option<u64>, rebuilt: bool) {
+        if self.active.replace(active) != active || rebuilt {
+            self.schedule();
+        }
+    }
+
+    fn schedule(&self) {
+        let Some(window) = self
+            .navigation
+            .upgrade()
+            .and_then(|navigation| navigation.root().and_downcast::<gtk::Window>())
+        else {
+            return;
+        };
+        if self.pending.replace(true) {
+            return;
+        }
+        let reveal = self.clone();
+        let after_layout = Cell::new(false);
+        window.add_tick_callback(move |window, _| {
+            if !after_layout.replace(true) {
+                return glib::ControlFlow::Continue;
+            }
+            reveal.pending.set(false);
+            // A focused search or file editor takes priority over a tab row
+            // when expanding or resizing the shared navigation viewport.
+            if let Some(editor) = reveal.focused_navigation_editor(window) {
+                reveal_widget(&editor, true);
+                return glib::ControlFlow::Break;
+            }
+            if let Some(active) = reveal.active.get() {
+                let name = format!("tab-{active}");
+                for strip in reveal.strips.iter().filter_map(glib::WeakRef::upgrade) {
+                    if !strip.is_mapped() {
+                        continue;
+                    }
+                    let mut row = strip.first_child();
+                    while let Some(widget) = row {
+                        if let Some(button) = widget.first_child().filter(|child| {
+                            child.is_mapped() && child.widget_name() == name
+                        }) {
+                            reveal_widget(&button, false);
+                            break;
+                        }
+                        row = widget.next_sibling();
+                    }
+                }
+            }
+            glib::ControlFlow::Break
+        });
+    }
+
+    fn focused_navigation_editor(&self, window: &gtk::Window) -> Option<gtk::Widget> {
+        let navigation = self.navigation.upgrade()?;
+        let focus = gtk::prelude::RootExt::focus(window)?;
+        if !focus.is_mapped()
+            || !focus.is::<gtk::Editable>()
+            || !crate::widget_is_within(focus.clone(), navigation.upcast_ref())
+        {
+            return None;
+        }
+        // The text delegate can sit inside an internal container. Reveal
+        // the whole entry, including the padding around its delegate.
+        std::iter::successors(Some(focus.clone()), gtk::prelude::WidgetExt::parent)
+            .take_while(|widget| widget != navigation.upcast_ref::<gtk::Widget>())
+            .find(|widget| widget.is::<gtk::Entry>() || widget.is::<gtk::SearchEntry>())
+            .or(Some(focus))
+    }
+}
+
+pub(crate) fn reveal_widget(row: &gtk::Widget, editor: bool) {
+    // A list viewport can be inside the scrolling navigation column. Measure
+    // before either adjustment moves, since GTK applies both next frame.
+    let mut viewports = Vec::new();
+    let mut parent = row.parent();
+    while let Some(widget) = parent {
+        parent = widget.parent();
+        let Some(viewport) = widget.downcast_ref::<gtk::Viewport>() else {
+            continue;
+        };
+        if let (Some(bounds), Some(adjustment)) =
+            (row.compute_bounds(viewport), viewport.vadjustment())
+        {
+            if bounds.height() > 0.0 && adjustment.page_size() > 0.0 {
+                viewports.push((adjustment, f64::from(bounds.y()), f64::from(bounds.height())));
+            }
+        }
+    }
+    let mut inner_scroll = 0.0;
+    for (adjustment, top, height) in viewports {
+        let page = adjustment.page_size();
+        let old = adjustment.value();
+        let lower = adjustment.lower();
+        let upper = (adjustment.upper() - page).max(lower);
+        let inset = if editor {
+            // Keep the entry border and focus ring clear of the clipping
+            // edge when the viewport has room around the focused field.
+            height.min(((page - height) / 2.0).max(0.0))
+        } else {
+            0.0
+        };
+        let shift = row_reveal_delta(top - inner_scroll - inset, height + 2.0 * inset, page);
+        let new = (old + shift).clamp(lower, upper);
+        if (new - old).abs() >= 0.5 {
+            adjustment.set_value(new);
+            inner_scroll += adjustment.value() - old;
+        }
+    }
+}
+
+fn row_reveal_delta(top: f64, height: f64, page: f64) -> f64 {
+    let bottom = top + height;
+    if height <= page {
+        0.0_f64.clamp(bottom - page, top)
+    } else if bottom <= 0.0 || top >= page {
+        top
+    } else {
+        0.0
+    }
+}
 
 impl AppModel {
+    pub(crate) fn toggle_sidebar(&mut self) {
+        if self.shell.navigation_can_dock() {
+            self.set_sidebar_visible(!self.sidebar_visible, true);
+        } else {
+            self.shell.toggle_navigation_drawer();
+        }
+    }
+
+    pub(crate) fn open_agent_sessions(&mut self) {
+        self.apply_sidebar_view(config::SidebarView::Tabs, false);
+        if self.shell.navigation_can_dock() {
+            self.set_sidebar_visible(true, false);
+        } else {
+            self.shell.show_navigation_drawer();
+        }
+        if self.agent_workspace_expander.is_mapped() {
+            self.agent_workspace_expander.set_expanded(true);
+            self.session_sidebar.focus_search();
+            self.tab_row_reveal.schedule();
+        }
+    }
+
+    pub(crate) fn open_tab_filter(&mut self) {
+        let docked = self.shell.navigation_can_dock();
+        if docked {
+            self.set_sidebar_visible(true, false);
+            self.config.borrow_mut().sidebar_visible = true;
+        }
+        self.apply_sidebar_view(config::SidebarView::Tabs, true);
+        if !docked {
+            self.shell.show_navigation_drawer();
+        }
+        if self.terminals_expander.is_mapped() {
+            self.terminals_expander.set_expanded(true);
+            self.tab_filter_control.emit(sidebar::TabFilterMsg::Focus);
+            self.tab_row_reveal.schedule();
+        }
+    }
+
     /// Apply sidebar visibility and optionally persist the user's choice.
     pub(crate) fn set_sidebar_visible(&mut self, visible: bool, persist: bool) {
         if persist {
@@ -310,6 +510,7 @@ impl AppModel {
                 ..row
             })
             .collect();
+        let active = rows.iter().find(|row| row.active).map(|row| row.id);
         let rows_rebuilt = apply_tab_rows(&mut self.tab_rows, rows);
         let mirror_rebuilt = apply_tab_rows(&mut self.sidebar_tab_rows, mirror_rows);
         // A removed/replaced row may disappear without GTK delivering `leave`.
@@ -320,6 +521,7 @@ impl AppModel {
         }
 
         self.sync_tab_bar_visibility();
+        self.tab_row_reveal.update(active, rows_rebuilt || mirror_rebuilt);
         if persist {
             self.persist_session();
         }
@@ -369,7 +571,16 @@ fn same_row_ids(
 
 #[cfg(test)]
 mod tests {
-    use super::same_row_ids;
+    use super::{row_reveal_delta, same_row_ids};
+
+    #[test]
+    fn tab_reveal_moves_only_for_clipped_rows() {
+        assert_eq!(row_reveal_delta(20.0, 32.0, 120.0), 0.0);
+        assert_eq!(row_reveal_delta(-8.0, 32.0, 120.0), -8.0);
+        assert_eq!(row_reveal_delta(105.0, 32.0, 120.0), 17.0);
+        assert_eq!(row_reveal_delta(-8.0, 140.0, 120.0), 0.0);
+        assert_eq!(row_reveal_delta(150.0, 140.0, 120.0), 150.0);
+    }
 
     #[test]
     fn presentation_sync_keeps_hover_but_identity_changes_require_rebuild() {

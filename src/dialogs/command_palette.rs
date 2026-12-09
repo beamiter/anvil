@@ -9,6 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use super::scroll_row_into_view;
 use crate::command_history::CommandHistoryRecord;
 use crate::keybindings::{Action, KeybindingMap};
 use crate::palette::{self as palette_data, Accept, Entry, PaletteMode, Query};
@@ -97,7 +98,7 @@ pub(crate) enum PaletteMsg {
         /// these into its persisted snapshot only when the dialog opens.
         live_history: Vec<String>,
     },
-    Search(u64, String),
+    Search(u64),
     /// The shared workflow cache was replaced in the app model. Rebuild only
     /// when this dialog is still presented; a closed palette will consume the
     /// same cache the next time it opens.
@@ -122,7 +123,7 @@ pub(crate) enum PaletteOutput {
     AsciiOrganismHello(Option<u64>),
     InspectAsciiOrganism(Option<u64>),
     SetVteCompanionExpanded(Option<u64>, bool),
-    TypeCommand(String),
+    TypeCommand(String, Option<u64>),
     AskAi(String),
     RunWorkflow(PathBuf, Option<u64>),
 }
@@ -269,9 +270,9 @@ impl Component for PaletteModel {
                     gtk::SearchEntry {
                         set_hexpand: true,
                         set_margin_all: 12,
-                        connect_search_changed[sender, generation = model.opening.active.clone()] => move |entry| {
+                        connect_search_changed[sender, generation = model.opening.active.clone()] => move |_| {
                             if let Some(generation) = generation.get() {
-                                sender.input(PaletteMsg::Search(generation, entry.text().to_string()));
+                                sender.input(PaletteMsg::Search(generation));
                             }
                         },
                     },
@@ -321,7 +322,7 @@ impl Component for PaletteModel {
                         add_css_class: "dialog-footer-hints",
 
                         gtk::Label {
-                            set_label: "↑↓ Navigate  ·  ↵ Run  ·  Esc Close",
+                            set_label: "↑↓ Navigate  ·  ↵ Select  ·  Esc Close",
                             set_hexpand: true,
                             set_xalign: 0.0,
                         },
@@ -343,15 +344,15 @@ impl Component for PaletteModel {
             add_controller = gtk::EventControllerKey {
                 set_name: Some("anvil-palette-keyboard"),
                 set_propagation_phase: gtk::PropagationPhase::Capture,
-                connect_key_pressed[sender, generation = model.opening.active.clone()] => move |_, key, _, state| {
+                connect_key_pressed[sender, generation = model.opening.active.clone(), keybindings = model.keybindings.clone()] => move |_, key, _, state| {
                     let Some(generation) = generation.get() else {
                         return gtk::glib::Propagation::Proceed;
                     };
                     use gtk::gdk::{Key, ModifierType};
-                    let close_shortcut = matches!(key, Key::P | Key::p)
-                        && state.contains(
-                            ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK
-                        );
+                    let close_shortcut = crate::keybindings::chord_from_gdk(key, state)
+                        .is_some_and(|chord| {
+                            keybindings.borrow().lookup(&chord) == Some(Action::ToggleCommandPalette)
+                        });
                     let ctrl_only = state.contains(ModifierType::CONTROL_MASK)
                         && !state.intersects(
                             ModifierType::SHIFT_MASK
@@ -360,6 +361,7 @@ impl Component for PaletteModel {
                         );
                     let message = match key {
                         Key::Escape => Some(PaletteMsg::Close(generation)),
+                        _ if close_shortcut => Some(PaletteMsg::Close(generation)),
                         Key::Return | Key::KP_Enter => Some(PaletteMsg::AcceptSelected(generation)),
                         Key::Down => Some(PaletteMsg::Move(generation, 1)),
                         Key::Up => Some(PaletteMsg::Move(generation, -1)),
@@ -369,7 +371,6 @@ impl Component for PaletteModel {
                         Key::p | Key::P if ctrl_only => Some(PaletteMsg::Move(generation, -1)),
                         Key::Home if ctrl_only => Some(PaletteMsg::Move(generation, i32::MIN)),
                         Key::End if ctrl_only => Some(PaletteMsg::Move(generation, i32::MAX)),
-                        _ if close_shortcut => Some(PaletteMsg::Close(generation)),
                         _ => None,
                     };
                     if let Some(message) = message {
@@ -422,7 +423,7 @@ impl Component for PaletteModel {
         root: &Self::Root,
     ) {
         let generation = match &msg {
-            PaletteMsg::Search(generation, _)
+            PaletteMsg::Search(generation)
             | PaletteMsg::Activate(generation, _)
             | PaletteMsg::Move(generation, _)
             | PaletteMsg::AcceptSelected(generation)
@@ -478,11 +479,7 @@ impl Component for PaletteModel {
                     self.spawn_admitted_history_load(request, &sender, widgets);
                 }
             }
-            PaletteMsg::Search(_, query) => {
-                self.query = query;
-                self.rebuild_rows();
-                self.select_first(widgets);
-            }
+            PaletteMsg::Search(_) => self.refresh_filter(widgets),
             PaletteMsg::WorkflowsChanged => {
                 if root.parent().is_some() && query_uses_workflows(&self.query, self.mode) {
                     self.rebuild_preserving_selection(widgets);
@@ -519,6 +516,7 @@ impl Component for PaletteModel {
             }
             PaletteMsg::Activate(_, accept) => self.accept(accept, &sender, root, widgets),
             PaletteMsg::Move(_, delta) => {
+                self.refresh_filter(widgets);
                 let len = self.rows.len() as i32;
                 if len == 0 {
                     return;
@@ -535,14 +533,7 @@ impl Component for PaletteModel {
                 }
             }
             PaletteMsg::AcceptSelected(_) => {
-                // SearchEntry's delayed Search message may still be pending.
-                // Refresh model and rows synchronously before resolving Enter.
-                let query = widgets.filter_entry.text().to_string();
-                if self.query != query {
-                    self.query = query;
-                    self.rebuild_rows();
-                    self.select_first(widgets);
-                }
+                self.refresh_filter(widgets);
                 let Some(row) = widgets.list_box.selected_row() else {
                     return;
                 };
@@ -588,6 +579,18 @@ impl PaletteModel {
                 widgets.history_status.set_visible(true);
             }
         }
+    }
+
+    // On a keyboard action, apply any text still waiting on the delayed
+    // search signal. Ignore its subsequent refresh so navigation stays put.
+    fn refresh_filter(&mut self, widgets: &PaletteModelWidgets) {
+        let query = widgets.filter_entry.text();
+        if self.query == query.as_str() {
+            return;
+        }
+        self.query = query.to_string();
+        self.rebuild_rows();
+        self.select_first(widgets);
     }
 
     fn rebuild_rows(&mut self) {
@@ -682,7 +685,7 @@ impl PaletteModel {
                 PaletteOutput::SetVteCompanionExpanded(workflow_target, false)
             }
             Accept::Action(action) => PaletteOutput::Action(action),
-            Accept::TypeCommand(command) => PaletteOutput::TypeCommand(command),
+            Accept::TypeCommand(command) => PaletteOutput::TypeCommand(command, workflow_target),
             Accept::AskAi(query) => PaletteOutput::AskAi(query),
             Accept::RunWorkflow(path) => PaletteOutput::RunWorkflow(path, workflow_target),
         };
@@ -735,26 +738,6 @@ fn placeholder(mode: PaletteMode) -> &'static str {
         PaletteMode::History => "Search history…  (> commands, : workflows, ? AI)",
         PaletteMode::Ai => "Describe what you want…",
         PaletteMode::Workflows => "Search workflows…  (> commands, @ history)",
-    }
-}
-
-fn scroll_row_into_view(
-    scroll: &gtk::ScrolledWindow,
-    list_box: &gtk::ListBox,
-    row: &gtk::ListBoxRow,
-) {
-    let Some(bounds) = row.compute_bounds(list_box) else {
-        return;
-    };
-    let adj = scroll.vadjustment();
-    let top = f64::from(bounds.y());
-    let bottom = f64::from(bounds.y() + bounds.height());
-    let view_top = adj.value();
-    let view_bottom = view_top + adj.page_size();
-    if top < view_top {
-        adj.set_value(top);
-    } else if bottom > view_bottom {
-        adj.set_value((bottom - adj.page_size()).max(adj.lower()));
     }
 }
 
@@ -1025,23 +1008,41 @@ mod tests {
     }
 
     #[test]
-    fn enter_refreshes_model_and_rows_before_resolving_selection() {
+    fn keyboard_actions_refresh_model_and_rows_before_resolving_selection() {
         // This checks the Relm handler wiring without constructing GTK widgets.
         // It does not claim native event-loop or factory-widget integration.
         let source = include_str!("command_palette.rs");
-        let enter = source
-            .split_once("PaletteMsg::AcceptSelected(_) => {")
+        let refresh = source
+            .split_once("    fn refresh_filter(")
             .unwrap()
             .1
-            .split_once("PaletteMsg::Close(_) => {")
+            .split_once("    fn rebuild_rows(")
             .unwrap()
             .0;
-        let input = enter.find("widgets.filter_entry.text()").unwrap();
-        let model = enter.find("self.query = query;").unwrap();
-        let rows = enter.find("self.rebuild_rows();").unwrap();
-        let selection = enter.find("widgets.list_box.selected_row()").unwrap();
-        let activation = enter.find("self.accept(accept,").unwrap();
-        assert!(input < model && model < rows && rows < selection && selection < activation);
+        let input = refresh.find("widgets.filter_entry.text()").unwrap();
+        let unchanged = refresh.find("self.query == query.as_str()").unwrap();
+        let model = refresh.find("self.query = query.to_string();").unwrap();
+        let rows = refresh.find("self.rebuild_rows();").unwrap();
+        assert!(input < unchanged && unchanged < model && model < rows);
+
+        for (start, end, action) in [
+            (
+                "PaletteMsg::Move(_, delta) => {",
+                "PaletteMsg::AcceptSelected(_) => {",
+                "widgets.list_box.select_row(",
+            ),
+            (
+                "PaletteMsg::AcceptSelected(_) => {",
+                "PaletteMsg::Close(_) => {",
+                "self.accept(accept,",
+            ),
+        ] {
+            let arm = source.split_once(start).unwrap().1.split_once(end).unwrap().0;
+            let refresh = arm.find("self.refresh_filter(widgets)").unwrap();
+            let selection = arm.find(".selected_row()").unwrap();
+            let action = arm.find(action).unwrap();
+            assert!(refresh < selection && selection < action, "{start}");
+        }
     }
 
     fn history_request(generation: u64) -> HistoryLoadRequest {

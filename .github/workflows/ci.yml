@@ -129,6 +129,13 @@ jobs:
               /usr/bin/python3 -B scripts/test-shared-find-native.py target/release/anvil \
               --mode "$mode" --legacy-environment
           done
+      - name: Verify Files focus when the active terminal tab exits
+        if: ${{ !cancelled() }}
+        run: |
+          core=$(python3 scripts/shared-core-path.py)
+          dbus-run-session -- xvfb-run -a --server-args='-screen 0 1440x1100x24 -nolisten tcp' \
+            env PYTHONPATH="$core/crates/jterm_gtk_view/tests" \
+            /usr/bin/python3 -B scripts/test-workspace-focus-native.py target/release/anvil
       - name: Verify native selection between completed and running terminal surfaces
         if: ${{ !cancelled() }}
         run: |

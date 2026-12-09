@@ -215,6 +215,15 @@ impl SharedActiveTerminal {
         self.terminal.highlight_find(frame, hits, None);
     }
 
+    pub(super) fn repaint_find(
+        &self,
+        frame: &FindFrame,
+        hits: Rc<[FindMatch]>,
+        current: Option<usize>,
+    ) -> bool {
+        self.terminal.highlight_find(frame, hits, current)
+    }
+
     pub(super) fn clear_find(&self) {
         self.terminal.clear_find();
     }
@@ -271,6 +280,15 @@ impl SharedActiveTerminal {
 
     pub(super) fn grid_size(&self) -> (u16, u16) {
         self.terminal.pane().grid_size()
+    }
+
+    pub(super) fn has_published_grid(&self, grid: (u16, u16)) -> bool {
+        self.grid_size() == grid
+            && self.terminal.inspect(|terminal| {
+                terminal.frame().is_ok_and(|frame| {
+                    (frame.cols(), frame.rows().len()) == (usize::from(grid.0), usize::from(grid.1))
+                })
+            })
     }
 
     pub(super) fn fit_grid(&self, width: i32, height: i32) -> (u16, u16) {

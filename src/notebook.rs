@@ -786,6 +786,7 @@ pub(crate) struct NotebookInit {
     pub(crate) parent: adw::ApplicationWindow,
     pub(crate) safe_mode: bool,
     pub(crate) configured_shell: Vec<String>,
+    pub(crate) keybindings: Rc<RefCell<crate::keybindings::KeybindingMap>>,
 }
 
 pub(crate) struct NotebookModel {
@@ -837,6 +838,26 @@ impl Component for NotebookModel {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
+        // The modal owns its keyboard path before the workspace shortcuts.
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let keybindings = init.keybindings;
+        keys.connect_key_pressed(move |controller, key, _, state| {
+            let action = crate::keybindings::chord_from_gdk(key, state)
+                .and_then(|chord| keybindings.borrow().lookup(&chord));
+            let focused = controller.widget().and_then(|dialog| {
+                let focus = dialog.root()?.focus()?;
+                crate::widget_is_within(focus.clone(), &dialog).then_some(focus)
+            });
+            if action.zip(focused).is_some_and(|(action, focus)| {
+                crate::handle_native_editor_clipboard(action, &focus, None)
+            }) {
+                gtk::glib::Propagation::Stop
+            } else {
+                gtk::glib::Propagation::Proceed
+            }
+        });
+        root.add_controller(keys);
         let model = Self {
             parent: init.parent,
             safe_mode: init.safe_mode,

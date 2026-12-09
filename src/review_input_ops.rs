@@ -15,6 +15,35 @@ fn local_review_issue(text: &str) -> Option<&'static str> {
 }
 
 impl AppModel {
+    pub(crate) fn recall_palette_history(
+        &mut self,
+        pane_id: Option<u64>,
+        command: &str,
+        sender: &ComponentSender<AppModel>,
+    ) {
+        let Some((pane_id, (tab, pane))) = pane_id
+            .and_then(|pane_id| self.find_pane(pane_id).map(|location| (pane_id, location)))
+        else {
+            self.show_toast("The terminal for this history entry has closed.");
+            return;
+        };
+        // The review gate must accept the text before changing workspaces.
+        // The terminal component receives the queued insertion and focus after
+        // this update has made the destination visible.
+        if !self.insert_review_text_into_pane(pane_id, command) {
+            return;
+        }
+        if tab == self.active {
+            self.show_terminal_workspace();
+        } else {
+            self.select_tab(self.tabs[tab].id, sender);
+        }
+        let current = self.tabs[tab].active_pane;
+        if pane != current {
+            self.cycle_pane_focus(pane as i32 - current as i32);
+        }
+    }
+
     /// Insert printable, single-line text without submitting it. Centralizing
     /// this boundary prevents a history entry, workflow parameter, file name,
     /// or model response from smuggling Enter or a terminal escape into a PTY.

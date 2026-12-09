@@ -258,8 +258,39 @@ struct SharedFind {
     hits: Rc<[jterm_gtk_view::FindMatch]>,
 }
 
+// The published GTK dependency cannot prove retained Find identity yet. Its
+// eventual inherent method takes precedence when that dependency is updated.
+#[cfg(anvil_shared_terminal)]
+#[allow(dead_code)]
+trait RetainedFindCompatibility {
+    fn same_retained_occurrence(&self, later: &Self) -> bool;
+}
+
+#[cfg(anvil_shared_terminal)]
+impl RetainedFindCompatibility for jterm_gtk_view::FindMatch {
+    fn same_retained_occurrence(&self, _later: &Self) -> bool {
+        false
+    }
+}
+
 #[cfg(anvil_shared_terminal)]
 impl SharedFind {
+    fn surface(count: usize, complete: bool) -> FindSurface {
+        FindSurface {
+            block_id: 0,
+            block_index: 0,
+            is_output: true,
+            is_live: true,
+            count,
+            vte_cursor: None,
+            pending_replay: None,
+            complete,
+            initial_wrap: false,
+            wrap_before: None,
+            render_stamp: super::blocks::NEUTRAL_RENDER_STAMP,
+        }
+    }
+
     fn scan(
         terminal: Rc<super::SharedActiveTerminal>,
         scope: FindScope,
@@ -1836,19 +1867,7 @@ impl TermView {
                 match_limited = count >= limit;
                 scan_limited = !match_limited && incomplete;
                 if count > 0 {
-                    surfaces.push(FindSurface {
-                        block_id: 0,
-                        block_index: 0,
-                        is_output: true,
-                        is_live: true,
-                        count,
-                        vte_cursor: None,
-                        pending_replay: None,
-                        complete: !(match_limited || scan_limited),
-                        initial_wrap: false,
-                        wrap_before: None,
-                        render_stamp: super::blocks::NEUTRAL_RENDER_STAMP,
-                    });
+                    surfaces.push(SharedFind::surface(count, !(match_limited || scan_limited)));
                     total += count;
                     find.terminal.highlight_find(&find.frame, find.hits.clone());
                 }
@@ -2004,6 +2023,48 @@ impl TermView {
             capped,
             scan_limited,
         })
+    }
+
+    /// Repaint the mounted grid after a workspace reveal changes its size.
+    /// Unlike normal navigation this sends no scroll target to the PTY view.
+    #[cfg(anvil_shared_terminal)]
+    pub(crate) fn repaint_remounted_find(&self) -> Option<FindProgress> {
+        let scope = self.find_scope();
+        let (terminal, pattern, occurrence) = {
+            let state = self.find_state.borrow();
+            let find = state.shared.as_ref()?;
+            if !self.is_unified()
+                || state.invalidated
+                || state.scope != Some(scope)
+                || find.terminal.find_is_current(&find.frame)
+            {
+                return None;
+            }
+            (find.terminal.clone(), state.command_pattern.clone()?, state.cursor.occurrence)
+        };
+        let stamp = self.live_find_stamp();
+        let (find, incomplete) = SharedFind::scan(
+            terminal, scope, &pattern, &mut FindScanBudget::new(), FIND_MATCH_LIMIT,
+        )?;
+        let total = find.hits.len();
+        let current = total.checked_sub(1).map(|last| occurrence.min(last));
+        if !find.terminal.repaint_find(&find.frame, find.hits.clone(), current) {
+            return None;
+        }
+        let capped = total >= FIND_MATCH_LIMIT || incomplete;
+        let mut state = self.find_state.borrow_mut();
+        state.shared = Some(find);
+        state.surfaces.clear();
+        if total != 0 {
+            state.surfaces.push(SharedFind::surface(total, !capped));
+        }
+        let occurrence = current.unwrap_or_default();
+        state.cursor = FindCursor { surface: 0, occurrence, global: occurrence };
+        state.total = total;
+        state.capped = capped;
+        state.scan_limited = incomplete && total < FIND_MATCH_LIMIT;
+        state.live_stamp = Some(stamp);
+        Some(FindProgress { current: current.map_or(0, |index| index + 1), total, capped, scan_limited: state.scan_limited })
     }
 
     fn rebuild_find_after_reveal(&self, cursor: FindCursor) -> FindSearchResult {
@@ -2310,6 +2371,73 @@ impl TermView {
             .is_some_and(|target| target.render_stamp == surface.render_stamp)
     }
 
+    /// Reuse the compiled query and its established order when append-only
+    /// output retired a Unified snapshot but both retained anchors survived.
+    #[cfg(anvil_shared_terminal)]
+    fn refresh_retained_unified_find(&self) -> Option<()> {
+        if !self.is_unified() || self.find_scope() != FindScope::Blocks {
+            return None;
+        }
+        let (terminal, expression, first, current) = {
+            let state = self.find_state.borrow();
+            let [surface] = state.surfaces.as_slice() else {
+                return None;
+            };
+            if state.invalidated
+                || state.capped
+                || state.scope != Some(FindScope::Blocks)
+                || !surface.is_live
+                || surface.block_id != 0
+            {
+                return None;
+            }
+            let find = state.shared.as_ref()?;
+            let first = find.hits.first()?;
+            let current = find.hits.get(state.cursor.occurrence)?;
+            if !first.same_retained_occurrence(first) || !current.same_retained_occurrence(current)
+            {
+                return None;
+            }
+            (
+                find.terminal.clone(),
+                state.command_pattern.clone()?,
+                first.clone(),
+                current.clone(),
+            )
+        };
+        let stamp = self.live_find_stamp();
+        let (mut find, incomplete) = SharedFind::scan(
+            terminal,
+            FindScope::Blocks,
+            &expression,
+            &mut FindScanBudget::new(),
+            FIND_MATCH_LIMIT,
+        )?;
+        let total = find.hits.len();
+        if incomplete || total >= FIND_MATCH_LIMIT {
+            return None;
+        }
+        let hits = Rc::make_mut(&mut find.hits);
+        let origin = hits
+            .iter()
+            .position(|hit| first.same_retained_occurrence(hit))?;
+        hits.rotate_left(origin);
+        let occurrence = hits
+            .iter()
+            .position(|hit| current.same_retained_occurrence(hit))?;
+        let mut state = self.find_state.borrow_mut();
+        state.surfaces[0].count = total;
+        state.total = total;
+        state.shared = Some(find);
+        state.live_stamp = Some(stamp);
+        state.cursor = FindCursor {
+            surface: 0,
+            occurrence,
+            global: occurrence,
+        };
+        Some(())
+    }
+
     fn step_find(&self, direction: FindDirection) -> FindNavigationResult {
         self.step_find_with_refresh(direction, true)
     }
@@ -2323,6 +2451,10 @@ impl TermView {
         // Invalidate before the one-hit/at-boundary shortcut: native output
         // can erase its selection or add hits without moving our old cursor.
         if !self.live_find_is_current() {
+            #[cfg(anvil_shared_terminal)]
+            if allow_refresh && self.refresh_retained_unified_find().is_some() {
+                return self.step_find_with_refresh(direction, false);
+            }
             if allow_refresh && self.completed_find_cursor_is_current() {
                 let cursor = self.find_state.borrow().cursor;
                 if matches!(

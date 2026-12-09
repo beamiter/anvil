@@ -173,9 +173,12 @@ pub(crate) enum AppMsg {
         text: String,
         case_sensitive: bool,
     },
+    SearchRepaintAfterReveal(u64),
     SearchNext,
     SearchPrev,
-    SearchClose,
+    SearchClose {
+        restore_terminal_focus: bool,
+    },
     FindInPane(u64),
     SearchStatus(u64, crate::search::SearchStatus),
     SetTabWidth(u32),
@@ -359,7 +362,7 @@ pub(crate) enum AppMsg {
         intent: Box<crate::file_tree::FileTreeIntent>,
     },
     SetSidebarView(crate::config::SidebarView),
-    PaletteTypeCommand(String),
+    PaletteTypeCommand(String, Option<u64>),
     PaletteAskAi(String),
     PaletteSuggestionReply {
         generation: u64,

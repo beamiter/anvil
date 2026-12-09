@@ -49,41 +49,36 @@ pub(super) enum Step {
 /// a bottom-clamped position. Explicit identity advances through those ties;
 /// an unanchored Next chooses the first command at the nearest later position.
 pub(super) fn step(
-    records: &[(u64, Option<f64>)],
+    mut records: impl DoubleEndedIterator<Item = (u64, Option<f64>)>,
     selected: Option<u64>,
     reading: bool,
     viewport: f64,
     previous: bool,
 ) -> Step {
     if let Some(selected) = selected {
-        let Some(index) = records.iter().position(|(id, _)| *id == selected) else {
-            return Step::Stale;
-        };
         return if previous {
-            index
-                .checked_sub(1)
-                .map_or(Step::Oldest, |index| Step::Record(records[index].0))
+            adjacent_record(records.rev(), selected, Step::Oldest)
         } else {
-            records
-                .get(index + 1)
-                .map_or(Step::Live, |(id, _)| Step::Record(*id))
+            adjacent_record(records, selected, Step::Live)
         };
-    }
-    if records.is_empty() {
-        return Step::Empty;
     }
     if !reading {
-        return if previous {
-            Step::Record(records.last().expect("nonempty records").0)
-        } else {
-            Step::Live
+        return match (previous, records.next_back()) {
+            (_, None) => Step::Empty,
+            (true, Some((id, _))) => Step::Record(id),
+            (false, Some(_)) => Step::Live,
         };
     }
+    let Some(first) = records.next() else {
+        return Step::Empty;
+    };
     if !viewport.is_finite() {
         return Step::Unproven;
     }
     let mut nearest: Option<(u64, f64)> = None;
-    for &(id, value) in records {
+    let mut last_value = None;
+    for (id, value) in std::iter::once(first).chain(records) {
+        last_value = value;
         let Some(value) = value.filter(|value| value.is_finite()) else {
             continue;
         };
@@ -104,15 +99,25 @@ pub(super) fn step(
     if let Some((id, _)) = nearest {
         return Step::Record(id);
     }
-    if !previous
-        && records
-            .last()
-            .and_then(|(_, value)| *value)
-            .is_some_and(|value| value.is_finite() && value <= viewport + 0.01)
-    {
+    if !previous && last_value.is_some_and(|value| value.is_finite() && value <= viewport + 0.01) {
         return Step::Live;
     }
     Step::Unproven
+}
+
+fn adjacent_record(
+    mut records: impl Iterator<Item = (u64, Option<f64>)>,
+    selected: u64,
+    edge: Step,
+) -> Step {
+    if records.find(|(id, _)| *id == selected).is_none() {
+        return Step::Stale;
+    }
+    records.next().map_or(edge, |(id, _)| Step::Record(id))
+}
+
+fn navigable_record(record: &super::CompletedCommandRecord) -> bool {
+    !record.is_background && !record.cmd.trim().is_empty()
 }
 
 fn command_preview(command: &str) -> String {
@@ -140,12 +145,13 @@ fn command_is_copyable(command: &str, truncated: bool) -> bool {
 }
 
 type Refresh = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
-type Stamp = (usize, Option<u64>, Option<u64>, Option<u64>);
+type RecordSetStamp = (usize, Option<u64>, Option<u64>);
 
 #[derive(Default)]
 struct Summary {
-    stamp: Option<Stamp>,
+    records: Option<RecordSetStamp>,
     count: usize,
+    selected_id: Option<u64>,
     selected: Option<String>,
     copyable: bool,
 }
@@ -153,6 +159,9 @@ struct Summary {
 #[derive(Clone)]
 pub(super) struct NavigationBar {
     pub(super) root: gtk::Overlay,
+    row: gtk::Box,
+    summary_row: gtk::Box,
+    controls: gtk::FlowBox,
     pub(super) status: gtk::Label,
     pub(super) command: gtk::Label,
     pub(super) previous: gtk::Button,
@@ -187,18 +196,40 @@ impl NavigationBar {
         row.update_property(&[gtk::accessible::Property::Label(
             "Unified terminal navigation",
         )]);
+        let summary_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        summary_row.set_hexpand(true);
+        row.append(&summary_row);
         let status = gtk::Label::new(Some("Live"));
         status.add_css_class("unified-navigation-status");
         status.set_accessible_role(gtk::AccessibleRole::Status);
-        row.append(&status);
+        // Reading history changes this label. Keep its minimum width independent
+        // of the text so that scrolling cannot resize the terminal grid.
+        status.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        status.set_width_chars(0);
+        summary_row.append(&status);
         let command = gtk::Label::new(None);
         command.add_css_class("unified-navigation-command");
         command.set_ellipsize(gtk::pango::EllipsizeMode::End);
         command.set_width_chars(0);
+        command.set_max_width_chars(0);
         command.set_hexpand(true);
         command.set_halign(gtk::Align::Fill);
         command.set_xalign(0.0);
-        row.append(&command);
+        summary_row.append(&command);
+
+        // The buttons can wrap into a narrow split without asking GTK to
+        // allocate a pane wider than its divider slot.
+        let controls = gtk::FlowBox::new();
+        controls.set_accessible_role(gtk::AccessibleRole::Group);
+        controls.set_selection_mode(gtk::SelectionMode::None);
+        controls.set_activate_on_single_click(false);
+        controls.set_focusable(false);
+        controls.set_min_children_per_line(7);
+        controls.set_max_children_per_line(7);
+        controls.set_column_spacing(4);
+        controls.set_row_spacing(2);
+        controls.set_halign(gtk::Align::End);
+        row.append(&controls);
         let mut text_labels = Vec::new();
         let mut button = |icon, text: &'static str, tooltip| {
             let button = gtk::Button::new();
@@ -221,7 +252,11 @@ impl NavigationBar {
                 text_labels.push(label);
             }
             button.set_child(Some(&contents));
-            row.append(&button);
+            let item = gtk::FlowBoxChild::new();
+            item.set_focusable(false);
+            item.set_accessible_role(gtk::AccessibleRole::Group);
+            item.set_child(Some(&button));
+            controls.append(&item);
             button
         };
         let previous = button("go-up-symbolic", "", "Previous command");
@@ -263,6 +298,9 @@ impl NavigationBar {
         });
         Self {
             root,
+            row,
+            summary_row,
+            controls,
             status,
             command,
             previous,
@@ -318,6 +356,17 @@ impl NavigationBar {
         for label in &self.text_labels {
             label.set_visible(!compact);
         }
+        let horizontal = gtk::Orientation::Horizontal;
+        let inline_width = self.summary_row.measure(horizontal, -1).0
+            + self.controls.measure(horizontal, -1).1
+            + self.row.spacing();
+        self.row.set_orientation(if self.controls.min_children_per_line() == 1
+            && self.row.width() < inline_width
+        {
+            gtk::Orientation::Vertical
+        } else {
+            horizontal
+        });
         let unread = view.unread_count.get();
         let status = if reading {
             if unread > 0 {
@@ -367,29 +416,36 @@ impl NavigationBar {
             zones.records.len(),
             zones.records.front().map(|r| r.id),
             zones.records.back().map(|r| r.id),
-            view.navigated_record_id.get(),
         );
+        let selected_id = view.navigated_record_id.get();
         let mut summary = self.summary.borrow_mut();
-        if summary.stamp != Some(stamp) {
-            summary.stamp = Some(stamp);
-            summary.count = 0;
-            summary.selected = None;
-            summary.copyable = false;
-            for record in &zones.records {
-                if record.is_background || record.cmd.trim().is_empty() {
-                    continue;
-                }
-                summary.count += 1;
-                if Some(record.id) == stamp.3 {
-                    summary.selected =
-                        Some(format!("#{} · {}", record.id, command_preview(&record.cmd)));
-                    summary.copyable = command_is_copyable(
-                        &record.cmd,
-                        record.command_source == super::CommandTextSource::ScreenAfterTruncation,
-                    );
-                }
-            }
-            if stamp.3.is_some() && summary.selected.is_none() {
+        let records_changed = summary.records != Some(stamp);
+        if records_changed {
+            summary.records = Some(stamp);
+            summary.count = zones
+                .records
+                .iter()
+                .filter(|record| navigable_record(record))
+                .count();
+        }
+        if records_changed || summary.selected_id != selected_id {
+            summary.selected_id = selected_id;
+            let selected = selected_id.and_then(|id| {
+                zones
+                    .records
+                    .iter()
+                    .rev()
+                    .find(|record| record.id == id && navigable_record(record))
+            });
+            summary.selected = selected
+                .map(|record| format!("#{} · {}", record.id, command_preview(&record.cmd)));
+            summary.copyable = selected.is_some_and(|record| {
+                command_is_copyable(
+                    &record.cmd,
+                    record.command_source == super::CommandTextSource::ScreenAfterTruncation,
+                )
+            });
+            if selected_id.is_some() && selected.is_none() {
                 view.navigated_record_id.set(None);
             }
         }
@@ -418,6 +474,16 @@ impl NavigationBar {
 }
 
 impl TermView {
+    pub(crate) fn set_unified_navigation_split(&self, split: bool) {
+        if let Some(bar) = &self.unified_navigation {
+            let min_per_line = if split { 1 } else { 7 };
+            if bar.controls.min_children_per_line() != min_per_line {
+                bar.controls.set_min_children_per_line(min_per_line);
+                bar.request_refresh();
+            }
+        }
+    }
+
     /// Native Find can change the selected occurrence without scrolling the
     /// viewport. Retire the command cursor at the action boundary as well as
     /// on manual adjustment movement, so Copy never names an unrelated row.
@@ -577,28 +643,27 @@ impl TermView {
         let adjustment = self.unified_adjustment();
         let position = adjustment.as_ref().and_then(terminal_position);
         let viewport = adjustment.map_or(f64::NAN, |adjustment| adjustment.value());
-        let ids = {
+        let destination = {
             let BackendRecords::Metadata(zones) = self.render_backend.records() else {
                 unreachable!();
             };
-            zones
+            let reading = position.is_none_or(|position| position.reading);
+            let prove_locations = selected.is_none()
+                && position.is_some_and(|position| position.reading)
+                && viewport.is_finite();
+            let records = zones
                 .records
                 .iter()
-                .filter(|record| !record.is_background && !record.cmd.trim().is_empty())
-                .map(|record| record.id)
-                .collect::<Vec<_>>()
+                .filter(|record| navigable_record(record))
+                .map(|record| {
+                    let proof = prove_locations
+                        .then(|| self.render_backend.record_scroll_value(record.id))
+                        .flatten();
+                    (record.id, proof)
+                });
+            step(records, selected, reading, viewport, previous)
         };
-        let records = ids
-            .into_iter()
-            .map(|id| {
-                let proof = (selected.is_none()
-                    && position.is_some_and(|position| position.reading))
-                .then(|| self.render_backend.record_scroll_value(id))
-                .flatten();
-                (id, proof)
-            })
-            .collect::<Vec<_>>();
-        match step(&records, selected, position.is_none_or(|position| position.reading), viewport, previous) {
+        match destination {
             Step::Record(id) => Ok(self.navigate_to_record_id(id, false)),
             Step::Live => { self.return_to_live()?; Ok(RecordNavigationResult::Navigated) }
             Step::Empty => Err("No completed commands yet. Browse becomes useful after shell integration records a command."),
@@ -674,25 +739,38 @@ mod tests {
     #[test]
     fn explicit_commands_do_not_wrap_and_retired_identity_cannot_select_a_replacement() {
         let records = [(10, None), (20, None), (30, None)];
-        assert_eq!(step(&records, None, false, 80.0, true), Step::Record(30));
-        assert_eq!(step(&records, Some(30), true, 80.0, true), Step::Record(20));
-        assert_eq!(step(&records, Some(10), true, 0.0, true), Step::Oldest);
-        assert_eq!(step(&records, Some(30), true, 80.0, false), Step::Live);
-        assert_eq!(step(&records, Some(15), true, 40.0, false), Step::Stale);
-        assert_eq!(step(&[], None, false, 0.0, true), Step::Empty);
+        assert_eq!(step(records.into_iter(), None, false, 80.0, true), Step::Record(30));
+        assert_eq!(step(records.into_iter(), Some(30), true, 80.0, true), Step::Record(20));
+        assert_eq!(step(records.into_iter(), Some(10), true, 0.0, true), Step::Oldest);
+        assert_eq!(step(records.into_iter(), Some(30), true, 80.0, false), Step::Live);
+        assert_eq!(step(records.into_iter(), Some(15), true, 40.0, false), Step::Stale);
+        assert_eq!(step(std::iter::empty(), None, false, 0.0, true), Step::Empty);
+    }
+
+    #[test]
+    fn previous_at_the_live_edge_only_reads_the_newest_commands() {
+        let visited = Cell::new(0);
+        let records = || (1..=100_000).map(|id| {
+            visited.set(visited.get() + 1);
+            (id, None)
+        });
+        assert_eq!(step(records(), None, false, 0.0, true), Step::Record(100_000));
+        assert_eq!(visited.replace(0), 1);
+        assert_eq!(step(records(), Some(100_000), true, 0.0, true), Step::Record(99_999));
+        assert_eq!(visited.get(), 2);
     }
 
     #[test]
     fn viewport_navigation_uses_only_proven_heads_with_stable_bottom_ties() {
         let records = [(1, Some(10.0)), (2, None), (3, Some(80.0)), (4, Some(80.0))];
-        assert_eq!(step(&records, None, true, 40.0, false), Step::Record(3));
-        assert_eq!(step(&records, None, true, 40.0, true), Step::Record(1));
-        assert_eq!(step(&records, Some(3), true, 80.0, false), Step::Record(4));
-        assert_eq!(step(&records, None, true, 90.0, true), Step::Record(4));
-        assert_eq!(step(&records, None, true, 90.0, false), Step::Live);
-        assert_eq!(step(&[(1, None)], None, true, 40.0, true), Step::Unproven);
+        assert_eq!(step(records.into_iter(), None, true, 40.0, false), Step::Record(3));
+        assert_eq!(step(records.into_iter(), None, true, 40.0, true), Step::Record(1));
+        assert_eq!(step(records.into_iter(), Some(3), true, 80.0, false), Step::Record(4));
+        assert_eq!(step(records.into_iter(), None, true, 90.0, true), Step::Record(4));
+        assert_eq!(step(records.into_iter(), None, true, 90.0, false), Step::Live);
+        assert_eq!(step([(1, None)].into_iter(), None, true, 40.0, true), Step::Unproven);
         assert_eq!(
-            step(&[(1, Some(f64::NAN))], None, true, 40.0, false),
+            step([(1, Some(f64::NAN))].into_iter(), None, true, 40.0, false),
             Step::Unproven
         );
     }

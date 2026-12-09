@@ -578,6 +578,7 @@ impl Component for VteTerminal {
                     };
                 let _ = sender.output(VteOutput::SearchStatus(self.search_status.clone()));
             }
+            VteInput::SearchRepaintAfterReveal => {}
             VteInput::SearchNext => {
                 let found = self.terminal.search_find_next();
                 self.search_status = self.search_status.stepped(1, found);
