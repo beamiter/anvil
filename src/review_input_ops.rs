@@ -21,8 +21,8 @@ impl AppModel {
         command: &str,
         sender: &ComponentSender<AppModel>,
     ) {
-        let Some((pane_id, (tab, pane))) = pane_id
-            .and_then(|pane_id| self.find_pane(pane_id).map(|location| (pane_id, location)))
+        let Some((pane_id, (tab, pane))) =
+            pane_id.and_then(|pane_id| self.find_pane(pane_id).map(|location| (pane_id, location)))
         else {
             self.show_toast("The terminal for this history entry has closed.");
             return;

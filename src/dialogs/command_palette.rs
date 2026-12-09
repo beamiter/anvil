@@ -1037,7 +1037,13 @@ mod tests {
                 "self.accept(accept,",
             ),
         ] {
-            let arm = source.split_once(start).unwrap().1.split_once(end).unwrap().0;
+            let arm = source
+                .split_once(start)
+                .unwrap()
+                .1
+                .split_once(end)
+                .unwrap()
+                .0;
             let refresh = arm.find("self.refresh_filter(widgets)").unwrap();
             let selection = arm.find(".selected_row()").unwrap();
             let action = arm.find(action).unwrap();

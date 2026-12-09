@@ -360,13 +360,13 @@ impl NavigationBar {
         let inline_width = self.summary_row.measure(horizontal, -1).0
             + self.controls.measure(horizontal, -1).1
             + self.row.spacing();
-        self.row.set_orientation(if self.controls.min_children_per_line() == 1
-            && self.row.width() < inline_width
-        {
-            gtk::Orientation::Vertical
-        } else {
-            horizontal
-        });
+        self.row.set_orientation(
+            if self.controls.min_children_per_line() == 1 && self.row.width() < inline_width {
+                gtk::Orientation::Vertical
+            } else {
+                horizontal
+            },
+        );
         let unread = view.unread_count.get();
         let status = if reading {
             if unread > 0 {
@@ -437,8 +437,8 @@ impl NavigationBar {
                     .rev()
                     .find(|record| record.id == id && navigable_record(record))
             });
-            summary.selected = selected
-                .map(|record| format!("#{} · {}", record.id, command_preview(&record.cmd)));
+            summary.selected =
+                selected.map(|record| format!("#{} · {}", record.id, command_preview(&record.cmd)));
             summary.copyable = selected.is_some_and(|record| {
                 command_is_copyable(
                     &record.cmd,
@@ -739,36 +739,80 @@ mod tests {
     #[test]
     fn explicit_commands_do_not_wrap_and_retired_identity_cannot_select_a_replacement() {
         let records = [(10, None), (20, None), (30, None)];
-        assert_eq!(step(records.into_iter(), None, false, 80.0, true), Step::Record(30));
-        assert_eq!(step(records.into_iter(), Some(30), true, 80.0, true), Step::Record(20));
-        assert_eq!(step(records.into_iter(), Some(10), true, 0.0, true), Step::Oldest);
-        assert_eq!(step(records.into_iter(), Some(30), true, 80.0, false), Step::Live);
-        assert_eq!(step(records.into_iter(), Some(15), true, 40.0, false), Step::Stale);
-        assert_eq!(step(std::iter::empty(), None, false, 0.0, true), Step::Empty);
+        assert_eq!(
+            step(records.into_iter(), None, false, 80.0, true),
+            Step::Record(30)
+        );
+        assert_eq!(
+            step(records.into_iter(), Some(30), true, 80.0, true),
+            Step::Record(20)
+        );
+        assert_eq!(
+            step(records.into_iter(), Some(10), true, 0.0, true),
+            Step::Oldest
+        );
+        assert_eq!(
+            step(records.into_iter(), Some(30), true, 80.0, false),
+            Step::Live
+        );
+        assert_eq!(
+            step(records.into_iter(), Some(15), true, 40.0, false),
+            Step::Stale
+        );
+        assert_eq!(
+            step(std::iter::empty(), None, false, 0.0, true),
+            Step::Empty
+        );
     }
 
     #[test]
     fn previous_at_the_live_edge_only_reads_the_newest_commands() {
         let visited = Cell::new(0);
-        let records = || (1..=100_000).map(|id| {
-            visited.set(visited.get() + 1);
-            (id, None)
-        });
-        assert_eq!(step(records(), None, false, 0.0, true), Step::Record(100_000));
+        let records = || {
+            (1..=100_000).map(|id| {
+                visited.set(visited.get() + 1);
+                (id, None)
+            })
+        };
+        assert_eq!(
+            step(records(), None, false, 0.0, true),
+            Step::Record(100_000)
+        );
         assert_eq!(visited.replace(0), 1);
-        assert_eq!(step(records(), Some(100_000), true, 0.0, true), Step::Record(99_999));
+        assert_eq!(
+            step(records(), Some(100_000), true, 0.0, true),
+            Step::Record(99_999)
+        );
         assert_eq!(visited.get(), 2);
     }
 
     #[test]
     fn viewport_navigation_uses_only_proven_heads_with_stable_bottom_ties() {
         let records = [(1, Some(10.0)), (2, None), (3, Some(80.0)), (4, Some(80.0))];
-        assert_eq!(step(records.into_iter(), None, true, 40.0, false), Step::Record(3));
-        assert_eq!(step(records.into_iter(), None, true, 40.0, true), Step::Record(1));
-        assert_eq!(step(records.into_iter(), Some(3), true, 80.0, false), Step::Record(4));
-        assert_eq!(step(records.into_iter(), None, true, 90.0, true), Step::Record(4));
-        assert_eq!(step(records.into_iter(), None, true, 90.0, false), Step::Live);
-        assert_eq!(step([(1, None)].into_iter(), None, true, 40.0, true), Step::Unproven);
+        assert_eq!(
+            step(records.into_iter(), None, true, 40.0, false),
+            Step::Record(3)
+        );
+        assert_eq!(
+            step(records.into_iter(), None, true, 40.0, true),
+            Step::Record(1)
+        );
+        assert_eq!(
+            step(records.into_iter(), Some(3), true, 80.0, false),
+            Step::Record(4)
+        );
+        assert_eq!(
+            step(records.into_iter(), None, true, 90.0, true),
+            Step::Record(4)
+        );
+        assert_eq!(
+            step(records.into_iter(), None, true, 90.0, false),
+            Step::Live
+        );
+        assert_eq!(
+            step([(1, None)].into_iter(), None, true, 40.0, true),
+            Step::Unproven
+        );
         assert_eq!(
             step([(1, Some(f64::NAN))].into_iter(), None, true, 40.0, false),
             Step::Unproven

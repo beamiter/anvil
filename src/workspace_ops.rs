@@ -118,7 +118,10 @@ fn keyboard_pane_minimum(tab: &Tab, widget: &gtk::Widget, axis: gtk::Orientation
     }
     if let Some(pane) = tab.panes.iter().find(|pane| pane.widget() == *widget) {
         let grid_minimum = if let Some(view) = pane.terminal.term_view() {
-            Some((view.widget(), view.keyboard_grid_minimum(MIN_COLS, MIN_ROWS)))
+            Some((
+                view.widget(),
+                view.keyboard_grid_minimum(MIN_COLS, MIN_ROWS),
+            ))
         } else {
             match &pane.terminal {
                 #[cfg(anvil_shared_terminal)]
@@ -130,7 +133,12 @@ fn keyboard_pane_minimum(tab: &Tab, widget: &gtk::Widget, axis: gtk::Orientation
         };
         if let Some((surface, (width, height))) = grid_minimum {
             let chrome = (pane_axis_extent(widget, axis) - pane_axis_extent(&surface, axis)).max(0);
-            return chrome + if axis == gtk::Orientation::Horizontal { width } else { height };
+            return chrome
+                + if axis == gtk::Orientation::Horizontal {
+                    width
+                } else {
+                    height
+                };
         }
     }
     // Legacy and other pane types still get a visible GTK allocation.
@@ -159,7 +167,12 @@ fn keyboard_divider_position(
     }
     let min = start.max(*limits.start());
     let max = (available - end).min(*limits.end());
-    (min <= max).then(|| position.clamp(min, max).saturating_add(delta).clamp(min, max))
+    (min <= max).then(|| {
+        position
+            .clamp(min, max)
+            .saturating_add(delta)
+            .clamp(min, max)
+    })
 }
 
 fn balanced_split_position(extent: i32, start_span: u32, end_span: u32) -> Option<i32> {
@@ -327,7 +340,9 @@ fn detach_hidden_zoom_leaf(state: &mut Option<ZoomState>, leaf: &gtk::Widget) ->
             return removed.then_some(());
         }
     };
-    let root = staging.first_child().expect("split still owns the saved slot");
+    let root = staging
+        .first_child()
+        .expect("split still owns the saved slot");
     staging.remove(&root);
     zoom.tree_root = root;
     zoom.parent = parent;
@@ -2622,7 +2637,9 @@ impl AppModel {
         let Some(tab) = self.tabs.get(tab_index).filter(|tab| tab.panes.len() > 1) else {
             return;
         };
-        let Some(position) = visual_pane_order(tab).iter().position(|&index| index == pane_index)
+        let Some(position) = visual_pane_order(tab)
+            .iter()
+            .position(|&index| index == pane_index)
         else {
             return;
         };
@@ -3673,7 +3690,9 @@ impl AppModel {
             });
         }
         if restore_pane_focus {
-            tab.panes[tab.active_pane].terminal.emit(VteInput::GrabFocus);
+            tab.panes[tab.active_pane]
+                .terminal
+                .emit(VteInput::GrabFocus);
         }
         // Zooming leaves only one leaf in the tree, so pane numbering has to
         // be recomputed in both directions.
@@ -3889,15 +3908,15 @@ mod pane_tree_tests {
     use super::{
         abbreviate_prefix, active_index_after_remove, balanced_split_position,
         close_marked_tabs_notice, combined_axis_span, detach_leaf_and_promote, equalize_pane_tree,
-        keyboard_divider_position,
-        format_running_process_summary, move_tab_edge_notice, move_tab_need_two_notice,
-        pane_header_title, persistence_failure_notice, pinned_reorder_destination,
-        plan_pane_into_tab, plan_tab_into_pane, prepare_then_commit, reconnect_target_is_valid,
-        replay_argv_for_unmanaged_leaf, restored_leaf_mode, restored_leaf_mode_with_saved,
-        restored_leaf_remote_integrated, snapshot_restorable_command, split_layout_reason,
-        swap_target_in_visual_order, switch_tab_empty_notice, tab_drop_preview_is_valid,
-        tab_selection_after_close, DropTabIdentity, LeafSlot, PaneIntoTabPlan, SplitLayoutKind,
-        TabIntoPanePlan, PERSISTENCE_FAILURE_NOTICE_COOLDOWN,
+        format_running_process_summary, keyboard_divider_position, move_tab_edge_notice,
+        move_tab_need_two_notice, pane_header_title, persistence_failure_notice,
+        pinned_reorder_destination, plan_pane_into_tab, plan_tab_into_pane, prepare_then_commit,
+        reconnect_target_is_valid, replay_argv_for_unmanaged_leaf, restored_leaf_mode,
+        restored_leaf_mode_with_saved, restored_leaf_remote_integrated,
+        snapshot_restorable_command, split_layout_reason, swap_target_in_visual_order,
+        switch_tab_empty_notice, tab_drop_preview_is_valid, tab_selection_after_close,
+        DropTabIdentity, LeafSlot, PaneIntoTabPlan, SplitLayoutKind, TabIntoPanePlan,
+        PERSISTENCE_FAILURE_NOTICE_COOLDOWN,
     };
     use crate::config::TerminalMode;
     use crate::session;
@@ -4052,19 +4071,43 @@ mod pane_tree_tests {
 
     #[test]
     fn keyboard_divider_stops_at_both_minimums_and_reverses_immediately() {
-        assert_eq!(keyboard_divider_position(899, 40, 1_000, 0..=1_000, 100, 80), Some(920));
-        assert_eq!(keyboard_divider_position(5_000, -40, 1_000, 0..=1_000, 100, 80), Some(880));
-        assert_eq!(keyboard_divider_position(115, -40, 1_000, 0..=1_000, 100, 80), Some(100));
-        assert_eq!(keyboard_divider_position(-50, 40, 1_000, 0..=1_000, 100, 80), Some(140));
+        assert_eq!(
+            keyboard_divider_position(899, 40, 1_000, 0..=1_000, 100, 80),
+            Some(920)
+        );
+        assert_eq!(
+            keyboard_divider_position(5_000, -40, 1_000, 0..=1_000, 100, 80),
+            Some(880)
+        );
+        assert_eq!(
+            keyboard_divider_position(115, -40, 1_000, 0..=1_000, 100, 80),
+            Some(100)
+        );
+        assert_eq!(
+            keyboard_divider_position(-50, 40, 1_000, 0..=1_000, 100, 80),
+            Some(140)
+        );
     }
 
     #[test]
     fn keyboard_divider_respects_compact_and_native_limits() {
-        assert_eq!(keyboard_divider_position(4, -40, 70, 0..=70, 100, 80), Some(35));
-        assert_eq!(keyboard_divider_position(160, -40, 200, 0..=200, 150, 40), Some(150));
-        assert_eq!(keyboard_divider_position(50, 40, 200, 60..=100, 80, 50), Some(100));
+        assert_eq!(
+            keyboard_divider_position(4, -40, 70, 0..=70, 100, 80),
+            Some(35)
+        );
+        assert_eq!(
+            keyboard_divider_position(160, -40, 200, 0..=200, 150, 40),
+            Some(150)
+        );
+        assert_eq!(
+            keyboard_divider_position(50, 40, 200, 60..=100, 80, 50),
+            Some(100)
+        );
         assert_eq!(keyboard_divider_position(1, 40, 1, 0..=1, 100, 80), None);
-        assert_eq!(keyboard_divider_position(50, 40, 200, 175..=180, 80, 50), None);
+        assert_eq!(
+            keyboard_divider_position(50, 40, 200, 175..=180, 80, 50),
+            None
+        );
     }
 
     #[test]

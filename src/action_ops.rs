@@ -78,7 +78,8 @@ impl AppModel {
     }
 
     fn workspace_find_view(&self) -> Option<(u64, std::rc::Weak<block_view::TermView>)> {
-        let view = self.active_terminal()
+        let view = self
+            .active_terminal()
             .and_then(TermCtl::term_view)
             .filter(|view| view.is_unified() && view.uses_shared_active_terminal())?;
         Some((self.active_pane_id()?, Rc::downgrade(&view)))

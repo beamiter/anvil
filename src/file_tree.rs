@@ -4821,7 +4821,12 @@ mod tests {
         assert_eq!(count(), 2);
 
         for name in ["public", ".private", "expanded"] {
-            insert_entry_row(&store, None, None, &entry(&format!("/fixture/{name}"), true));
+            insert_entry_row(
+                &store,
+                None,
+                None,
+                &entry(&format!("/fixture/{name}"), true),
+            );
         }
         let public = store.iter_nth_child(None, 3).unwrap();
         let private = store.iter_nth_child(None, 4).unwrap();
@@ -4829,7 +4834,11 @@ mod tests {
         for (dir, children) in [
             (
                 &public,
-                ["/fixture/public/.needle.txt", "/fixture/public/ordinary.txt"].as_slice(),
+                [
+                    "/fixture/public/.needle.txt",
+                    "/fixture/public/ordinary.txt",
+                ]
+                .as_slice(),
             ),
             (&private, ["/fixture/.private/needle.txt"].as_slice()),
             (&expanded, ["/fixture/expanded/ordinary.txt"].as_slice()),
@@ -4891,14 +4900,22 @@ mod tests {
         insert_entry_row(&store, Some(&nested), None, &entry(first_match, false));
         insert_entry_row(&store, None, None, &entry("/fixture/.live-refresh", false));
         finish_store_update();
-        assert_eq!(count(), 1, "a new match reveals its ancestors, including only public rows");
+        assert_eq!(
+            count(),
+            1,
+            "a new match reveals its ancestors, including only public rows"
+        );
         assert_eq!(expanded_paths(), expected);
 
         let replacement = "/fixture/expanded/nested/replacement-live-refresh.txt";
         store.remove(&find_row_by_identity(&store, &identity_of(first_match)).unwrap());
         insert_entry_row(&store, Some(&nested), None, &entry(replacement, false));
         finish_store_update();
-        assert_eq!(expanded_paths(), expected, "replacing the only visible child leaves the branch open");
+        assert_eq!(
+            expanded_paths(),
+            expected,
+            "replacing the only visible child leaves the branch open"
+        );
 
         let second_match = "/fixture/expanded/nested/other-live-refresh.txt";
         assert!(view.collapse_row(&visible_path(&expanded).unwrap()));
@@ -4909,7 +4926,11 @@ mod tests {
             store.remove(&find_row_by_identity(&store, &identity_of(path)).unwrap());
         }
         finish_store_update();
-        assert_eq!(count(), 0, "the last removed match hides its now-unmatched ancestors");
+        assert_eq!(
+            count(),
+            0,
+            "the last removed match hides its now-unmatched ancestors"
+        );
         apply_tree_filter(&store, &view, &model, &filter, "");
         assert!(expanded_paths().is_empty());
     }

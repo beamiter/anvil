@@ -3120,7 +3120,9 @@ impl SimpleComponent for AppModel {
             }
             AppMsg::SearchRepaintAfterReveal(pane_id) => {
                 if self.active_pane_id() == Some(pane_id) {
-                    if let Some(terminal) = self.active_terminal().filter(|t| t.widget().is_mapped()) {
+                    if let Some(terminal) =
+                        self.active_terminal().filter(|t| t.widget().is_mapped())
+                    {
                         terminal.emit(VteInput::SearchRepaintAfterReveal);
                     }
                 }

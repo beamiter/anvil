@@ -83,9 +83,10 @@ impl TabRowReveal {
                     }
                     let mut row = strip.first_child();
                     while let Some(widget) = row {
-                        if let Some(button) = widget.first_child().filter(|child| {
-                            child.is_mapped() && child.widget_name() == name
-                        }) {
+                        if let Some(button) = widget
+                            .first_child()
+                            .filter(|child| child.is_mapped() && child.widget_name() == name)
+                        {
                             reveal_widget(&button, false);
                             break;
                         }
@@ -129,7 +130,11 @@ pub(crate) fn reveal_widget(row: &gtk::Widget, editor: bool) {
             (row.compute_bounds(viewport), viewport.vadjustment())
         {
             if bounds.height() > 0.0 && adjustment.page_size() > 0.0 {
-                viewports.push((adjustment, f64::from(bounds.y()), f64::from(bounds.height())));
+                viewports.push((
+                    adjustment,
+                    f64::from(bounds.y()),
+                    f64::from(bounds.height()),
+                ));
             }
         }
     }
@@ -521,7 +526,8 @@ impl AppModel {
         }
 
         self.sync_tab_bar_visibility();
-        self.tab_row_reveal.update(active, rows_rebuilt || mirror_rebuilt);
+        self.tab_row_reveal
+            .update(active, rows_rebuilt || mirror_rebuilt);
         if persist {
             self.persist_session();
         }

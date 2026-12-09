@@ -364,7 +364,10 @@ impl Component for SearchModel {
                     replay_after_reveal(root, sender, self.open_generation, None);
                 }
             }
-            SearchMsg::Toggle | SearchMsg::Open(_) | SearchMsg::FocusFromPane | SearchMsg::Close => {
+            SearchMsg::Toggle
+            | SearchMsg::Open(_)
+            | SearchMsg::FocusFromPane
+            | SearchMsg::Close => {
                 let open = matches!(msg, SearchMsg::Open(_) | SearchMsg::FocusFromPane)
                     || (matches!(msg, SearchMsg::Toggle) && !root.is_search_mode());
                 let target = match msg {
@@ -540,7 +543,9 @@ fn replay_after_reveal(
         if !bar.is_search_mode() {
             return gtk::glib::ControlFlow::Break;
         }
-        let revealed = revealer.as_ref().is_none_or(gtk::Revealer::is_child_revealed);
+        let revealed = revealer
+            .as_ref()
+            .is_none_or(gtk::Revealer::is_child_revealed);
         let grid = if let Some((_, target)) = target.as_ref() {
             let Some(view) = target.upgrade().filter(|_| search_has_focus(bar)) else {
                 sender.input(SearchMsg::CancelReveal(generation));
@@ -552,7 +557,9 @@ fn replay_after_reveal(
                 }
                 return gtk::glib::ControlFlow::Break;
             }
-            revealed.then(|| view.published_find_reveal_grid()).flatten()
+            revealed
+                .then(|| view.published_find_reveal_grid())
+                .flatten()
         } else {
             revealed.then_some((0, 0))
         };

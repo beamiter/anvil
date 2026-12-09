@@ -2040,15 +2040,26 @@ impl TermView {
             {
                 return None;
             }
-            (find.terminal.clone(), state.command_pattern.clone()?, state.cursor.occurrence)
+            (
+                find.terminal.clone(),
+                state.command_pattern.clone()?,
+                state.cursor.occurrence,
+            )
         };
         let stamp = self.live_find_stamp();
         let (find, incomplete) = SharedFind::scan(
-            terminal, scope, &pattern, &mut FindScanBudget::new(), FIND_MATCH_LIMIT,
+            terminal,
+            scope,
+            &pattern,
+            &mut FindScanBudget::new(),
+            FIND_MATCH_LIMIT,
         )?;
         let total = find.hits.len();
         let current = total.checked_sub(1).map(|last| occurrence.min(last));
-        if !find.terminal.repaint_find(&find.frame, find.hits.clone(), current) {
+        if !find
+            .terminal
+            .repaint_find(&find.frame, find.hits.clone(), current)
+        {
             return None;
         }
         let capped = total >= FIND_MATCH_LIMIT || incomplete;
@@ -2059,12 +2070,21 @@ impl TermView {
             state.surfaces.push(SharedFind::surface(total, !capped));
         }
         let occurrence = current.unwrap_or_default();
-        state.cursor = FindCursor { surface: 0, occurrence, global: occurrence };
+        state.cursor = FindCursor {
+            surface: 0,
+            occurrence,
+            global: occurrence,
+        };
         state.total = total;
         state.capped = capped;
         state.scan_limited = incomplete && total < FIND_MATCH_LIMIT;
         state.live_stamp = Some(stamp);
-        Some(FindProgress { current: current.map_or(0, |index| index + 1), total, capped, scan_limited: state.scan_limited })
+        Some(FindProgress {
+            current: current.map_or(0, |index| index + 1),
+            total,
+            capped,
+            scan_limited: state.scan_limited,
+        })
     }
 
     fn rebuild_find_after_reveal(&self, cursor: FindCursor) -> FindSearchResult {

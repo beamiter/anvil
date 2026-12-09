@@ -2665,12 +2665,9 @@ impl AppModel {
         }
         let mut candidates = vec![root.clone()];
         candidates.extend(
-            file_tree::expanded_directory_paths(
-                &self.file_tree_view,
-                &self.file_tree_filter_model,
-            )
-            .into_iter()
-            .filter(|path| path != &root),
+            file_tree::expanded_directory_paths(&self.file_tree_view, &self.file_tree_filter_model)
+                .into_iter()
+                .filter(|path| path != &root),
         );
         let now = std::time::Instant::now();
         let due = self.file_tree_snapshots.borrow().due_paths_at(

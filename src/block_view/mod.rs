@@ -14587,16 +14587,17 @@ impl TermView {
                 if let Ok(active) = active_block.try_borrow() {
                     if let Some(terminal) = active.shared_terminal() {
                         holder.set_visible(true);
-                        let sample = |holder: &gtk::Box,
-                                      scroll: &gtk::ScrolledWindow,
-                                      terminal: &SharedActiveTerminal| {
-                            (
-                                holder.width(),
-                                scroll.width(),
-                                scroll.height(),
-                                terminal.cell_metrics(),
-                            )
-                        };
+                        let sample =
+                            |holder: &gtk::Box,
+                             scroll: &gtk::ScrolledWindow,
+                             terminal: &SharedActiveTerminal| {
+                                (
+                                    holder.width(),
+                                    scroll.width(),
+                                    scroll.height(),
+                                    terminal.cell_metrics(),
+                                )
+                            };
                         if applied.get() == Some(sample(&holder, &scroll, terminal))
                             || pending.replace(true)
                         {
@@ -19404,7 +19405,8 @@ impl TermView {
     pub(crate) fn keyboard_grid_minimum(&self, columns: i32, rows: i32) -> (i32, i32) {
         let active = self.active.borrow();
         let unified = self.is_unified();
-        let (horizontal_padding, vertical_padding, cell_width, cell_height) = match &active.surface {
+        let (horizontal_padding, vertical_padding, cell_width, cell_height) = match &active.surface
+        {
             #[cfg(anvil_shared_terminal)]
             blocks::ActiveSurface::Shared(terminal) => {
                 let (left, top, width, height) = terminal.cell_metrics();
@@ -19419,7 +19421,12 @@ impl TermView {
             blocks::ActiveSurface::Legacy(terminal) => {
                 let width = terminal.char_width().max(1) as i32;
                 let height = terminal.char_height().max(1) as i32;
-                (width, blocks::terminal_vertical_insets(terminal), width, height)
+                (
+                    width,
+                    blocks::terminal_vertical_insets(terminal),
+                    width,
+                    height,
+                )
             }
         };
         let (viewport_width, viewport_height) = if unified {
@@ -19455,7 +19462,11 @@ impl TermView {
             let active = self.active.borrow();
             if let Some(terminal) = active.shared_terminal().filter(|_| self.is_unified()) {
                 return active
-                    .shared_unified_grid(terminal, self.block_scroll.width(), self.block_scroll.height())
+                    .shared_unified_grid(
+                        terminal,
+                        self.block_scroll.width(),
+                        self.block_scroll.height(),
+                    )
                     .and_then(|(_, grid)| terminal.has_published_grid(grid).then_some(grid));
             }
         }
