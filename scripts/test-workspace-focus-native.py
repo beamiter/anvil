@@ -218,6 +218,35 @@ def run(binary, root, mode):
         wait_for('Files filter has keyboard focus', filter_entry)
         xdotool('type', '--clearmodifiers', 'kept')
         wait_for('initial filter text', lambda: accessible_text(filter_entry()) == 'kept')
+
+        def path_entry():
+            return next((node for node in application_nodes(pid)
+                         if node.get_name() == 'Open filesystem path'
+                         and node.get_state_set().contains(Atspi.StateType.FOCUSED)), None)
+
+        xdotool('key', '--clearmodifiers', 'ctrl+l')
+        wait_for('the Files path entry receives keyboard focus', path_entry)
+        current_path = accessible_text(path_entry())
+        draft = '/unsubmitted-workspace-focus-fixture'
+        xdotool('type', '--clearmodifiers', draft)
+        wait_for('the unsubmitted path is only in the editor', lambda: accessible_text(path_entry()) == draft)
+        xdotool('key', '--clearmodifiers', 'Escape')
+        wait_for('cancelling the path restores the same Files filter and query',
+                 lambda: accessible_text(filter_entry()) == 'kept' and not showing('Open filesystem path'))
+        xdotool('key', '--clearmodifiers', 'ctrl+l')
+        wait_for('Ctrl+L reopens with the committed path',
+                 lambda: path_entry() and accessible_text(path_entry()) == current_path)
+        xdotool('key', '--clearmodifiers', 'Escape')
+        wait_for('repeated cancellation preserves Files focus',
+                 lambda: accessible_text(filter_entry()) == 'kept')
+        xdotool('type', '--clearmodifiers', 'x')
+        wait_for('typing after cancellation appends at the previous caret',
+                 lambda: accessible_text(filter_entry()) == 'keptx')
+        xdotool('key', '--clearmodifiers', 'BackSpace')
+        wait_for('filter is ready for further editing', lambda: accessible_text(filter_entry()) == 'kept')
+        assert not (root / 'second.input').exists()
+        print('Anvil Files restored the filter after cancelling a path and reopened with the committed path.')
+
         os.kill(second, signal.SIGTERM)
         wait_for('the active tab exits and its replacement maps', lambda: screen('first') and not screen('second'))
 

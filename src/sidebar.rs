@@ -139,6 +139,8 @@ pub(crate) enum FileHeaderOutput {
 pub(crate) struct FileHeaderModel {
     display: String,
     tooltip: String,
+    absolute_path: String,
+    path_return_focus: gtk::glib::WeakRef<gtk::Widget>,
     location_details: Vec<String>,
     selected: usize,
     /// Raised only while a programmatic rebuild is driving the dropdown.
@@ -360,6 +362,8 @@ impl Component for FileHeaderModel {
         let model = Self {
             display: "~".to_string(),
             tooltip: String::new(),
+            absolute_path: String::new(),
+            path_return_focus: gtk::glib::WeakRef::new(),
             location_details: details,
             selected: 0,
             suppress_location_signal: suppress_location_signal.clone(),
@@ -419,7 +423,7 @@ impl Component for FileHeaderModel {
         widgets: &mut Self::Widgets,
         msg: Self::Input,
         sender: ComponentSender<Self>,
-        _root: &Self::Root,
+        root: &Self::Root,
     ) {
         match msg {
             FileHeaderMsg::SetRoot {
@@ -480,28 +484,70 @@ impl Component for FileHeaderModel {
                     }
                     widgets.breadcrumb_box.append(&button);
                 }
-                if let Some(path) = path.to_str() {
-                    widgets.path_entry.set_text(path);
-                    widgets.path_entry.set_tooltip_text(None);
-                } else {
-                    // Never round-trip a lossy local name into an actionable
-                    // path. The user may still type a different UTF-8 path.
-                    widgets.path_entry.set_text("");
-                    widgets.path_entry.set_tooltip_text(Some(
+                // Never round-trip a lossy local name into an actionable path.
+                let path = path.into_os_string().into_string().ok();
+                widgets
+                    .path_entry
+                    .set_tooltip_text(path.is_none().then_some(
                         "The current path is not valid UTF-8 and cannot be copied into this entry",
                     ));
-                }
+                self.absolute_path = path.unwrap_or_default();
+                widgets.path_entry.set_text(&self.absolute_path);
             }
             FileHeaderMsg::SetNavigationAvailable { back, forward } => {
                 widgets.back_button.set_sensitive(back);
                 widgets.forward_button.set_sensitive(forward);
             }
             FileHeaderMsg::OpenPathEntry => {
+                if let Some(focus) = root
+                    .root()
+                    .and_then(|window| window.focus())
+                    .filter(|focus| {
+                        root.parent().is_some_and(|files| focus.is_ancestor(&files))
+                            && !crate::widget_is_within(
+                                focus.clone(),
+                                widgets.path_entry.upcast_ref(),
+                            )
+                    })
+                {
+                    self.path_return_focus.set(Some(&focus));
+                }
+                if !widgets.path_entry.get_visible() {
+                    widgets.path_entry.set_text(&self.absolute_path);
+                }
                 widgets.path_entry.set_visible(true);
                 widgets.path_entry.grab_focus();
                 widgets.path_entry.select_region(0, -1);
             }
-            FileHeaderMsg::ClosePathEntry => widgets.path_entry.set_visible(false),
+            FileHeaderMsg::ClosePathEntry => {
+                if root
+                    .root()
+                    .and_then(|window| window.focus())
+                    .is_some_and(|focus| {
+                        crate::widget_is_within(focus, widgets.path_entry.upcast_ref())
+                    })
+                {
+                    let restored = self
+                        .path_return_focus
+                        .upgrade()
+                        .filter(|focus| {
+                            focus.is_mapped()
+                                && root.parent().is_some_and(|files| focus.is_ancestor(&files))
+                        })
+                        .is_some_and(|focus| {
+                            if let Some(text) = focus.downcast_ref::<gtk::Text>() {
+                                text.grab_focus_without_selecting()
+                            } else {
+                                focus.grab_focus()
+                            }
+                        });
+                    if !restored {
+                        widgets.location_dropdown.grab_focus();
+                    }
+                }
+                self.path_return_focus.set(None);
+                widgets.path_entry.set_visible(false);
+            }
             FileHeaderMsg::SetLocations {
                 labels,
                 mut details,
