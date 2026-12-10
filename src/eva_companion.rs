@@ -187,17 +187,23 @@ fn active_shell_fact(
     }
 }
 
-fn focus_blocks_body(entry: bool, text_view: bool, terminal: bool, editable: bool) -> bool {
+fn focus_blocks_body(
+    entry: bool,
+    text_view: bool,
+    terminal: bool,
+    editable: bool,
+    idle_composer: bool,
+) -> bool {
     if entry {
         return true;
     }
     if !text_view {
         return false;
     }
-    !terminal || editable
+    (!terminal || editable) && !idle_composer
 }
 
-fn focused_widget_blocks_body(widget: &gtk::Widget) -> bool {
+fn focused_widget_blocks_body(widget: &gtk::Widget, idle_composer: bool) -> bool {
     #[cfg(anvil_shared_terminal)]
     let terminal = jterm_gtk_view::is_terminal_text_view(widget);
     #[cfg(not(anvil_shared_terminal))]
@@ -209,6 +215,7 @@ fn focused_widget_blocks_body(widget: &gtk::Widget) -> bool {
         widget
             .downcast_ref::<gtk::TextView>()
             .is_some_and(|view| view.is_editable()),
+        idle_composer,
     )
 }
 
@@ -2665,9 +2672,33 @@ fn install_bound(
         let full_size = measured_extent(&full_layout);
         let compact_size = measured_extent(&compact_layout);
         let size = (overlay.width(), overlay.height());
-        let editable = gtk::prelude::GtkWindowExt::focus(&window)
-            .is_some_and(|w| focused_widget_blocks_body(&w));
-        let (protected, exclusions) = protections(overlay.upcast_ref(), &overlay);
+        let dock_open = dock.is_open();
+        let dock_bounds = dock.body_exclusion();
+        let focus = gtk::prelude::GtkWindowExt::focus(&window);
+        let idle_composer = dock_bounds.is_some()
+            && input.can_fill()
+            && focus.as_ref() == Some(input.view.upcast_ref::<gtk::Widget>());
+        let editable = focus
+            .as_ref()
+            .is_some_and(|widget| focused_widget_blocks_body(widget, idle_composer));
+        let (protected, mut exclusions) = protections(overlay.upcast_ref(), &overlay);
+        let dock_region_full = dock_bounds.is_some() && exclusions.len() >= host::MAX_REGIONS;
+        if let Some(bounds) = dock_bounds.as_ref().filter(|_| !dock_region_full) {
+            exclusions.push(Rect {
+                x: f64::from(bounds.x()) - 8.,
+                y: f64::from(bounds.y()) - 8.,
+                width: f64::from(bounds.width()) + 16.,
+                height: f64::from(bounds.height()) + 16.,
+            });
+        }
+        let modal = dock_open
+            && gtk::Window::list_toplevels().iter().any(|widget| {
+                widget.downcast_ref::<gtk::Window>().is_some_and(|dialog| {
+                    dialog.is_mapped()
+                        && dialog.is_modal()
+                        && dialog.transient_for().as_ref() == Some(&window)
+                })
+            });
         let surface_conflict = s.client.gate.possible_body_token().is_some_and(|token| {
             s.frame_clock_binding
                 .as_ref()
@@ -2680,7 +2711,10 @@ fn install_bound(
             || s.selecting
             || now < s.input_until
             || editable
-            || dock.is_open();
+            || (dock_open && !window.is_active())
+            || modal
+            || (dock_open && dock_bounds.is_none())
+            || dock_region_full;
         if blocked != s.blocked {
             s.blocked = blocked;
             let selecting = s.selecting;
@@ -3395,7 +3429,9 @@ fn protections(root: &gtk::Widget, overlay: &gtk::Overlay) -> (bool, Vec<Rect>) 
         if !w.is_mapped() {
             continue;
         }
-        if w.has_css_class("eva-companion-body") {
+        // The known work surface is checked by WorkDock and contributes one
+        // exact panel exclusion, including its controls and empty background.
+        if w.has_css_class("eva-companion-body") || w.has_css_class("eva-work-surface") {
             continue;
         }
         blocked |= w.has_css_class("eva-remote-surface")
@@ -5313,12 +5349,20 @@ mod tests {
     use super::*;
     #[test]
     fn read_only_registered_terminal_focus_is_not_an_editor() {
-        assert!(!focus_blocks_body(false, true, true, false));
-        assert!(focus_blocks_body(false, true, true, true));
-        assert!(focus_blocks_body(false, true, false, false));
-        assert!(focus_blocks_body(false, true, false, true));
-        assert!(focus_blocks_body(true, false, true, false));
-        assert!(!focus_blocks_body(false, false, false, false));
+        assert!(!focus_blocks_body(false, true, true, false, false));
+        assert!(focus_blocks_body(false, true, true, true, false));
+        assert!(focus_blocks_body(false, true, false, false, false));
+        assert!(focus_blocks_body(false, true, false, true, false));
+        assert!(focus_blocks_body(true, false, true, false, false));
+        assert!(!focus_blocks_body(false, false, false, false, false));
+    }
+
+    #[test]
+    fn idle_eva_composer_is_the_only_editable_focus_exception() {
+        assert!(!focus_blocks_body(false, true, false, true, true));
+        assert!(focus_blocks_body(false, true, false, true, false));
+        assert!(focus_blocks_body(true, false, false, true, true));
+        assert!(focus_blocks_body(false, true, true, true, false));
     }
 
     #[test]
@@ -5378,12 +5422,18 @@ mod tests {
         let b_fact = b.finish(Some(1), true).unwrap();
         let _ = a.finish(Some(0), true);
         assert_eq!(b.latest, Some(b_fact));
-        assert_eq!(active_shell_fact("A", Some("B"), true, a.latest, None), None);
+        assert_eq!(
+            active_shell_fact("A", Some("B"), true, a.latest, None),
+            None
+        );
         assert_eq!(
             active_shell_fact("B", Some("B"), true, b.latest, None),
             Some(b_fact)
         );
-        assert_eq!(active_shell_fact("B", Some("B"), false, b.latest, None), None);
+        assert_eq!(
+            active_shell_fact("B", Some("B"), false, b.latest, None),
+            None
+        );
         assert_ne!(shell_task_id("host", "A", 1), shell_task_id("host", "B", 1));
         assert_ne!(
             shell_task_id("host", "B", 1),

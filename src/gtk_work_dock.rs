@@ -55,6 +55,23 @@ fn fits_grid(pane_width: i32, observed_width: i32, columns: i32, reserve: i32) -
     estimated >= i64::from(observed_width) * i64::from(MIN_TERMINAL_COLUMNS)
 }
 
+fn contained_panel_bounds(
+    bounds: gtk::graphene::Rect,
+    viewport: (i32, i32),
+) -> Option<gtk::graphene::Rect> {
+    let values = [bounds.x(), bounds.y(), bounds.width(), bounds.height()];
+    (viewport.0 > 0
+        && viewport.1 > 0
+        && values.iter().all(|value| value.is_finite())
+        && bounds.width() > 0.
+        && bounds.height() > 0.
+        && bounds.x() >= 0.
+        && bounds.y() >= 0.
+        && bounds.x() + bounds.width() <= viewport.0 as f32
+        && bounds.y() + bounds.height() <= viewport.1 as f32)
+        .then_some(bounds)
+}
+
 pub(super) struct WorkDock {
     overlay: gtk::Overlay,
     row: gtk::Box,
@@ -185,6 +202,57 @@ impl WorkDock {
         self.mode.get() != Layout::Closed
     }
 
+    /// Only a mapped side card with a measured allocation can leave room for
+    /// the existing body. Popovers and selected card text keep it suppressed.
+    pub fn body_exclusion(&self) -> Option<gtk::graphene::Rect> {
+        if self.mode.get() != Layout::Side || !self.panel.is_mapped() || !self.overlay.is_mapped() {
+            return None;
+        }
+        let bounds = contained_panel_bounds(
+            self.panel.compute_bounds(&self.overlay)?,
+            (self.overlay.width(), self.overlay.height()),
+        )?;
+        let mut pending = vec![self.panel.clone().upcast::<gtk::Widget>()];
+        let mut visited = 0;
+        while let Some(widget) = pending.pop() {
+            visited += 1;
+            if visited > 2048 {
+                return None;
+            }
+            if !widget.is_mapped() {
+                continue;
+            }
+            if [
+                "eva-remote-surface",
+                "block-selection-active",
+                "block-alt-screen",
+                "command-review-standalone",
+                "command-review-body",
+            ]
+            .iter()
+            .any(|class| widget.has_css_class(class))
+                || widget.is::<gtk::Popover>()
+                || widget
+                    .downcast_ref::<gtk::Label>()
+                    .is_some_and(|label| label.selection_bounds().is_some())
+                || widget
+                    .downcast_ref::<gtk::Entry>()
+                    .is_some_and(|entry| entry.selection_bounds().is_some())
+                || widget
+                    .downcast_ref::<gtk::TextView>()
+                    .is_some_and(|view| view.buffer().has_selection())
+            {
+                return None;
+            }
+            let mut child = widget.first_child();
+            while let Some(current) = child {
+                child = current.next_sibling();
+                pending.push(current);
+            }
+        }
+        Some(bounds)
+    }
+
     pub fn uncover_for_terminal_navigation(&self) {
         if self.mode.get() == Layout::Full {
             self.close();
@@ -268,6 +336,26 @@ mod tests {
         assert!(fits_grid(800, 1160, 116, 0));
         assert!(!fits_grid(799, 1160, 116, 0));
         assert!(!fits_grid(1400, 1400, 0, DOCK_WIDTH));
+    }
+
+    #[test]
+    fn body_requires_a_nonzero_panel_allocation_inside_the_viewport() {
+        let side = gtk::graphene::Rect::new(1048., 0., 352., 1000.);
+        assert_eq!(
+            contained_panel_bounds(side.clone(), (1400, 1000)),
+            Some(side.clone())
+        );
+        for rect in [
+            gtk::graphene::Rect::new(1048., 0., 0., 1000.),
+            gtk::graphene::Rect::new(1048., 0., 352., 0.),
+            gtk::graphene::Rect::new(-1., 0., 352., 1000.),
+            gtk::graphene::Rect::new(1049., 0., 352., 1000.),
+            gtk::graphene::Rect::new(1048., 1., 352., 1000.),
+            gtk::graphene::Rect::new(f32::NAN, 0., 352., 1000.),
+        ] {
+            assert!(contained_panel_bounds(rect, (1400, 1000)).is_none());
+        }
+        assert!(contained_panel_bounds(side, (0, 1000)).is_none());
     }
 
     #[test]
