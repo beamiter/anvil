@@ -853,6 +853,7 @@ impl ProviderControls {
 
 pub(super) struct TransferControls {
     panel: gtk::Expander,
+    project_scope: gtk::Label,
     status: gtk::Label,
     code: gtk::Entry,
     model: Rc<RefCell<work_card::ConversationTransferView>>,
@@ -864,6 +865,19 @@ impl TransferControls {
         let panel = gtk::Expander::new(Some("Continue in another window"));
         panel.set_visible(false);
         let content = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let instructions = label();
+        instructions.set_text("Choose the same project ID in both windows, then copy a code here and continue in the other window.");
+        content.append(&instructions);
+        let project_scope = label();
+        content.append(&project_scope);
+        let project = gtk::Entry::builder()
+            .placeholder_text("Shared project ID")
+            .max_length(128)
+            .build();
+        project.update_property(&[gtk::accessible::Property::Label("Continuation project ID")]);
+        let assign = gtk::Button::with_label("Use project scope");
+        content.append(&project);
+        content.append(&assign);
         let status = label();
         let code = gtk::Entry::builder()
             .placeholder_text("Paste a continuation code")
@@ -881,6 +895,37 @@ impl TransferControls {
         content.append(&status);
         panel.set_child(Some(&content));
         parent.append(&panel);
+        {
+            let state = Rc::downgrade(state);
+            let status = status.clone();
+            assign.connect_clicked(move |_| {
+                let Some(state) = state.upgrade() else { return };
+                let id = project.text().trim().to_owned();
+                if !host::valid_scope(&host::MemoryScope::Project(id.clone())) {
+                    status.set_text("Enter a valid project ID of up to 128 bytes.");
+                    return;
+                }
+                let mut state = state.borrow_mut();
+                let Some(mut context) = state.current_context.clone().filter(|context| {
+                    uuid::Uuid::parse_str(&context.pane_id).is_ok()
+                        || (context.pane_id == "task-card"
+                            && context.task_id.as_ref().is_some_and(|task| uuid::Uuid::parse_str(task).is_ok()))
+                }) else {
+                    status.set_text("Focus the local terminal pane before choosing its project.");
+                    return;
+                };
+                if context.task_id.is_some()
+                    && context.project_id.as_ref().is_some_and(|project| project != &id)
+                {
+                    status.set_text("This task already belongs to another project. Choose a pane in the intended project.");
+                    return;
+                }
+                state.assign_project(&context, id.clone());
+                context.project_id = Some(id);
+                state.register_context(context);
+                status.set_text("Project assigned. Choose this project in the other window before continuing.");
+            });
+        }
         let model = Rc::new(RefCell::new(work_card::ConversationTransferView::default()));
         let copy_pending = Rc::new(Cell::new(false));
         for (button, exporting) in [(&copy, true), (&revoke, false)] {
@@ -937,6 +982,7 @@ impl TransferControls {
         }
         Self {
             panel,
+            project_scope,
             status,
             code,
             model,
@@ -954,6 +1000,16 @@ impl TransferControls {
     pub fn refresh(&self, state: &mut State) -> bool {
         self.panel
             .set_visible(state.client.gate.conversation_transfer_supported());
+        self.project_scope
+            .set_text(&state.current_context.as_ref().map_or_else(
+                || "Focus a local terminal pane to choose its project.".to_owned(),
+                |context| {
+                    context.project_id.as_ref().map_or_else(
+                        || "Current pane has no project assigned.".to_owned(),
+                        |project| format!("Current project: {project}"),
+                    )
+                },
+            ));
         let Some(reply) = state.client.take_conversation_transfer() else {
             return false;
         };

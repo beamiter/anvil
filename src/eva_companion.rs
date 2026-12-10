@@ -173,8 +173,14 @@ fn active_shell_fact(
     current: Option<&str>,
     mapped: bool,
     fact: Option<ShellFact>,
+    reported: Option<ShellFact>,
 ) -> Option<ShellFact> {
-    if mapped && current == Some(pane) {
+    // Once this command run has been observed, keep reporting its result
+    // while the user works in another pane. A hidden new run stays private.
+    let observed_run = fact.zip(reported).is_some_and(|(fact, reported)| {
+        fact.sequence == reported.sequence && reported.status == ShellStatus::Running
+    });
+    if (mapped && current == Some(pane)) || observed_run {
         fact
     } else {
         None
@@ -4731,6 +4737,7 @@ impl State {
                 current.as_deref(),
                 mapped,
                 entry.lifecycle.borrow().latest,
+                entry.reported,
             );
             if let Some(fact) = latest.filter(|fact| entry.reported != Some(*fact)) {
                 entry.reported = Some(fact);
@@ -5343,6 +5350,26 @@ mod tests {
     }
 
     #[test]
+    fn watched_shell_run_finishes_after_switching_panes_without_observing_new_hidden_runs() {
+        let mut shell = ShellLifecycle::default();
+        let running = shell.start().unwrap();
+        let finished = shell.finish(Some(0), true).unwrap();
+        assert_eq!(
+            active_shell_fact("build", Some("notes"), false, shell.latest, Some(running)),
+            Some(finished)
+        );
+        assert_eq!(
+            active_shell_fact("build", Some("notes"), false, shell.latest, None),
+            None
+        );
+        let _ = shell.start();
+        assert_eq!(
+            active_shell_fact("build", Some("notes"), false, shell.latest, Some(running)),
+            None
+        );
+    }
+
+    #[test]
     fn pane_shell_results_survive_other_pane_completion_without_identity_reuse() {
         let mut a = ShellLifecycle::default();
         let mut b = ShellLifecycle::default();
@@ -5351,12 +5378,12 @@ mod tests {
         let b_fact = b.finish(Some(1), true).unwrap();
         let _ = a.finish(Some(0), true);
         assert_eq!(b.latest, Some(b_fact));
-        assert_eq!(active_shell_fact("A", Some("B"), true, a.latest), None);
+        assert_eq!(active_shell_fact("A", Some("B"), true, a.latest, None), None);
         assert_eq!(
-            active_shell_fact("B", Some("B"), true, b.latest),
+            active_shell_fact("B", Some("B"), true, b.latest, None),
             Some(b_fact)
         );
-        assert_eq!(active_shell_fact("B", Some("B"), false, b.latest), None);
+        assert_eq!(active_shell_fact("B", Some("B"), false, b.latest, None), None);
         assert_ne!(shell_task_id("host", "A", 1), shell_task_id("host", "B", 1));
         assert_ne!(
             shell_task_id("host", "B", 1),
