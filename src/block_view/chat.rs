@@ -1832,7 +1832,13 @@ mod tests {
         // Border bounds include VTE's native CSS padding; Widget::width()
         // reports only its content and is not the allocation given by the clip.
         let terminal_width = || terminal.compute_bounds(&clip).expect("mapped VTE").width();
-        assert_eq!(terminal_width(), prompt_width as f32);
+        let gutter = view
+            .active
+            .borrow()
+            .live_scrollbar
+            .measure(gtk::Orientation::Horizontal, -1)
+            .1;
+        assert_eq!(terminal_width(), (prompt_width - gutter) as f32);
         assert_eq!(terminal.column_count(), i64::from(prompt_grid.0));
 
         // RIS invalidates the prompt. The only stimulus is this one reader
@@ -1844,7 +1850,7 @@ mod tests {
             || {
                 let native_grid = view.pty.test_slave_winsize();
                 clip.width() > prompt_width
-                    && terminal_width() == clip.width() as f32
+                    && terminal_width() == (clip.width() - gutter) as f32
                     && native_grid.0 > prompt_grid.0
                     && terminal.column_count() == i64::from(native_grid.0)
                     && terminal.row_count() == i64::from(native_grid.1)
@@ -1862,7 +1868,7 @@ mod tests {
             "prompt restores its original allocated width and PTY grid",
             || {
                 clip.width() == prompt_width
-                    && terminal_width() == prompt_width as f32
+                    && terminal_width() == (prompt_width - gutter) as f32
                     && view.pty.test_slave_winsize() == prompt_grid
                     && view.resize_tick_id.borrow().is_none()
             },

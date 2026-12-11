@@ -1912,6 +1912,17 @@ mod tests {
                     24,
                     "CSS must not create or remove a PTY grid row"
                 );
+                let clip = active.live_clip();
+                let terminal_bounds = active.vte_overlay.compute_bounds(&clip).unwrap();
+                let rail_bounds = active.live_scrollbar.compute_bounds(&clip).unwrap();
+                assert!(terminal_bounds.x() + terminal_bounds.width() <= rail_bounds.x() + 0.01);
+                let columns = active.legacy_surface().column_count();
+                let rail = active.live_scrollbar.adjustment();
+                rail.configure(0.0, 0.0, 100.0, 1.0, 24.0, 24.0);
+                active.set_live_geometry(cell_h, 24, visible_rows);
+                settle();
+                assert_eq!(active.legacy_surface().column_count(), columns);
+
                 let origin = active
                     .legacy_surface()
                     .compute_point(&active.live_clip(), &gtk::graphene::Point::new(0.0, 0.0))
@@ -7420,6 +7431,32 @@ pub(super) fn terminal_vertical_insets(vte: &Terminal) -> i32 {
     .max(0)
 }
 
+// Keep a stable rail budget as scrollback appears. Tiny clips give their
+// available width to the terminal before making the rail interactive.
+fn live_width_budget(available: i32, minimum: i32, gutter: i32) -> (i32, i32) {
+    let available = available.max(0);
+    let gutter = gutter.max(0);
+    if available.saturating_sub(gutter) >= minimum.max(1) {
+        (available - gutter, gutter)
+    } else {
+        (available, 0)
+    }
+}
+
+fn sync_live_scrollbar_width(scrollbar: &gtk::Scrollbar, available: i32, minimum: i32) -> i32 {
+    scrollbar.set_visible(true);
+    let natural = scrollbar.measure(Orientation::Horizontal, -1).1;
+    let (width, gutter) = live_width_budget(available, minimum, natural);
+    let adjustment = scrollbar.adjustment();
+    let interactive = gutter > 0
+        && adjustment.upper() - adjustment.lower() > adjustment.page_size() + f64::EPSILON;
+    scrollbar.set_opacity(if interactive { 1.0 } else { 0.0 });
+    scrollbar.set_can_target(interactive);
+    scrollbar.set_can_focus(interactive);
+    scrollbar.update_state(&[gtk::accessible::State::Hidden(!interactive)]);
+    width
+}
+
 fn live_rows_height_px(cell_h: i32, rows: i64, insets: i32) -> i32 {
     (rows.clamp(1, i32::MAX as i64) as i32)
         .saturating_mul(cell_h.max(1))
@@ -7583,51 +7620,55 @@ impl ActiveBlock {
         widget.append(&live_clip);
         #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
         {
-            let legacy_adjustment = match &surface {
-                ActiveSurface::Legacy(terminal) => terminal.vadjustment(),
+            let terminal = match &surface {
+                ActiveSurface::Legacy(terminal) => Some(terminal),
                 #[cfg(anvil_shared_terminal)]
                 ActiveSurface::Shared(_) => None,
             };
-            if let Some(adjustment) = legacy_adjustment {
+            if let Some((terminal, adjustment)) =
+                terminal.and_then(|terminal| terminal.vadjustment().map(|adj| (terminal, adj)))
+            {
                 let scrollbar = live_scrollbar.downgrade();
-                let sync_visibility = move |adjustment: &gtk::Adjustment| {
-                    let Some(scrollbar) = scrollbar.upgrade() else {
+                let terminal = terminal.downgrade();
+                let clip = live_clip.downgrade();
+                let sync = move |adjustment: &gtk::Adjustment| {
+                    let (Some(scrollbar), Some(terminal), Some(clip)) =
+                        (scrollbar.upgrade(), terminal.upgrade(), clip.upgrade())
+                    else {
                         return;
                     };
-                    let overflows = adjustment.upper() - adjustment.lower()
-                        > adjustment.page_size() + f64::EPSILON;
                     if scrollbar.adjustment() == *adjustment {
-                        scrollbar.set_visible(overflows);
+                        sync_live_scrollbar_width(
+                            &scrollbar,
+                            clip.width(),
+                            terminal.measure(Orientation::Horizontal, -1).0,
+                        );
                     }
                 };
-                sync_visibility(&adjustment);
-                adjustment.connect_changed(sync_visibility);
+                sync(&adjustment);
+                adjustment.connect_changed(sync);
             }
         }
 
         #[cfg(anvil_shared_terminal)]
-        let shared_active = match &surface {
+        let shared_terminal = match &surface {
             ActiveSurface::Shared(terminal) => Some(terminal),
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             ActiveSurface::Legacy(_) => None,
         };
         #[cfg(anvil_shared_terminal)]
-        if let Some(terminal) = &shared_active {
+        if let Some(terminal) = shared_terminal {
             let adjustment = terminal.scrollback();
             live_scrollbar.set_adjustment(Some(adjustment));
             let scrollbar = live_scrollbar.downgrade();
-            let unified = terminal.transcript().is_some();
-            let sync = move |adjustment: &gtk::Adjustment| {
-                if let Some(scrollbar) = scrollbar.upgrade() {
-                    let scrollable =
-                        adjustment.upper() - adjustment.lower() > adjustment.page_size();
-                    scrollbar.set_visible(unified || scrollable);
-                    if unified {
-                        scrollbar.set_opacity(if scrollable { 1.0 } else { 0.0 });
-                        scrollbar.set_can_target(scrollable);
-                        scrollbar.set_can_focus(scrollable);
-                        scrollbar.update_state(&[gtk::accessible::State::Hidden(!scrollable)]);
-                    }
+            let terminal = Rc::downgrade(terminal);
+            let clip = live_clip.downgrade();
+            let sync = move |_adjustment: &gtk::Adjustment| {
+                if let (Some(scrollbar), Some(terminal), Some(clip)) =
+                    (scrollbar.upgrade(), terminal.upgrade(), clip.upgrade())
+                {
+                    let (left, _, cell_width, _) = terminal.cell_metrics();
+                    sync_live_scrollbar_width(&scrollbar, clip.width(), left * 2 + cell_width);
                 }
             };
             sync(adjustment);
@@ -7715,6 +7756,16 @@ impl ActiveBlock {
     }
 
     #[cfg(anvil_shared_terminal)]
+    fn shared_live_width(&self, budget: i32, minimum: i32) -> (i32, i32) {
+        let available = if self.live_clip.width() > 0 {
+            budget.min(self.live_clip.width())
+        } else {
+            budget
+        };
+        live_width_budget(available, minimum, self.shared_scrollbar_width())
+    }
+
+    #[cfg(anvil_shared_terminal)]
     pub(super) fn shared_composer_width_inset(&self) -> i32 {
         self.live_clip.margin_start()
             + self.live_clip.margin_end()
@@ -7733,8 +7784,11 @@ impl ActiveBlock {
         }
         // Keep the same grid when the first archived row makes the scrollbar
         // interactive. Its reserved width does not depend on scroll position.
-        let gutter = self.shared_scrollbar_width();
-        let width = self.widget.width().min(viewport_width) - gutter;
+        let (left, _, cell_width, _) = terminal.cell_metrics();
+        let (width, _) = self.shared_live_width(
+            self.widget.width().min(viewport_width),
+            left * 2 + cell_width,
+        );
         if width <= 1 {
             return None;
         }
@@ -7749,7 +7803,13 @@ impl ActiveBlock {
         viewport_height: i32,
     ) -> Option<(u16, u16)> {
         let (width, grid) = self.shared_unified_grid(terminal, viewport_width, viewport_height)?;
-        let (_, top, _, cell_height) = terminal.cell_metrics();
+        let (left, top, cell_width, cell_height) = terminal.cell_metrics();
+        let (_, gutter) = self.shared_live_width(
+            self.widget.width().min(viewport_width),
+            left * 2 + cell_width,
+        );
+        sync_live_scrollbar_width(&self.live_scrollbar, width + gutter, left * 2 + cell_width);
+        self.resize_surface.set_margin_end(gutter);
         let height = live_rows_height_px(cell_height, i64::from(grid.1), top * 2);
         self.set_shared_geometry((width, height, height));
         Some(grid)
@@ -7766,11 +7826,16 @@ impl ActiveBlock {
     ) -> Option<(u16, u16)> {
         // The inset belongs to the composer. Keep its rail budget during
         // native takeover so moving the clip cannot reflow the live grid.
-        let width = canvas_width - self.shared_composer_width_inset();
+        let (left, top, cell_width, cell_height) = terminal.cell_metrics();
+        let (width, gutter) = self.shared_live_width(
+            canvas_width - self.shared_composer_width_inset(),
+            left * 2 + cell_width,
+        );
+        sync_live_scrollbar_width(&self.live_scrollbar, width + gutter, left * 2 + cell_width);
+        self.resize_surface.set_margin_end(gutter);
         if width <= 1 || canvas_height <= 1 {
             return None;
         }
-        let (_, top, _, cell_height) = terminal.cell_metrics();
         let (cols, rows) = terminal.fit_grid(width, canvas_height);
         let rows = i64::from(rows);
         let drawn = terminal.drawn_rows();
@@ -7794,12 +7859,20 @@ impl ActiveBlock {
         } else {
             super::chat::composer_rows(1, drawn, rows)
         };
-        let geometry = (
-            width,
-            live_rows_height_px(cell_height, rows, top * 2),
-            live_rows_height_px(cell_height, visible, top * 2),
-        );
-        self.set_shared_geometry(geometry);
+        let mut grid_height = live_rows_height_px(cell_height, rows, top * 2);
+        let mut visible_height = live_rows_height_px(cell_height, visible, top * 2);
+        if matches!(
+            state,
+            BlockState::CollectingOutput | BlockState::PostCommand
+        ) {
+            // Fallback glyphs can make GTK paragraphs taller than PTY cells.
+            // Grow the scrollable presentation while preserving the child grid.
+            visible_height = visible_height.max(terminal.rendered_rows_height(visible));
+            grid_height = grid_height
+                .max(visible_height)
+                .max(terminal.rendered_rows_height(rows));
+        }
+        self.set_shared_geometry((width, grid_height, visible_height));
         Some((cols, rows as u16))
     }
 
@@ -7864,7 +7937,13 @@ impl ActiveBlock {
         // full native viewport. Its real allocation includes the current CSS
         // and split width; a canvas-minus-fixed-insets estimate cannot follow
         // those seats and leaves full-screen applications on a stale grid.
-        let width_px = self.live_clip.width();
+        let width_px = sync_live_scrollbar_width(
+            &self.live_scrollbar,
+            self.live_clip.width(),
+            self.legacy_surface().measure(Orientation::Horizontal, -1).0,
+        );
+        self.resize_surface
+            .set_margin_end((self.live_clip.width() - width_px).max(0));
         let insets = terminal_vertical_insets(self.legacy_surface());
         let visible_px = live_rows_height_px(cell_h, visible_rows, insets);
         if width_px <= 0 {
@@ -8116,6 +8195,170 @@ fn chat_command_columns(command: &str, pane_cols: i64) -> i64 {
 
 #[cfg(test)]
 mod chat_geometry_tests {
+    use super::*;
+
+    #[test]
+    fn live_rail_leaves_one_cell_before_using_a_tiny_clip() {
+        assert_eq!(live_width_budget(320, 12, 18), (302, 18));
+        assert_eq!(live_width_budget(30, 12, 18), (12, 18));
+        assert_eq!(live_width_budget(29, 12, 18), (29, 0));
+        assert_eq!(live_width_budget(5, 12, 18), (5, 0));
+        assert_eq!(live_width_budget(0, 12, 18), (0, 0));
+    }
+
+    #[cfg(anvil_shared_terminal)]
+    #[test]
+    #[ignore = "requires an isolated native GTK display"]
+    fn live_rail_clears_shared_terminal_and_preserves_columns_across_overflow() {
+        gtk::init().expect("GTK display");
+        let settle = || {
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(120);
+            while std::time::Instant::now() < until {
+                while glib::MainContext::default().iteration(false) {}
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        for mode in [
+            crate::config::TerminalMode::Block,
+            crate::config::TerminalMode::Chat,
+            crate::config::TerminalMode::Unified,
+        ] {
+            let mut config = Config::safe_defaults();
+            config.terminal_mode = mode;
+            super::super::install_block_css(&config);
+            let pty = Rc::new(crate::pty::OwnedPty::from_openpty(Some(true)).unwrap());
+            let terminal =
+                super::super::shared_active::SharedActiveTerminal::new(&config, pty.clone())
+                    .expect("shared terminal");
+            let active = ActiveBlock::new(
+                &config,
+                Rc::new(RefCell::new(std::collections::VecDeque::new())),
+                Some(terminal.clone()),
+            );
+            // A realistic clip narrower than its canvas catches accidental
+            // canvas-only sizing in both docked and running presentations.
+            active.live_clip.set_margin_start(15);
+            active.live_clip.set_margin_end(21);
+            let window = gtk::Window::builder()
+                .default_width(640)
+                .default_height(480)
+                .child(active.widget())
+                .build();
+            window.present();
+            settle();
+            for requested_width in [640, 360, 760] {
+                window.set_default_size(requested_width, 480);
+                settle();
+                let mut columns = None;
+                for overflow in [false, true, false] {
+                    let rail = terminal.scrollback();
+                    rail.configure(
+                        0.0,
+                        0.0,
+                        if overflow { 100.0 } else { 24.0 },
+                        1.0,
+                        24.0,
+                        24.0,
+                    );
+                    let grid = if mode.is_unified() {
+                        active.layout_shared_unified(&terminal, window.width(), 400)
+                    } else {
+                        active.layout_shared(
+                            &terminal,
+                            window.width(),
+                            400,
+                            BlockState::RawFallback,
+                            false,
+                        )
+                    }
+                    .unwrap();
+                    terminal.resize(grid.0, grid.1).unwrap();
+                    let output = format!(
+                        "\x1b[2J\x1b[Hremote prompt> {}",
+                        ".".repeat(usize::from(grid.0).saturating_sub(15)),
+                    );
+                    terminal.feed(output.as_bytes());
+                    settle();
+                    assert_eq!(terminal.grid_size(), grid);
+                    assert_eq!(pty.test_slave_winsize(), grid);
+                    let viewport = terminal
+                        .screen()
+                        .ancestor(gtk::ScrolledWindow::static_type())
+                        .and_downcast::<gtk::ScrolledWindow>()
+                        .expect("shared terminal viewport");
+                    let horizontal = viewport.hadjustment();
+                    assert!(
+                        horizontal.upper() <= horizontal.page_size(),
+                        "the full input row and caret must fit at {requested_width}px in {mode:?}: {} > {}",
+                        horizontal.upper(), horizontal.page_size(),
+                    );
+                    let bar = &active.live_scrollbar;
+                    let clip = active.live_clip();
+                    let bounds = active.vte_overlay.compute_bounds(&clip).unwrap();
+                    let bar_bounds = bar.compute_bounds(&clip).unwrap();
+                    assert!(bounds.x() + bounds.width() <= bar_bounds.x() + 0.01);
+                    let surface = active.resize_surface.compute_bounds(&clip).unwrap();
+                    assert!(surface.x() + surface.width() <= bar_bounds.x() + 0.01);
+                    assert!(bar.is_visible() && bar.is_mapped());
+                    assert_eq!(*columns.get_or_insert(grid.0), grid.0);
+                    // Geometry fitting may refresh the native adjustment. Set
+                    // its overflow again to exercise the production callback.
+                    rail.configure(
+                        0.0,
+                        0.0,
+                        if overflow { 100.0 } else { 24.0 },
+                        1.0,
+                        24.0,
+                        24.0,
+                    );
+                    assert_eq!(bar.opacity(), if overflow { 1.0 } else { 0.0 });
+                    assert_eq!(bar.can_target(), overflow);
+                    assert_eq!(bar.can_focus(), overflow);
+                }
+            }
+            if !mode.is_unified() {
+                terminal.update_theme(&config, 1.45);
+                let layout = |state| {
+                    active
+                        .layout_shared(&terminal, window.width(), 400, state, true)
+                        .unwrap()
+                };
+                let grid = layout(BlockState::CollectingOutput);
+                terminal.resize(grid.0, grid.1).unwrap();
+                let output = format!(
+                    "\x1b[2J\x1b[H{}\x1b[7mstatus at the bottom\x1b[0m",
+                    "\x1b[1m作业进度 🧑‍💻\x1b[0m | update\r\n".repeat(usize::from(grid.1 - 1)),
+                );
+                terminal.feed(output.as_bytes());
+                settle();
+                for state in [BlockState::CollectingOutput, BlockState::PostCommand] {
+                    assert_eq!(layout(state), grid);
+                    settle();
+                    assert_eq!(terminal.grid_size(), grid);
+                    assert_eq!(pty.test_slave_winsize(), grid);
+                    let screen = terminal.screen();
+                    let last = screen
+                        .buffer()
+                        .iter_at_line(i32::from(grid.1 - 1))
+                        .expect("the final status line was rendered");
+                    let (y, height) = screen.line_yrange(&last);
+                    let (_, bottom) =
+                        screen.buffer_to_window_coords(gtk::TextWindowType::Widget, 0, y + height);
+                    let clip = active.live_clip();
+                    let bottom = screen
+                        .compute_point(&clip, &gtk::graphene::Point::new(0.0, bottom as f32))
+                        .unwrap();
+                    assert!(
+                        bottom.y() <= clip.height() as f32,
+                        "the final {mode:?} status row ends at {}, beyond the {}px clip",
+                        bottom.y(),
+                        clip.height(),
+                    );
+                }
+            }
+            window.close();
+        }
+    }
     #[test]
     fn capsule_width_is_bounded_for_short_wide_and_multiline_commands() {
         assert_eq!(super::chat_command_columns("pwd", 80), 12);

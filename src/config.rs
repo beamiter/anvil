@@ -26,6 +26,7 @@ const DEFAULT_FONT_DESC: &str = "JetBrainsMono Nerd Font Mono 12px";
 // Main text uses logical pixels; chrome keeps its independent point-size
 // baseline so a compact terminal font cannot shrink navigation and controls.
 const DEFAULT_UI_FONT_SIZE: f64 = 14.0;
+pub(crate) const MAX_SIDEBAR_WIDTH: u32 = 800;
 
 fn resolved_ui_font_settings(
     size: Option<f64>,
@@ -1184,12 +1185,12 @@ mod config_path_tests {
     #[test]
     fn agent_workspace_enabled_defaults_on_and_restores_explicit_false() {
         assert!(Config::safe_defaults().agent_workspace_enabled);
-        let table = "agent_workspace_enabled = false\nsidebar_width = 312\n"
+        let table = "agent_workspace_enabled = false\nsidebar_width = 512\n"
             .parse::<toml::Table>()
             .unwrap();
         let (config, _, _) = resolve_file_config(file_config_from_table(&table));
         assert!(!config.agent_workspace_enabled);
-        assert_eq!(config.sidebar_width, 312);
+        assert_eq!(config.sidebar_width, 512);
     }
 
     #[test]
@@ -2214,7 +2215,10 @@ fn resolve_file_config(fc: FileConfig) -> (Config, Vec<Theme>, KeybindingMap) {
         &resolve_setting_text(None, fc.jsh_update_check, 64).unwrap_or_else(|| "daily".to_string()),
     );
     let sidebar_visible = resolve_sidebar_visibility(fc.sidebar_visible, tab_placement);
-    let sidebar_width = fc.sidebar_width.unwrap_or(280).clamp(240, 360);
+    let sidebar_width = fc.sidebar_width.unwrap_or(280).clamp(
+        jterm_core::developer_workspace::MIN_NAVIGATION_WIDTH as u32,
+        MAX_SIDEBAR_WIDTH,
+    );
     let tab_width = fc.tab_width.unwrap_or(180).clamp(80, 480);
     let eva_companion_enabled = fc.eva_companion_enabled.unwrap_or(true);
     let ascii_organism_enabled = env_bool("ANVIL_ASCII_ORGANISM_ENABLED")

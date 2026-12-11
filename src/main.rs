@@ -3399,7 +3399,10 @@ impl SimpleComponent for AppModel {
                 self.set_ai_panel_visible(false, true);
             }
             AppMsg::NavigationWidthChanged(width) => {
-                let width = width.clamp(240, 360);
+                let width = width.clamp(
+                    jterm_core::developer_workspace::MIN_NAVIGATION_WIDTH as u32,
+                    config::MAX_SIDEBAR_WIDTH,
+                );
                 if self.config.borrow().sidebar_width != width {
                     self.config.borrow_mut().sidebar_width = width;
                     self.persist_sidebar_widths_debounced(&sender);

@@ -262,7 +262,7 @@ impl SidebarWidths {
         Self {
             navigation: std::cell::Cell::new(navigation.clamp(
                 tokens::MIN_NAVIGATION_WIDTH as u32,
-                tokens::MAX_NAVIGATION_WIDTH as u32,
+                crate::config::MAX_SIDEBAR_WIDTH,
             )),
             inspector: std::cell::Cell::new(inspector.clamp(
                 tokens::MIN_INSPECTOR_WIDTH as u32,
@@ -2010,7 +2010,7 @@ impl Chrome {
     pub(crate) fn set_sidebar_widths(&self, navigation: u32, inspector: u32) {
         self.sidebar_widths.navigation.set(navigation.clamp(
             tokens::MIN_NAVIGATION_WIDTH as u32,
-            tokens::MAX_NAVIGATION_WIDTH as u32,
+            crate::config::MAX_SIDEBAR_WIDTH,
         ));
         self.sidebar_widths.inspector.set(inspector.clamp(
             tokens::MIN_INSPECTOR_WIDTH as u32,
@@ -2394,6 +2394,46 @@ pub(crate) fn recent_fixture() -> gtk::Box {
     list
 }
 
+// Keep the shared responsive placements while fitting the user's wider
+// navigation preference into the remaining terminal space.
+fn sidebar_layout(
+    width: f32,
+    height: f32,
+    navigation_width: f32,
+    inspector_width: f32,
+) -> tokens::Layout {
+    let mut layout =
+        tokens::Layout::for_size_with_sidebars(width, height, navigation_width, inspector_width);
+    if !navigation_width.is_finite() {
+        return layout;
+    }
+    let Some(navigation) = layout.navigation.as_mut() else {
+        return layout;
+    };
+    let inspector_budget = layout
+        .inspector
+        .map_or(0.0, |rect| rect.width + tokens::SIDEBAR_DIVIDER_WIDTH);
+    let available = layout.titlebar.width
+        - layout.rail.width
+        - tokens::SIDEBAR_DIVIDER_WIDTH
+        - tokens::MIN_CENTER_WIDTH
+        - inspector_budget;
+    navigation.width = navigation_width
+        .clamp(
+            tokens::MIN_NAVIGATION_WIDTH,
+            crate::config::MAX_SIDEBAR_WIDTH as f32,
+        )
+        .min(available);
+    layout.center.x = layout.rail.width + navigation.width + tokens::SIDEBAR_DIVIDER_WIDTH;
+    layout.center.width = (layout.titlebar.width - layout.center.x - inspector_budget).max(0.0);
+    layout.header.x = layout.center.x;
+    layout.header.width = layout.center.width;
+    let inset = tokens::COMPOSER_INSET.min(layout.center.width / 8.0);
+    layout.composer.x = layout.center.x + inset;
+    layout.composer.width = (layout.center.width - 2.0 * inset).max(0.0);
+    layout
+}
+
 /// Native Paned positions are relative to their current allocations. A parent
 /// resize can reach the window observer before the nested right pane has grown;
 /// ask for its desired end-content width, never a future center position.
@@ -2497,7 +2537,7 @@ fn install_sidebar_handle(
                 let width = if edge == SidebarEdge::Navigation {
                     paned.position().clamp(
                         tokens::MIN_NAVIGATION_WIDTH as i32,
-                        tokens::MAX_NAVIGATION_WIDTH as i32,
+                        crate::config::MAX_SIDEBAR_WIDTH as i32,
                     ) as u32
                 } else {
                     (paned.width() - paned.position() - tokens::SIDEBAR_DIVIDER_WIDTH as i32).clamp(
@@ -2643,7 +2683,7 @@ fn install_sidebar_handle(
             tokens::MIN_INSPECTOR_WIDTH
         } as i32;
         let maximum = if edge == SidebarEdge::Navigation {
-            tokens::MAX_NAVIGATION_WIDTH
+            crate::config::MAX_SIDEBAR_WIDTH as f32
         } else {
             tokens::MAX_INSPECTOR_WIDTH
         } as i32;
@@ -3107,7 +3147,7 @@ fn install_responsive_sidebars(
             return;
         }
         drawers.reconciling.set(true);
-        let base = tokens::Layout::for_size_with_sidebars(
+        let base = sidebar_layout(
             width as f32,
             height as f32 + tokens::TITLEBAR_HEIGHT,
             if widths.navigation_visible.get() {
@@ -3139,7 +3179,7 @@ fn install_responsive_sidebars(
         if let Some(focus) = &panel_focus {
             *drawers.inspector_focus.borrow_mut() = Some(focus.downgrade());
         }
-        let navigation_can_dock = tokens::Layout::for_size_with_sidebars(
+        let navigation_can_dock = sidebar_layout(
             width as f32,
             height as f32 + tokens::TITLEBAR_HEIGHT,
             widths.navigation.get() as f32,
@@ -3908,7 +3948,7 @@ mod tests {
                 else {
                     return;
                 };
-                let layout = tokens::Layout::for_size_with_sidebars(
+                let layout = sidebar_layout(
                     window.width() as f32,
                     window.height() as f32,
                     preferred.navigation.get() as f32,
@@ -4038,15 +4078,17 @@ mod tests {
             xdo(&["mouseup".into(), "1".into()]);
             settle();
         };
-        drag(&left, 90);
-        assert!(
-            preferred.navigation.get() > 300,
-            "left pointer drag commits a wider sidebar"
-        );
         drag(&right, -60);
         assert!(
             preferred.inspector.get() > 350,
             "right pointer drag commits a wider sidebar"
+        );
+        drag(&right, 60);
+        drag(&left, 180);
+        assert!(
+            preferred.navigation.get() > 360,
+            "left drag must exceed the former limit: preferred={}, position={}, allocated={}, max={}, window={}",
+            preferred.navigation.get(), left.position(), navigation.width(), left.max_position(), window.width()
         );
         let saved = (preferred.navigation.get(), preferred.inspector.get());
         assert!(

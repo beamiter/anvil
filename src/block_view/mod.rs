@@ -15054,29 +15054,46 @@ impl TermView {
             let pending = Rc::new(Cell::new(false));
             let scroll = block_scroll.downgrade();
             let debouncer = scroll_debouncer.clone();
+            let request_layout: Rc<dyn Fn()> = Rc::new(move || {
+                let Some(focus) = focus.upgrade() else {
+                    return;
+                };
+                if pending.replace(true) {
+                    return;
+                }
+                let pending = pending.clone();
+                let layout = layout.clone();
+                let scroll = scroll.clone();
+                let debouncer = debouncer.clone();
+                focus.add_tick_callback(move |_, _| {
+                    pending.set(false);
+                    layout();
+                    if let Some(scroll) = scroll.upgrade() {
+                        debouncer.pin_to_bottom_deferred(&scroll);
+                    }
+                    glib::ControlFlow::Break
+                });
+            });
+            if !unified {
+                let request_layout = request_layout.clone();
+                let state = bstate.clone();
+                terminal.screen().buffer().connect_changed(move |_| {
+                    if matches!(
+                        state.get(),
+                        BlockState::CollectingOutput | BlockState::PostCommand
+                    ) {
+                        // Output events precede GTK's replacement buffer. The
+                        // committed paragraphs can have taller fallback glyphs.
+                        request_layout();
+                    }
+                });
+            }
             terminal.on_event(move |event| {
                 use jterm_gtk_view::PaneEvent;
                 match event {
                     PaneEvent::Output => {
                         generation.set(generation.get().wrapping_add(1));
-                        let Some(focus) = focus.upgrade() else {
-                            return;
-                        };
-                        if pending.replace(true) {
-                            return;
-                        }
-                        let pending = pending.clone();
-                        let layout = layout.clone();
-                        let scroll = scroll.clone();
-                        let debouncer = debouncer.clone();
-                        focus.add_tick_callback(move |_, _| {
-                            pending.set(false);
-                            layout();
-                            if let Some(scroll) = scroll.upgrade() {
-                                debouncer.pin_to_bottom_deferred(&scroll);
-                            }
-                            glib::ControlFlow::Break
-                        });
+                        request_layout();
                     }
                     PaneEvent::TitleChanged(text) => {
                         for callback in title.borrow().iter() {
@@ -19413,7 +19430,7 @@ impl TermView {
                 let inset = if unified {
                     active.shared_scrollbar_width()
                 } else {
-                    active.shared_composer_width_inset()
+                    active.shared_composer_width_inset() + active.shared_scrollbar_width()
                 };
                 (left * 2 + inset, top * 2, width, height)
             }
