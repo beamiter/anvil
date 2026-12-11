@@ -147,6 +147,7 @@ tests=(
     block_view::focus_restore::tests::deferred_pty_focus_respects_newer_owners
     block_view::focus_restore::tests::deferred_focus_preserves_remaps_and_retires_hidden_targets
     block_view::focus_restore::tests::popover_focus_return_retires_on_newer_owner
+    block_view::focus_restore::tests::popover_reparent_preserves_exact_native_pty_input_owner
     organism_ui::tests::idle_refresh_skips_unchanged_tooltip_and_non_owner_spatial_render
     organism_ui::tests::hidden_sticky_heartbeat_catches_up_on_map_without_retaining_pane
     block_view::chat::tests::chat_reparents_only_live_clip_and_hides_submit_for_native_takeover
@@ -270,6 +271,9 @@ for test_name in "${tests[@]}"; do
     fi
     fixture_im_module="${GTK_IM_MODULE-}"
     if [[ "${test_name}" == block_view::chat::tests::native_ime_commit_cancel_and_independent_ptys || "${test_name}" == block_view::chat::tests::native_ime_send_button_preserves_composition || "${test_name}" == block_view::chat::tests::native_chat_passthrough_initial_focus_accepts_composition || "${test_name}" == block_view::chat::tests::native_ime_initial_and_returning_stack_tab_keep_same_owner ]]; then
+        fixture_im_module=simple
+    fi
+    if [[ "${test_name}" == block_view::focus_restore::tests::popover_reparent_preserves_exact_native_pty_input_owner ]]; then
         fixture_im_module=simple
     fi
     fixture_g_debug="${G_DEBUG-}"

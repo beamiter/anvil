@@ -288,8 +288,7 @@ mod tests {
             .is_some_and(|focus| focus == *widget || focus.is_ancestor(widget))
     }
 
-    #[cfg(anvil_vte_oracle)]
-    fn fixture(mode: TerminalMode) -> (Rc<TermView>, Window, gtk::Box, Vec<Widget>) {
+    fn test_terminal(mode: &TerminalMode, name: &str) -> Rc<TermView> {
         static CHILD_ENV: std::sync::Once = std::sync::Once::new();
         CHILD_ENV.call_once(|| {
             crate::child_env::capture_inherited_environment().expect("child environment");
@@ -297,13 +296,13 @@ mod tests {
         gtk::init().expect("GTK display");
         let view: Rc<TermView> = TermView::new_with_spawner(
             &crate::config::Config::safe_defaults(),
-            &mode,
+            mode,
             &["sh".to_string()],
             None,
             false,
             None,
             Default::default(),
-            "focus-restore-test",
+            name,
             &[],
             &[],
             |_, _, _, _| crate::pty::OwnedPty::from_live_openpty(Some(true)),
@@ -311,6 +310,11 @@ mod tests {
         .expect("nonexecuting PTY")
         .into();
         view.block_onboarding.history_resolved(false);
+        view
+    }
+
+    fn fixture(mode: TerminalMode) -> (Rc<TermView>, Window, gtk::Box, Vec<Widget>) {
+        let view = test_terminal(&mode, "focus-restore-test");
         let pane = vte4::Terminal::new();
         let find = gtk::Entry::new();
         let history = vte4::Terminal::new();
@@ -695,5 +699,128 @@ mod tests {
         persistent_menu_sequences(&view, &column);
         window.close();
         pump();
+    }
+
+    #[test]
+    #[ignore = "requires isolated X11 DISPLAY with xdotool and GTK_IM_MODULE=simple"]
+    fn popover_reparent_preserves_exact_native_pty_input_owner() {
+        assert_eq!(std::env::var("GTK_IM_MODULE").as_deref(), Ok("simple"));
+        for reparent in [false, true] {
+            let first = test_terminal(&TerminalMode::Block, "popover-first");
+            let second = test_terminal(&TerminalMode::Block, "popover-second");
+            assert_ne!(first.pty.master_fd_raw(), second.pty.master_fd_raw());
+            let panes = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            panes.append(&first.root);
+            panes.append(&second.root);
+            let window = Window::builder()
+                .title("anvil-native-ime-qa")
+                .default_width(1000)
+                .default_height(600)
+                .child(&panes)
+                .build();
+            window.present();
+            for view in [&first, &second] {
+                feed(view, PROMPT);
+            }
+            wait_for(|| first.vte().is_mapped() && second.vte().is_mapped());
+
+            // Activate the dedicated X11 window before arming any focus return.
+            let activate = std::process::Command::new("xdotool")
+                .args([
+                    "search",
+                    "--onlyvisible",
+                    "--name",
+                    "^anvil-native-ime-qa$",
+                    "windowfocus",
+                    "--sync",
+                ])
+                .output()
+                .expect("activate the isolated QA window");
+            assert!(
+                activate.status.success(),
+                "{}",
+                String::from_utf8_lossy(&activate.stderr)
+            );
+            wait_for(|| window.is_active());
+            assert!(first.vte().grab_focus());
+            assert!(owns_focus(first.vte()));
+
+            let popover = gtk::Popover::new();
+            popover.set_autohide(false);
+            popover.set_parent(&first.block_scroll);
+            let action = gtk::Button::with_label("Copy");
+            popover.set_child(Some(&action));
+            let restore = FocusRestore::popover(first.vte(), &popover).unwrap();
+            let observer = Rc::downgrade(&restore.superseded);
+            let restore = RefCell::new(Some(restore));
+            popover.connect_closed(move |popover| {
+                restore.borrow_mut().take().unwrap().close_popover(popover);
+            });
+            popover.popup();
+            pump();
+            assert!(action.grab_focus());
+            assert!(owns_focus(&action));
+            popover.popdown();
+            assert!(popover.parent().is_none());
+            assert!(
+                observer.upgrade().is_some(),
+                "close must still have a pending idle"
+            );
+
+            let (owner, other, key, expected) = if reparent {
+                let temporary = Window::new();
+                panes.remove(&first.root);
+                temporary.set_child(Some(&first.root));
+                assert_eq!(first.vte().root().as_ref(), Some(temporary.upcast_ref()));
+                temporary.set_child(Widget::NONE);
+                panes.prepend(&first.root);
+                assert!(second.vte().grab_focus());
+                (&second, &first, "ascii-b", b"b")
+            } else {
+                // Clear the synchronous return so this branch requires the idle.
+                gtk::prelude::GtkWindowExt::set_focus(&window, Widget::NONE);
+                assert!(gtk::prelude::GtkWindowExt::focus(&window).is_none());
+                (&first, &second, "ascii-a", b"a")
+            };
+            pump();
+            assert!(owns_focus(owner.vte()));
+            assert!(observer.upgrade().is_none());
+            for view in [&first, &second] {
+                assert!(view
+                    .pty
+                    .drain_test_slave(Duration::from_millis(30))
+                    .is_empty());
+            }
+            let sent = std::process::Command::new("python3")
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/scripts/qa-native-ime-keyboard.py"
+                ))
+                .args([key, "--require-focus"])
+                .output()
+                .expect("send the fixed native key");
+            assert!(
+                sent.status.success(),
+                "{}",
+                String::from_utf8_lossy(&sent.stderr)
+            );
+            pump();
+            assert_eq!(
+                owner.pty.drain_test_slave(Duration::from_millis(150)),
+                expected
+            );
+            assert!(other
+                .pty
+                .drain_test_slave(Duration::from_millis(50))
+                .is_empty());
+            assert!(owner
+                .pty
+                .drain_test_slave(Duration::from_millis(50))
+                .is_empty());
+            window.close();
+            first.pty.kill();
+            second.pty.kill();
+            pump();
+        }
     }
 }
