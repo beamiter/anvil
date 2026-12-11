@@ -2,6 +2,7 @@
 //! A native presentation acknowledgement is not a compositor scanout guarantee.
 pub mod conversation_switch;
 pub mod dialogue_save;
+pub mod expressions;
 pub mod handoff;
 pub mod history;
 pub mod notice;

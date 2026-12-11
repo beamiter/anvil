@@ -1,6 +1,8 @@
 use relm4::gtk;
 #[path = "gtk_close.rs"]
 mod close_rules;
+#[path = "gtk_expression_stage.rs"]
+mod expression_stage;
 #[path = "gtk_latency_trace.rs"]
 mod latency_trace;
 #[path = "eva_companion_scope.rs"]
@@ -802,6 +804,8 @@ fn install_bound(
     status.set_wrap(true);
     status.set_max_width_chars(42);
     controls.append(&status);
+    let expression_stage =
+        expression_stage::Stage::attach(&controls, window, overlay, &clip, &state);
     let owner_diagnostics =
         work_controls::OwnerDiagnosticsControls::attach(&controls, window, &state);
     let ask_controls = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -1519,6 +1523,23 @@ fn install_bound(
         let state = state.clone();
         let body = body.clone();
         keys.connect_key_pressed(move |_, key, code, _| {
+            if expression_stage.is_active() {
+                if key == gtk::gdk::Key::Escape {
+                    let mut s = state.borrow_mut();
+                    let repeat = !s.pressed_keys.insert(code);
+                    let action = s.cancel_key.press(true, repeat);
+                    drop(s);
+                    if action == host::CancelKeyAction::Cancel {
+                        expression_stage.close(true);
+                    }
+                    return gtk::glib::Propagation::Stop;
+                }
+                return if expression_stage.allows_activation(key) {
+                    gtk::glib::Propagation::Proceed
+                } else {
+                    gtk::glib::Propagation::Stop
+                };
+            }
             let mut s = state.borrow_mut();
             let was_closing = s.close.waiting();
             let repeat = !s.pressed_keys.insert(code);
