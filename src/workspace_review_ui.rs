@@ -26,8 +26,7 @@ pub(crate) struct ReviewSurface {
     pub run: gtk::ScrolledWindow,
     pub overview: gtk::Label,
     state: Rc<RefCell<WorkspaceReview>>,
-    local_rows: Rc<RefCell<Vec<WorkspaceRow>>>,
-    usage: Rc<RefCell<HashMap<ConversationId, Option<String>>>>,
+    usage: Rc<RefCell<HashMap<ConversationId, String>>>,
     status: gtk::Label,
     run_status: gtk::Label,
     changes_meta: gtk::Label,
@@ -229,7 +228,6 @@ impl ReviewSurface {
             run,
             overview,
             state,
-            local_rows: Rc::new(RefCell::new(Vec::new())),
             usage: Rc::new(RefCell::new(HashMap::new())),
             status,
             run_status,
@@ -274,15 +272,14 @@ impl ReviewSurface {
         drop(state);
         self.render();
     }
-    pub fn set_usage(&self, id: ConversationId, usage: Option<String>) {
-        self.usage.borrow_mut().insert(id, usage);
+    pub fn set_usage(&self, usage: HashMap<ConversationId, String>) {
+        // A task can leave this store while the shared catalog still lists
+        // it. Never reuse a previous owner's usage for that remaining row.
+        *self.usage.borrow_mut() = usage;
     }
     pub fn row(&self, id: &ConversationId) -> Option<WorkspaceRow> {
-        self.state
-            .borrow()
-            .combined_rows(&self.local_rows.borrow())
-            .into_iter()
-            .find(|row| &row.id == id)
+        let state = self.state.borrow();
+        state.combined_row(state.local_rows(), id)
     }
     pub fn task_indexed(&self, id: &ConversationId) -> bool {
         self.state.borrow().task_indexed(id)
@@ -294,24 +291,20 @@ impl ReviewSurface {
         self.state.borrow_mut().clear_task();
         self.render();
     }
-    pub fn sync(&self, rows: Vec<WorkspaceRow>) -> Vec<WorkspaceRow> {
-        let mut state = self.state.borrow_mut();
-        // The same client admits new task identities before catalog/queue reads.
-        // A receipt, not optimistic local metadata, unlocks writes.
-        state.index_tasks(&rows);
-        *self.local_rows.borrow_mut() = rows;
-        state.start();
-        state.poll();
-        drop(state);
-        let state = self.state.borrow();
-        let catalog = state.combined_rows(&self.local_rows.borrow());
-        self.render_rows(&state, &catalog);
+    pub fn sync<'a>(
+        &self,
+        sources: impl Iterator<Item = &'a WorkspaceRow> + Clone,
+    ) -> Rc<Vec<WorkspaceRow>> {
+        let catalog = self.state.borrow_mut().sync_sources(sources);
+        // Selection, usage, queue controls and dependency search may change
+        // independently of the catalog.
+        self.render_rows(&self.state.borrow(), &catalog);
         catalog
     }
 
     fn render(&self) {
         let state = self.state.borrow();
-        let rows = state.combined_rows(&self.local_rows.borrow());
+        let rows = state.combined_rows(state.local_rows());
         self.render_rows(&state, &rows);
     }
 
@@ -371,9 +364,7 @@ impl ReviewSurface {
             report.is_some_and(|report| !report.validation_output.is_empty())
                 && !state.report_loading,
         );
-        let usage = selected
-            .and_then(|id| self.usage.borrow().get(id).cloned())
-            .flatten();
+        let usage = selected.and_then(|id| self.usage.borrow().get(id).cloned());
         self.usage_label.set_text(
             usage.as_deref().unwrap_or(
                 "Provider-reported usage unavailable. No tokens or cost were estimated.",
@@ -554,8 +545,12 @@ impl ReviewSurface {
             }
         }
         self.rendering.set(false);
-        let queue = state.queue.project(rows);
-        self.render_queue(&queue);
+        if state.queue.entries.is_empty() {
+            // Avoid building an index of all conversations for zero entries.
+            self.render_queue(&[]);
+        } else {
+            self.render_queue(&state.queue.project(rows));
+        }
     }
 
     fn render_queue(&self, queue: &[WorkspaceQueueRow]) {
@@ -732,4 +727,58 @@ mod tests {
         assert_eq!(notifications.get(), 2);
         window.close();
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires an isolated GTK display"]
+fn empty_queue_refresh_removes_last_native_row() {
+    use jterm_core::agent_workspace::{WorkspaceQueueIntent, WorkspaceQueuedIntent};
+    gtk::init().expect("GTK display");
+    let callback: Rc<dyn Fn(Action)> = Rc::new(|_| {});
+    let surface = ReviewSurface::new(callback.clone(), ContextSurface::new(callback));
+    surface
+        .state
+        .borrow_mut()
+        .queue
+        .entries
+        .push(WorkspaceQueuedIntent {
+            intent: WorkspaceQueueIntent {
+                id: ConversationId("removed".into()),
+                dependencies: Vec::new(),
+                location: Default::default(),
+            },
+            queued_at_ms: 1,
+        });
+    surface.render();
+    assert_eq!(surface.queue_widgets.borrow().len(), 1);
+    assert!(surface.queue_rows.first_child().is_some());
+    surface.state.borrow_mut().queue.entries.clear();
+    surface.render();
+    assert!(surface.queue_widgets.borrow().is_empty());
+    assert!(surface.queue_rows.first_child().is_none());
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires an isolated GTK display"]
+fn task_usage_refresh_withdraws_stale_provider_totals() {
+    gtk::init().expect("GTK display");
+    let callback: Rc<dyn Fn(Action)> = Rc::new(|_| {});
+    let surface = ReviewSurface::new(callback.clone(), ContextSurface::new(callback));
+    let selected = ConversationId("selected".into());
+    let other = ConversationId("other".into());
+    surface.state.borrow_mut().select_task(selected.clone());
+    surface.set_usage(HashMap::from([(selected.clone(), "12 tokens".into())]));
+    surface.render();
+    assert_eq!(surface.usage_label.text(), "12 tokens");
+    surface.set_usage(HashMap::from([(other, "24 tokens".into())]));
+    surface.render();
+    assert!(!surface.usage.borrow().contains_key(&selected));
+    assert!(surface
+        .usage_label
+        .text()
+        .starts_with("Provider-reported usage unavailable"));
+    surface.set_usage(HashMap::new());
+    assert!(surface.usage.borrow().is_empty());
 }

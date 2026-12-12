@@ -297,7 +297,13 @@ impl AppModel {
                     self.ai_panel
                         .emit(dialogs::ai_panel::AiPanelMsg::PasteFocused);
                 } else if let Some(t) = self.clipboard_terminal() {
-                    t.emit(VteInput::Paste);
+                    // Reserve the clipboard read before the next native key.
+                    // A second component message can arrive after that key.
+                    if let Some(view) = t.term_view() {
+                        view.paste_from_clipboard();
+                    } else {
+                        t.emit(VteInput::Paste);
+                    }
                 }
             }
             Action::FontIncrease => {

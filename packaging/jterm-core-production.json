@@ -1,10 +1,10 @@
 {
   "nar_verification": "Recursive Nix hash of the committed Git archive",
   "repository": "https://github.com/beamiter/jterm_core.git",
-  "revision": "1d427dad76d4d0bb4255cee8b87820c707b288ec",
-  "source_nar_sha256": "sha256-VBRGT8tDAnSgBPoEt/jPNFvfKgNVErbu+H4uM+0k6bo=",
+  "revision": "9da5aa3d6d798f659c4a6797178dab0ec9ae616c",
+  "source_nar_sha256": "sha256-522OQVvX2uDTKMZe1bxwTKnnFoFJvR4Ky5k92kgL3MQ=",
   "source_policy": "Public Git source pinned to the exact published revision",
-  "tree": "8a92e1c5e12ebde683f7f684a7b6887c5c572a1c",
-  "local_verification_at": "2026-12-11T01:02:26Z",
-  "publication_verified_at": "2026-12-11T01:02:26Z"
+  "tree": "c9b1d7118b92fc658a16218a0591aae83993b214",
+  "local_verification_at": "2026-12-12T01:36:47Z",
+  "publication_verified_at": "2026-12-12T01:36:47Z"
 }

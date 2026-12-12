@@ -534,6 +534,7 @@ fn capture_activation<T: Copy + 'static>(
 /// press binds to the command that was actually displayed, not a later release.
 /// Keyboard/accessibility activation binds at native `activate`, before GTK's
 /// delayed `clicked`, rather than rebinding to the command displayed later.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn connect_stop(
     button: &gtk::Button,
     state: &Rc<Cell<BlockState>>,
@@ -542,6 +543,7 @@ pub(super) fn connect_stop(
     hold: &Rc<super::SelectionFeedHold>,
     human_input: &super::HumanInputCallbacks,
     protocol_ready: Rc<dyn Fn() -> bool>,
+    paste_order: super::paste_order::PasteOrder,
 ) {
     let activation = {
         let (state, running, pty) = (state.clone(), running.clone(), Rc::downgrade(pty));
@@ -570,6 +572,7 @@ pub(super) fn connect_stop(
             return;
         }
         let expected = before.expect("validated Stop identity");
+        paste_order.cancel();
         if pty
             .try_dispatch_chat_byte(3, expected.foreground, false, || {
                 protocol_ready()

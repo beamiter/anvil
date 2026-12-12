@@ -65,15 +65,20 @@ impl Sidebar {
 
     pub fn cli_rows(&self) -> Vec<super::workspace_navigation::Row> {
         use super::workspace_navigation::{Action, Row};
-        let deleted = {
+        let (deleted, replies) = {
             let catalog = self.manager.catalog.borrow();
             let library = self.manager.library.borrow();
             let mut shared = self.manager.shared.borrow_mut();
-            if library.is_loaded() {
-                shared.poll(&catalog, library.snapshot());
-            }
-            shared.take_deleted_updates()
+            let replies = if library.is_loaded() {
+                shared.poll(&catalog, library.snapshot())
+            } else {
+                Vec::new()
+            };
+            (shared.take_deleted_updates(), replies)
         };
+        for (request, result) in replies {
+            self.manager.finish_workspace_save(request, result);
+        }
         if !deleted.is_empty() {
             let catalog = self.manager.catalog.borrow().clone();
             self.manager.accept_catalog(catalog);
@@ -92,17 +97,19 @@ impl Sidebar {
         if let Some(error) = shared.error.as_ref() {
             self.manager.notice.set_text(error);
         }
+        let selected = self.manager.selected.borrow();
+        let live = live_session_keys(&catalog);
         catalog
             .sessions
             .iter()
             .filter_map(|session| {
-                let id = shared.id(session)?.clone();
-                let row = shared.rows.get(&id);
+                let id = shared.id(session)?;
+                let row = shared.rows.get(id);
                 let busy = row.is_some_and(|r| r.runtime.is_live())
-                    || !catalog.live_pids(session).is_empty();
+                    || live.contains(&(session.provider, session.id.as_str()));
                 Some(Row {
-                    active: self.manager.selected.borrow().as_deref() == Some(id.0.as_str()),
-                    action: Action::Cli(id),
+                    active: selected.as_deref() == Some(id.0.as_str()),
+                    action: Action::Cli(id.clone()),
                     title: row.map_or_else(|| session.title.clone(), |r| r.title.clone()),
                     detail: format!(
                         "{} · {}",
@@ -244,9 +251,9 @@ impl Sidebar {
         owned: &HashSet<RuntimeIdentity>,
     ) -> Vec<super::workspace_navigation::Row> {
         use super::workspace_navigation::{Action, Row};
-        self.manager
-            .shared
-            .borrow()
+        let mut shared = self.manager.shared.borrow_mut();
+        shared.retain_owned_tasks(owned);
+        shared
             .rows
             .values()
             .filter(|row| {
@@ -286,12 +293,7 @@ impl Sidebar {
     pub fn set_existing(&self, existing: HashSet<RuntimeIdentity>) {
         if *self.manager.existing.borrow() != existing {
             *self.manager.existing.borrow_mut() = existing;
-            self.manager.show_selection(
-                self.manager
-                    .list
-                    .selected_row()
-                    .map(|row| row.index() as usize),
-            );
+            self.manager.refresh_selection();
         }
     }
 
@@ -438,6 +440,7 @@ struct Manager {
     organization_dirty: Cell<bool>,
     organization_drafts: RefCell<HashMap<String, OrganizationDraft>>,
     organization_saving: RefCell<Option<String>>,
+    workspace_saves: RefCell<HashMap<u64, String>>,
     organization_error: RefCell<Option<String>>,
     action_identity: RefCell<Option<SessionActionIdentity>>,
     archive: gtk::Button,
@@ -473,6 +476,9 @@ struct Manager {
     resume: gtk::Button,
     refresh: gtk::Button,
     selected: RefCell<Option<String>>,
+    /// A cheap prefilter for restoring the visible or temporarily hidden selection.
+    /// Only the full source-qualified identity can confirm a match.
+    selected_native: RefCell<Option<SessionIdentity>>,
     /// Identity the user had selected when a background refresh (or their
     /// own organization change) removed it from the view. Nothing else is
     /// selected in its place; it is restored if a later refresh shows it again.
@@ -534,6 +540,28 @@ fn runtime_identity(session: &AgentSession) -> RuntimeIdentity {
 
 fn identity(session: &AgentSession) -> String {
     runtime_identity(session).0
+}
+
+fn live_session_keys(catalog: &SessionCatalog) -> HashSet<(SessionProvider, &str)> {
+    catalog
+        .live_processes
+        .iter()
+        .map(|process| (process.provider, process.id.as_str()))
+        .collect()
+}
+
+fn selection_position<'a>(
+    mut sessions: impl Iterator<Item = &'a AgentSession>,
+    selected: Option<&str>,
+    native: Option<&SessionIdentity>,
+) -> Option<usize> {
+    let selected = selected?;
+    // Resolving an identity can read the machine ID and canonicalize a
+    // provider home. Recheck every possible source, including duplicate UUIDs.
+    sessions.position(|session| {
+        native.is_none_or(|(provider, id)| session.provider == *provider && session.id == *id)
+            && identity(session) == selected
+    })
 }
 
 fn age(updated: u64) -> String {
@@ -718,15 +746,15 @@ impl Manager {
             *self.catalog.borrow_mut() = catalog;
             self.render_view(true);
         } else {
-            // Neither the model nor GTK row identities are replaced on an
-            // unchanged scan. Only relative ages may need a label update.
+            // Keep the existing rows, but a provider symlink can change
+            // its target without changing any of the scanned fields.
             if let Some(notice) = self.refresh_notice.borrow_mut().take() {
                 if self.notice.text().as_str() == "Reading local Codex and Claude sessions…" {
                     self.notice.set_text(&notice);
                 }
             }
             self.update_rows();
-            self.show_selection(self.list.selected_row().map(|row| row.index() as usize));
+            self.refresh_selection();
         }
         self.refresh_notice.borrow_mut().take();
     }
@@ -793,20 +821,19 @@ impl Manager {
     fn update_projects(&self) {
         let library = self.library.borrow();
         let projects = self.search_index.borrow().projects(library.snapshot());
-        let mut paths = projects
-            .iter()
-            .map(|project| project.root.clone())
-            .collect::<Vec<_>>();
-        for path in self.supplemental_projects.borrow().iter() {
-            if !paths.contains(path) {
-                paths.push(path.clone());
-            }
-        }
-        if let Some(selected) = self.selected_project.borrow().as_ref() {
-            if !paths.contains(selected) {
-                paths.push(selected.clone());
-            }
-        }
+        let paths = {
+            let supplemental = self.supplemental_projects.borrow();
+            let selected = self.selected_project.borrow();
+            let mut seen = HashSet::new();
+            projects
+                .iter()
+                .map(|project| &project.root)
+                .chain(supplemental.iter())
+                .chain(selected.iter())
+                .filter(|path| seen.insert(*path))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
         let mut labels = vec!["All projects".to_string()];
         let project_counts = projects
             .iter()
@@ -845,24 +872,13 @@ impl Manager {
         self.render_view(false);
     }
 
-    fn render_view(&self, preserve_view: bool) {
-        self.finish_organization_save();
-        if self.updating.replace(true) {
-            return;
-        }
-        // A background refresh keeps the user's chosen identity, including one
-        // an earlier refresh hid; explicit filter changes start from the top.
-        let selected = self.selected.borrow().clone().or_else(|| {
-            preserve_view
-                .then(|| self.hidden_selection.borrow().clone())
-                .flatten()
-        });
-        let offset = self.list_scroll.vadjustment().value();
-        self.update_projects();
-        let query_text = self.search.text();
-        let selected_project = self.selected_project.borrow();
+    fn standalone_matches(
+        &self,
+        query_text: &str,
+        selected_project: Option<&std::path::Path>,
+    ) -> (Vec<usize>, [usize; 5]) {
         let query = SessionQuery {
-            text: query_text.as_str(),
+            text: query_text,
             provider: match self.provider.selected() {
                 1 => Some(SessionProvider::Codex),
                 2 => Some(SessionProvider::Claude),
@@ -880,7 +896,7 @@ impl Manager {
             project: if self.project_only.is_active() {
                 self.current_directory.as_deref()
             } else {
-                selected_project.as_deref()
+                selected_project
             },
             sort: match self.sort.selected() {
                 1 => SessionSort::Recent,
@@ -889,7 +905,7 @@ impl Manager {
                 _ => SessionSort::Relevance,
             },
         };
-        let mut matches = self.search_index.borrow().query_with_library(
+        let matches = self.search_index.borrow().query_with_library(
             &query,
             self.library.borrow().snapshot(),
             SessionLibraryFilter {
@@ -903,9 +919,6 @@ impl Manager {
                 },
             },
         );
-        if self.embedded {
-            matches = (0..self.catalog.borrow().sessions.len()).collect();
-        }
         let summary_matches = self.search_index.borrow().query_with_library(
             &SessionQuery {
                 status: None,
@@ -919,27 +932,71 @@ impl Manager {
             },
         );
         let catalog = self.catalog.borrow();
-        {
-            let library = self.library.borrow();
-            let live = catalog
-                .live_processes
-                .iter()
-                .map(|process| (process.provider, process.id.as_str()))
-                .collect::<HashSet<_>>();
-            // One library lookup per matching row feeds all five counts.
-            let mut counts = [0usize; 5];
-            for index in &summary_matches {
-                let session = &catalog.sessions[*index];
-                let facts = library.snapshot().facts(session.provider, &session.id);
-                if facts.archived {
-                    counts[4] += 1;
-                    continue;
-                }
-                counts[0] += 1;
-                counts[1] += usize::from(session.status == SessionStatus::Waiting);
-                counts[2] += usize::from(live.contains(&(session.provider, session.id.as_str())));
-                counts[3] += usize::from(facts.pinned);
+        let library = self.library.borrow();
+        let live = live_session_keys(&catalog);
+        // One library lookup per matching row feeds all five counts.
+        let mut counts = [0usize; 5];
+        for index in &summary_matches {
+            let session = &catalog.sessions[*index];
+            let facts = library.snapshot().facts(session.provider, &session.id);
+            if facts.archived {
+                counts[4] += 1;
+                continue;
             }
+            counts[0] += 1;
+            counts[1] += usize::from(session.status == SessionStatus::Waiting);
+            counts[2] += usize::from(live.contains(&(session.provider, session.id.as_str())));
+            counts[3] += usize::from(facts.pinned);
+        }
+        let attention = catalog
+            .sessions
+            .iter()
+            .filter(|session| {
+                session.status == SessionStatus::Waiting
+                    && !library
+                        .snapshot()
+                        .facts(session.provider, &session.id)
+                        .archived
+            })
+            .count();
+        set_label(
+            &self.overview,
+            &format!(
+                "{} sessions  ·  {} match  ·  {} last needed input  ·  {} live CLI conversations",
+                catalog.sessions.len(),
+                matches.len(),
+                attention,
+                live.len()
+            ),
+        );
+        (matches, counts)
+    }
+
+    fn render_view(&self, preserve_view: bool) {
+        self.finish_organization_save();
+        if self.updating.replace(true) {
+            return;
+        }
+        // A background refresh keeps the user's chosen identity, including one
+        // an earlier refresh hid; explicit filter changes start from the top.
+        let selected = self.selected.borrow().clone().or_else(|| {
+            preserve_view
+                .then(|| self.hidden_selection.borrow().clone())
+                .flatten()
+        });
+        let offset = self.list_scroll.vadjustment().value();
+        self.update_projects();
+        let query_text = self.search.text();
+        let selected_project = self.selected_project.borrow();
+        let catalog = self.catalog.borrow();
+        // Embedded navigation applies the workspace query to CLI, API and
+        // task rows together. Its hidden list only maps activations to sources.
+        let (matches, counts) = if self.embedded {
+            ((0..catalog.sessions.len()).collect(), [0; 5])
+        } else {
+            self.standalone_matches(query_text.as_str(), selected_project.as_deref())
+        };
+        {
             for (view, button) in &self.quick_views {
                 let count = counts[match view {
                     SessionQuickView::All => 0,
@@ -1001,9 +1058,11 @@ impl Manager {
             }
         }
         if preserve_view {
-            if let Some(position) = matches.iter().position(|index| {
-                selected.as_deref() == Some(identity(&catalog.sessions[*index]).as_str())
-            }) {
+            if let Some(position) = selection_position(
+                matches.iter().map(|index| &catalog.sessions[*index]),
+                selected.as_deref(),
+                self.selected_native.borrow().as_ref(),
+            ) {
                 self.page.set(position / PAGE_SIZE);
             }
         }
@@ -1015,36 +1074,6 @@ impl Manager {
             .iter()
             .map(|index| catalog.sessions[*index].clone())
             .collect();
-        let (attention, live_conversations) = {
-            let library = self.library.borrow();
-            let live = catalog
-                .live_processes
-                .iter()
-                .map(|process| (process.provider, process.id.as_str()))
-                .collect::<HashSet<_>>();
-            let attention = catalog
-                .sessions
-                .iter()
-                .filter(|session| {
-                    session.status == SessionStatus::Waiting
-                        && !library
-                            .snapshot()
-                            .facts(session.provider, &session.id)
-                            .archived
-                })
-                .count();
-            (attention, live.len())
-        };
-        set_label(
-            &self.overview,
-            &format!(
-                "{} sessions  ·  {} match  ·  {} last needed input  ·  {} live CLI conversations",
-                catalog.sessions.len(),
-                matches.len(),
-                attention,
-                live_conversations
-            ),
-        );
         set_label(
             &self.page_label,
             &format!(
@@ -1125,11 +1154,11 @@ impl Manager {
         self.update_rows();
         self.sync_batch_checks();
         self.update_batch_controls();
-        let visible_index = self
-            .visible
-            .borrow()
-            .iter()
-            .position(|session| selected.as_deref() == Some(identity(session).as_str()));
+        let visible_index = selection_position(
+            self.visible.borrow().iter(),
+            selected.as_deref(),
+            self.selected_native.borrow().as_ref(),
+        );
         let selected_index = match (visible_index, preserve_view, selected) {
             (Some(index), _, _) => {
                 self.hidden_selection.borrow_mut().take();
@@ -1176,6 +1205,10 @@ impl Manager {
     }
 
     fn update_rows(&self) {
+        if self.embedded {
+            // The navigation surface owns the displayed labels.
+            return;
+        }
         let catalog = self.catalog.borrow();
         for (row, session) in self.rows.borrow().iter().zip(self.visible.borrow().iter()) {
             row.update(session, &catalog, self.library.borrow().snapshot());
@@ -1226,16 +1259,16 @@ impl Manager {
         true
     }
 
-    fn sync_action_identity(&self, session: Option<&AgentSession>) {
-        let next = session.map(|session| {
+    fn sync_action_identity(&self, selection: Option<(&AgentSession, &RuntimeIdentity)>) {
+        let next = selection.map(|(session, key)| {
             let library = self.library.borrow();
             SessionActionIdentity {
-                key: identity(session),
+                key: key.0.clone(),
                 pinned: library.snapshot().is_pinned(session.provider, &session.id),
                 archived: library
                     .snapshot()
                     .is_archived(session.provider, &session.id),
-                open_here: self.existing.borrow().contains(&runtime_identity(session)),
+                open_here: self.existing.borrow().contains(key),
             }
         });
         if *self.action_identity.borrow() == next {
@@ -1262,20 +1295,64 @@ impl Manager {
         }
     }
 
+    /// A background update must never turn a row number into a new selection.
+    /// A detached row can return when its original provider home is restored.
+    fn refresh_selection(&self) {
+        if self.updating.get() {
+            return;
+        }
+        let current = self.list.selected_row().map(|row| row.index() as usize);
+        let expected = self
+            .selected
+            .borrow()
+            .clone()
+            .or_else(|| self.hidden_selection.borrow().clone());
+        // Row keys are cached on the displayed page. Resolve only the candidate.
+        let index = current.or_else(|| {
+            let expected = expected.as_ref()?;
+            self.rows
+                .borrow()
+                .iter()
+                .position(|row| &row.key == expected)
+        });
+        let visible = self.visible.borrow();
+        let verified = index.and_then(|index| {
+            let session = visible.get(index)?;
+            let key = runtime_identity(session);
+            (expected.as_ref() == Some(&key.0)).then_some((session, key))
+        });
+        if current.is_some() != verified.is_some() {
+            if verified.is_none() {
+                *self.hidden_selection.borrow_mut() = expected;
+            }
+            let row = index
+                .filter(|_| verified.is_some())
+                .and_then(|i| self.list.row_at_index(i as i32));
+            self.updating.set(true);
+            self.list.select_row(row.as_ref());
+            self.updating.set(false);
+        }
+        self.display_selection(verified);
+    }
+
     fn show_selection(&self, index: Option<usize>) {
         if self.updating.get() {
             return;
         }
         let visible = self.visible.borrow();
         let session = index.and_then(|index| visible.get(index));
-        self.sync_action_identity(session);
+        self.display_selection(session.map(|session| (session, runtime_identity(session))));
+    }
+
+    fn display_selection(&self, selection: Option<(&AgentSession, RuntimeIdentity)>) {
+        self.sync_action_identity(selection.as_ref().map(|(session, key)| (*session, key)));
         if self.embedded {
             self.readiness
-                .set_visible(self.terminal_active.get() && session.is_some());
+                .set_visible(self.terminal_active.get() && selection.is_some());
             self.resume
-                .set_visible(self.terminal_active.get() && session.is_some());
+                .set_visible(self.terminal_active.get() && selection.is_some());
         }
-        let Some(session) = session else {
+        let Some((session, key)) = selection else {
             self.selected.borrow_mut().take();
             self.preflight.borrow_mut().select(None);
             self.confirmation.borrow_mut().take();
@@ -1324,9 +1401,9 @@ impl Manager {
                 .set_text("Select a session to organize it");
             return;
         };
-        *self.selected.borrow_mut() = Some(identity(session));
+        *self.selected.borrow_mut() = Some(key.0.clone());
+        *self.selected_native.borrow_mut() = Some((session.provider, session.id.clone()));
         self.hidden_selection.borrow_mut().take();
-        let key = runtime_identity(session);
         if self
             .conflict_ack
             .borrow()
@@ -1335,8 +1412,8 @@ impl Manager {
         {
             self.conflict_ack.borrow_mut().take();
         }
-        self.sync_organization(session);
-        let existing = self.existing.borrow().contains(&runtime_identity(session));
+        self.sync_organization(session, &key);
+        let existing = self.existing.borrow().contains(&key);
         let changed =
             self.preflight
                 .borrow_mut()
@@ -1421,7 +1498,7 @@ impl Manager {
             self.shared
                 .borrow()
                 .rows
-                .get(&runtime_identity(session))
+                .get(&key)
                 .is_some_and(|r| r.pinned)
         } else {
             facts.pinned
@@ -1483,12 +1560,12 @@ impl Manager {
         self.update_library_status();
     }
 
-    fn sync_organization(&self, session: &AgentSession) {
-        let key = identity(session);
+    fn sync_organization(&self, session: &AgentSession, id: &RuntimeIdentity) {
+        let key = &id.0;
         let changed = self.organization_key.borrow().as_deref() != Some(key.as_str());
         if changed || (!self.organization_dirty.get() && !self.organization_is_saving()) {
             let library = self.library.borrow();
-            let draft = self.organization_drafts.borrow().get(&key).cloned();
+            let draft = self.organization_drafts.borrow().get(key).cloned();
             self.updating.set(true);
             if let Some(draft) = &draft {
                 self.alias.set_text(&draft.alias);
@@ -1510,23 +1587,27 @@ impl Manager {
                 self.organization_error.borrow_mut().take();
             }
             if self.embedded && draft.is_none() {
-                if let Some(row) = self.shared.borrow().rows.get(&runtime_identity(session)) {
+                if let Some(row) = self.shared.borrow().rows.get(id) {
                     self.alias.set_text(&row.title);
                     self.tags.set_text(&row.tags.join(", "));
                 }
             }
             self.updating.set(false);
-            *self.organization_key.borrow_mut() = Some(key);
+            *self.organization_key.borrow_mut() = Some(key.clone());
             self.organization_dirty.set(draft.is_some());
         }
         self.update_organization_controls();
     }
 
     fn organization_is_saving(&self) -> bool {
-        self.organization_saving
-            .borrow()
-            .as_ref()
-            .is_some_and(|key| self.organization_key.borrow().as_ref() == Some(key))
+        self.organization_key.borrow().as_ref().is_some_and(|key| {
+            self.organization_saving.borrow().as_ref() == Some(key)
+                || self
+                    .workspace_saves
+                    .borrow()
+                    .values()
+                    .any(|target| target == key)
+        })
     }
 
     fn remember_organization_draft(&self) {
@@ -1610,50 +1691,52 @@ impl Manager {
     }
 
     fn save_organization(&self) {
+        self.finish_organization_save();
+        let Some(session) = self.selected_session() else {
+            return;
+        };
+        let id = runtime_identity(&session);
+        if !self.save_details.is_sensitive()
+            || self.organization_key.borrow().as_ref() != Some(&id.0)
+            || self.organization_is_saving()
+        {
+            return;
+        }
         if self.embedded {
-            let Some(session) = self.selected_session() else {
-                return;
-            };
-            if !self.save_details.is_sensitive() {
-                return;
-            }
             if let Err(error) = validate_session_details(&self.alias.text(), &self.tags.text()) {
                 self.organization_notice.set_text(&error);
                 return;
             }
-            let id = runtime_identity(&session);
             let mut change = jterm_core::agent_workspace::WorkspaceOrganization::new(id.clone());
             change.title = Some(if self.alias.text().trim().is_empty() {
                 session.title
             } else {
                 self.alias.text().trim().to_string()
             });
-            change.tags = Some(
-                self.tags
-                    .text()
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect(),
-            );
-            match self.shared.borrow_mut().organize(vec![change]) {
-                Ok(()) => {
-                    *self.organization_saving.borrow_mut() = Some(id.0);
+            let mut tags: Vec<_> = self
+                .tags
+                .text()
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            tags.sort();
+            tags.dedup();
+            change.tags = Some(tags);
+            let result = self.shared.borrow_mut().organize(vec![change]);
+            match result {
+                Ok(request) => {
+                    self.workspace_saves.borrow_mut().insert(request, id.0);
+                    self.organization_error.borrow_mut().take();
+                    self.remember_organization_draft();
                 }
                 Err(error) => {
-                    self.organization_notice.set_text(&error);
+                    *self.organization_error.borrow_mut() = Some(error);
+                    self.remember_organization_draft();
                 }
             }
-            return;
-        }
-        self.finish_organization_save();
-        let Some(session) = self.selected_session() else {
-            return;
-        };
-        if !self.save_details.is_sensitive()
-            || self.organization_key.borrow().as_deref() != Some(identity(&session).as_str())
-        {
+            self.update_organization_controls();
             return;
         }
         let result = self.library.borrow_mut().set_details(
@@ -1664,7 +1747,7 @@ impl Manager {
         );
         match result {
             Ok(()) => {
-                *self.organization_saving.borrow_mut() = Some(identity(&session));
+                *self.organization_saving.borrow_mut() = Some(id.0);
                 self.record_own_change(&session, DETAILS_OUT_OF_VIEW);
                 self.update_organization_controls();
             }
@@ -1676,30 +1759,15 @@ impl Manager {
         }
     }
 
-    fn finish_organization_save(&self) {
-        if self.embedded {
-            let Some(key) = self.organization_saving.borrow().clone() else {
-                return;
-            };
-            let result = self
-                .shared
-                .borrow_mut()
-                .take_result(&jterm_core::agent_workspace::ConversationId(key.clone()));
-            if let Some(result) = result {
-                self.organization_saving.borrow_mut().take();
-                match result {
-                    Ok(()) => {
-                        self.organization_drafts.borrow_mut().remove(&key);
-                        self.organization_dirty.set(false);
-                        self.organization_error.borrow_mut().take();
-                    }
-                    Err(error) => {
-                        *self.organization_error.borrow_mut() = Some(error);
-                    }
-                }
-            }
+    fn finish_workspace_save(&self, request: u64, result: Result<(), String>) {
+        let Some(key) = self.workspace_saves.borrow_mut().remove(&request) else {
             return;
-        }
+        };
+        self.settle_organization_draft(key, result.err());
+        self.update_organization_controls();
+    }
+
+    fn finish_organization_save(&self) {
         // A failed write stays in `error()` even if a reload finished first.
         if self.library.borrow().is_saving() {
             return;
@@ -1708,6 +1776,10 @@ impl Manager {
             return;
         };
         let error = self.library.borrow().error().map(str::to_owned);
+        self.settle_organization_draft(key, error);
+    }
+
+    fn settle_organization_draft(&self, key: String, error: Option<String>) {
         if error.is_none() {
             self.organization_drafts.borrow_mut().remove(&key);
             if self.organization_key.borrow().as_ref() == Some(&key) {
@@ -1734,7 +1806,7 @@ impl Manager {
         self.organization_dirty.set(false);
         self.organization_error.borrow_mut().take();
         if let Some(session) = self.selected_session() {
-            self.sync_organization(&session);
+            self.sync_organization(&session, &runtime_identity(&session));
         }
     }
 
@@ -1925,7 +1997,7 @@ impl Manager {
             // A "Resume anyway" may already be waiting for its launch check.
             self.confirmation.borrow_mut().take();
             self.notice.set_text("Resume cancelled.");
-            self.show_selection(self.list.selected_row().map(|row| row.index() as usize));
+            self.refresh_selection();
             return true;
         }
         if !self.organization_drafts.borrow().is_empty() && !self.escape_armed.replace(true) {
@@ -1952,12 +2024,13 @@ impl Manager {
     }
 
     fn selected_session(&self) -> Option<AgentSession> {
-        let selected = self.selected.borrow().clone();
-        self.visible
-            .borrow()
-            .iter()
-            .find(|session| selected.as_deref() == Some(identity(session).as_str()))
-            .cloned()
+        let visible = self.visible.borrow();
+        let index = selection_position(
+            visible.iter(),
+            self.selected.borrow().as_deref(),
+            self.selected_native.borrow().as_ref(),
+        )?;
+        Some(visible[index].clone())
     }
 
     fn dispatch_activation(&self, session: AgentSession, launch: Option<SessionLaunch>) {
@@ -2039,7 +2112,7 @@ impl Manager {
                     }
                     self.notice.set_text(&error);
                     self.preflight.borrow_mut().refresh();
-                    self.show_selection(self.list.selected_row().map(|row| row.index() as usize));
+                    self.refresh_selection();
                 }
             }
         }
@@ -2131,9 +2204,7 @@ impl Manager {
                         self.notice.set_text(&format!(
                             "{warning} Choose Resume anyway to start another CLI, or switch to the running one."
                         ));
-                        self.show_selection(
-                            self.list.selected_row().map(|row| row.index() as usize),
-                        );
+                        self.refresh_selection();
                         return;
                     }
                 }
@@ -2145,7 +2216,7 @@ impl Manager {
         } else {
             *self.confirmation.borrow_mut() = Some(key);
             self.preflight.borrow_mut().refresh();
-            self.show_selection(self.list.selected_row().map(|row| row.index() as usize));
+            self.refresh_selection();
         }
     }
 }
@@ -2624,6 +2695,7 @@ fn build(
         organization_dirty: Cell::new(false),
         organization_drafts: RefCell::new(HashMap::new()),
         organization_saving: RefCell::new(None),
+        workspace_saves: RefCell::new(HashMap::new()),
         organization_error: RefCell::new(None),
         action_identity: RefCell::new(None),
         archive,
@@ -2663,6 +2735,7 @@ fn build(
         resume,
         refresh,
         selected: RefCell::new(None),
+        selected_native: RefCell::new(None),
         hidden_selection: RefCell::new(None),
         own_change: RefCell::new(None),
         conflict_ack: RefCell::new(None),
@@ -3054,7 +3127,7 @@ fn build(
         manager.sync_library_status();
         let ready_changed = manager.preflight.borrow_mut().poll();
         if ready_changed {
-            manager.show_selection(manager.list.selected_row().map(|row| row.index() as usize));
+            manager.refresh_selection();
         }
         manager.poll_confirmation();
         manager.poll_activation();
@@ -3081,6 +3154,134 @@ fn build(
 mod native_tests {
     use super::*;
     use jterm_core::agent_sessions::{LiveSessionProcess, SessionProvider};
+
+    #[test]
+    fn sidebar_live_observations_keep_provider_and_native_id_together() {
+        let mut catalog = SessionCatalog::default();
+        for pid in [11, 12] {
+            catalog.live_processes.push(LiveSessionProcess {
+                provider: SessionProvider::Codex,
+                id: "shared-id".into(),
+                pid,
+            });
+        }
+        let live = live_session_keys(&catalog);
+        assert_eq!(live.len(), 1);
+        assert!(live.contains(&(SessionProvider::Codex, "shared-id")));
+        assert!(!live.contains(&(SessionProvider::Claude, "shared-id")));
+        assert!(!live.contains(&(SessionProvider::Codex, "other-id")));
+        let unselected = std::iter::from_fn(|| panic!("an empty selection must not scan sources"));
+        assert_eq!(selection_position(unselected, None, None), None);
+    }
+
+    #[test]
+    #[ignore = "requires an isolated native GTK display"]
+    fn embedded_details_receipts_follow_the_request_across_selections() {
+        gtk::init().expect("GTK display");
+        let root = std::env::temp_dir().join(format!(
+            "workspace-details-{}",
+            gtk::glib::uuid_string_random()
+        ));
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        std::fs::create_dir_all(root.join(".codex/sessions")).unwrap();
+        let parent = gtk::Window::new();
+        let library = Rc::new(RefCell::new(SessionLibraryStore::with_path(
+            root.join("library.json"),
+        )));
+        let sidebar = build(
+            &parent,
+            Some(root.clone()),
+            library,
+            HashSet::new(),
+            |_| panic!("editing must not launch a session"),
+            false,
+            true,
+        );
+        let manager = &sidebar.manager;
+        manager
+            .shared
+            .borrow_mut()
+            .isolated_state(&root.join("offline"));
+        let mut catalog = SessionCatalog::default();
+        for n in 1..=2 {
+            catalog.sessions.push(AgentSession {
+                provider: SessionProvider::Codex,
+                id: format!("01912345-1234-7123-8123-123456789ab{n}"),
+                title: format!("Session {n}"),
+                cwd: root.clone(),
+                updated_at_ms: n,
+                status: SessionStatus::Idle,
+                preview: String::new(),
+                branch: None,
+                source: root.join(format!(".codex/sessions/rollout-{n}.jsonl")),
+                archived: false,
+            });
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !manager.library.borrow().is_loaded() {
+            manager.library.borrow_mut().poll();
+            assert!(Instant::now() < deadline, "library load timed out");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        manager.accept_catalog(catalog);
+        manager.show_selection(Some(0));
+        manager.alias.set_text("First edit");
+        assert!(
+            manager.save_details.is_sensitive(),
+            "{}",
+            manager.organization_notice.text()
+        );
+        manager.save_organization();
+        let first = *manager.workspace_saves.borrow().keys().next().unwrap();
+        assert!(!manager.alias.is_sensitive());
+        assert!(!manager.revert_details.is_sensitive());
+        manager.finish_workspace_save(first + 100, Ok(()));
+        assert!(
+            manager.organization_is_saving(),
+            "unrelated pin acknowledgement"
+        );
+
+        manager.show_selection(Some(1));
+        manager.alias.set_text("Second edit");
+        manager.tags.set_text("pending");
+        assert!(manager.save_details.is_sensitive());
+        manager.save_organization();
+        assert_eq!(manager.workspace_saves.borrow().len(), 2);
+        // Deliver A's acknowledgement before B's real offline-host failure.
+        manager.finish_workspace_save(first, Ok(()));
+        assert!(manager.organization_is_saving());
+        assert!(manager.organization_dirty.get());
+        assert_eq!(manager.alias.text().as_str(), "Second edit");
+        manager.show_selection(Some(0));
+        assert!(!manager.organization_dirty.get());
+        manager.alias.set_text("Later draft");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !manager.workspace_saves.borrow().is_empty() {
+            sidebar.cli_rows();
+            assert!(Instant::now() < deadline, "workspace reply timed out");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(manager.organization_dirty.get());
+        assert!(manager.organization_error.borrow().is_none());
+        assert_eq!(manager.alias.text().as_str(), "Later draft");
+        manager.show_selection(Some(1));
+        assert!(manager.organization_error.borrow().is_some());
+        assert_eq!(manager.alias.text().as_str(), "Second edit");
+        assert_eq!(manager.tags.text().as_str(), "pending");
+        assert!(manager.save_details.is_sensitive());
+        manager.save_organization();
+        manager.show_selection(Some(0));
+        manager.show_selection(Some(1));
+        assert!(manager.organization_is_saving());
+        assert!(manager.organization_error.borrow().is_none());
+        assert_eq!(manager.alias.text().as_str(), "Second edit");
+        parent.destroy();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     #[ignore = "requires an isolated native GTK display"]
@@ -3207,6 +3408,78 @@ mod native_tests {
             !sidebar.manager.completed_activation.get(),
             "the persistent sidebar accepts the next activation"
         );
+        // A catalog refresh can move the selected row to a different
+        // page. Other homes and an unresolved source have the same UUID.
+        let manager = &sidebar.manager;
+        let selected = manager.selected_session().unwrap();
+        let other_home = directory.join("other/sessions");
+        std::fs::create_dir_all(&other_home).unwrap();
+        let mut others = SessionCatalog::default();
+        for index in 0..=PAGE_SIZE {
+            let mut item = selected.clone();
+            item.source = other_home.join(format!("rollout-{index}.jsonl"));
+            if index == 0 {
+                item.source = directory.join("missing/sessions/unresolved.jsonl");
+            } else if index > 1 {
+                item.id = format!("01912345-1234-7123-8123-{index:012x}");
+            }
+            others.sessions.push(item);
+        }
+        let mut all = others.clone();
+        all.sessions.push(selected.clone());
+        manager.accept_catalog(all.clone());
+        assert_eq!(manager.page.get(), 1);
+        assert_eq!(manager.selected_session().as_ref(), Some(&selected));
+        manager.accept_catalog(others);
+        assert!(manager.selected_session().is_none());
+        assert!(manager.list.selected_row().is_none());
+        manager.accept_catalog(all);
+        assert_eq!(manager.selected_session().as_ref(), Some(&selected));
+        // The raw catalog and UUID stay identical while the profile moves.
+        // Never carry the old selection, draft or Resume action into that home.
+        let profile = directory.join("profile");
+        std::os::unix::fs::symlink(directory.join(".codex"), &profile).unwrap();
+        let mut linked = selected.clone();
+        linked.source = profile.join("sessions/2026/11/01/rollout.jsonl");
+        let original = identity(&selected);
+        assert_eq!(identity(&linked), original);
+        let mut unchanged = SessionCatalog::default();
+        unchanged.sessions.push(linked.clone());
+        manager.accept_catalog(unchanged.clone());
+        let row = manager.list.selected_row().unwrap();
+        manager
+            .alias
+            .set_text("Unfinished name for original source");
+        manager.accept_catalog(unchanged.clone());
+        assert_eq!(manager.list.selected_row().as_ref(), Some(&row));
+        assert!(manager.organization_dirty.get());
+
+        std::fs::remove_file(&profile).unwrap();
+        std::os::unix::fs::symlink(directory.join("other"), &profile).unwrap();
+        assert_ne!(identity(&linked), original);
+        for _ in 0..2 {
+            manager.accept_catalog(unchanged.clone());
+            assert!(manager.list.selected_row().is_none());
+            assert!(manager.selected_session().is_none());
+            assert_eq!(manager.hidden_selection.borrow().as_ref(), Some(&original));
+            assert!(manager.organization_key.borrow().is_none());
+            assert!(manager.alias.text().is_empty());
+            assert!(!manager.resume.is_sensitive());
+            manager.resume_selected();
+            assert!(manager.confirmation.borrow().is_none());
+        }
+
+        std::fs::remove_file(&profile).unwrap();
+        std::os::unix::fs::symlink(directory.join(".codex"), &profile).unwrap();
+        manager.accept_catalog(unchanged);
+        assert_eq!(manager.list.selected_row().as_ref(), Some(&row));
+        assert_eq!(manager.selected_session().as_ref(), Some(&linked));
+        assert_eq!(
+            manager.alias.text().as_str(),
+            "Unfinished name for original source"
+        );
+        assert!(manager.organization_dirty.get());
+        assert_eq!(activated.borrow().len(), 1, "refresh cannot activate a row");
         parent.destroy();
         sidebar.manager.navigation.borrow_mut().take();
         std::fs::remove_dir_all(directory).unwrap();

@@ -2,11 +2,12 @@
 //! Queue readiness never starts an Agent, validation or remote job.
 use jterm_core::agent_workspace::{
     ConversationId, ConversationKind, RuntimeState, WorkspaceClient, WorkspaceCommand,
-    WorkspaceEvent, WorkspaceExecutionLocation, WorkspaceQueueChange, WorkspaceQueueIntent,
-    WorkspaceQueueSnapshot, WorkspaceQueueUpdate, WorkspaceReply, WorkspaceResultReport,
-    WorkspaceRow,
+    WorkspaceEvent, WorkspaceExecutionLocation, WorkspaceFacts, WorkspaceQueueChange,
+    WorkspaceQueueIntent, WorkspaceQueueSnapshot, WorkspaceQueueUpdate, WorkspaceReply,
+    WorkspaceResultReport, WorkspaceRow,
 };
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 enum Pending {
@@ -37,6 +38,66 @@ impl CatalogStaging {
     }
 }
 
+/// A discovered task can pair shared metadata with the owner's current
+/// execution facts. Keep both borrowed until all observations have arrived.
+struct CombinedRow<'a> {
+    metadata: &'a WorkspaceRow,
+    execution: Option<(&'a WorkspaceFacts, RuntimeState)>,
+}
+
+impl<'a> CombinedRow<'a> {
+    fn new(row: &'a WorkspaceRow) -> Self {
+        Self {
+            metadata: row,
+            execution: None,
+        }
+    }
+
+    fn observe(&mut self, row: &'a WorkspaceRow) {
+        let (facts, runtime) = self
+            .execution
+            .unwrap_or((&self.metadata.facts, self.metadata.runtime));
+        if row.kind == ConversationKind::Task
+            && row.facts.source_sequence.is_none()
+            && row.facts.task_status.is_none()
+            && facts.source_sequence.is_none()
+            && facts.task_id.is_some()
+            && facts.task_status.is_some()
+        {
+            self.metadata = row;
+            self.execution = Some((
+                facts,
+                if row.runtime == RuntimeState::Conflict {
+                    RuntimeState::Conflict
+                } else {
+                    runtime
+                },
+            ));
+            return;
+        }
+        // Sequenced observations outrank fallbacks. Sequence ties keep the
+        // earlier observation, while timestamp ties take the incoming row.
+        let keep_current = match (facts.source_sequence, row.facts.source_sequence) {
+            (Some(current), Some(incoming)) => current >= incoming,
+            (Some(_), None) => true,
+            (None, None) => self.metadata.updated_at_ms > row.updated_at_ms,
+            (None, Some(_)) => false,
+        };
+        if !keep_current {
+            *self = Self::new(row);
+        }
+    }
+
+    fn into_owned(self) -> WorkspaceRow {
+        let mut row = self.metadata.clone();
+        if let Some((facts, runtime)) = self.execution {
+            row.facts = facts.clone();
+            row.runtime = runtime;
+        }
+        row
+    }
+}
+
 pub(crate) struct WorkspaceReview {
     client: WorkspaceClient,
     pending: HashMap<u64, Pending>,
@@ -46,6 +107,8 @@ pub(crate) struct WorkspaceReview {
     catalog_staging: CatalogStaging,
     started: bool,
     refreshed: Instant,
+    local_rows: Vec<WorkspaceRow>,
+    combined_cache: Option<Rc<Vec<WorkspaceRow>>>,
     local_tasks: Vec<WorkspaceRow>,
     indexed_tasks: HashMap<ConversationId, WorkspaceRow>,
     index_retry_at: Instant,
@@ -71,6 +134,8 @@ impl Default for WorkspaceReview {
             catalog_staging: CatalogStaging::default(),
             started: false,
             refreshed: Instant::now(),
+            local_rows: Vec::new(),
+            combined_cache: None,
             local_tasks: Vec::new(),
             indexed_tasks: HashMap::new(),
             index_retry_at: Instant::now(),
@@ -88,6 +153,33 @@ impl Default for WorkspaceReview {
 }
 
 impl WorkspaceReview {
+    pub(crate) fn local_rows(&self) -> &[WorkspaceRow] {
+        &self.local_rows
+    }
+
+    /// Keep the exact source order, including repeated IDs. Only the merged
+    /// catalog is cached: registration, retries and paging run on every tick.
+    pub(crate) fn sync_sources<'a>(
+        &mut self,
+        sources: impl Iterator<Item = &'a WorkspaceRow> + Clone,
+    ) -> Rc<Vec<WorkspaceRow>> {
+        if self.local_rows.iter().ne(sources.clone()) {
+            let rows: Vec<_> = sources.cloned().collect();
+            // Admit new identities before starting the catalog and queue reads.
+            self.index_tasks(&rows);
+            self.local_rows = rows;
+            self.combined_cache = None;
+        }
+        self.start();
+        self.poll();
+        if let Some(rows) = &self.combined_cache {
+            return Rc::clone(rows);
+        }
+        let rows = Rc::new(self.combined_rows(&self.local_rows));
+        self.combined_cache = Some(Rc::clone(&rows));
+        rows
+    }
+
     /// Publish source-qualified identities for unstarted local tasks. The host
     /// stores discovery metadata only; this does not claim an execution lease.
     pub(crate) fn index_tasks(&mut self, rows: &[WorkspaceRow]) {
@@ -279,49 +371,38 @@ impl WorkspaceReview {
         }
         self.set_queue(id, dependencies);
     }
-    /// Prefer the newest source sequence; an unsequenced local fallback
-    /// cannot replace a hosted observation.
+    /// Last local occurrence wins. Fold catalog observations in arrival order,
+    /// sorting only the borrowed winners before materializing the output.
     pub(crate) fn combined_rows(&self, local: &[WorkspaceRow]) -> Vec<WorkspaceRow> {
-        let mut rows: HashMap<_, _> = local
-            .iter()
-            .map(|row| (row.id.clone(), row.clone()))
-            .collect();
+        let mut rows = HashMap::with_capacity(local.len().max(self.rows.len()));
+        rows.extend(local.iter().map(|row| (&row.id, CombinedRow::new(row))));
         for row in &self.rows {
-            // A discovered task has identity and organization, but deliberately
-            // no current execution facts. Only its owning TaskManager can
-            // enrich it; a native host observation must always remain intact.
-            if let Some(local) = rows.get(&row.id).filter(|local| {
-                row.kind == ConversationKind::Task
-                    && row.facts.source_sequence.is_none()
-                    && row.facts.task_status.is_none()
-                    && local.facts.source_sequence.is_none()
-                    && local.facts.task_id.is_some()
-                    && local.facts.task_status.is_some()
-            }) {
-                let mut enriched = row.clone();
-                enriched.facts = local.facts.clone();
-                if row.runtime != RuntimeState::Conflict {
-                    enriched.runtime = local.runtime;
-                }
-                rows.insert(row.id.clone(), enriched);
-                continue;
-            }
-            let keep_local = rows.get(&row.id).is_some_and(|local| {
-                match (local.facts.source_sequence, row.facts.source_sequence) {
-                    (Some(local), Some(host)) => local >= host,
-                    (Some(_), None) => true,
-                    (None, None) => local.updated_at_ms > row.updated_at_ms,
-                    _ => false,
-                }
-            });
-            if !keep_local {
-                rows.insert(row.id.clone(), row.clone());
-            }
+            rows.entry(&row.id)
+                .and_modify(|current| current.observe(row))
+                .or_insert_with(|| CombinedRow::new(row));
         }
         let mut rows: Vec<_> = rows.into_values().collect();
-        rows.sort_by(|a, b| a.id.cmp(&b.id));
-        rows
+        rows.sort_unstable_by(|a, b| a.metadata.id.cmp(&b.metadata.id));
+        rows.into_iter().map(CombinedRow::into_owned).collect()
     }
+
+    pub(crate) fn combined_row(
+        &self,
+        local: &[WorkspaceRow],
+        id: &ConversationId,
+    ) -> Option<WorkspaceRow> {
+        let mut observations = local
+            .iter()
+            .rfind(|row| &row.id == id)
+            .into_iter()
+            .chain(self.rows.iter().filter(|row| &row.id == id));
+        let mut current = CombinedRow::new(observations.next()?);
+        for row in observations {
+            current.observe(row);
+        }
+        Some(current.into_owned())
+    }
+
     fn receive(&mut self, request_id: u64, result: Result<WorkspaceReply, String>) -> bool {
         let Some(pending) = self.pending.remove(&request_id) else {
             return false;
@@ -411,7 +492,11 @@ impl WorkspaceReview {
                                 Pending::Catalog { generation },
                             );
                         } else {
-                            self.rows = std::mem::take(&mut self.catalog_staging).rows;
+                            let published = std::mem::take(&mut self.catalog_staging).rows;
+                            if self.rows != published {
+                                self.rows = published;
+                                self.combined_cache = None;
+                            }
                             self.catalog_complete =
                                 next_before.is_none() && self.rows.len() >= total;
                         }
@@ -526,6 +611,85 @@ mod tests {
         assert_eq!(staging.rows.len(), 8192);
     }
 
+    fn offline_review() -> WorkspaceReview {
+        // The worker rejects relative state paths before opening a host.
+        WorkspaceReview {
+            client: WorkspaceClient::for_state_dir("isolated-relative-path"),
+            started: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn unchanged_sources_poll_failures_retry_and_register_new_tasks() {
+        let mut state = offline_review();
+        let mut sources = vec![row(None, "First task")];
+        let first = state.sync_sources(sources.iter());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while state.notice.is_none() {
+            assert!(Instant::now() < deadline, "index reply was not polled");
+            std::thread::sleep(Duration::from_millis(1));
+            assert!(Rc::ptr_eq(&first, &state.sync_sources(sources.iter())));
+        }
+        assert!(state.index_retry_at > Instant::now());
+        assert!(!state.task_indexed(&sources[0].id));
+        assert!(state.pending.is_empty());
+
+        // Retry on a cache hit, then supply the receipt before the next poll.
+        state.index_retry_at = Instant::now();
+        assert!(Rc::ptr_eq(&first, &state.sync_sources(sources.iter())));
+        let request = *state.pending.keys().next().expect("index retry");
+        assert!(state.receive(request, Ok(WorkspaceReply::Ack)));
+        assert!(state.task_indexed(&sources[0].id));
+
+        let mut added = row(None, "New task");
+        added.id = ConversationId("new".into());
+        sources.push(added.clone());
+        state.index_retry_at = Instant::now() + Duration::from_secs(30);
+        let both = state.sync_sources(sources.iter());
+        assert_eq!(both.len(), 2);
+        state.index_retry_at = Instant::now();
+        assert!(Rc::ptr_eq(&both, &state.sync_sources(sources.iter())));
+        let Some(Pending::IndexTasks { rows }) = state.pending.values().next() else {
+            panic!("new registration was lost");
+        };
+        assert_eq!(rows, &vec![added]);
+    }
+
+    #[test]
+    fn cached_sources_preserve_duplicate_order_and_wait_for_complete_catalog() {
+        let mut state = offline_review();
+        let mut local = [row(Some(1), "First"), row(Some(1), "Last")];
+        let before = state.sync_sources(local.iter());
+        assert_eq!(before[0].title, "Last");
+        local.reverse();
+        let reordered = state.sync_sources(local.iter());
+        assert_eq!(reordered[0].title, "First");
+        state.pending.insert(42, Pending::Catalog { generation: 0 });
+        let page = |item, next_before| {
+            Ok(WorkspaceReply::CatalogPage {
+                rows: vec![item],
+                next_before,
+                total: 1,
+            })
+        };
+        assert!(state.receive(42, page(row(Some(2), "First page"), Some(12))));
+        assert!(Rc::ptr_eq(
+            &reordered,
+            state.combined_cache.as_ref().unwrap()
+        ));
+        let request = *state.pending.keys().next().expect("next page");
+        let winner = row(Some(3), "Final page");
+        assert!(state.receive(request, page(winner.clone(), None)));
+        let published = state.sync_sources(local.iter());
+        assert_eq!(published.as_slice(), std::slice::from_ref(&winner));
+        assert!(state.catalog_complete);
+
+        state.pending.insert(43, Pending::Catalog { generation: 0 });
+        assert!(state.receive(43, page(winner, None)));
+        assert!(Rc::ptr_eq(&published, &state.sync_sources(local.iter())));
+    }
+
     #[test]
     fn indexed_task_snapshot_matches_single_lookup_and_refresh() {
         let mut state = WorkspaceReview::default();
@@ -557,6 +721,167 @@ mod tests {
         );
         assert!(!ids.contains(&chat.id));
         assert!(!ids.contains(&missing));
+    }
+
+    // Previous clone-first implementation, independent of CombinedRow.
+    fn clone_first_rows(local: &[WorkspaceRow], catalog: &[WorkspaceRow]) -> Vec<WorkspaceRow> {
+        let mut rows: HashMap<_, _> = local
+            .iter()
+            .map(|row| (row.id.clone(), row.clone()))
+            .collect();
+        for row in catalog {
+            if let Some(local) = rows.get(&row.id).filter(|local| {
+                row.kind == ConversationKind::Task
+                    && row.facts.source_sequence.is_none()
+                    && row.facts.task_status.is_none()
+                    && local.facts.source_sequence.is_none()
+                    && local.facts.task_id.is_some()
+                    && local.facts.task_status.is_some()
+            }) {
+                let mut enriched = row.clone();
+                enriched.facts = local.facts.clone();
+                if row.runtime != RuntimeState::Conflict {
+                    enriched.runtime = local.runtime;
+                }
+                rows.insert(row.id.clone(), enriched);
+                continue;
+            }
+            let keep_local = rows.get(&row.id).is_some_and(|local| {
+                match (local.facts.source_sequence, row.facts.source_sequence) {
+                    (Some(local), Some(host)) => local >= host,
+                    (Some(_), None) => true,
+                    (None, None) => local.updated_at_ms > row.updated_at_ms,
+                    _ => false,
+                }
+            });
+            if !keep_local {
+                rows.insert(row.id.clone(), row.clone());
+            }
+        }
+        let mut rows: Vec<_> = rows.into_values().collect();
+        rows.sort_by(|a, b| a.id.cmp(&b.id));
+        rows
+    }
+
+    #[test]
+    fn combined_rows_and_single_lookup_match_each_catalog_prefix() {
+        let mut task = row(None, "Owned");
+        task.runtime = RuntimeState::Running;
+        task.facts.task_id = Some(jterm_core::agent_task::TaskId::new());
+        task.facts.task_status = Some(jterm_core::agent_task::TaskStatus::Working);
+        let mut api = row(None, "Local API");
+        api.id = ConversationId("api".into());
+        api.kind = ConversationKind::Api;
+        let mut local_only = row(None, "Local only");
+        local_only.id = ConversationId("local-only".into());
+        let local = [
+            row(Some(99), "Superseded local"),
+            task,
+            local_only,
+            api.clone(),
+        ];
+        let mut conflict = row(None, "Conflicting owner");
+        conflict.runtime = RuntimeState::Conflict;
+        let mut discovered = row(None, "Another discovery");
+        discovered.pinned = true;
+        let mut hosted_only = row(None, "Catalog only");
+        hosted_only.id = ConversationId("remote".into());
+        api.title = "Timestamp tie".into();
+        let mut state = WorkspaceReview::default();
+        let mut rolling = clone_first_rows(&local, &[]);
+        assert_eq!(state.combined_rows(&local), rolling);
+        let missing = ConversationId("missing".into());
+        for next in [
+            hosted_only,
+            conflict,
+            discovered,
+            api,
+            row(Some(4), "Hosted"),
+            row(Some(4), "Sequence tie"),
+            row(None, "Unsequenced fallback"),
+            row(Some(3), "Late observation"),
+            row(Some(5), "New observation"),
+        ] {
+            // Compare a full refresh with folding one observation at a time.
+            rolling = clone_first_rows(&rolling, std::slice::from_ref(&next));
+            state.rows.push(next);
+            assert_eq!(state.combined_rows(&local), rolling);
+            for item in &rolling {
+                assert_eq!(state.combined_row(&local, &item.id).as_ref(), Some(item));
+            }
+            assert!(state.combined_row(&local, &missing).is_none());
+        }
+        assert_eq!(
+            state.combined_row(&local, &local[1].id).unwrap(),
+            row(Some(5), "New observation")
+        );
+    }
+
+    #[test]
+    #[ignore = "micro-benchmark, run explicitly with --ignored --nocapture"]
+    fn combined_rows_and_single_lookup_micro_benchmark() {
+        fn median<T>(mut sample: impl FnMut() -> T) -> Duration {
+            let mut times = [Duration::ZERO; 7];
+            for time in &mut times {
+                let start = Instant::now();
+                std::hint::black_box(sample());
+                *time = start.elapsed();
+            }
+            times.sort_unstable();
+            times[times.len() / 2]
+        }
+
+        let local: Vec<_> = (0..4096)
+            .map(|i| {
+                let mut item = row(Some(1), "Local session");
+                item.id = ConversationId(format!("profile/{i:04}/session"));
+                item.preview = "recent activity ".repeat(16);
+                item
+            })
+            .collect();
+        let rows = local
+            .iter()
+            .rev()
+            .enumerate()
+            .map(|(index, item)| {
+                let mut next = item.clone();
+                next.facts.source_sequence = Some((index % 3) as u64);
+                next
+            })
+            .collect();
+        let mut state = WorkspaceReview {
+            rows,
+            ..offline_review()
+        };
+        let target = &local[0].id;
+        let reference = clone_first_rows(&local, &state.rows);
+        assert_eq!(state.combined_rows(&local), reference);
+        assert_eq!(
+            state.combined_row(&local, target).as_ref(),
+            reference.first()
+        );
+        let old_bulk = median(|| clone_first_rows(&local, &state.rows));
+        let bulk = median(|| state.combined_rows(&local));
+        let old_single = median(|| {
+            clone_first_rows(&local, &state.rows)
+                .into_iter()
+                .find(|row| &row.id == target)
+        });
+        let single = median(|| state.combined_row(&local, target));
+        eprintln!("4096 overlapping rows, median of 7: full {old_bulk:?} -> {bulk:?}, single {old_single:?} -> {single:?}");
+
+        // Isolate the review source handoff and merge from GTK layout.
+        let prior_tick = median(|| {
+            let sources = local.clone();
+            state.index_tasks(&sources);
+            state.poll();
+            state.combined_rows(&sources)
+        });
+        let snapshot = state.sync_sources(local.iter());
+        assert_eq!(snapshot.as_slice(), reference.as_slice());
+        let cached_tick = median(|| state.sync_sources(local.iter()));
+        assert!(Rc::ptr_eq(&snapshot, &state.sync_sources(local.iter())));
+        eprintln!("4096 unchanged review sources, median of 7: {prior_tick:?} -> {cached_tick:?}");
     }
 
     #[test]

@@ -2234,10 +2234,14 @@ mod pipe_cleanup_tests {
         handle.pgid.store(child.id() as i32, Ordering::SeqCst);
         *handle.child.lock().unwrap() = Some(child);
         let control = CellPipeControl::default();
-        let (reader, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut reader = control.wrap(reader).unwrap();
+        let (reader, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        // A concurrent fork can inherit the socket until its child exits.
+        // Observe our worker's ownership directly, independent of peer EOF.
+        let reader = Arc::new(Mutex::new(control.wrap(reader).unwrap()));
+        let owner = Arc::downgrade(&reader);
         let (read_sender, read_receiver) = mpsc::channel();
         let thread = std::thread::spawn(move || {
+            let mut reader = reader.lock().unwrap();
             read_sender
                 .send(reader.read(&mut [0u8; 1]).map_err(|error| error.kind()))
                 .unwrap();
@@ -2259,7 +2263,7 @@ mod pipe_cleanup_tests {
         assert!(
             matches!(receiver.recv().unwrap(), WorkerEvent::Done(CellOutcome::Failed(error)) if error.contains("fixture spawn failure"))
         );
-        assert!(peer.write_all(b"closed-reader").is_err());
+        assert!(owner.upgrade().is_none(), "reader survived worker cleanup");
     }
     #[test]
     fn each_io_thread_spawn_failure_closes_workers_and_reaps_the_root() {

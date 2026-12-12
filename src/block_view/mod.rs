@@ -70,6 +70,7 @@ mod native_transcript_scroll;
 mod onboarding;
 mod output_compare;
 mod paste_feedback;
+mod paste_order;
 mod prepared_search;
 mod resize_presentation;
 use resize_presentation::InlineResize;
@@ -1534,7 +1535,8 @@ struct PasteSink {
 }
 
 impl PasteSink {
-    fn deliver(&self, text: &str) -> Result<(), String> {
+    /// Only a complete paste can safely release a queued Enter.
+    fn deliver(&self, text: &str) -> Result<bool, String> {
         if self.armed_agent_execution.borrow().is_some()
             || self.reviewed_submission.borrow().is_some()
         {
@@ -1544,7 +1546,7 @@ impl PasteSink {
         let paste = build_clipboard_paste(text, self.bracketed_paste.get());
         if paste.is_empty() {
             paste_feedback::report(&*self.notify, paste.risk.truncated_to_first_line, false);
-            return Ok(());
+            return Ok(false);
         }
         if paste.risk.had_embedded_paste_marker {
             log::warn!(
@@ -1569,7 +1571,7 @@ impl PasteSink {
             &self.idle_input_dirty,
         );
         paste_feedback::report(&*self.notify, paste.risk.truncated_to_first_line, true);
-        Ok(())
+        Ok(!paste.risk.truncated_to_first_line)
     }
 }
 
@@ -4818,6 +4820,7 @@ pub struct TermView {
     #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
     ordered_reader: Option<ordered_reader::OrderedReader>,
     selection_feed_hold: Rc<SelectionFeedHold>,
+    paste_order: paste_order::PasteOrder,
     watch_reader: Rc<WatchReader>,
     /// Recompute live sizing and finished-card geometry after font or viewport
     /// metrics change. Keeping the closure here makes programmatic font updates
@@ -4846,6 +4849,7 @@ pub(crate) fn vim_source(
 
 impl Drop for TermView {
     fn drop(&mut self) {
+        self.paste_order.cancel();
         self.save_history_before_close();
         #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
         if let Some(reader) = &self.ordered_reader {
@@ -13847,6 +13851,7 @@ impl TermView {
         // Park the raw feed during that drag and explain the frozen surface only
         // after the first chunk is actually deferred.
         let selection_feed_hold = SelectionFeedHold::new();
+        let paste_order = paste_order::PasteOrder::default();
         let watch_reader = Rc::new(WatchReader::default());
         {
             let hold_badge = gtk::Label::new(Some("Output paused — selection"));
@@ -15651,6 +15656,7 @@ impl TermView {
                     &selection_feed_hold,
                     &human_input_callbacks,
                     protocol_ready.clone(),
+                    paste_order.clone(),
                 );
             }
         }
@@ -15663,7 +15669,9 @@ impl TermView {
             let pty = pty.clone();
             let human_input = human_input_callbacks.clone();
             let selection_feed_hold = selection_feed_hold.clone();
+            let order = paste_order.clone();
             sticky_stop_btn.connect_clicked(move |_| {
+                order.cancel();
                 selection_feed_hold.flush_now();
                 with_accepted_pty_input(&pty, b"\x03", || {
                     emit_human_input(&human_input, HumanInputKind::StickyStop);
@@ -15677,7 +15685,9 @@ impl TermView {
             let pty = pty.clone();
             let human_input = human_input_callbacks.clone();
             let selection_feed_hold = selection_feed_hold.clone();
+            let order = paste_order.clone();
             running_pill_stop.connect_clicked(move |_| {
+                order.cancel();
                 selection_feed_hold.flush_now();
                 with_accepted_pty_input(&pty, b"\x03", || {
                     emit_human_input(&human_input, HumanInputKind::StickyStop);
@@ -16106,22 +16116,54 @@ impl TermView {
                 }
             });
 
-            #[cfg(anvil_shared_terminal)]
-            if let Some(terminal) = &shared_active {
-                let accepted_input = accepted.clone();
+            // Keep the normal path allocation-free. During a read, hold only
+            // encoded human input. Protocol reports still take the reply path.
+            let write_key = {
                 let pty = pty_for_commit.clone();
                 let armed = armed_agent_execution_for_commit.clone();
                 let submission = reviewed_submission_for_commit.clone();
-                terminal.bind_input(
-                    Box::new(move |bytes| {
-                        if armed.borrow().is_some() || submission.borrow().is_some() {
-                            return Err("verified submission owns shell input".into());
+                let accepted = accepted.clone();
+                let human = human_input_for_commit.clone();
+                let order = paste_order.clone();
+                let notify = paste_feedback::notifier(&live_focus);
+                let send = Rc::new(move |bytes: &[u8], encoded: bool| {
+                    if armed.borrow().is_some() || submission.borrow().is_some() {
+                        return Err("verified submission owns shell input".to_string());
+                    }
+                    pty.try_write_bytes(bytes)
+                        .map_err(|error| error.to_string())?;
+                    if encoded {
+                        emit_human_input(&human, HumanInputKind::Keyboard);
+                    } else {
+                        accepted(bytes);
+                    }
+                    Ok(())
+                });
+                Rc::new(move |bytes: &[u8], encoded: bool| {
+                    if matches!(bytes, [3] | [4]) {
+                        order.cancel();
+                    }
+                    let send = send.clone();
+                    let notify = notify.clone();
+                    order.write_key(bytes, move |bytes, delayed| {
+                        let result = send(bytes, encoded);
+                        if delayed {
+                            if let Err(error) = &result {
+                                log::warn!("Delayed terminal input refused: {error}");
+                                notify("The terminal rejected pending keyboard input.");
+                            }
                         }
-                        pty.try_write_bytes(bytes)
-                            .map_err(|error| error.to_string())?;
-                        accepted_input(bytes);
-                        Ok(())
-                    }),
+                        result
+                    })
+                })
+            };
+
+            #[cfg(anvil_shared_terminal)]
+            if let Some(terminal) = &shared_active {
+                let write_key = write_key.clone();
+                paste_order.watch(terminal.embedded());
+                terminal.bind_input(
+                    Box::new(move |bytes| write_key(bytes, false)),
                     selection_feed_hold.clone(),
                 );
                 selection_feed_hold.install_text_view_hooks(terminal.screen());
@@ -16135,6 +16177,7 @@ impl TermView {
                     let kitty_flags = kitty_flags_for_commit.clone();
                     let armed = armed_agent_execution_for_commit.clone();
                     let submission = reviewed_submission_for_commit.clone();
+                    let order = paste_order.clone();
                     chat::connect_submit_to(
                         &chat_send,
                         &bstate,
@@ -16150,7 +16193,8 @@ impl TermView {
                             // Send is a guarded plain Enter targeted to the same prompt.
                             if pty
                                 .try_dispatch_chat_byte(b'\r', intent.foreground, true, || {
-                                    state.get() == BlockState::AwaitingCommand
+                                    !order.pending()
+                                        && state.get() == BlockState::AwaitingCommand
                                         && generation.get() == intent.generation
                                         && kitty_flags.get() == 0
                                         && armed.borrow().is_none()
@@ -16168,6 +16212,7 @@ impl TermView {
 
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             if let Some(active_vte) = &active_vte {
+                let order = paste_order.clone();
                 active_vte.connect_commit(move |terminal, text, _size| {
                     let submission_pending = armed_agent_execution_for_commit.borrow().is_some()
                         || reviewed_submission_for_commit.borrow().is_some();
@@ -16230,15 +16275,16 @@ impl TermView {
                             return;
                         }
                         LiveCommit::Encoded(encoded) => {
-                            with_accepted_pty_input(&pty_for_commit, &encoded, || {
-                                emit_human_input(&human_input_for_commit, HumanInputKind::Keyboard);
-                            });
+                            if let Err(error) = write_key(&encoded, true) {
+                                log::warn!("Encoded key refused: {error}");
+                            }
                             return;
                         }
                         LiveCommit::Typed(bytes) => bytes,
                     };
                     if let Some(intent) = chat_send {
                         if bytes.as_ref() == b"\r"
+                            && !order.pending()
                             && pty_for_commit
                                 .try_dispatch_chat_byte(b'\r', intent.foreground, true, || {
                                     bstate_for_commit.get() == BlockState::AwaitingCommand
@@ -16253,8 +16299,8 @@ impl TermView {
                             terminal.grab_focus();
                             accepted(&bytes);
                         }
-                    } else {
-                        with_accepted_pty_input(&pty_for_commit, &bytes, || accepted(&bytes));
+                    } else if let Err(error) = write_key(&bytes, false) {
+                        log::warn!("Terminal key refused: {error}");
                     }
                 });
             }
@@ -16266,6 +16312,8 @@ impl TermView {
         // one UTF-8 `commit` signal. Sending raw keyvals here bypasses that
         // context, so fcitx/ibus can show a candidate window but cannot commit it.
         {
+            let order = paste_order.clone();
+            let control_target = live_focus.downgrade();
             let pty_for_root_key = pty.clone();
             let bstate_for_root_key = bstate.clone();
             let kitty_flags_for_root_key = kitty_flags.clone();
@@ -16275,13 +16323,6 @@ impl TermView {
             root_key.set_propagation_phase(gtk::PropagationPhase::Capture);
             root_key.connect_key_pressed(move |controller, keyval, _keycode, modifiers| {
                 use gtk::gdk::Key;
-                // The state alone first; the focus is looked up only for the
-                // two chords this handler can claim.
-                let state = bstate_for_root_key.get();
-                if !running_control_key_applies(state, false, false) {
-                    return glib::Propagation::Proceed;
-                }
-
                 let ctrl = modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK);
                 let alt = modifiers.contains(gtk::gdk::ModifierType::ALT_MASK);
                 let (key, legacy): (char, &'static [u8]) = match keyval {
@@ -16289,6 +16330,22 @@ impl TermView {
                     Key::d | Key::D if ctrl && !alt => ('d', b"\x04"),
                     _ => return glib::Propagation::Proceed,
                 };
+                // In the normal prompt and alternate screen the surface owns
+                // encoding (including Kitty). Still cancel before its dispatch.
+                if !modifiers.intersects(
+                    gtk::gdk::ModifierType::SHIFT_MASK
+                        | gtk::gdk::ModifierType::META_MASK
+                        | gtk::gdk::ModifierType::SUPER_MASK,
+                ) && control_target
+                    .upgrade()
+                    .is_some_and(|widget| widget.has_focus())
+                {
+                    order.cancel();
+                }
+                let state = bstate_for_root_key.get();
+                if !running_control_key_applies(state, false, false) {
+                    return glib::Propagation::Proceed;
+                }
                 // Capture on the pane root runs ahead of the focused widget,
                 // so a text field inside the pane has to be asked first.
                 let focus = controller
@@ -16317,6 +16374,7 @@ impl TermView {
                     kitty_flags_for_root_key.get(),
                 )
                 .unwrap_or_else(|| legacy.to_vec());
+                order.cancel();
                 hold_for_root_key.flush_then(|| {
                     with_accepted_pty_input(&pty_for_root_key, &bytes, || {
                         emit_human_input(&human_input_for_root_key, HumanInputKind::ProcessControl);
@@ -16994,6 +17052,7 @@ impl TermView {
             #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
             ordered_reader: _ordered_reader,
             selection_feed_hold,
+            paste_order,
             watch_reader,
             layout_active_surface,
             render_backend: render_backend_slot
@@ -17002,6 +17061,8 @@ impl TermView {
                 .expect("reader backend installed before TermView construction"),
         };
 
+        let order = term_view.paste_order.clone();
+        term_view.connect_exited(move |_| order.cancel());
         if let Some(handoff) = history.handoff {
             term_view.restore_history_handoff(handoff);
         } else {
@@ -17466,6 +17527,9 @@ impl TermView {
 
     /// Send key bytes into the PTY (user input).
     pub fn write_input(&self, data: &[u8]) {
+        if matches!(data, [3] | [4]) {
+            self.paste_order.cancel();
+        }
         // Once an Agent command has been accepted into the ordered writer,
         // refuse later prompt input until its CommandStart consumes the arm.
         // Clearing the identity while still queueing bytes would allow a user
@@ -17614,6 +17678,7 @@ impl TermView {
 
     /// Kill the child process.
     pub fn kill(&self) {
+        self.paste_order.cancel();
         self.finish_ordered_reads_before_close();
         #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
         if let Some(reader) = &self.ordered_reader {
@@ -18069,40 +18134,27 @@ impl TermView {
     /// payload as one buffer, so there is no longer a body write to attack.
     pub fn paste_from_clipboard(&self) {
         let widget = self.active.borrow().focus_widget();
-        if !widget.is_mapped() {
-            return;
-        }
         let selection_feed_hold = self.selection_feed_hold.clone();
-        let clipboard = widget.clipboard();
         let sink = self.paste_sink();
         let notify = paste_feedback::notifier(&widget);
-        // The clipboard owner may answer after a workspace or tab switch.
-        // Unmapping ends this read even if the same pane maps again first.
-        let request = gtk::gio::Cancellable::new();
-        let cancel_on_unmap = request.clone();
-        let unmap = widget.connect_unmap(move |_| cancel_on_unmap.cancel());
-        let origin = widget.downgrade();
-        let cancellation = request.clone();
-        clipboard.read_text_async(Some(&request), move |result| {
-            let Some(widget) = origin.upgrade() else {
-                return;
-            };
-            widget.disconnect(unmap);
-            if cancellation.is_cancelled() || !widget.is_mapped() {
-                return;
-            }
-            let Some(text) =
-                paste_feedback::read_text_before_paste(result, notify.as_ref(), || {
-                    selection_feed_hold.flush_now()
-                })
-            else {
-                return;
-            };
-            if let Err(error) = sink.deliver(text.as_str()) {
-                log::warn!("clipboard paste refused: {error}");
-                paste_feedback::report_refusal(notify.as_ref(), &error);
-            }
-        });
+        self.paste_order
+            .read(&widget, notify.clone(), move |result| {
+                let Some(text) =
+                    paste_feedback::read_text_before_paste(result, notify.as_ref(), || {
+                        selection_feed_hold.flush_now()
+                    })
+                else {
+                    return false;
+                };
+                match sink.deliver(text.as_str()) {
+                    Ok(complete) => complete,
+                    Err(error) => {
+                        log::warn!("clipboard paste refused: {error}");
+                        paste_feedback::report_refusal(notify.as_ref(), &error);
+                        false
+                    }
+                }
+            });
     }
 
     /// Paste `text` the way Ctrl+Shift+V pastes the clipboard: framed as a
@@ -30256,7 +30308,7 @@ started_at_ms=1700000000000;cmdline_url=echo%20stamped\x07",
         ] {
             notices.borrow_mut().clear();
             sink.bracketed_paste.set(bracketed);
-            assert!(sink.deliver(text).is_ok());
+            assert_eq!(sink.deliver(text).unwrap(), notice.is_none());
             assert_eq!(
                 sink.pty.drain_test_slave(Duration::from_millis(50)),
                 expected.as_bytes()

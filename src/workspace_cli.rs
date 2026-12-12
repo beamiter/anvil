@@ -11,6 +11,8 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
+const TASK_CACHE_FLOOR: usize = 4096;
+
 type SourceKey = (SessionProvider, String, PathBuf);
 type IndexedSources = (HashMap<SourceKey, ConversationId>, Vec<WorkspaceRow>);
 
@@ -65,10 +67,10 @@ pub(crate) struct SharedCli {
     index_job: Option<Receiver<IndexedSources>>,
     last_catalog: Option<SessionCatalog>,
     last_legacy: Option<SessionLibrarySnapshot>,
-    task_identities: HashMap<(String, String), Option<ConversationId>>,
+    task_namespace: String,
+    task_identities: HashMap<String, ConversationId>,
     indexed_tasks: Vec<WorkspaceRow>,
     pending: HashMap<u64, Pending>,
-    settled: HashMap<ConversationId, Result<(), String>>,
     deleted: HashSet<ConversationId>,
     deleted_updates: Vec<ConversationId>,
     refreshed: Option<Instant>,
@@ -86,10 +88,10 @@ impl SharedCli {
             index_job: None,
             last_catalog: None,
             last_legacy: None,
+            task_namespace: String::new(),
             task_identities: HashMap::new(),
             indexed_tasks: Vec::new(),
             pending: HashMap::new(),
-            settled: HashMap::new(),
             deleted: HashSet::new(),
             deleted_updates: Vec::new(),
             refreshed: None,
@@ -106,27 +108,41 @@ impl SharedCli {
         self.identities.get(&source_key(session))
     }
     pub fn task_id(&mut self, namespace: &str, native_id: &str) -> Option<ConversationId> {
-        let key = (namespace.to_owned(), native_id.to_owned());
-        if !self.task_identities.contains_key(&key) {
-            // The TaskManager already bounds its owned records; this also
-            // caps obsolete namespace entries without an unbounded memo table.
-            if self.task_identities.len() >= 4096 {
-                return None;
+        if self.task_namespace == namespace {
+            if let Some(id) = self.task_identities.get(native_id) {
+                return Some(id.clone());
             }
-            self.task_identities.insert(
-                key.clone(),
-                jterm_core::agent_workspace::task_id(namespace, native_id).ok(),
-            );
         }
-        self.task_identities.get(&key).cloned().flatten()
+        // Validate before replacing the current store or caching an identity.
+        let id = jterm_core::agent_workspace::task_id(namespace, native_id).ok()?;
+        if self.task_namespace != namespace {
+            self.task_identities.clear();
+            namespace.clone_into(&mut self.task_namespace);
+        }
+        self.task_identities
+            .insert(native_id.to_owned(), id.clone());
+        Some(id)
     }
 
-    fn send(&mut self, command: WorkspaceCommand, pending: Pending) -> Result<(), String> {
+    pub fn retain_owned_tasks(&mut self, owned: &HashSet<ConversationId>) {
+        // Called after the local task pass. Keep every current task so large
+        // stores do not reread machine-id for the overflow on every refresh.
+        // A stable list takes a length check, even above the small-store cap.
+        let limit = owned.len().max(TASK_CACHE_FLOOR);
+        if self.task_identities.len() > limit {
+            self.task_identities.retain(|_, id| owned.contains(id));
+            if self.task_identities.capacity() / 4 > limit {
+                self.task_identities.shrink_to(limit);
+            }
+        }
+    }
+
+    fn send(&mut self, command: WorkspaceCommand, pending: Pending) -> Result<u64, String> {
         let id = self.client.send(command)?;
         self.pending.insert(id, pending);
-        Ok(())
+        Ok(id)
     }
-    pub fn organize(&mut self, changes: Vec<WorkspaceOrganization>) -> Result<(), String> {
+    pub fn organize(&mut self, changes: Vec<WorkspaceOrganization>) -> Result<u64, String> {
         if changes.iter().any(|change| self.is_writing(&change.id)) {
             return Err("This conversation is still saving. Try again when it finishes.".into());
         }
@@ -170,7 +186,7 @@ impl SharedCli {
             id: id.clone(),
             session: Box::new(session),
         };
-        self.send(command, Pending::Delete(id))
+        self.send(command, Pending::Delete(id)).map(|_| ())
     }
 
     pub fn is_deleted(&self, session: &AgentSession) -> bool {
@@ -180,10 +196,14 @@ impl SharedCli {
     pub fn take_deleted_updates(&mut self) -> Vec<ConversationId> {
         std::mem::take(&mut self.deleted_updates)
     }
-    pub fn take_result(&mut self, id: &ConversationId) -> Option<Result<(), String>> {
-        self.settled.remove(id)
-    }
-    pub fn poll(&mut self, catalog: &SessionCatalog, legacy: &SessionLibrarySnapshot) {
+    /// Deliver each organization reply once, by request. A pin or archive
+    /// acknowledgement must never complete a later edit of the same row.
+    pub fn poll(
+        &mut self,
+        catalog: &SessionCatalog,
+        legacy: &SessionLibrarySnapshot,
+    ) -> Vec<(u64, Result<(), String>)> {
+        let mut replies = Vec::new();
         for event in self.client.poll() {
             let WorkspaceEvent::Reply { request_id, result } = event;
             let Some(pending) = self.pending.remove(&request_id) else {
@@ -226,16 +246,14 @@ impl SharedCli {
                                 row.archived = archived;
                             }
                         }
-                        self.settled.insert(change.id, Ok(()));
                     }
+                    replies.push((request_id, Ok(())));
                     self.refreshed = None;
                     self.error = None;
                 }
                 (pending, Err(error)) => {
-                    if let Pending::Organize(changes) = pending {
-                        for change in changes {
-                            self.settled.insert(change.id, Err(error.clone()));
-                        }
+                    if matches!(pending, Pending::Organize(_)) {
+                        replies.push((request_id, Err(error.clone())));
                     } else if matches!(pending, Pending::Index) {
                         self.indexed.clear();
                         self.indexed_tasks.clear();
@@ -243,8 +261,12 @@ impl SharedCli {
                     self.error = Some(error);
                     self.retry_after = Some(Instant::now() + Duration::from_secs(5));
                 }
-                _ => {
-                    self.error = Some("Unexpected shared session acknowledgement".into());
+                (pending, _) => {
+                    let error = "Unexpected shared session acknowledgement".to_owned();
+                    if matches!(pending, Pending::Organize(_)) {
+                        replies.push((request_id, Err(error.clone())));
+                    }
+                    self.error = Some(error);
                 }
             }
         }
@@ -290,7 +312,7 @@ impl SharedCli {
             }
         }
         if self.retry_after.is_some_and(|at| Instant::now() < at) {
-            return;
+            return replies;
         }
         if self.projected != self.indexed
             && !self.pending.values().any(|p| matches!(p, Pending::Index))
@@ -326,6 +348,7 @@ impl SharedCli {
         {
             self.refreshed = Some(Instant::now());
         }
+        replies
     }
 }
 
@@ -333,6 +356,36 @@ impl SharedCli {
 mod tests {
     use super::*;
     use jterm_core::agent_sessions::SessionStatus;
+
+    #[test]
+    fn task_identity_cache_never_hides_a_new_task_or_reuses_another_store() {
+        let mut cache = SharedCli::new();
+        let store = "local:/project A";
+        let first = cache.task_id(store, "first").unwrap();
+        assert!(cache.task_id(store, "").is_none());
+        assert_eq!(cache.task_identities.len(), 1);
+        for n in 1..TASK_CACHE_FLOOR {
+            cache
+                .task_identities
+                .insert(n.to_string(), ConversationId(format!("old-{n}")));
+        }
+        let newest = cache.task_id(store, "newest").unwrap();
+        assert_eq!(
+            newest,
+            jterm_core::agent_workspace::task_id(store, "newest").unwrap()
+        );
+        let all: HashSet<_> = cache.task_identities.values().cloned().collect();
+        cache.retain_owned_tasks(&all);
+        assert_eq!(cache.task_identities.len(), TASK_CACHE_FLOOR + 1);
+        assert_eq!(cache.task_identities.get("newest"), Some(&newest));
+        cache.retain_owned_tasks(&HashSet::from([first.clone(), newest.clone()]));
+        assert_eq!(cache.task_identities.len(), 2);
+        assert_eq!(cache.task_id(store, "newest"), Some(newest));
+        assert_eq!(cache.task_identities.len(), 2);
+        let other = cache.task_id("local:/project B", "first").unwrap();
+        assert_ne!(other, first);
+        assert_eq!(cache.task_id(store, "first"), Some(first));
+    }
 
     #[test]
     fn cached_source_identity_changes_only_after_a_catalog_revision() {

@@ -14,8 +14,8 @@
     {
         "type": "git",
         "url": "https://github.com/beamiter/jterm_core",
-        "commit": "1d427dad76d4d0bb4255cee8b87820c707b288ec",
-        "dest": "flatpak-cargo/git/jterm_core-1d427da"
+        "commit": "9da5aa3d6d798f659c4a6797178dab0ec9ae616c",
+        "dest": "flatpak-cargo/git/jterm_core-9da5aa3"
     },
     {
         "type": "archive",
@@ -1413,7 +1413,7 @@
     {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-1d427da/.\" \"cargo/vendor/jterm_core\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-9da5aa3/.\" \"cargo/vendor/jterm_core\""
         ]
     },
     {
@@ -1431,12 +1431,12 @@
     {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-1d427da/crates/jterm_engine\" \"cargo/vendor/jterm_engine\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-9da5aa3/crates/jterm_engine\" \"cargo/vendor/jterm_engine\""
         ]
     },
     {
         "type": "inline",
-        "contents": "[package]\nname = \"jterm_engine\"\nversion = \"0.1.0\"\nedition = \"2021\"\nrust-version = \"1.86\"\nlicense = \"MIT OR Apache-2.0\"\npublish = false\ndescription = \"UI-independent terminal storage, parser, frame and publication primitives\"\nreadme = \"README.md\"\nrepository = \"https://github.com/beamiter/jterm_core\"\n\n[dependencies]\nsimdutf8 = \"0.1.5\"\nsmallvec = \"1.15\"\nunicode-segmentation = \"1.13.3\"\nunicode-width = \"0.2.3\"\nunicode-normalization = \"=0.1.26\"\n\n[workspace]\n",
+        "contents": "[package]\nname = \"jterm_engine\"\nversion = \"0.1.0\"\nedition = \"2021\"\nrust-version = \"1.86\"\nlicense = \"MIT OR Apache-2.0\"\npublish = false\ndescription = \"UI-independent terminal storage, parser, frame and publication primitives\"\nreadme = \"README.md\"\nrepository = \"https://github.com/beamiter/jterm_core\"\n\n[dependencies]\nminiz_oxide = \"=0.8.9\"\nsimdutf8 = \"0.1.5\"\nunicode-segmentation = \"1.13.3\"\nunicode-width = \"0.2.3\"\nunicode-normalization = \"=0.1.26\"\n\n[dependencies.smallvec]\nversion = \"1.15\"\nfeatures = [\"union\"]\n\n[workspace]\n",
         "dest": "cargo/vendor/jterm_engine",
         "dest-filename": "Cargo.toml"
     },
@@ -1449,7 +1449,7 @@
     {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-1d427da/crates/jterm_gtk_view\" \"cargo/vendor/jterm_gtk_view\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-9da5aa3/crates/jterm_gtk_view\" \"cargo/vendor/jterm_gtk_view\""
         ]
     },
     {
@@ -1467,7 +1467,7 @@
     {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-1d427da/crates/jterm_gtk_view/pcre_subject\" \"cargo/vendor/jterm_pcre_subject\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-9da5aa3/crates/jterm_gtk_view/pcre_subject\" \"cargo/vendor/jterm_pcre_subject\""
         ]
     },
     {
@@ -1485,7 +1485,7 @@
     {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-1d427da/crates/jterm_protocol\" \"cargo/vendor/jterm_protocol\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-9da5aa3/crates/jterm_protocol\" \"cargo/vendor/jterm_protocol\""
         ]
     },
     {
@@ -1503,7 +1503,7 @@
     {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-1d427da/crates/jterm_remote_client\" \"cargo/vendor/jterm_remote_client\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-9da5aa3/crates/jterm_remote_client\" \"cargo/vendor/jterm_remote_client\""
         ]
     },
     {
@@ -1521,7 +1521,7 @@
     {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-1d427da/crates/jterm_runtime\" \"cargo/vendor/jterm_runtime\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-9da5aa3/crates/jterm_runtime\" \"cargo/vendor/jterm_runtime\""
         ]
     },
     {
@@ -1825,7 +1825,7 @@
     {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-1d427da/crates/organism_contracts\" \"cargo/vendor/organism_contracts\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-9da5aa3/crates/organism_contracts\" \"cargo/vendor/organism_contracts\""
         ]
     },
     {
@@ -3259,7 +3259,7 @@
     },
     {
         "type": "inline",
-        "contents": "[source.vendored-sources]\ndirectory = \"cargo/vendor\"\n\n[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n[source.\"https://github.com/beamiter/jcompanion\"]\ngit = \"https://github.com/beamiter/jcompanion\"\nreplace-with = \"vendored-sources\"\nrev = \"240fe5ac33f34d86906e40ad5baa64fc2a9d90d9\"\n\n[source.\"https://github.com/beamiter/jagent\"]\ngit = \"https://github.com/beamiter/jagent\"\nreplace-with = \"vendored-sources\"\nrev = \"b6ecae39a901f4836543541b0147a15a76ecbc4e\"\n\n[source.\"https://github.com/beamiter/jterm_core\"]\ngit = \"https://github.com/beamiter/jterm_core\"\nreplace-with = \"vendored-sources\"\nrev = \"1d427dad76d4d0bb4255cee8b87820c707b288ec\"\n",
+        "contents": "[source.vendored-sources]\ndirectory = \"cargo/vendor\"\n\n[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n[source.\"https://github.com/beamiter/jcompanion\"]\ngit = \"https://github.com/beamiter/jcompanion\"\nreplace-with = \"vendored-sources\"\nrev = \"240fe5ac33f34d86906e40ad5baa64fc2a9d90d9\"\n\n[source.\"https://github.com/beamiter/jagent\"]\ngit = \"https://github.com/beamiter/jagent\"\nreplace-with = \"vendored-sources\"\nrev = \"b6ecae39a901f4836543541b0147a15a76ecbc4e\"\n\n[source.\"https://github.com/beamiter/jterm_core\"]\ngit = \"https://github.com/beamiter/jterm_core\"\nreplace-with = \"vendored-sources\"\nrev = \"9da5aa3d6d798f659c4a6797178dab0ec9ae616c\"\n",
         "dest": "cargo",
         "dest-filename": "config"
     }

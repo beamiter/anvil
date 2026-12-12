@@ -65,7 +65,7 @@
     "revision": "dd9e2a7759b2a706985ea56eca549e20eea4297a"
   },
   "public_companion_base": "240fe5ac33f34d86906e40ad5baa64fc2a9d90d9",
-  "public_core_base": "1d427dad76d4d0bb4255cee8b87820c707b288ec",
+  "public_core_base": "9da5aa3d6d798f659c4a6797178dab0ec9ae616c",
   "retained_report_procedure_source": {
     "repository": "https://github.com/beamiter/jcompanion.git",
     "revision": "215245e8d9e3326cd6728cf4df60715a5859dc98"
