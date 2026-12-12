@@ -118,6 +118,10 @@ pub enum HostFeature {
     PlanRepairEvidenceV1,
     /// Prepare a project procedure review from an authorized retained plan report.
     PlanReportProcedureV1,
+    /// Owner-only task metadata for the current resident pose.
+    WorkPoseV1,
+    /// Neutral Calm idle is sampled on the active surface's local clock.
+    LocalCalmIdleV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
@@ -226,6 +230,8 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         PlanPreparedGoalEvidenceV1,
         PlanRepairEvidenceV1,
         PlanReportProcedureV1,
+        WorkPoseV1,
+        LocalCalmIdleV1,
     ] {
         if remaining.first() == Some(&optional) {
             remaining = &remaining[1..];
@@ -611,6 +617,26 @@ pub enum TaskStatus {
     Failed,
     Unknown,
 }
+/// A presentation hint for the exact host context that reported the task.
+/// Never grants residence, approves work or creates an execution receipt.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WorkPose {
+    pub context: ContextRef,
+    pub status: TaskStatus,
+}
+
+impl TaskStatus {
+    pub fn matches_pose(self, pose: &str) -> bool {
+        matches!(
+            (self, pose),
+            (Self::Running | Self::NeedsReview, "look_at")
+                | (Self::Failed, "guard_failure")
+                | (Self::Succeeded, "celebrate_briefly")
+        )
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct VoiceLease {
@@ -1912,6 +1938,8 @@ pub enum Reply {
         revision: u64,
         token: Option<Token>,
         pose: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work_pose: Option<WorkPose>,
         mode: Presence,
         recovery_blocked: bool,
     },

@@ -139,6 +139,10 @@ pub struct HostGate {
     revision: u64,
     connection_generation: u64,
     pose: String,
+    work_pose_supported: bool,
+    local_calm_idle: bool,
+    work_context: Option<ContextRef>,
+    work_pose: Option<TaskStatus>,
     skin: String,
     motion: String,
     status: String,
@@ -205,6 +209,10 @@ impl HostGate {
             revision: 0,
             connection_generation: 0,
             pose: "idle".into(),
+            work_pose_supported: false,
+            local_calm_idle: false,
+            work_context: None,
+            work_pose: None,
             skin: "cat".into(),
             motion: "calm".into(),
             status: "Eva disconnected — shared body hidden".into(),
@@ -354,6 +362,7 @@ impl HostGate {
         self.withdrawal.is_some()
     }
     fn begin_withdrawal(&mut self) {
+        self.bind_work_context(None);
         if self.withdrawal.as_ref().is_some_and(|w| w.resume_requested) {
             self.reclose_after_resume = true;
             return;
@@ -462,6 +471,27 @@ impl HostGate {
         }
         self.token.as_ref()
     }
+    /// An accepted task cue is valid only while this window owns the body.
+    pub fn work_pose(&self) -> Option<TaskStatus> {
+        self.token()?;
+        self.work_pose
+    }
+
+    /// Set only by the accepted handshake. The renderer still checks visibility,
+    /// the current pose, effective motion and the system accessibility setting.
+    pub fn local_calm_idle(&self) -> bool {
+        self.local_calm_idle
+    }
+
+    fn bind_work_context(&mut self, context: Option<&ContextRef>) {
+        if self.work_context.as_ref() != context {
+            self.work_context = context.cloned();
+            if self.work_pose.take().is_some() {
+                self.pose = "idle".into();
+            }
+        }
+    }
+
     pub fn pose(&self) -> &str {
         &self.pose
     }
@@ -520,6 +550,9 @@ impl HostGate {
                 .is_some_and(|token| self.presented.as_ref() != Some(token))
     }
     pub fn disconnect(&mut self) {
+        self.work_pose_supported = false;
+        self.local_calm_idle = false;
+        self.bind_work_context(None);
         self.history_supported = false;
         self.transferred_dialogue_history_supported = false;
         self.voice_text_supported = false;
@@ -587,6 +620,9 @@ impl HostGate {
                     self.status = "Eva host capabilities unavailable".into();
                     return None;
                 }
+                self.bind_work_context(None);
+                self.work_pose_supported = features.contains(&HostFeature::WorkPoseV1);
+                self.local_calm_idle = features.contains(&HostFeature::LocalCalmIdleV1);
                 self.history_supported = features.contains(&HostFeature::DialogueHistoryV1);
                 self.transferred_dialogue_history_supported =
                     features.contains(&HostFeature::TransferredDialogueHistoryV1);
@@ -814,6 +850,12 @@ impl HostGate {
                     self.withdrawal_accepted = false;
                     self.retired = None;
                     self.retirement_submitted = false;
+                    if self.token.as_ref() != Some(&token) {
+                        self.work_pose = None;
+                        if self.work_pose_supported {
+                            self.pose = "idle".into();
+                        }
+                    }
                     self.token = Some(token);
                     self.status = "Eva · waiting".into();
                 }
@@ -833,6 +875,7 @@ impl HostGate {
                         return self.next_control();
                     }
                     self.token = None;
+                    self.work_pose = None;
                     self.drawn = None;
                     self.presented = None;
                     self.retired = Some((token, self.frame));
@@ -848,11 +891,26 @@ impl HostGate {
                 revision,
                 token,
                 pose,
+                work_pose,
                 recovery_blocked,
                 ..
             } if revision >= self.revision => {
                 self.revision = revision;
-                self.pose = pose;
+                self.work_pose = work_pose.as_ref().and_then(|hint| {
+                    (self.work_pose_supported
+                        && !recovery_blocked
+                        && self.token().is_some()
+                        && token.as_ref() == self.token()
+                        && self.work_context.as_ref() == Some(&hint.context)
+                        && hint.context.task_id.is_some()
+                        && hint.status.matches_pose(&pose))
+                    .then_some(hint.status)
+                });
+                self.pose = if work_pose.is_some() && self.work_pose.is_none() {
+                    "idle".into()
+                } else {
+                    pose
+                };
                 if token.as_ref() != self.token.as_ref() {
                     self.token = None;
                 }
@@ -1202,6 +1260,8 @@ fn worker_features(level: usize, delegates: bool, native_x11: bool) -> Vec<HostF
         .chain(delegates.then_some(HostFeature::PlanPreparedGoalEvidenceV1))
         .chain(delegates.then_some(HostFeature::PlanRepairEvidenceV1))
         .chain(delegates.then_some(HostFeature::PlanReportProcedureV1))
+        .chain(std::iter::once(HostFeature::WorkPoseV1))
+        .chain(std::iter::once(HostFeature::LocalCalmIdleV1))
         .take(level.max(1))
         .collect()
 }
@@ -2191,9 +2251,13 @@ impl SharedHost {
                     && context.host_id == self.gate.host_id()
                     && companion_protocol::valid_context(&context)
                 {
+                    if self.gate.work_pose_supported {
+                        self.gate.bind_work_context(Some(&context));
+                    }
                     self.history.context_changed(Some(&context));
                     self.history_context = Some(context.clone());
                 } else {
+                    self.gate.bind_work_context(None);
                     self.history.withdraw_transferred_history();
                     self.history_context = None;
                 }
@@ -3183,8 +3247,26 @@ mod modern_admission_tests {
     }
 
     #[test]
-    fn report_procedure_capability_is_last_optional_and_resets() {
-        let features = worker_features(usize::MAX, true, false);
+    fn local_calm_idle_requires_a_fresh_accepted_handshake() {
+        let mut gate = HostGate::new_modern(host());
+        assert!(!gate.local_calm_idle());
+        let mut reply = accepted("new", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut reply {
+            *features = worker_features(usize::MAX, true, false);
+        }
+        gate.receive(reply);
+        assert!(gate.local_calm_idle());
+        gate.disconnect();
+        assert!(!gate.local_calm_idle());
+        gate.receive(accepted("old", "other"));
+        assert!(!gate.local_calm_idle());
+    }
+
+    #[test]
+    fn report_procedure_capability_precedes_work_pose_and_resets() {
+        let mut features = worker_features(usize::MAX, true, false);
+        assert_eq!(features.pop(), Some(HostFeature::LocalCalmIdleV1));
+        assert_eq!(features.pop(), Some(HostFeature::WorkPoseV1));
         assert_eq!(features.last(), Some(&HostFeature::PlanReportProcedureV1));
         assert_eq!(
             worker_features(features.len() - 1, true, false).last(),
@@ -3207,8 +3289,10 @@ mod modern_admission_tests {
     }
 
     #[test]
-    fn repair_evidence_is_last_delegating_feature_and_resets() {
-        let latest = worker_features(usize::MAX, true, false);
+    fn repair_evidence_precedes_procedure_and_resets() {
+        let mut latest = worker_features(usize::MAX, true, false);
+        assert_eq!(latest.pop(), Some(HostFeature::LocalCalmIdleV1));
+        assert_eq!(latest.pop(), Some(HostFeature::WorkPoseV1));
         let features = worker_features(latest.len() - 1, true, false);
         assert_eq!(features.last(), Some(&HostFeature::PlanRepairEvidenceV1));
         assert_eq!(
@@ -3812,13 +3896,15 @@ mod modern_admission_tests {
                 assert_eq!(all.contains(&HostFeature::PlanRecoveryV1), delegates);
                 assert_eq!(all.contains(&HostFeature::PlanReportRecoveryV1), delegates);
                 assert_eq!(
-                    all.last(),
+                    all.get(all.len() - 3),
                     Some(if delegates {
                         &HostFeature::PlanReportProcedureV1
                     } else {
                         &HostFeature::TransferredDialogueHistoryV1
                     })
                 );
+                assert_eq!(all.get(all.len() - 2), Some(&HostFeature::WorkPoseV1));
+                assert_eq!(all.last(), Some(&HostFeature::LocalCalmIdleV1));
                 let fallback = worker_features(all.len() - 1, delegates, native_x11);
                 assert_eq!(fallback.contains(&HostFeature::X11LossV1), native_x11);
                 assert_eq!(fallback.last(), all.get(all.len() - 2));

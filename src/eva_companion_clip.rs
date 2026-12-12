@@ -11,6 +11,7 @@ mod imp {
         pub child: OnceCell<gtk::Label>,
         pub width: Cell<i32>,
         pub height: Cell<i32>,
+        pub inset: Cell<i32>,
     }
     #[glib::object_subclass]
     impl ObjectSubclass for BodyClip {
@@ -26,7 +27,15 @@ mod imp {
         }
     }
     impl WidgetImpl for BodyClip {
-        fn measure(&self, o: gtk::Orientation, _: i32) -> (i32, i32, i32, i32) {
+        fn measure(&self, o: gtk::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
+            if let Some(child) = self.child.get() {
+                let available = if for_size < 0 {
+                    -1
+                } else {
+                    (for_size - self.inset.get() * 2).max(0)
+                };
+                let _ = child.measure(o, available);
+            }
             let v = if o == gtk::Orientation::Horizontal {
                 self.width.get()
             } else {
@@ -36,7 +45,23 @@ mod imp {
         }
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
             if let Some(child) = self.child.get() {
-                child.allocate(width, height, baseline, None);
+                let inset = self.inset.get();
+                let inner_width = (width - inset * 2).max(0);
+                let inner_height = (height - inset * 2).max(0);
+                let _ = child.measure(gtk::Orientation::Horizontal, -1);
+                let _ = child.measure(gtk::Orientation::Vertical, inner_width);
+                let transform = gtk::gsk::Transform::new()
+                    .translate(&gtk::graphene::Point::new(inset as f32, inset as f32));
+                child.allocate(
+                    inner_width,
+                    inner_height,
+                    if baseline < 0 {
+                        -1
+                    } else {
+                        (baseline - inset).max(0)
+                    },
+                    Some(transform),
+                );
             }
         }
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
@@ -56,6 +81,13 @@ mod imp {
 }
 gtk::glib::wrapper! {pub struct BodyClip(ObjectSubclass<imp::BodyClip>) @extends gtk::Widget,@implements gtk::Accessible,gtk::Buildable,gtk::ConstraintTarget;}
 impl BodyClip {
+    pub fn set_inset(&self, inset: i32) {
+        use gtk::subclass::prelude::*;
+        if self.imp().inset.replace(inset.max(0)) != inset.max(0) {
+            self.queue_resize();
+            self.queue_draw();
+        }
+    }
     pub fn new(child: &gtk::Label) -> Self {
         use gtk::subclass::prelude::*;
         let obj: Self = gtk::glib::Object::new();

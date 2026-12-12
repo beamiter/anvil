@@ -430,7 +430,7 @@ struct State {
     motion: atlas::Motion,
     started: Instant,
     last_poll: Instant,
-    last_pose: String,
+    last_resident_pose: Option<(atlas::Pose, Option<host::TaskStatus>)>,
     next: Option<Instant>,
     input_until: Instant,
     selecting: bool,
@@ -441,8 +441,18 @@ struct State {
     high_contrast: bool,
     on_light: bool,
     frame: Option<atlas::Frame>,
+    compact_frame: Option<atlas::Frame>,
+    compact_art_markup: String,
+    compact_large_markup: String,
+    compact_large: bool,
+    compact_animated: bool,
+    resident_visible: bool,
+    resident_owner: Option<(u64, u64, u64, u64, u64)>,
+    resident_style: Option<(atlas::Skin, atlas::Motion, bool, bool)>,
     full_markup: String,
     compact_markup: String,
+    compact_work_markup: String,
+    compact_work: bool,
     pango_serial: u32,
     pango_context_id: usize,
     revision: u64,
@@ -497,7 +507,7 @@ fn refresh_frame_clock(state: &Rc<RefCell<State>>, overlay: &gtk::Overlay, body:
     };
     if !s.x11_owner.source_matches() {
         s.client.abandon_native_surface();
-        body.set_visible(false);
+        hide_current_resident(&mut s);
         domain = None;
     }
     if !s.frame_sequence.select(domain.clone()) {
@@ -510,7 +520,7 @@ fn refresh_frame_clock(state: &Rc<RefCell<State>>, overlay: &gtk::Overlay, body:
     s.frame_clock_binding = None;
     s.geometry.0 = -1;
     s.geometry.1 = -1;
-    body.set_visible(false);
+    hide_current_resident(&mut s);
     let Some(domain) = domain else {
         log::debug!(target: "eva_native_host", "GTK native clock detached; no retirement receipt inferred");
         return;
@@ -750,7 +760,7 @@ fn install_bound(
         },
         started: Instant::now(),
         last_poll: Instant::now(),
-        last_pose: String::new(),
+        last_resident_pose: None,
         next: None,
         input_until: Instant::now(),
         selecting: false,
@@ -761,8 +771,18 @@ fn install_bound(
         high_contrast: false,
         on_light: false,
         frame: None,
+        compact_frame: None,
+        compact_art_markup: String::new(),
+        compact_large_markup: String::new(),
+        compact_large: false,
+        compact_animated: false,
+        resident_visible: false,
+        resident_owner: None,
+        resident_style: None,
         full_markup: String::new(),
         compact_markup: String::new(),
+        compact_work_markup: String::new(),
+        compact_work: false,
         pango_serial: 0,
         pango_context_id: 0,
         revision: 0,
@@ -1517,11 +1537,12 @@ fn install_bound(
     close_bar.set_visible(false);
     overlay.add_overlay(&close_bar);
     overlay.set_measure_overlay(&close_bar, false);
+    let expression_updates = expression_stage.clone();
+    let expression_deadline = expression_stage.clone();
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     {
         let state = state.clone();
-        let body = body.clone();
         keys.connect_key_pressed(move |_, key, code, _| {
             if expression_stage.is_active() {
                 if key == gtk::gdk::Key::Escape {
@@ -1580,7 +1601,7 @@ fn install_bound(
                     active: true,
                     selecting,
                 });
-                body.set_visible(false);
+                hide_current_resident(&mut s);
                 s.wake.notify();
             }
             gtk::glib::Propagation::Proceed
@@ -1604,12 +1625,11 @@ fn install_bound(
     clicks.set_propagation_phase(gtk::PropagationPhase::Capture);
     {
         let state = state.clone();
-        let body = body.clone();
         clicks.connect_pressed(move |_, _, _, _| {
             let mut state = state.borrow_mut();
             state.selecting = true;
+            hide_current_resident(&mut state);
             state.wake.notify();
-            body.set_visible(false);
         });
     }
     {
@@ -1655,6 +1675,10 @@ fn install_bound(
     }
     let mut full_layout = body.create_pango_layout(None);
     let mut compact_layout = body.create_pango_layout(None);
+    let mut compact_work_layout = body.create_pango_layout(None);
+    let mut compact_art_layout = body.create_pango_layout(None);
+    let mut compact_large_layout = body.create_pango_layout(None);
+    let mut menu_tooltip = "Open Eva companion".to_owned();
     let window = window.downgrade();
     let overlay = overlay.downgrade();
     let body = body.downgrade();
@@ -1694,7 +1718,8 @@ fn install_bound(
         let mut s = state.borrow_mut();
         let now = Instant::now();
         if now.duration_since(s.last_poll) > Duration::from_secs(2) {
-            s.started = now;
+            // Sample the current phase after a pause. A still-visible owner
+            // keeps its gesture epoch instead of replaying frame zero.
             s.next = Some(now);
         }
         s.last_poll = now;
@@ -1730,7 +1755,7 @@ fn install_bound(
         let changed = if native_source_valid {
             s.client.poll()
         } else {
-            body.set_visible(false);
+            hide_current_resident(&mut s);
             s.client.abandon_native_surface()
         };
         {
@@ -2207,7 +2232,8 @@ fn install_bound(
                             );
                         }
                     }
-                    menu.set_tooltip_text(Some(&tooltip));
+                    menu_tooltip = tooltip;
+                    menu.set_tooltip_text(Some(&menu_tooltip));
                 }
             }
             // Acknowledge only what was actually on screen.
@@ -2626,72 +2652,141 @@ fn install_bound(
             });
         }
 
-        let pose = s.client.gate.pose().to_owned();
-        let Some(known_pose) = atlas::Pose::from_key(&pose) else {
+        let motion_limit = if gtk::Settings::default()
+            .is_some_and(|settings| !settings.is_gtk_enable_animations())
+        {
+            atlas::Motion::Static
+        } else if s.motion == atlas::Motion::Full && (s.client.gate.quiet() || s.client.gate.night()) {
+            atlas::Motion::Calm
+        } else {
+            s.motion
+        };
+        expression_updates.restrict_motion(motion_limit);
+        let Some(known_pose) = atlas::Pose::from_key(s.client.gate.pose()) else {
             body.set_visible(false);
             status.set_text("Eva hidden — unsupported pose");
+            s.next = None;
+            s.frame = None;
+            s.compact_frame = None;
+            s.resident_visible = false;
+            body.set_tooltip_text(None);
+            body.update_property(&[gtk::accessible::Property::Label("")]);
+            s.last_resident_pose = None;
+            if let Some(menu) = notice_menu.upgrade() {
+                menu.set_tooltip_text(Some(&menu_tooltip));
+                menu.update_property(&[gtk::accessible::Property::Label(&menu_tooltip)]);
+            }
             return gtk::glib::ControlFlow::Continue;
         };
-        let pose_changed = pose != s.last_pose;
+        let work_pose = s.client.gate.work_pose();
+        let previous_work_pose = s.last_resident_pose.and_then(|(_, work)| work);
+        let pose_changed = {
+            let State {
+                last_resident_pose,
+                started,
+                ..
+            } = &mut *s;
+            update_resident_clock(last_resident_pose, started, known_pose, work_pose, now)
+        };
         if pose_changed {
-            s.last_pose = pose;
-            s.started = now;
             s.next = Some(now);
         }
+        let owner = s.client.gate.token().map(|token| {
+            (
+                s.client.gate.connection_generation(),
+                s.client.gate.admission_generation(),
+                token.incarnation,
+                token.epoch,
+                s.current_context
+                    .as_ref()
+                    .map_or(0, |context| context.revision),
+            )
+        });
+        let owner_changed = {
+            let State {
+                resident_owner,
+                resident_visible,
+                started,
+                next,
+                ..
+            } = &mut *s;
+            update_resident_owner(resident_owner, resident_visible, started, next, owner, now)
+        };
         let animation_due = s.latency.is_some()
             && !changed
             && !pose_changed
-            && s.frame.is_some()
+            && !owner_changed
+            && s.resident_visible
             && s.next.is_some_and(|t| now >= t);
-        let mut paint_changed = changed || s.frame.is_none() || s.next.is_some_and(|t| now >= t);
+        let mut request = atlas::Request::new(s.skin, known_pose);
+        request.motion = motion_limit;
+        request.elapsed_ms = now.duration_since(s.started).as_millis() as u64;
+        request.reduced_motion =
+            gtk::Settings::default().is_some_and(|settings| !settings.is_gtk_enable_animations());
+        let style = (
+            s.skin,
+            request.motion,
+            request.reduced_motion,
+            s.high_contrast,
+        );
+        let style_changed = s.resident_style != Some(style);
+        s.resident_style = Some(style);
+        let semantic_changed = pose_changed || owner_changed || style_changed;
+        let due = s.next.is_some_and(|deadline| now >= deadline);
+        let active = s.resident_visible && !expression_updates.is_active();
+        // Inactive fixed grids retain measured bounds. Only visible artwork
+        // advances its sampler and frame deadline.
+        let mut sampled = (s.frame.is_none(), s.compact_frame.is_none());
+        if active && (semantic_changed || due) {
+            sampled.0 |= !s.compact_animated;
+            sampled.1 |= s.compact_animated;
+        }
+        let mut paint_changed = sampled.0 || sampled.1 || semantic_changed;
         if paint_changed {
-            let mut request = atlas::Request::new(s.skin, known_pose);
-            request.motion = s.motion;
-            request.elapsed_ms = now.duration_since(s.started).as_millis() as u64;
-            request.reduced_motion =
-                gtk::Settings::default().is_some_and(|v| !v.is_gtk_enable_animations());
-            let frame = atlas::sample(request).expect("visible native frame request");
-            let full = if s.on_light {
-                crate::eva_companion_paint::markup_on_surface(&frame, s.skin, s.high_contrast, true)
-            } else {
-                markup(&frame, s.skin, s.high_contrast)
-            };
-            let [r, g, b] = crate::eva_companion_paint::surface_color(
-                s.skin.palette(s.high_contrast).color(atlas::Ink::Outline),
-                s.high_contrast,
-                s.on_light,
+            refresh_resident_body(
+                &mut s,
+                request,
+                work_pose,
+                (
+                    &full_layout,
+                    &compact_art_layout,
+                    &compact_layout,
+                    &compact_work_layout,
+                    &compact_large_layout,
+                ),
+                sampled,
+                semantic_changed,
             );
-            let compact=format!("<span font_family=\"monospace\" size=\"9000\" foreground=\"#{r:02x}{g:02x}{b:02x}\">{}</span>",gtk::glib::markup_escape_text(s.skin.original_sketch()));
-            if full != s.full_markup {
-                full_layout.set_markup(&full);
-                s.full_markup = full;
-            }
-            if compact != s.compact_markup {
-                compact_layout.set_markup(&compact);
-                s.compact_markup = compact;
-            }
-            s.next = frame
-                .next_frame_in_ms
-                .map(|ms| now + Duration::from_millis(ms));
-            s.frame = Some(frame);
         }
         let context = body.pango_context();
         let context_id = context.as_ptr() as usize;
         if context_id != s.pango_context_id {
             full_layout = body.create_pango_layout(None);
             compact_layout = body.create_pango_layout(None);
+            compact_work_layout = body.create_pango_layout(None);
+            compact_art_layout = body.create_pango_layout(None);
+            compact_large_layout = body.create_pango_layout(None);
+            compact_large_layout.set_markup(&s.compact_large_markup);
+            compact_art_layout.set_markup(&s.compact_art_markup);
             full_layout.set_markup(&s.full_markup);
             compact_layout.set_markup(&s.compact_markup);
+            compact_work_layout.set_markup(&s.compact_work_markup);
             s.pango_context_id = context_id;
         }
         let serial = context.serial();
         if serial != s.pango_serial {
             full_layout.context_changed();
             compact_layout.context_changed();
+            compact_work_layout.context_changed();
+            compact_art_layout.context_changed();
+            compact_large_layout.context_changed();
             s.pango_serial = serial;
         }
         let full_size = measured_extent(&full_layout);
         let compact_size = measured_extent(&compact_layout);
+        let compact_work_size = measured_extent(&compact_work_layout);
+        let compact_art_size = measured_extent(&compact_art_layout);
+        let compact_large_size = padded_extent(measured_extent(&compact_large_layout), 8);
         let size = (overlay.width(), overlay.height());
         let dock_open = dock.is_open();
         let dock_bounds = dock.body_exclusion();
@@ -2745,40 +2840,87 @@ fn install_bound(
             });
         }
         let placement = if !blocked && window.is_mapped() && overlay.is_mapped() {
-            safe_edge(size, &exclusions, full_size, compact_size)
+            let preferred = resident_body_placement(
+                size,
+                &exclusions,
+                full_size,
+                [compact_large_size, compact_art_size],
+                compact_size,
+                compact_work_size,
+                work_pose.is_some(),
+            );
+            let previous = task_cue_continues(
+                previous_work_pose,
+                work_pose,
+                s.resident_visible && body.is_visible() && body.is_mapped(),
+                owner_changed,
+                s.pending_recall,
+            )
+            .then(|| {
+                (
+                    Rect {
+                        x: s.geometry.3 as f64,
+                        y: s.geometry.4 as f64,
+                        width: s.geometry.5 as f64,
+                        height: s.geometry.6 as f64,
+                    },
+                    s.compact,
+                    s.compact_work,
+                    s.compact_animated,
+                    s.compact_large,
+                )
+            });
+            retain_task_placement(
+                size,
+                &exclusions,
+                [
+                    full_size,
+                    compact_large_size,
+                    compact_art_size,
+                    compact_work_size,
+                    compact_size,
+                ],
+                previous,
+                preferred,
+            )
         } else {
             None
         };
+        if size != (s.geometry.0, s.geometry.1) || exclusions != s.last_exclusions {
+            log::debug!(target: "eva_native_geometry", "viewport={size:?} grids={:?} blocked={blocked} regions={} placement={placement:?} exclusions={exclusions:?}", [full_size, compact_large_size, compact_art_size, compact_work_size, compact_size], exclusions.len());
+        }
         let safe = placement.is_some();
-        let (candidate, compact) = placement.unwrap_or((
-            Rect {
-                x: 0.,
-                y: 0.,
-                width: 1.,
-                height: 1.,
-            },
-            false,
-        ));
+        let (candidate, compact, compact_work, compact_animated, compact_large) =
+            placement.unwrap_or((
+                Rect {
+                    x: 0.,
+                    y: 0.,
+                    width: 1.,
+                    height: 1.,
+                },
+                false,
+                false,
+                false,
+                false,
+            ));
         let on_light = safe && light_surface(overlay.upcast_ref(), &overlay, candidate);
         if on_light != s.on_light {
             s.on_light = on_light;
-            if let Some(frame) = s.frame.as_ref() {
-                s.full_markup = crate::eva_companion_paint::markup_on_surface(
-                    frame,
-                    s.skin,
-                    s.high_contrast,
-                    on_light,
-                );
-                let [r, g, b] = crate::eva_companion_paint::surface_color(
-                    s.skin.palette(s.high_contrast).color(atlas::Ink::Outline),
-                    s.high_contrast,
-                    on_light,
-                );
-                s.compact_markup = format!("<span font_family=\"monospace\" size=\"9000\" foreground=\"#{r:02x}{g:02x}{b:02x}\">{}</span>", gtk::glib::markup_escape_text(s.skin.original_sketch()));
-                full_layout.set_markup(&s.full_markup);
-                compact_layout.set_markup(&s.compact_markup);
-                paint_changed = true;
-            }
+            refresh_resident_body(
+                &mut s,
+                request,
+                work_pose,
+                (
+                    &full_layout,
+                    &compact_art_layout,
+                    &compact_layout,
+                    &compact_work_layout,
+                    &compact_large_layout,
+                ),
+                (false, false),
+                true,
+            );
+            paint_changed = true;
         }
         let layout = (
             size.0,
@@ -2789,13 +2931,19 @@ fn install_bound(
             candidate.width as i32,
             candidate.height as i32,
         );
-        let mode_changed = s.compact != compact;
+        let mode_changed = s.compact != compact
+            || s.compact_work != compact_work
+            || s.compact_animated != compact_animated
+            || s.compact_large != compact_large;
         if mode_changed {
             s.compact = compact;
-            s.next = Some(now);
+            s.compact_work = compact_work;
+            s.compact_animated = compact_animated;
+            s.compact_large = compact_large;
         }
         clip.set_margin_start(candidate.x.max(0.) as i32);
         clip.set_margin_top(candidate.y.max(0.) as i32);
+        clip.set_inset(if compact_large { 8 } else { 0 });
         clip.set_bounds(
             candidate.width.ceil() as i32,
             candidate.height.ceil() as i32,
@@ -2826,10 +2974,9 @@ fn install_bound(
             s.client.send(Request::Recall);
             s.pending_recall = false;
         }
-        let visible = safe && s.client.gate.token().is_some();
+        let visible = safe && s.client.gate.token().is_some() && !expression_updates.is_active();
         if !visible {
-            body.set_visible(false);
-            s.next = None;
+            hide_resident_body(&mut s, &body, notice_menu.upgrade().as_ref(), &menu_tooltip);
             s.queue_presentation_probe(&overlay, false, now);
             return gtk::glib::ControlFlow::Continue;
         }
@@ -2838,18 +2985,82 @@ fn install_bound(
             .as_ref()
             .map(|binding| binding.domain.surface.clone())
         else {
-            body.set_visible(false);
+            hide_resident_body(&mut s, &body, notice_menu.upgrade().as_ref(), &menu_tooltip);
             return gtk::glib::ControlFlow::Continue;
         };
         let Some(token) = s.client.gate.token().cloned() else {
+            hide_resident_body(&mut s, &body, notice_menu.upgrade().as_ref(), &menu_tooltip);
             return gtk::glib::ControlFlow::Continue;
         };
         if !s.surface_lease.record_body(token, surface) {
-            body.set_visible(false);
+            hide_resident_body(&mut s, &body, notice_menu.upgrade().as_ref(), &menu_tooltip);
             return gtk::glib::ControlFlow::Continue;
         }
+        let was_visible = s.resident_visible && body.is_visible();
+        let activated = activate_resident_clock(&mut s.started, was_visible, now);
+        if activated {
+            if request.elapsed_ms != 0 {
+                sampled = (false, false);
+            }
+            request.elapsed_ms = 0;
+        }
+        let selected = (!compact_animated, compact_animated);
+        let refresh_selected =
+            (activated || mode_changed) && ((selected.0 && !sampled.0) || (selected.1 && !sampled.1));
+        if refresh_selected {
+            refresh_resident_body(
+                &mut s,
+                request,
+                work_pose,
+                (
+                    &full_layout,
+                    &compact_art_layout,
+                    &compact_layout,
+                    &compact_work_layout,
+                    &compact_large_layout,
+                ),
+                selected,
+                false,
+            );
+            sampled.0 |= selected.0;
+            sampled.1 |= selected.1;
+            paint_changed = true;
+        }
+        s.resident_visible = true;
+        if (selected.0 && sampled.0) || (selected.1 && sampled.1) {
+            s.next = resident_deadline(
+                s.frame.as_ref(),
+                s.compact_frame.as_ref(),
+                compact,
+                compact_animated,
+                now,
+            );
+        } else if compact && !compact_animated {
+            s.next = None;
+        }
+        if let Some(menu) = notice_menu.upgrade() {
+            let frame = if compact_animated {
+                s.compact_frame.as_ref()
+            } else {
+                s.frame.as_ref()
+            };
+            let tooltip = resident_tooltip(
+                &menu_tooltip,
+                frame.map(|frame| frame.accessible_label.as_str()),
+            );
+            if menu.tooltip_text().as_deref() != Some(tooltip.as_str()) {
+                menu.set_tooltip_text(Some(&tooltip));
+                menu.update_property(&[gtk::accessible::Property::Label(&tooltip)]);
+            }
+        }
         if paint_changed || !body.is_visible() || mode_changed {
-            let text = if compact {
+            let text = if compact_large {
+                &s.compact_large_markup
+            } else if compact_animated {
+                &s.compact_art_markup
+            } else if compact_work {
+                &s.compact_work_markup
+            } else if compact {
                 &s.compact_markup
             } else {
                 &s.full_markup
@@ -2862,12 +3073,14 @@ fn install_bound(
                 }
                 body.set_markup(text);
             }
-            if let Some(frame) = &s.frame {
+            let frame = if compact_animated {
+                s.compact_frame.as_ref()
+            } else {
+                s.frame.as_ref()
+            };
+            if let Some(frame) = frame {
                 body.set_tooltip_text(Some(&frame.accessible_label));
                 body.update_property(&[gtk::accessible::Property::Label(&frame.accessible_label)]);
-            }
-            if compact {
-                s.next = None;
             }
             body.set_visible(true);
         }
@@ -2892,7 +3105,7 @@ fn install_bound(
         // Rendering and authority checks use their own earlier deadlines.
         let mut deadline = now + Duration::from_millis(450);
         for near in [
-            state.next,
+            state.next.filter(|_| !expression_deadline.is_active()),
             #[cfg(target_os = "linux")]
             state.wayland_owner.retry_at(),
             (state.input_until > now).then_some(state.input_until),
@@ -2924,7 +3137,339 @@ fn install_bound(
     work_wake::install(wake, wake_receiver, step, next);
 }
 
+#[cfg(test)]
 use crate::eva_companion_paint::markup;
+
+fn refresh_resident_body(
+    state: &mut State,
+    request: atlas::Request,
+    work: Option<host::TaskStatus>,
+    layouts: (
+        &gtk::pango::Layout,
+        &gtk::pango::Layout,
+        &gtk::pango::Layout,
+        &gtk::pango::Layout,
+        &gtk::pango::Layout,
+    ),
+    sample: (bool, bool),
+    repaint: bool,
+) {
+    let local_calm_idle = state.client.gate.local_calm_idle();
+    if sample.0 {
+        state.frame = host::expressions::sample_body(request, work, false, local_calm_idle);
+    }
+    if sample.1 {
+        state.compact_frame = host::expressions::sample_body(request, work, true, local_calm_idle);
+    }
+    if sample.0 || repaint {
+        if let Some(frame) = state.frame.as_ref() {
+            let next = crate::eva_companion_paint::markup_on_surface(
+                frame,
+                state.skin,
+                state.high_contrast,
+                state.on_light,
+            );
+            if state.full_markup != next {
+                layouts.0.set_markup(&next);
+                state.full_markup = next;
+            }
+        }
+    }
+    if sample.1 || repaint {
+        if let Some(frame) = state.compact_frame.as_ref() {
+            let next = crate::eva_companion_paint::markup_on_surface(
+                frame,
+                state.skin,
+                state.high_contrast,
+                state.on_light,
+            );
+            if state.compact_art_markup != next {
+                layouts.1.set_markup(&next);
+                state.compact_art_markup = next;
+            }
+            let larger = crate::eva_companion_paint::markup_on_surface_at_size(
+                frame,
+                state.skin,
+                state.high_contrast,
+                state.on_light,
+                9000,
+            );
+            if state.compact_large_markup != larger {
+                layouts.4.set_markup(&larger);
+                state.compact_large_markup = larger;
+            }
+        }
+    }
+    if repaint || state.compact_markup.is_empty() {
+        let sketch = compact_body_markup(state.skin, None, state.high_contrast, state.on_light);
+        let sketch_work =
+            compact_body_markup(state.skin, work, state.high_contrast, state.on_light);
+        for (current, next, layout) in [
+            (&mut state.compact_markup, sketch, layouts.2),
+            (&mut state.compact_work_markup, sketch_work, layouts.3),
+        ] {
+            if *current != next {
+                layout.set_markup(&next);
+                *current = next;
+            }
+        }
+    }
+}
+
+fn update_resident_owner(
+    previous: &mut Option<(u64, u64, u64, u64, u64)>,
+    visible: &mut bool,
+    started: &mut Instant,
+    deadline: &mut Option<Instant>,
+    owner: Option<(u64, u64, u64, u64, u64)>,
+    now: Instant,
+) -> bool {
+    if *previous == owner {
+        return false;
+    }
+    *previous = owner;
+    stop_resident_clock(visible, deadline);
+    *started = now;
+    true
+}
+
+fn activate_resident_clock(started: &mut Instant, was_visible: bool, now: Instant) -> bool {
+    if was_visible {
+        return false;
+    }
+    *started = now;
+    true
+}
+
+fn resident_deadline(
+    full: Option<&atlas::Frame>,
+    compact: Option<&atlas::Frame>,
+    small: bool,
+    animated: bool,
+    now: Instant,
+) -> Option<Instant> {
+    let frame = if animated {
+        compact
+    } else if small {
+        None
+    } else {
+        full
+    };
+    frame
+        .and_then(|frame| frame.next_frame_in_ms)
+        .map(|ms| now + Duration::from_millis(ms.max(1)))
+}
+
+fn hide_current_resident(state: &mut State) {
+    state.resident_visible = false;
+    state.next = None;
+    let menu = state.card_menu.upgrade();
+    let tooltip = menu
+        .as_ref()
+        .and_then(|menu| menu.tooltip_text())
+        .map(|tooltip| {
+            tooltip
+                .lines()
+                .next()
+                .unwrap_or("Open Eva companion")
+                .to_owned()
+        })
+        .unwrap_or_else(|| "Open Eva companion".to_owned());
+    if let Some(body) = state.body.upgrade() {
+        hide_resident_body(state, &body, menu.as_ref(), &tooltip);
+    }
+}
+
+fn stop_resident_clock(visible: &mut bool, deadline: &mut Option<Instant>) {
+    *visible = false;
+    *deadline = None;
+}
+
+fn clear_resident_readout(body: &gtk::Label, menu: Option<&gtk::ToggleButton>, tooltip: &str) {
+    let had_description = body.is_visible() || body.tooltip_text().is_some();
+    body.set_visible(false);
+    if had_description {
+        body.set_tooltip_text(None);
+        body.update_property(&[gtk::accessible::Property::Label("")]);
+    }
+    if let Some(menu) = menu {
+        if menu.tooltip_text().as_deref() != Some(tooltip) {
+            menu.set_tooltip_text(Some(tooltip));
+            menu.update_property(&[gtk::accessible::Property::Label(tooltip)]);
+        }
+    }
+}
+
+fn hide_resident_body(
+    state: &mut State,
+    body: &gtk::Label,
+    menu: Option<&gtk::ToggleButton>,
+    tooltip: &str,
+) {
+    stop_resident_clock(&mut state.resident_visible, &mut state.next);
+    clear_resident_readout(body, menu, tooltip);
+}
+
+fn padded_extent(size: (i32, i32), inset: i32) -> (i32, i32) {
+    let padding = inset.max(0).saturating_mul(2);
+    (
+        size.0.saturating_add(padding),
+        size.1.saturating_add(padding),
+    )
+}
+
+fn resident_body_placement(
+    size: (i32, i32),
+    exclusions: &[Rect],
+    full: (i32, i32),
+    compact_art: [(i32, i32); 2],
+    sketch: (i32, i32),
+    sketch_work: (i32, i32),
+    has_work: bool,
+) -> Option<(Rect, bool, bool, bool, bool)> {
+    let mut attempted = Vec::with_capacity(5);
+    for (dimensions, small, work, animated, large) in [
+        (full, false, false, false, false),
+        (compact_art[0], true, false, true, true),
+        (compact_art[1], true, false, true, false),
+        (sketch_work, true, has_work, false, false),
+        (sketch, true, false, false, false),
+    ] {
+        if attempted.contains(&dimensions) {
+            continue;
+        }
+        attempted.push(dimensions);
+        if let Some(bounds) = safe_size(size, exclusions, dimensions) {
+            return Some((bounds, small, work, animated, large));
+        }
+    }
+    None
+}
+fn task_cue_continues(
+    previous: Option<host::TaskStatus>,
+    current: Option<host::TaskStatus>,
+    visible: bool,
+    owner_changed: bool,
+    recalling: bool,
+) -> bool {
+    previous.is_some() && current.is_some() && visible && !owner_changed && !recalling
+}
+
+fn retain_task_placement(
+    size: (i32, i32),
+    exclusions: &[Rect],
+    dimensions: [(i32, i32); 5],
+    previous: Option<(Rect, bool, bool, bool, bool)>,
+    preferred: Option<(Rect, bool, bool, bool, bool)>,
+) -> Option<(Rect, bool, bool, bool, bool)> {
+    let preferred = preferred?;
+    let Some((anchor, small, work, animated, large)) = previous else {
+        return Some(preferred);
+    };
+    let tier = match (small, work, animated, large) {
+        (false, false, false, false) => 0,
+        (true, false, true, true) => 1,
+        (true, false, true, false) => 2,
+        (true, true, false, false) => 3,
+        (true, false, false, false) => 4,
+        _ => return Some(preferred),
+    };
+    // A plain sketch must give way to a representation with a visible task cue.
+    if tier == 4 && (!preferred.1 || preferred.2 || preferred.3) {
+        return Some(preferred);
+    }
+    let (width, height) = dimensions[tier];
+    let bounds = Rect {
+        x: anchor.x,
+        y: anchor.y,
+        width: width as f64,
+        height: height as f64,
+    };
+    let viewport = Rect {
+        x: 0.,
+        y: 0.,
+        width: size.0 as f64,
+        height: size.1 as f64,
+    };
+    if viewport.valid()
+        && bounds.valid()
+        && viewport.contains(bounds)
+        && exclusions.len() <= host::MAX_REGIONS
+        && exclusions
+            .iter()
+            .all(|region| region.valid() && !region.overlaps(bounds))
+    {
+        Some((bounds, small, work, animated, large))
+    } else {
+        Some(preferred)
+    }
+}
+fn update_resident_clock(
+    previous: &mut Option<(atlas::Pose, Option<host::TaskStatus>)>,
+    started: &mut Instant,
+    pose: atlas::Pose,
+    work: Option<host::TaskStatus>,
+    now: Instant,
+) -> bool {
+    let identity = Some((pose, work));
+    if *previous == identity {
+        return false;
+    }
+    *previous = identity;
+    *started = now;
+    true
+}
+
+fn compact_body_markup(
+    skin: atlas::Skin,
+    work: Option<host::TaskStatus>,
+    high_contrast: bool,
+    light: bool,
+) -> String {
+    let [r, g, b] = crate::eva_companion_paint::surface_color(
+        skin.palette(high_contrast).color(atlas::Ink::Outline),
+        high_contrast,
+        light,
+    );
+    let mut text = skin.original_sketch().to_owned();
+    if let Some(work) = work {
+        text.push('\n');
+        text.push_str(host::expressions::work_label(work));
+    }
+    format!("<span font_family=\"monospace\" size=\"9000\" foreground=\"#{r:02x}{g:02x}{b:02x}\">{}</span>", gtk::glib::markup_escape_text(&text))
+}
+
+fn resident_placement(
+    size: (i32, i32),
+    exclusions: &[Rect],
+    full: (i32, i32),
+    compact: (i32, i32),
+    compact_work: (i32, i32),
+    has_work: bool,
+) -> Option<(Rect, bool, bool)> {
+    let mut attempted = Vec::with_capacity(3);
+    for (dimensions, small, work) in [
+        (full, false, false),
+        (compact_work, true, has_work),
+        (compact, true, false),
+    ] {
+        if attempted.contains(&dimensions) {
+            continue;
+        }
+        attempted.push(dimensions);
+        if let Some(bounds) = safe_size(size, exclusions, dimensions) {
+            return Some((bounds, small, work));
+        }
+    }
+    None
+}
+
+fn resident_tooltip(base: &str, description: Option<&str>) -> String {
+    match description.filter(|description| !description.is_empty() && !base.contains(description)) {
+        Some(description) => format!("{base}\n{description}"),
+        None => base.to_owned(),
+    }
+}
 
 #[cfg(test)]
 #[path = "gtk_clock_fixture.rs"]
@@ -3445,6 +3990,7 @@ fn protections(root: &gtk::Widget, overlay: &gtk::Overlay) -> (bool, Vec<Rect>) 
     while let Some((w, clip, excluded)) = pending.pop() {
         visited += 1;
         if visited > 2048 {
+            log::debug!(target: "eva_native_geometry", "native exclusion traversal bound reached: {visited}");
             return (true, Vec::new());
         }
         if !w.is_mapped() {
@@ -3490,6 +4036,20 @@ fn protections(root: &gtk::Widget, overlay: &gtk::Overlay) -> (bool, Vec<Rect>) 
         } else {
             clip
         };
+        if w.has_css_class("workspace-navigation") || w.has_css_class("reference-navigation") {
+            if let Some(bounds) = widget_bounds(&w, overlay, next_clip) {
+                exclusions.push(Rect {
+                    x: bounds.x + (bounds.width - 6.).max(0.),
+                    y: bounds.y,
+                    width: bounds.width.min(6.),
+                    height: bounds.height,
+                });
+                if exclusions.len() > host::MAX_REGIONS {
+                    log::debug!(target: "eva_native_geometry", "native exclusion region bound reached: {}", exclusions.len());
+                    return (true, Vec::new());
+                }
+            }
+        }
         // Navigation owns a large empty background. Protect its actual controls
         // and content below, so that background can host the one shared body.
         let chrome = [
@@ -3499,6 +4059,8 @@ fn protections(root: &gtk::Widget, overlay: &gtk::Overlay) -> (bool, Vec<Rect>) 
             "workspace-rail",
             "reference-toolbar",
             "workspace-titlebar",
+            "workspace-navigation-footer",
+            "reference-navigation-status",
         ]
         .iter()
         .any(|class| w.has_css_class(class));
@@ -3512,6 +4074,7 @@ fn protections(root: &gtk::Widget, overlay: &gtk::Overlay) -> (bool, Vec<Rect>) 
                 || w.is::<gtk::TextView>()
                 || w.is::<gtk::Button>()
                 || w.is::<gtk::Scrollbar>()
+                || w.is::<gtk::Separator>()
                 || w.has_css_class("file-tree")
                 || w.is::<gtk::ListView>()
                 || w.is::<gtk::ColumnView>())
@@ -3524,6 +4087,7 @@ fn protections(root: &gtk::Widget, overlay: &gtk::Overlay) -> (bool, Vec<Rect>) 
                     height: r.height + 16.,
                 });
                 if exclusions.len() > host::MAX_REGIONS {
+                    log::debug!(target: "eva_native_geometry", "native exclusion region bound reached: {}", exclusions.len());
                     return (true, Vec::new());
                 }
             }
@@ -3615,44 +4179,78 @@ fn safe_edge(
     size: (i32, i32),
     exclusions: &[Rect],
     full: (i32, i32),
-    compact_size: (i32, i32),
+    compact: (i32, i32),
 ) -> Option<(Rect, bool)> {
+    safe_size(size, exclusions, full)
+        .map(|bounds| (bounds, false))
+        .or_else(|| {
+            (full != compact)
+                .then(|| safe_size(size, exclusions, compact))
+                .flatten()
+                .map(|bounds| (bounds, true))
+        })
+}
+
+fn safe_size(size: (i32, i32), exclusions: &[Rect], dimensions: (i32, i32)) -> Option<Rect> {
     let viewport = Rect {
         x: 0.,
         y: 0.,
         width: size.0 as f64,
         height: size.1 as f64,
     };
-    if !viewport.valid() {
+    let (width, height) = (dimensions.0 as f64, dimensions.1 as f64);
+    if !viewport.valid()
+        || width <= 0.
+        || height <= 0.
+        || width > viewport.width
+        || height > viewport.height
+        || exclusions.len() > host::MAX_REGIONS
+        || exclusions.iter().any(|region| !region.valid())
+    {
         return None;
     }
-    for (width, height, compact) in [
-        (full.0 as f64, full.1 as f64, false),
-        (compact_size.0 as f64, compact_size.1 as f64, true),
-    ] {
-        let mut xs = vec![24., viewport.width - width - 24.];
-        let mut ys = vec![80., viewport.height - height - 86.];
+    // Retain the roomy preferred positions. If they fail, try exact integer
+    // boundaries of the already-inflated exclusions, without reducing them.
+    for padded in [true, false] {
+        let mut xs = Vec::with_capacity(exclusions.len() * 2 + 2);
+        let mut ys = Vec::with_capacity(exclusions.len() * 2 + 2);
+        if padded {
+            xs.extend([24., (viewport.width - width - 24.).floor()]);
+            ys.extend([80., (viewport.height - height - 86.).floor()]);
+        } else {
+            xs.extend([0., (viewport.width - width).floor()]);
+            ys.extend([0., (viewport.height - height).floor()]);
+        }
+        let gap = if padded { 12. } else { 0. };
         for exclusion in exclusions {
             xs.extend([
-                exclusion.x - width - 12.,
-                exclusion.x + exclusion.width + 12.,
+                (exclusion.x - width - gap).floor(),
+                (exclusion.x + exclusion.width + gap).ceil(),
             ]);
             ys.extend([
-                exclusion.y - height - 12.,
-                exclusion.y + exclusion.height + 12.,
+                (exclusion.y - height - gap).floor(),
+                (exclusion.y + exclusion.height + gap).ceil(),
             ]);
         }
+        xs.retain(|x| *x >= 0. && *x + width <= viewport.width);
+        ys.retain(|y| *y >= 0. && *y + height <= viewport.height);
         xs.sort_by(|a, b| b.total_cmp(a));
         ys.sort_by(|a, b| b.total_cmp(a));
-        for (x, y) in ys.iter().flat_map(|y| xs.iter().map(move |x| (*x, *y))) {
-            let r = Rect {
-                x,
-                y,
-                width,
-                height,
-            };
-            if viewport.contains(r) && !exclusions.iter().any(|e| e.overlaps(r)) {
-                return Some((r, compact));
+        xs.dedup();
+        ys.dedup();
+        for y in &ys {
+            for x in &xs {
+                let bounds = Rect {
+                    x: *x,
+                    y: *y,
+                    width,
+                    height,
+                };
+                if viewport.contains(bounds)
+                    && !exclusions.iter().any(|region| region.overlaps(bounds))
+                {
+                    return Some(bounds);
+                }
             }
         }
     }
@@ -5261,7 +5859,7 @@ pub(crate) fn defer_close(
                 s.on_close_poll = guarded.then(|| Box::new(on_poll) as Box<dyn Fn()>);
                 s.on_close_ready = Some(Rc::new(on_ready));
                 s.on_close_cancel = Some(Box::new(on_cancel));
-                if let Some(body) = s.body.upgrade() { body.set_visible(false); }
+                hide_current_resident(&mut s);
                 s.client.send(Request::Withdraw);
                 let current_work = s.close_work.as_ref().is_some_and(|probe| probe());
                 if s.close.should_cancel_for_work(current_work) {
@@ -5469,16 +6067,618 @@ mod tests {
     }
 
     #[test]
+    fn task_anchor_continuity_requires_the_same_visible_owner_and_real_cues() {
+        use host::TaskStatus::{Running, Succeeded};
+        assert!(task_cue_continues(
+            Some(Running),
+            Some(Succeeded),
+            true,
+            false,
+            false
+        ));
+        assert!(!task_cue_continues(None, Some(Running), true, false, false));
+        assert!(!task_cue_continues(Some(Running), None, true, false, false));
+        assert!(!task_cue_continues(
+            Some(Running),
+            Some(Succeeded),
+            false,
+            false,
+            false
+        ));
+        assert!(!task_cue_continues(
+            Some(Running),
+            Some(Succeeded),
+            true,
+            true,
+            false
+        ));
+        assert!(!task_cue_continues(
+            Some(Running),
+            Some(Succeeded),
+            true,
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn task_anchor_keeps_a_safe_compact_result_instead_of_upgrading_and_jumping() {
+        let old = (
+            Rect {
+                x: 20.,
+                y: 100.,
+                width: 90.,
+                height: 66.,
+            },
+            true,
+            false,
+            true,
+            false,
+        );
+        let full = (
+            Rect {
+                x: 400.,
+                y: 200.,
+                width: 222.,
+                height: 236.,
+            },
+            false,
+            false,
+            false,
+            false,
+        );
+        let sizes = [(222, 236), (131, 100), (90, 66), (52, 57), (52, 43)];
+        assert_eq!(
+            retain_task_placement((800, 600), &[], sizes, Some(old), Some(full)),
+            Some(old)
+        );
+        assert_eq!(
+            retain_task_placement((800, 600), &[], sizes, None, Some(full)),
+            Some(full)
+        );
+        assert!(retain_task_placement((800, 600), &[], sizes, Some(old), None).is_none());
+    }
+
+    #[test]
+    fn task_anchor_remeasures_the_marker_and_rejects_changed_exclusions_or_viewports() {
+        let old = (
+            Rect {
+                x: 20.,
+                y: 100.,
+                width: 90.,
+                height: 66.,
+            },
+            true,
+            false,
+            true,
+            false,
+        );
+        let full = (
+            Rect {
+                x: 400.,
+                y: 200.,
+                width: 222.,
+                height: 236.,
+            },
+            false,
+            false,
+            false,
+            false,
+        );
+        let sizes = [(222, 236), (131, 100), (120, 100), (52, 57), (52, 43)];
+        let held = retain_task_placement((800, 600), &[], sizes, Some(old), Some(full)).unwrap();
+        assert_eq!(
+            (held.0.x, held.0.y, held.0.width, held.0.height),
+            (20., 100., 120., 100.)
+        );
+        let new_control = Rect {
+            x: 110.,
+            y: 100.,
+            width: 30.,
+            height: 100.,
+        };
+        assert!(!new_control.overlaps(old.0));
+        assert_eq!(
+            retain_task_placement((800, 600), &[new_control], sizes, Some(old), Some(full)),
+            Some(full)
+        );
+        let label = (
+            Rect {
+                x: 0.,
+                y: 0.,
+                width: 52.,
+                height: 57.,
+            },
+            true,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(
+            retain_task_placement((100, 250), &[], sizes, Some(old), Some(label)),
+            Some(label)
+        );
+    }
+
+    #[test]
+    fn task_anchor_plain_sketch_yields_to_a_visible_task_marker() {
+        let old = (
+            Rect {
+                x: 20.,
+                y: 100.,
+                width: 52.,
+                height: 43.,
+            },
+            true,
+            false,
+            false,
+            false,
+        );
+        let full = (
+            Rect {
+                x: 400.,
+                y: 200.,
+                width: 222.,
+                height: 236.,
+            },
+            false,
+            false,
+            false,
+            false,
+        );
+        let sizes = [(222, 236), (131, 100), (90, 66), (52, 57), (52, 43)];
+        assert_eq!(
+            retain_task_placement((800, 600), &[], sizes, Some(old), Some(full)),
+            Some(full)
+        );
+        let moved = (
+            Rect {
+                x: 500.,
+                y: 200.,
+                width: 52.,
+                height: 43.,
+            },
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            retain_task_placement((800, 600), &[], sizes, Some(old), Some(moved)),
+            Some(old)
+        );
+    }
+    #[test]
+    fn compact_art_has_priority_and_preserves_the_measured_sketch_fallbacks() {
+        let choose = |size| {
+            resident_body_placement(
+                size,
+                &[],
+                (400, 250),
+                [(200, 100), (160, 70)],
+                (80, 40),
+                (100, 55),
+                true,
+            )
+            .unwrap()
+        };
+        let (_, small, work, animated, large) = choose((800, 600));
+        assert!(!small && !work && !animated && !large);
+        let (_, small, work, animated, large) = choose((300, 300));
+        assert!(small && !work && animated && large);
+        let (_, small, work, animated, large) = choose((190, 180));
+        assert!(small && !work && animated && !large);
+        let (_, small, work, animated, large) = choose((130, 135));
+        assert!(small && work && !animated && !large);
+        let (_, small, work, animated, large) = choose((90, 120));
+        assert!(small && !work && !animated && !large);
+        assert_eq!(padded_extent((100, 50), 8), (116, 66));
+        let blocked = Rect {
+            x: 0.,
+            y: 0.,
+            width: 800.,
+            height: 600.,
+        };
+        assert!(resident_body_placement(
+            (800, 600),
+            &[blocked],
+            (400, 250),
+            [(200, 100), (160, 70)],
+            (80, 40),
+            (100, 55),
+            true
+        )
+        .is_none());
+    }
+    #[test]
+    fn resident_owner_and_visibility_rebase_but_resizing_keeps_elapsed_time() {
+        let now = Instant::now();
+        let mut started = now;
+        let mut previous = None;
+        let mut visible = false;
+        let mut deadline = Some(now + Duration::from_secs(1));
+        let owner = Some((1, 2, 3, 4, 5));
+        assert!(update_resident_owner(
+            &mut previous,
+            &mut visible,
+            &mut started,
+            &mut deadline,
+            owner,
+            now
+        ));
+        assert!(activate_resident_clock(&mut started, visible, now));
+        visible = true;
+        let later = now + Duration::from_millis(500);
+        assert!(!update_resident_owner(
+            &mut previous,
+            &mut visible,
+            &mut started,
+            &mut deadline,
+            owner,
+            later
+        ));
+        assert!(!activate_resident_clock(&mut started, visible, later));
+        assert_eq!(started, now);
+        deadline = Some(later + Duration::from_secs(1));
+        assert!(update_resident_owner(
+            &mut previous,
+            &mut visible,
+            &mut started,
+            &mut deadline,
+            Some((1, 2, 3, 6, 5)),
+            later
+        ));
+        assert!(!visible);
+        assert!(deadline.is_none());
+        assert_eq!(started, later);
+        assert!(activate_resident_clock(
+            &mut started,
+            false,
+            later + Duration::from_millis(500)
+        ));
+        assert_eq!(started, later + Duration::from_millis(500));
+        deadline = Some(later + Duration::from_secs(1));
+        assert!(update_resident_owner(
+            &mut previous,
+            &mut visible,
+            &mut started,
+            &mut deadline,
+            None,
+            later
+        ));
+        assert!(!visible);
+        assert!(deadline.is_none());
+    }
+
+    #[test]
+    fn only_the_visible_art_frame_sets_the_resident_deadline() {
+        let request = atlas::Request::new(atlas::Skin::Cat, atlas::Pose::LookAt);
+        let mut full =
+            host::expressions::sample_resident(request, Some(host::TaskStatus::Running)).unwrap();
+        let mut compact =
+            host::expressions::sample_compact(request, Some(host::TaskStatus::Running)).unwrap();
+        let now = Instant::now();
+        full.next_frame_in_ms = Some(300);
+        compact.next_frame_in_ms = Some(900);
+        assert_eq!(
+            resident_deadline(Some(&full), Some(&compact), false, false, now),
+            Some(now + Duration::from_millis(300))
+        );
+        assert_eq!(
+            resident_deadline(Some(&full), Some(&compact), true, true, now),
+            Some(now + Duration::from_millis(900))
+        );
+        assert!(resident_deadline(Some(&full), Some(&compact), true, false, now).is_none());
+        compact.next_frame_in_ms = None;
+        assert!(resident_deadline(Some(&full), Some(&compact), true, true, now).is_none());
+    }
+
+    #[test]
+    fn resident_clock_restarts_for_task_kind_even_when_the_pose_is_unchanged() {
+        let now = Instant::now();
+        let mut previous = None;
+        let mut started = now;
+        assert!(update_resident_clock(
+            &mut previous,
+            &mut started,
+            atlas::Pose::LookAt,
+            Some(host::TaskStatus::Running),
+            now
+        ));
+        let later = now + Duration::from_millis(300);
+        assert!(!update_resident_clock(
+            &mut previous,
+            &mut started,
+            atlas::Pose::LookAt,
+            Some(host::TaskStatus::Running),
+            later
+        ));
+        assert_eq!(started, now);
+        assert!(update_resident_clock(
+            &mut previous,
+            &mut started,
+            atlas::Pose::LookAt,
+            Some(host::TaskStatus::NeedsReview),
+            later
+        ));
+        assert_eq!(started, later);
+        assert!(update_resident_clock(
+            &mut previous,
+            &mut started,
+            atlas::Pose::LookAt,
+            None,
+            later
+        ));
+    }
+
+    #[test]
+    fn resident_task_cues_keep_authoritative_labels_and_native_markup() {
+        for skin in atlas::Skin::ALL {
+            for (work, pose) in [
+                (host::TaskStatus::Running, atlas::Pose::LookAt),
+                (host::TaskStatus::NeedsReview, atlas::Pose::LookAt),
+                (host::TaskStatus::Failed, atlas::Pose::GuardFailure),
+                (host::TaskStatus::Succeeded, atlas::Pose::CelebrateBriefly),
+            ] {
+                for motion in [
+                    atlas::Motion::Full,
+                    atlas::Motion::Calm,
+                    atlas::Motion::Static,
+                ] {
+                    let mut request = atlas::Request::new(skin, pose);
+                    request.motion = motion;
+                    let frame = host::expressions::sample_resident(request, Some(work)).unwrap();
+                    let compact_frame =
+                        host::expressions::sample_compact(request, Some(work)).unwrap();
+                    assert_eq!(
+                        (compact_frame.width, compact_frame.height),
+                        (
+                            host::expressions::COMPACT_COLS,
+                            host::expressions::COMPACT_ROWS
+                        )
+                    );
+                    assert!(compact_frame
+                        .accessible_label
+                        .contains(host::expressions::work_label(work)));
+                    let compact_markup = markup(&compact_frame, skin, false);
+                    let (_, compact_text, _) =
+                        gtk::pango::parse_markup(&compact_markup, '\0').unwrap();
+                    assert_eq!(compact_text.as_str(), compact_frame.lines().join("\n"));
+                    assert!(compact_frame.cells.iter().all(|cell| cell.glyph.is_ascii()));
+                    if motion == atlas::Motion::Static {
+                        assert!(compact_frame.next_frame_in_ms.is_none());
+                    }
+                    assert!(frame
+                        .accessible_label
+                        .contains(host::expressions::work_label(work)));
+                    let markup = markup(&frame, skin, false);
+                    let (_, text, _) = gtk::pango::parse_markup(&markup, '\0').unwrap();
+                    assert_eq!(text.as_str(), frame.lines().join("\n"));
+                    assert!(frame.cells.iter().all(|cell| cell.glyph.is_ascii()));
+                    if motion == atlas::Motion::Static {
+                        assert!(frame.next_frame_in_ms.is_none());
+                        request.elapsed_ms = 1_200;
+                        assert_eq!(
+                            frame.cells,
+                            host::expressions::sample_resident(request, Some(work))
+                                .unwrap()
+                                .cells
+                        );
+                    } else if motion == atlas::Motion::Full && work == host::TaskStatus::Running {
+                        request.elapsed_ms = frame.next_frame_in_ms.unwrap();
+                        let next = host::expressions::sample_resident(request, Some(work)).unwrap();
+                        assert_ne!(frame.cells, next.cells);
+                        assert_eq!(frame.accessible_label, next.accessible_label);
+                    }
+                }
+                let compact = compact_body_markup(skin, Some(work), false, false);
+                let (_, text, _) = gtk::pango::parse_markup(&compact, '\0').unwrap();
+                assert_eq!(
+                    text.as_str(),
+                    format!(
+                        "{}\n{}",
+                        skin.original_sketch(),
+                        host::expressions::work_label(work)
+                    )
+                );
+            }
+        }
+        let request = atlas::Request::new(atlas::Skin::Cat, atlas::Pose::LookAt);
+        assert_ne!(
+            host::expressions::sample_resident(request, Some(host::TaskStatus::Running))
+                .unwrap()
+                .cells,
+            host::expressions::sample_resident(request, Some(host::TaskStatus::NeedsReview))
+                .unwrap()
+                .cells
+        );
+        assert_eq!(
+            host::expressions::sample_resident(request, None)
+                .unwrap()
+                .cells,
+            host::expressions::sample_live(request).unwrap().cells
+        );
+        assert!(!host::expressions::sample_resident(request, None)
+            .unwrap()
+            .accessible_label
+            .contains(host::expressions::work_label(host::TaskStatus::Running)));
+    }
+
+    #[test]
+    fn resident_tooltip_preserves_attention_priority_without_repeating_its_description() {
+        let base = "Open Eva companion · 2 need your attention";
+        let description = "Eva · 任务运行中";
+        let tooltip = resident_tooltip(base, Some(description));
+        assert_eq!(tooltip, format!("{base}\n{description}"));
+        assert_eq!(resident_tooltip(&tooltip, Some(description)), tooltip);
+        assert_eq!(resident_tooltip(base, None), base);
+        assert_eq!(resident_tooltip(base, Some("")), base);
+    }
+
+    #[test]
+    #[ignore = "requires native GTK display; run explicitly in native matrix"]
+    fn hidden_or_unfit_resident_clears_readouts_and_animation_without_changing_content() {
+        gtk::init().unwrap();
+        let body = gtk::Label::new(Some("old resident artwork"));
+        let menu = gtk::ToggleButton::with_label("Eva 2");
+        let base = "Open Eva companion · 2 need your attention";
+        body.set_visible(true);
+        body.set_tooltip_text(Some("old owner · task running"));
+        menu.set_tooltip_text(Some(&format!("{base}\nold owner · task running")));
+        let mut visible = true;
+        let mut deadline = Some(Instant::now() + Duration::from_millis(80));
+        let exclusion = Rect {
+            x: 0.,
+            y: 0.,
+            width: 300.,
+            height: 240.,
+        };
+        assert!(resident_body_placement(
+            (300, 240),
+            &[exclusion],
+            (400, 250),
+            [(200, 100), (160, 70)],
+            (80, 40),
+            (100, 55),
+            true
+        )
+        .is_none());
+        stop_resident_clock(&mut visible, &mut deadline);
+        clear_resident_readout(&body, Some(&menu), base);
+        assert!(!visible && deadline.is_none());
+        assert!(!body.is_visible());
+        assert!(body.tooltip_text().is_none());
+        assert_eq!(menu.tooltip_text().as_deref(), Some(base));
+        assert_eq!(menu.label().as_deref(), Some("Eva 2"));
+        assert_eq!(body.label().as_str(), "old resident artwork");
+    }
+
+    #[test]
+    #[ignore = "requires native GTK display; run explicitly in native matrix"]
+    fn compact_task_status_uses_measured_bounds_and_falls_back_without_overlap() {
+        gtk::init().unwrap();
+        let body = gtk::Label::new(None);
+        let plain = body.create_pango_layout(None);
+        let labeled = body.create_pango_layout(None);
+        for skin in atlas::Skin::ALL {
+            plain.set_markup(&compact_body_markup(skin, None, false, false));
+            labeled.set_markup(&compact_body_markup(
+                skin,
+                Some(host::TaskStatus::Running),
+                false,
+                false,
+            ));
+            let plain_size = measured_extent(&plain);
+            let labeled_size = measured_extent(&labeled);
+            assert!(labeled_size.1 > plain_size.1);
+            let roomy = (plain_size.0.max(labeled_size.0) + 48, labeled_size.1 + 166);
+            let (bounds, compact, with_status) =
+                resident_placement(roomy, &[], (9_999, 9_999), plain_size, labeled_size, true)
+                    .unwrap();
+            assert!(compact && with_status);
+            assert_eq!((bounds.width as i32, bounds.height as i32), labeled_size);
+            let tight = (plain_size.0 + 48, plain_size.1 + 80);
+            let toolbar = Rect { x: 0., y: 0., width: tight.0 as f64, height: 80. };
+            let (bounds, compact, with_status) =
+                resident_placement(tight, &[toolbar], (9_999, 9_999), plain_size, labeled_size, true)
+                    .unwrap();
+            assert!(compact && !with_status);
+            assert_eq!((bounds.width as i32, bounds.height as i32), plain_size);
+            let exclusion = Rect {
+                x: 0.,
+                y: 0.,
+                width: roomy.0 as f64,
+                height: roomy.1 as f64,
+            };
+            assert!(resident_placement(
+                roomy,
+                &[exclusion],
+                (9_999, 9_999),
+                plain_size,
+                labeled_size,
+                true
+            )
+            .is_none());
+        }
+    }
+    #[test]
     fn every_skin_pose_is_colored_and_escaped_without_emoji() {
         for skin in atlas::Skin::ALL {
             for pose in atlas::Pose::ALL {
                 let f = atlas::sample(atlas::Request::new(skin, pose)).unwrap();
                 let m = markup(&f, skin, false);
+                let (_, text, _) = gtk::pango::parse_markup(&m, '\0').unwrap();
+                assert_eq!(text.as_str(), f.lines().join("\n"));
                 assert!(m.starts_with("<span font_family=\"monospace\""));
                 assert!(m.contains("foreground=\"#"));
                 assert!(!m.contains("<3"));
                 assert_eq!(f.cells.len(), f.width * f.height);
                 assert!(f.cells.iter().all(|c| c.glyph.is_ascii()));
+            }
+        }
+    }
+    #[test]
+    fn exact_integer_edges_find_a_safe_slot_without_shrinking_protection() {
+        let exclusions = [
+            Rect {
+                x: 0.,
+                y: 0.,
+                width: 150.,
+                height: 100.25,
+            },
+            Rect {
+                x: 0.,
+                y: 161.75,
+                width: 150.,
+                height: 8.25,
+            },
+        ];
+        let bounds = safe_size((150, 170), &exclusions, (120, 60)).unwrap();
+        assert_eq!(bounds.y, 101.);
+        assert!(bounds.x.fract() == 0. && bounds.y.fract() == 0.);
+        assert!(exclusions.iter().all(|region| !region.overlaps(bounds)));
+        assert!(Rect {
+            x: 0.,
+            y: 0.,
+            width: 150.,
+            height: 170.
+        }
+        .contains(bounds));
+        let excessive = vec![exclusions[0]; host::MAX_REGIONS + 1];
+        assert!(safe_size((150, 170), &excessive, (120, 60)).is_none());
+    }
+
+    #[test]
+    fn candidate_edges_agree_with_exhaustive_integer_placement() {
+        for x in [0., 1.25, 3.5] {
+            for y in [0., 1.25, 3.5] {
+                for width in [1., 2.5] {
+                    for height in [1., 2.5] {
+                        let exclusions = [Rect {
+                            x,
+                            y,
+                            width,
+                            height,
+                        }];
+                        for dimensions in [(1, 1), (2, 3), (3, 2)] {
+                            let expected = (0..=7 - dimensions.1).any(|top| {
+                                (0..=8 - dimensions.0).any(|left| {
+                                    !exclusions[0].overlaps(Rect {
+                                        x: left as f64,
+                                        y: top as f64,
+                                        width: dimensions.0 as f64,
+                                        height: dimensions.1 as f64,
+                                    })
+                                })
+                            });
+                            let actual = safe_size((8, 7), &exclusions, dimensions);
+                            assert_eq!(actual.is_some(), expected, "{exclusions:?} {dimensions:?}");
+                            if let Some(bounds) = actual {
+                                assert!(!exclusions[0].overlaps(bounds));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -5536,6 +6736,65 @@ mod tests {
 
     #[test]
     #[ignore = "requires native GTK display; run explicitly in native matrix"]
+    fn padded_compact_clip_measures_and_allocates_the_real_label() {
+        gtk::init().unwrap();
+        let window = gtk::Window::new();
+        window.set_default_size(500, 300);
+        let overlay = gtk::Overlay::new();
+        overlay.set_child(Some(&gtk::Box::new(gtk::Orientation::Vertical, 0)));
+        let body = gtk::Label::new(None);
+        body.set_xalign(0.);
+        body.set_yalign(0.);
+        let clip = crate::eva_companion_clip::BodyClip::new(&body);
+        clip.set_inset(8);
+        overlay.add_overlay(&clip);
+        overlay.set_measure_overlay(&clip, false);
+        let layout = body.create_pango_layout(None);
+        let mut request = atlas::Request::new(atlas::Skin::Cat, atlas::Pose::LookAt);
+        request.motion = atlas::Motion::Full;
+        let mut expected = (0, 0);
+        for elapsed in [0, 1200, 2400] {
+            request.elapsed_ms = elapsed;
+            let frame = host::expressions::sample_compact(request, Some(host::TaskStatus::Running))
+                .unwrap();
+            let markup = crate::eva_companion_paint::markup_on_surface_at_size(
+                &frame,
+                atlas::Skin::Cat,
+                false,
+                false,
+                9000,
+            );
+            layout.set_markup(&markup);
+            let extent = measured_extent(&layout);
+            if elapsed == 0 {
+                expected = extent;
+            } else {
+                assert_eq!(extent, expected);
+            }
+            let padded = padded_extent(extent, 8);
+            clip.set_bounds(padded.0, padded.1);
+            body.set_markup(&markup);
+            window.set_child(Some(&overlay));
+            window.present();
+            let deadline = Instant::now() + Duration::from_millis(80);
+            while Instant::now() < deadline {
+                while gtk::glib::MainContext::default().pending() {
+                    gtk::glib::MainContext::default().iteration(false);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let bounds = body.compute_bounds(&clip).unwrap();
+            assert_eq!((bounds.x(), bounds.y()), (8., 8.));
+            assert_eq!((body.width(), body.height()), extent);
+            assert_eq!((clip.width(), clip.height()), padded);
+            assert!(!clip.can_target() && !clip.is_focusable());
+            assert_eq!(body.label().as_str(), markup);
+        }
+        window.close();
+    }
+
+    #[test]
+    #[ignore = "requires native GTK display; run explicitly in native matrix"]
     fn navigation_background_hosts_body_without_covering_controls() {
         gtk::init().unwrap();
         let window = gtk::Window::new();
@@ -5549,7 +6808,12 @@ mod tests {
         let gap = gtk::Box::new(gtk::Orientation::Vertical, 0);
         gap.set_vexpand(true);
         navigation.append(&gap);
-        navigation.append(&gtk::Label::new(Some("Local session")));
+        let separator = gtk::Separator::new(gtk::Orientation::Horizontal);
+        navigation.append(&separator);
+        let footer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        footer.set_height_request(50);
+        footer.append(&gtk::Label::new(Some("Local session")));
+        navigation.append(&footer);
         root.append(&navigation);
         let terminal = gtk::TextView::new();
         terminal.set_hexpand(true);
@@ -5567,6 +6831,12 @@ mod tests {
         }
         for class in ["reference-navigation", "workspace-navigation"] {
             navigation.add_css_class(class);
+            let footer_class = if class == "reference-navigation" {
+                "reference-navigation-status"
+            } else {
+                "workspace-navigation-footer"
+            };
+            footer.add_css_class(footer_class);
             let (blocked, exclusions) = protections(overlay.upcast_ref(), &overlay);
             assert!(!blocked);
             let (body, _) = safe_edge(
@@ -5578,15 +6848,22 @@ mod tests {
             .expect("empty navigation background admits the shared body");
             let bounds = widget_bounds(navigation.upcast_ref(), &overlay, None).unwrap();
             assert!(bounds.contains(body));
+            assert!(body.x + body.width <= bounds.x + bounds.width - 18.);
+            assert!(!widget_bounds(footer.upcast_ref(), &overlay, None)
+                .unwrap()
+                .overlaps(body));
+            assert!(!widget_bounds(separator.upcast_ref(), &overlay, None)
+                .unwrap()
+                .overlaps(body));
             let control = widget_bounds(control.upcast_ref(), &overlay, None).unwrap();
             assert!(!control.overlaps(body));
             let terminal = widget_bounds(terminal.upcast_ref(), &overlay, None).unwrap();
             assert!(!terminal.overlaps(body));
             navigation.remove_css_class(class);
+            footer.remove_css_class(footer_class);
         }
         window.close();
     }
-
     #[test]
     fn only_actual_receipts_map_to_success() {
         use jterm_core::agent_task::TaskStatus as T;

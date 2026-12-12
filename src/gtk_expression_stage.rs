@@ -1,6 +1,6 @@
 //! Window-local, explicitly launched ASCII performances.
 use super::{atlas, gtk, State};
-use companion_host::expressions::{Expression, Performance, COLS, ROWS};
+use companion_host::expressions::{Expression, Playback};
 use gtk::prelude::*;
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
@@ -10,6 +10,7 @@ pub(super) struct Stage {
     overlay: gtk::glib::WeakRef<gtk::Overlay>,
     window: gtk::glib::WeakRef<gtk::Window>,
     body: gtk::glib::WeakRef<gtk::Widget>,
+    wake: Rc<dyn Fn(bool)>,
 }
 
 struct Active {
@@ -17,6 +18,9 @@ struct Active {
     close: gtk::Button,
     focus: Option<gtk::Widget>,
     started: Instant,
+    timer: Option<gtk::glib::SourceId>,
+    canvas: gtk::glib::WeakRef<gtk::DrawingArea>,
+    playback: Rc<Playback>,
 }
 
 impl Stage {
@@ -32,6 +36,21 @@ impl Stage {
             overlay: overlay.downgrade(),
             window: window.downgrade(),
             body: body.as_ref().downgrade(),
+            wake: {
+                let state = Rc::downgrade(state);
+                Rc::new(move |covered| {
+                    if let Some(state) = state.upgrade() {
+                        if let Ok(mut state) = state.try_borrow_mut() {
+                            if covered {
+                                super::hide_current_resident(&mut state);
+                            } else {
+                                state.next = Some(Instant::now());
+                            }
+                            state.wake.notify();
+                        }
+                    }
+                })
+            },
         };
         let buttons = gtk::Grid::builder()
             .column_spacing(4)
@@ -57,7 +76,7 @@ impl Stage {
                     state.motion
                 };
                 let performance =
-                    Performance::new(expression, state.skin, motion, state.high_contrast);
+                    Playback::new(expression, state.skin, motion, state.high_contrast);
                 drop(state);
                 stage.play(performance);
             });
@@ -72,7 +91,48 @@ impl Stage {
         });
         let hidden = stage.clone();
         window.connect_unmap(move |_| hidden.close(false));
+        if let Some(settings) = gtk::Settings::default() {
+            let changing = stage.clone();
+            let handler = RefCell::new(Some(settings.connect_gtk_enable_animations_notify(
+                move |settings| {
+                    if !settings.is_gtk_enable_animations() {
+                        changing.restrict_motion(atlas::Motion::Static);
+                    }
+                },
+            )));
+            window.connect_destroy(move |_| {
+                if let Some(handler) = handler.borrow_mut().take() {
+                    settings.disconnect(handler);
+                }
+            });
+        }
         stage
+    }
+
+    pub(super) fn restrict_motion(&self, limit: atlas::Motion) {
+        let (canvas, playback, started) = {
+            let mut active = self.active.borrow_mut();
+            let Some(active) = active.as_mut() else {
+                return;
+            };
+            if !active.playback.restrict_motion(limit) {
+                return;
+            }
+            if let Some(timer) = active.timer.take() {
+                timer.remove();
+            }
+            (
+                active.canvas.upgrade(),
+                active.playback.clone(),
+                active.started,
+            )
+        };
+        if let Some(canvas) = canvas {
+            canvas.queue_draw();
+            self.schedule(&canvas, playback, started);
+        } else {
+            self.close(false);
+        }
     }
 
     pub(super) fn is_active(&self) -> bool {
@@ -94,6 +154,10 @@ impl Stage {
         let Some(active) = self.active.borrow_mut().take() else {
             return;
         };
+        (self.wake)(false);
+        if let Some(timer) = active.timer {
+            timer.remove();
+        }
         if let Some(overlay) = self.overlay.upgrade() {
             overlay.remove_overlay(&active.panel);
         }
@@ -112,16 +176,12 @@ impl Stage {
         }
     }
 
-    fn play(&self, performance: Performance) {
+    fn play(&self, performance: Playback) {
         self.close(false);
         let (Some(window), Some(overlay)) = (self.window.upgrade(), self.overlay.upgrade()) else {
             return;
         };
         let started = Instant::now();
-        let interval = performance
-            .frame_interval()
-            .unwrap_or(performance.duration());
-        let duration = performance.duration();
         let performance = Rc::new(performance);
         let panel = gtk::Overlay::new();
         panel.set_hexpand(true);
@@ -132,11 +192,28 @@ impl Stage {
         let canvas = gtk::DrawingArea::new();
         canvas.set_hexpand(true);
         canvas.set_vexpand(true);
-        panel.set_child(Some(&canvas));
-        let background = performance
-            .sample(std::time::Duration::ZERO)
-            .map(|frame| frame.background)
-            .unwrap_or([0, 0, 0]);
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        content.set_hexpand(true);
+        content.set_vexpand(true);
+        content.set_halign(gtk::Align::Fill);
+        content.set_valign(gtk::Align::Fill);
+        let background = performance.background();
+        let backdrop = gtk::DrawingArea::new();
+        backdrop.set_hexpand(true);
+        backdrop.set_vexpand(true);
+        backdrop.set_draw_func(move |_, context, _, _| {
+            let [r, g, b] = background;
+            context.set_source_rgb(
+                f64::from(r) / 255.,
+                f64::from(g) / 255.,
+                f64::from(b) / 255.,
+            );
+            let _ = context.paint();
+        });
+        panel.set_child(Some(&backdrop));
+        panel.add_overlay(&content);
+        panel.set_clip_overlay(&content, true);
+        let drawing = performance.clone();
         canvas.set_draw_func(move |_, context, width, height| {
             let [r, g, b] = background;
             context.set_source_rgb(
@@ -145,28 +222,71 @@ impl Stage {
                 f64::from(b) / 255.,
             );
             let _ = context.paint();
-            let Some(frame) = performance.sample(started.elapsed()) else {
+            let available_width = (width - 24).max(0) as f64;
+            let available_height = (height - 24).max(0) as f64;
+            if available_width <= 0. || available_height <= 0. {
+                return;
+            }
+            let Some(frame) = drawing.frame_for(
+                started.elapsed(),
+                available_width as f32,
+                available_height as f32,
+            ) else {
                 return;
             };
-            let font_size = (f64::from(width) / (COLS as f64 * 0.61))
-                .min(f64::from(height) / (ROWS as f64 * 1.2));
             context.select_font_face(
                 "monospace",
                 gtk::cairo::FontSlant::Normal,
                 gtk::cairo::FontWeight::Normal,
             );
-            context.set_font_size(font_size);
-            let [r, g, b] = frame.foreground;
-            context.set_source_rgb(
-                f64::from(r) / 255.,
-                f64::from(g) / 255.,
-                f64::from(b) / 255.,
-            );
-            let x = (f64::from(width) - COLS as f64 * font_size * 0.61) / 2.;
-            let y = (f64::from(height) - ROWS as f64 * font_size * 1.2) / 2.;
-            for (row, line) in frame.art.lines().enumerate() {
-                context.move_to(x, y + (row as f64 * 1.2 + 1.) * font_size);
-                let _ = context.show_text(line);
+            if let Ok(mut options) = context.font_options() {
+                options.set_hint_metrics(gtk::cairo::HintMetrics::Off);
+                context.set_font_options(&options);
+            }
+            let mut font_size = 100.;
+            let mut cell_width = 0.;
+            let mut line_height = 0.;
+            let mut ascent = 0.;
+            for _ in 0..3 {
+                context.set_font_size(font_size);
+                let Ok(metrics) = context.font_extents() else {
+                    return;
+                };
+                let Ok(cell) = context.text_extents("M") else {
+                    return;
+                };
+                cell_width = cell.x_advance();
+                line_height = metrics.height().max(metrics.ascent() + metrics.descent()) * 1.12;
+                ascent = metrics.ascent();
+                if cell_width <= 0. || line_height <= 0. {
+                    return;
+                }
+                let scale = (available_width / (frame.cols() as f64 * cell_width))
+                    .min(available_height / (frame.height() as f64 * line_height));
+                if scale >= 1. {
+                    break;
+                }
+                font_size *= scale;
+            }
+            let x = (f64::from(width) - frame.cols() as f64 * cell_width) / 2.;
+            let y = (f64::from(height) - frame.height() as f64 * line_height) / 2.;
+            for (row, runs) in frame.rows().enumerate() {
+                let mut col = 0;
+                for (text, [r, g, b]) in runs {
+                    if !text.bytes().all(|byte| byte == b' ') {
+                        context.set_source_rgb(
+                            f64::from(r) / 255.,
+                            f64::from(g) / 255.,
+                            f64::from(b) / 255.,
+                        );
+                        context.move_to(
+                            x + col as f64 * cell_width,
+                            y + ascent + row as f64 * line_height,
+                        );
+                        let _ = context.show_text(text);
+                    }
+                    col += text.len();
+                }
             }
         });
         let close = gtk::Button::with_label("Close · Esc");
@@ -176,7 +296,9 @@ impl Stage {
         close.set_margin_end(12);
         let closing = self.clone();
         close.connect_clicked(move |_| closing.close(true));
-        panel.add_overlay(&close);
+        close.set_margin_bottom(12);
+        content.append(&close);
+        content.append(&canvas);
         let focus = gtk::prelude::GtkWindowExt::focus(&window);
         overlay.add_overlay(&panel);
         overlay.set_measure_overlay(&panel, false);
@@ -189,27 +311,43 @@ impl Stage {
             close: close.clone(),
             focus,
             started,
+            timer: None,
+            canvas: canvas.downgrade(),
+            playback: performance.clone(),
         });
         close.grab_focus();
+        (self.wake)(true);
+        self.schedule(&canvas, performance, started);
+    }
+
+    fn schedule(&self, canvas: &gtk::DrawingArea, performance: Rc<Playback>, started: Instant) {
+        let Some(delay) = performance.next_wake(started.elapsed()) else {
+            self.close(true);
+            return;
+        };
         let stage = self.clone();
         let canvas = canvas.downgrade();
-        gtk::glib::timeout_add_local(interval, move || {
-            if stage
-                .active
-                .borrow()
-                .as_ref()
-                .is_none_or(|active| active.started != started)
-            {
-                return gtk::glib::ControlFlow::Break;
-            }
-            if started.elapsed() >= duration {
-                stage.close(true);
-                return gtk::glib::ControlFlow::Break;
-            }
-            if let Some(canvas) = canvas.upgrade() {
-                canvas.queue_draw();
-            }
-            gtk::glib::ControlFlow::Continue
-        });
+        let timer = gtk::glib::timeout_add_local_once(
+            delay.max(std::time::Duration::from_millis(1)),
+            move || {
+                {
+                    let mut active = stage.active.borrow_mut();
+                    let Some(active) = active.as_mut().filter(|active| active.started == started)
+                    else {
+                        return;
+                    };
+                    active.timer = None;
+                }
+                if let Some(canvas) = canvas.upgrade() {
+                    canvas.queue_draw();
+                    stage.schedule(&canvas, performance, started);
+                } else {
+                    stage.close(false);
+                }
+            },
+        );
+        if let Some(active) = self.active.borrow_mut().as_mut() {
+            active.timer = Some(timer);
+        }
     }
 }

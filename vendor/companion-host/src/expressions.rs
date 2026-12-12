@@ -1,9 +1,45 @@
-//! Authored ASCII performances for the local expression picker.
-use crate::atlas::{self, Mood, Motion, Pose, Skin};
+//! Local ASCII animation. Only an explicit expression selection opens a stage.
+mod compact;
+mod live;
+mod playback;
+mod scenery;
+mod work;
+pub use compact::{sample_compact, COMPACT_COLS, COMPACT_ROWS};
+pub use live::{sample_body, sample_live, LiveBody};
+pub use playback::Playback;
+pub use work::{sample_resident, work_label};
+
+use crate::atlas::{self, Direction, Ink, Mood, Motion, Pose, Skin};
 use std::time::Duration;
 
 pub const COLS: usize = 72;
 pub const ROWS: usize = 27;
+type Color = [u8; 3];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Size {
+    Wide,
+    Compact,
+}
+
+impl Size {
+    // Below an 11 px font the full stage loses detail. Keep all of Eva
+    // and recompose the scenery instead of cropping a moving 72-cell grid.
+    fn fit(width: f32, height: f32) -> Self {
+        if width >= COLS as f32 * 0.62 * 11.0 && height >= ROWS as f32 * 1.2 * 11.0 {
+            Self::Wide
+        } else {
+            Self::Compact
+        }
+    }
+
+    fn dimensions(self) -> (usize, usize) {
+        match self {
+            Self::Wide => (COLS, ROWS),
+            Self::Compact => (44, 20),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Expression {
@@ -11,17 +47,42 @@ pub enum Expression {
     Angry,
     Quiet,
     Sleepy,
+    Curious,
+    Affectionate,
+    Surprised,
+    Shy,
 }
 
 impl Expression {
-    pub const ALL: [Self; 4] = [Self::Happy, Self::Angry, Self::Quiet, Self::Sleepy];
+    pub const ALL: [Self; 8] = [
+        Self::Happy,
+        Self::Angry,
+        Self::Quiet,
+        Self::Sleepy,
+        Self::Curious,
+        Self::Affectionate,
+        Self::Surprised,
+        Self::Shy,
+    ];
+
+    fn mood(self) -> Mood {
+        match self {
+            Self::Happy => Mood::Happy,
+            Self::Angry => Mood::Angry,
+            Self::Quiet => Mood::Neutral,
+            Self::Sleepy => Mood::Sleepy,
+            Self::Curious => Mood::Curious,
+            Self::Affectionate => Mood::Affectionate,
+            Self::Surprised => Mood::Surprised,
+            Self::Shy => Mood::Shy,
+        }
+    }
 
     pub fn key(self) -> &'static str {
-        match self {
-            Self::Happy => "happy",
-            Self::Angry => "angry",
-            Self::Quiet => "quiet",
-            Self::Sleepy => "sleepy",
+        if self == Self::Quiet {
+            "quiet"
+        } else {
+            self.mood().key()
         }
     }
 
@@ -31,22 +92,78 @@ impl Expression {
             Self::Angry => "Angry stomp",
             Self::Quiet => "Quiet",
             Self::Sleepy => "Sleep",
+            Self::Curious => "Firefly chase",
+            Self::Affectionate => "Send love",
+            Self::Surprised => "Star shower",
+            Self::Shy => "Peekaboo",
         }
     }
 
     pub fn from_key(key: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|expression| expression.key() == key)
+        Self::ALL.into_iter().find(|e| e.key() == key)
+    }
+
+    fn colors(self) -> (Color, Color) {
+        match self {
+            Self::Happy => ([255, 226, 141], [16, 19, 37]),
+            Self::Angry => ([255, 170, 149], [35, 14, 25]),
+            Self::Quiet => ([174, 234, 212], [12, 27, 29]),
+            Self::Sleepy => ([204, 205, 255], [16, 17, 40]),
+            Self::Curious => ([221, 255, 135], [10, 26, 34]),
+            Self::Affectionate => ([255, 147, 191], [38, 16, 37]),
+            Self::Surprised => ([255, 219, 130], [16, 21, 50]),
+            Self::Shy => ([223, 179, 255], [32, 20, 43]),
+        }
     }
 }
 
 #[derive(Debug)]
 pub struct StageFrame {
-    /// A fixed-size grid of printable single-cell ASCII glyphs.
+    /// Plain-text fallback, including padding to the fixed character grid.
     pub art: String,
-    pub foreground: [u8; 3],
-    pub background: [u8; 3],
+    pub foreground: Color,
+    pub background: Color,
+    inks: Box<[[Ink; COLS]; ROWS]>,
+    palette: atlas::Palette,
+    size: Size,
+}
+
+impl StageFrame {
+    pub fn cols(&self) -> usize {
+        self.size.dimensions().0
+    }
+
+    pub fn height(&self) -> usize {
+        self.size.dimensions().1
+    }
+
+    /// Adjacent cells of one color, with spaces included for exact layout.
+    /// Borrow directly from the plain-text grid. No per-cell string allocation.
+    pub fn rows(&self) -> impl Iterator<Item = impl Iterator<Item = (&str, Color)>> {
+        self.art
+            .lines()
+            .zip(self.inks.iter())
+            .map(move |(line, inks)| {
+                let mut col = 0;
+                std::iter::from_fn(move || {
+                    if col == line.len() {
+                        return None;
+                    }
+                    let start = col;
+                    while col + 1 < line.len() && line.as_bytes()[col] == b' ' {
+                        col += 1;
+                    }
+                    let color = self.palette.color(inks[col]);
+                    col += 1;
+                    while col < line.len()
+                        && (line.as_bytes()[col] == b' ' || self.palette.color(inks[col]) == color)
+                    {
+                        col += 1;
+                    }
+                    Some((&line[start..col], color))
+                })
+            })
+    }
 }
 
 #[derive(Debug)]
@@ -73,119 +190,216 @@ impl Performance {
             Expression::Angry => STOMP.len() as u64 * BEAT_MS,
             Expression::Quiet => 4_500,
             Expression::Sleepy => 5_600,
+            Expression::Curious | Expression::Surprised => 4_800,
+            Expression::Affectionate | Expression::Shy => 4_000,
         })
     }
 
+    /// Shortest timeline step. Hosts should schedule with next_wake to avoid drift.
     pub fn frame_interval(&self) -> Option<Duration> {
         let ms = match (self.motion, self.expression) {
             (Motion::Static, _) => return None,
-            (Motion::Calm, Expression::Quiet | Expression::Sleepy) => 400,
-            (Motion::Calm, _) => 200,
-            (Motion::Full, Expression::Quiet | Expression::Sleepy) => 200,
-            (Motion::Full, _) => 80,
+            (_, Expression::Sleepy) => 600,
+            (_, Expression::Quiet) | (Motion::Calm, _) => BEAT_MS,
+            (_, Expression::Happy | Expression::Angry) => 80,
+            (_, Expression::Shy) => 200,
+            _ => 100,
         };
         Some(Duration::from_millis(ms))
     }
 
-    /// Sample the stage at elapsed monotonic time. Skipped frames need no replay.
+    /// Delay to the next visually distinct step or expiry. Scan only the
+    /// short local track. No intermediate frames are rendered or replayed.
+    pub fn next_wake(&self, elapsed: Duration) -> Option<Duration> {
+        let end = self.duration();
+        if elapsed >= end {
+            return None;
+        }
+        let Some(step) = self.frame_interval() else {
+            return Some(end - elapsed);
+        };
+        let interval = step.as_millis() as u64;
+        let at = elapsed.as_millis() as u64 / interval * interval;
+        let current = self.cue(at);
+        let mut next = at + interval;
+        while next < end.as_millis() as u64 && self.cue(next) == current {
+            next += interval;
+        }
+        Some(Duration::from_millis(next).min(end) - elapsed)
+    }
+
+    // Integer-cell interpolation can leave multiple samples on the same
+    // pixel. Schedule and render from the same pose and scenery parameters.
+    fn cue(&self, ms: u64) -> Cue {
+        let full = self.motion == Motion::Full;
+        match self.expression {
+            Expression::Happy | Expression::Angry => {
+                let track: &[_] = if self.expression == Expression::Happy {
+                    &DANCE
+                } else {
+                    &STOMP
+                };
+                let beat = (ms / BEAT_MS) as usize;
+                let (_, x, lift) = track[beat];
+                let (_, end, height) = track[(beat + 1).min(track.len() - 1)];
+                let phase = (ms % BEAT_MS) as isize;
+                let tween = |a: isize, b: isize| {
+                    if full {
+                        a + (b - a) * phase / BEAT_MS as isize
+                    } else {
+                        0
+                    }
+                };
+                Cue::Step {
+                    beat,
+                    travel: tween(x, end),
+                    rise: tween(lift, height),
+                }
+            }
+            Expression::Quiet => Cue::Quiet {
+                ripples: ms / 800,
+                blink: (1_600..2_000).contains(&ms) || (3_600..4_000).contains(&ms),
+            },
+            Expression::Sleepy => Cue::Sleep((ms / 600 % 5) as isize),
+            Expression::Curious => {
+                let phase = 12 - (ms as isize / 100 % 24 - 12).abs();
+                Cue::Chase {
+                    side: if ms < 2400 { -1 } else { 1 },
+                    distance: if full { phase } else { 0 },
+                    reach: phase >= 9,
+                }
+            }
+            Expression::Affectionate => Cue::Hearts(ms),
+            Expression::Surprised => Cue::Stars(ms),
+            Expression::Shy => {
+                let t = (ms / 200) as isize;
+                let pose = match t % 10 {
+                    2..=5 => Pose::Peek,
+                    6 => Pose::Blink,
+                    _ => Pose::Sit,
+                };
+                Cue::Peek {
+                    side: if t >= 10 && (full || pose == Pose::Peek) {
+                        -1
+                    } else {
+                        1
+                    },
+                    sway: if full { (t % 10 - 5).abs() } else { 0 },
+                    pose,
+                }
+            }
+        }
+    }
+
     pub fn sample(&self, elapsed: Duration) -> Option<StageFrame> {
         if elapsed >= self.duration() {
             return None;
         }
-        let ms = if self.motion == Motion::Static {
-            0
-        } else {
-            elapsed.as_millis() as u64
-        };
-        let mut stage = Stage::new();
-        let (pose, mood, x, feet, phase) = match self.expression {
-            Expression::Happy => {
-                let beat = (ms / BEAT_MS) as usize;
-                let (pose, x, lift) = DANCE[beat];
-                let travel = if self.motion == Motion::Full {
-                    x
-                } else {
-                    x / 5
-                };
-                stage.dance(beat, travel, self.motion == Motion::Full);
-                (
-                    pose,
-                    Mood::Happy,
-                    travel,
-                    if self.motion == Motion::Full {
-                        20 - lift
-                    } else {
-                        20
-                    },
-                    ms % BEAT_MS,
-                )
-            }
-            Expression::Angry => {
-                let beat = (ms / BEAT_MS) as usize;
-                let (pose, x, lift) = STOMP[beat];
-                let travel = if self.motion == Motion::Full { x } else { 0 };
-                stage.stomp(beat, travel, self.motion == Motion::Full);
-                (
-                    pose,
-                    Mood::Angry,
-                    travel,
-                    if self.motion == Motion::Full {
-                        19 - lift
-                    } else {
-                        19
-                    },
-                    ms % BEAT_MS,
-                )
-            }
-            Expression::Quiet => {
-                let blink = (1_600..2_000).contains(&ms) || (3_600..4_000).contains(&ms);
-                stage.quiet(ms / 800);
-                (
-                    if blink { Pose::Blink } else { Pose::Sit },
-                    Mood::Neutral,
-                    0,
-                    21,
-                    0,
-                )
-            }
-            Expression::Sleepy => {
-                let phase = (ms / 600 % 5) as isize;
-                stage.sleep(phase);
-                (Pose::CurlUp, Mood::Sleepy, 0, 19, 0)
-            }
-        };
-
-        let mut request = atlas::Request::new(self.skin, pose);
-        // The stage timeline owns placement and cadence. Sample a stable atlas
-        // pose for gentle motion and for the authored sleep and blink holds.
-        request.motion = if self.motion == Motion::Full
-            && matches!(self.expression, Expression::Happy | Expression::Angry)
-        {
-            Motion::Full
-        } else {
-            Motion::Static
-        };
-        request.mood = mood;
-        request.elapsed_ms = phase;
-        let body = atlas::sample(request)?;
-        stage.actor(&body, x, feet);
-
-        let (mut foreground, mut background) = match self.expression {
-            Expression::Happy => ([255, 226, 141], [16, 19, 37]),
-            Expression::Angry => ([255, 170, 149], [35, 14, 25]),
-            Expression::Quiet => ([174, 234, 212], [12, 27, 29]),
-            Expression::Sleepy => ([204, 205, 255], [16, 17, 40]),
-        };
-        if self.high_contrast {
-            foreground = [255, 255, 255];
-            background = [0, 0, 0];
-        }
-        Some(StageFrame {
-            art: stage.into_art(),
-            foreground,
-            background,
-        })
+        self.render(self.cue_at(elapsed), Size::Wide)
     }
+
+    fn cue_at(&self, elapsed: Duration) -> Cue {
+        let ms = match self.frame_interval() {
+            Some(step) => (elapsed.as_millis() / step.as_millis() * step.as_millis()) as u64,
+            None => 0,
+        };
+        self.cue(ms)
+    }
+
+    fn render(&self, cue: Cue, size: Size) -> Option<StageFrame> {
+        let mut stage = Stage::new(size);
+        let full = self.motion == Motion::Full;
+        let (pose, x, feet) = match cue {
+            Cue::Step { beat, travel, rise } => {
+                if self.expression == Expression::Happy {
+                    stage.dance(beat, travel, full);
+                    (DANCE[beat].0, travel, 20 - rise)
+                } else {
+                    stage.stomp(beat, travel, full);
+                    (STOMP[beat].0, travel, 19 - rise)
+                }
+            }
+            Cue::Quiet { ripples, .. } => {
+                stage.quiet(ripples);
+                (Pose::Sit, 0, 21)
+            }
+            Cue::Sleep(phase) => {
+                stage.sleep(phase);
+                (Pose::CurlUp, 0, 19)
+            }
+            Cue::Chase {
+                side,
+                distance,
+                reach,
+            } => {
+                stage.fireflies(side, distance, full);
+                (
+                    if reach { Pose::Stretch } else { Pose::LookAt },
+                    side * distance / 2,
+                    21,
+                )
+            }
+            Cue::Hearts(t) => stage.hearts(t, full),
+            Cue::Stars(t) => stage.stars(t, full),
+            Cue::Peek { side, sway, pose } => {
+                stage.peek(sway, pose);
+                (pose, if full { side * (sway * 2 - 5) } else { 0 }, 21)
+            }
+        };
+        let mut request = atlas::Request::new(self.skin, pose);
+        request.motion = Motion::Static;
+        request.mood = self.expression.mood();
+        if matches!(
+            cue,
+            Cue::Chase { side: -1, .. } | Cue::Peek { side: -1, .. }
+        ) {
+            request.direction = Direction::Left;
+        }
+        let mut body = atlas::sample(request)?;
+        if matches!(cue, Cue::Quiet { blink: true, .. }) {
+            live::set_eyes(&mut body, '-');
+        }
+        let (x, feet) = match size {
+            Size::Wide => (x, feet),
+            Size::Compact => {
+                let ground = match self.expression {
+                    Expression::Happy => 20,
+                    Expression::Angry | Expression::Sleepy => 19,
+                    Expression::Surprised => 22,
+                    _ => 21,
+                };
+                (x / 3, 17 - (ground - feet).min(3))
+            }
+        };
+        stage.actor(&body, x, feet);
+        stage.finish(self)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Cue {
+    Step {
+        beat: usize,
+        travel: isize,
+        rise: isize,
+    },
+    Quiet {
+        ripples: u64,
+        blink: bool,
+    },
+    Sleep(isize),
+    Chase {
+        side: isize,
+        distance: isize,
+        reach: bool,
+    },
+    Hearts(u64),
+    Stars(u64),
+    Peek {
+        side: isize,
+        sway: isize,
+        pose: Pose,
+    },
 }
 
 // Position and height are offsets in character cells.
@@ -218,26 +432,24 @@ const STOMP: [(Pose, isize, isize); 10] = [
     (Pose::Idle, 0, 0),
 ];
 
-struct Stage([[u8; COLS]; ROWS]);
+struct Stage {
+    size: Size,
+    glyphs: [[u8; COLS]; ROWS],
+    inks: Box<[[Ink; COLS]; ROWS]>,
+}
 
 impl Stage {
-    fn new() -> Self {
-        Self([[b' '; COLS]; ROWS])
-    }
-
-    fn text(&mut self, x: isize, y: isize, text: &str) {
-        let Some(row) = self.0.get_mut(y as usize) else {
-            return;
-        };
-        for (i, glyph) in text.bytes().enumerate() {
-            if let Some(cell) = row.get_mut((x + i as isize) as usize) {
-                *cell = glyph;
-            }
+    fn new(size: Size) -> Self {
+        Self {
+            size,
+            glyphs: [[b' '; COLS]; ROWS],
+            inks: Box::new([[Ink::Effect; COLS]; ROWS]),
         }
     }
 
     fn actor(&mut self, body: &atlas::Frame, x: isize, feet: isize) {
-        let left = (COLS - atlas::WIDTH) as isize / 2 + x;
+        let (cols, height) = self.size.dimensions();
+        let left = (cols - body.width) as isize / 2 + x;
         let rows = body.cells.chunks_exact(body.width);
         let visible = |cell: &atlas::Cell| cell.glyph != ' ' && cell.layer != atlas::Layer::Effect;
         let Some(last_row) = rows.clone().rposition(|row| row.iter().any(visible)) else {
@@ -245,90 +457,57 @@ impl Stage {
         };
         let top = feet - last_row as isize;
         for (row, cells) in rows.enumerate() {
-            let Some(line) = self.0.get_mut((top + row as isize) as usize) else {
+            let y = (top + row as isize) as usize;
+            let Some(first) = cells.iter().position(visible) else {
                 continue;
             };
-            for (col, cell) in cells.iter().enumerate() {
-                // Choreography uses one consistent set of stage effects for all skins.
-                if visible(cell) {
-                    line[(left + col as isize) as usize] = cell.glyph as u8;
-                }
+            let last = cells.iter().rposition(visible).unwrap();
+            // Mask scenery behind the body, including the empty space around the face.
+            for (col, cell) in cells.iter().enumerate().take(last + 1).skip(first) {
+                let x = (left + col as isize) as usize;
+                debug_assert!(x < cols && y < height, "body outside stage at {x},{y}");
+                self.glyphs[y][x] = if visible(cell) {
+                    cell.glyph as u8
+                } else {
+                    b' '
+                };
+                self.inks[y][x] = cell.ink;
             }
         }
     }
 
-    fn dance(&mut self, beat: usize, travel: isize, full: bool) {
-        let shift = if full { (beat % 4) as isize } else { 0 };
-        for (x, y, note) in [(5, 6, "o'"), (19, 2, "o/"), (51, 3, "o'"), (64, 8, "o/")] {
-            self.text(x, y + shift, note);
-        }
-        for (x, y) in [(9, 15), (28, 4), (44, 6), (60, 13)] {
-            self.text(x + shift, y, "+");
-        }
-        self.text(
-            8,
-            22,
-            ".------------------------------------------------------.",
-        );
-        self.text(29 + travel, 21, ".._.._.._..");
-        self.text(12, 24, "'--'");
-        self.text(56, 24, "'--'");
-    }
-
-    fn stomp(&mut self, beat: usize, travel: isize, full: bool) {
-        let impact = beat % 3 == 2;
-        let offset = if full && impact { 2 } else { 0 };
-        self.text(9 - offset, 6, "\\ !");
-        self.text(60 + offset, 6, "! /");
-        self.text(12 - offset, 8, ">>");
-        self.text(58 + offset, 8, "<<");
-        self.text(33 + travel, 5, "! !");
-        self.text(
-            6,
-            22,
-            "-------^------------------v-------^-----------------------",
-        );
-        if impact {
-            self.text(23 + travel, 20, "\\\\   \\  |  /   //");
-            self.text(29 + travel, 23, "<==  *  ==>");
-        } else {
-            self.text(30 + travel, 21, "_.._.._..");
-        }
-    }
-
-    fn quiet(&mut self, phase: u64) {
-        self.text(10, 17, "~ ~");
-        self.text(59, 16, "~ ~");
-        self.text(
-            9,
-            22,
-            "___________._________________________.______________",
-        );
-        self.text(13 + (phase % 3) as isize, 20, ".");
-        self.text(53 - (phase % 3) as isize, 20, ".");
-    }
-
-    fn sleep(&mut self, phase: isize) {
-        self.text(10, 5, ".");
-        self.text(16, 9, "+");
-        self.text(56, 6, " .-.");
-        self.text(56, 7, "(  _)");
-        self.text(57, 8, "'-'");
-        self.text(47 + phase, 11 - phase, "z");
-        self.text(48 + phase, 8 - phase, "Z");
-        self.text(23, 20, "(________________________)");
-        self.text(24, 21, " '----------------------'");
-    }
-
-    fn into_art(self) -> String {
-        let mut art = String::with_capacity(ROWS * (COLS + 1) - 1);
-        for (i, row) in self.0.into_iter().enumerate() {
-            if i != 0 {
-                art.push('\n');
+    fn finish(self, performance: &Performance) -> Option<StageFrame> {
+        let (mut foreground, mut background) = performance.expression.colors();
+        let mut palette = performance.skin.palette(false);
+        // Lift dark contours against the night sky without losing skin identity.
+        for color in &mut palette.colors {
+            for channel in color {
+                *channel += (255 - *channel) / 4;
             }
-            art.extend(row.into_iter().map(char::from));
         }
-        art
+        palette.colors[Ink::Effect as usize] = foreground;
+        palette.colors[Ink::Dim as usize] = foreground.map(|c| c / 2 + 24);
+        if performance.high_contrast {
+            foreground = [255; 3];
+            background = [0; 3];
+            palette.colors.fill(foreground);
+        }
+        let (cols, height) = self.size.dimensions();
+        let mut art = Vec::with_capacity(height * (cols + 1) - 1);
+        for (i, row) in self.glyphs[..height].iter().enumerate() {
+            if i > 0 {
+                art.push(b'\n');
+            }
+            art.extend_from_slice(&row[..cols]);
+        }
+        Some(StageFrame {
+            art: String::from_utf8(art).ok()?,
+            foreground,
+            background,
+            inks: self.inks,
+            palette,
+            size: self.size,
+        })
     }
 }
 
