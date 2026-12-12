@@ -27,7 +27,7 @@ jterm_gtk_view = { version = "0.1.0", git = "https://github.com/beamiter/jterm_c
 relm4 = { version = "0.11", features = ["libadwaita", "gnome_46"] }
 log = { version = "0.4", features = ["std"] }
 memchr = "2"
-nix = { version = "0.31.3", features = ["term", "signal", "process", "ioctl", "fs"] }
+nix = { version = "0.32.0", features = ["term", "signal", "process", "ioctl", "fs"] }
 pcre2 = "0.2.11"
 pcre2-sys = "0.2.10"
 toml = "1.1.2"
