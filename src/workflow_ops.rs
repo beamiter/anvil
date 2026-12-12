@@ -25,13 +25,6 @@ fn available_workflow_target(
 }
 
 impl AppModel {
-    pub(crate) fn workflow_target_pane(&self) -> Option<u64> {
-        self.tabs
-            .get(self.active)
-            .and_then(|tab| tab.panes.get(tab.active_pane))
-            .map(|pane| pane.id)
-    }
-
     pub(crate) fn insert_workflow_command(
         &mut self,
         pane_id: u64,
@@ -256,13 +249,27 @@ mod tests {
     #[test]
     fn workflow_target_is_carried_from_every_palette_entry_to_targeted_dispatch() {
         let action = include_str!("action_ops.rs");
-        assert_eq!(action.matches("PaletteMsg::Toggle {").count(), 4);
-        assert_eq!(
-            action
-                .matches("workflow_target: self.workflow_target_pane()")
-                .count(),
-            4
-        );
+        assert_eq!(action.matches("PaletteMsg::Toggle {").count(), 1);
+        let toggle = action.split_once("fn toggle_palette(").unwrap().1;
+        let (toggle, dispatch) = toggle.split_once("fn execute_action(").unwrap();
+        assert!(toggle.contains("PaletteMsg::Toggle {"));
+        assert!(toggle.contains("workflow_target: self.active_pane_id()"));
+        for (actions, mode) in [
+            ("Action::ToggleCommandPalette | Action::OpenPalette", "All"),
+            ("Action::OpenHistoryPalette", "History"),
+            ("Action::OpenWorkflows", "Workflows"),
+        ] {
+            let arm = dispatch
+                .split_once(actions)
+                .unwrap()
+                .1
+                .split('}')
+                .next()
+                .unwrap();
+            assert!(arm.contains(&format!(
+                "self.toggle_palette(palette::PaletteMode::{mode}, sender)"
+            )));
+        }
         let palette = include_str!("dialogs/command_palette.rs")
             .split("#[cfg(test)]\nmod tests {")
             .next()

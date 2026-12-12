@@ -1522,29 +1522,6 @@ fn block_css(config: &Config) -> String {
             padding: 4px 12px;
             box-shadow: 0 4px 14px rgba(0,0,0,0.35);
         }}
-        .command-palette > contents {{
-            background-color: {block_bg_hex};
-            border: 1px solid rgba({acc_r},{acc_g},{acc_b},0.45);
-            border-radius: 10px;
-            padding: 10px;
-            box-shadow: 0 10px 30px rgba(0,0,0,0.45);
-        }}
-        .command-palette-list {{
-            background-color: transparent;
-        }}
-        .command-palette-list row {{
-            padding: 0;
-            border-radius: 6px;
-        }}
-        .command-palette-list row:selected {{
-            background-color: rgba({acc_r},{acc_g},{acc_b},0.28);
-        }}
-        .command-palette-row {{
-            color: {fg_hex};
-            font-family: {font_stack};
-            font-size: 0.92em;
-            padding: 6px 10px;
-        }}
 
         /* The transcript is one surface, not a stack of elevated panels.
            Keep every box metric unchanged: native terminal columns, alternate

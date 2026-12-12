@@ -440,6 +440,9 @@ mod tests {
     #[test]
     fn invalid_initial_proposal_is_withheld_instead_of_normalized() {
         for command in [
+            "  ".to_string(),
+            "echo\tsecret".to_string(),
+            "echo\u{00a0}not-a-space".to_string(),
             "echo one\necho two".to_string(),
             "echo safe\u{202e}txt".to_string(),
             "x".repeat(crate::review_input::MAX_REVIEW_INPUT_BYTES + 1),
@@ -449,8 +452,10 @@ mod tests {
             assert!(error.is_some());
         }
 
-        let (entry, error) = initial_review_entry_text("printf '%s' safe");
-        assert_eq!(entry, "printf '%s' safe");
-        assert!(error.is_none());
+        for command in ["printf '%s' safe", "printf '编译🙂'"] {
+            let (entry, error) = initial_review_entry_text(command);
+            assert_eq!(entry, command);
+            assert!(error.is_none());
+        }
     }
 }

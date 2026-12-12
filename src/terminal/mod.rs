@@ -1,17 +1,21 @@
-pub mod alt;
-pub mod ansi;
+#[cfg(test)]
+mod alt;
+#[cfg(test)]
+mod ansi;
 pub mod block;
 #[cfg(anvil_legacy_renderer)]
 pub mod click_cursor;
 mod contracts;
 mod cross_block_search;
-pub mod grid;
+#[cfg(test)]
+mod grid;
 pub mod kitty_graphics;
 #[cfg(anvil_legacy_renderer)]
 pub(crate) mod legacy_view;
 mod record_snapshot;
 mod search;
-pub mod select;
+#[cfg(test)]
+mod select;
 mod title;
 pub mod url;
 mod url_recovery;

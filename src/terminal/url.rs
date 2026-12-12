@@ -1,19 +1,8 @@
-//! URL detection + Ctrl+click handling for finished-block text views.
-//!
-//! Plain-text URLs are recognised by the family's one opener policy and made
-//! clickable on Ctrl+click. OSC 8 targets are stored as private tag data rather
-//! than interpolated into GTK object names. Hovering a URL underlines it and
-//! shows the pointer cursor.
-//! Ported from forge's `block_view/url.rs`.
+//! Web link launching, recovery and VTE hyperlink handling.
 
 use gtk::gio;
 use gtk::prelude::*;
-use gtk::TextBuffer;
 use relm4::gtk;
-
-use super::select::get_semantic_bounds_at_position;
-
-pub(crate) const OSC8_URI_DATA_KEY: &str = "anvil-osc8-uri";
 
 /// The one policy every clickable target must satisfy, shared with ember,
 /// forge and frost as `jterm_core::link::is_openable_url`.
@@ -27,12 +16,11 @@ pub(crate) const OSC8_URI_DATA_KEY: &str = "anvil-osc8-uri";
 /// typed — to the browser. Only an absolute HTTP(S) URL with an authority and
 /// no userinfo qualifies now. The same predicate gates detection and opening,
 /// so nothing is ever underlined as clickable that a click would refuse.
-pub fn is_openable_url(text: &str) -> bool {
-    jterm_core::link::is_openable_url(text)
-}
+pub use jterm_core::link::is_openable_url;
 
 /// Strip wrapping openers and trailing punctuation so `(https://example.com).`
 /// is the same openable URL as the bare form.
+#[cfg(test)]
 fn clip_plain_url(raw: &str) -> Option<(usize, usize, &str)> {
     let range = jterm_core::link::plain_url_span(raw)?;
     Some((range.start, range.end, &raw[range]))
@@ -209,6 +197,7 @@ impl LinkOpener {
 /// Each candidate is checked on its own: a regex match that fails the policy
 /// must not hide an OSC 8 target under the same cell, and a refused OSC 8
 /// target (Unified's own zone markers, a `file:` link) is never opened.
+#[cfg(any(test, anvil_legacy_renderer))]
 fn first_openable_link(candidates: impl IntoIterator<Item = Option<String>>) -> Option<String> {
     candidates
         .into_iter()
@@ -236,12 +225,14 @@ pub(crate) fn openable_link_at(terminal: &vte4::Terminal, x: f64, y: f64) -> Opt
 
 /// [`openable_link_at`]'s order: the cell's OSC 8 target, then the regex
 /// match on its visible text.
+#[cfg(any(test, anvil_legacy_renderer))]
 fn link_to_open(hyperlink: Option<String>, regex_match: Option<String>) -> Option<String> {
     first_openable_link([hyperlink, regex_match])
 }
 
 /// Tooltip naming an OSC 8 link's safe origin, excluding path/query/fragment. The label is chosen by the program
 /// and can read as anything, so hover shows where a click would really go.
+#[cfg(any(test, anvil_legacy_renderer))]
 fn hyperlink_tooltip(uri: &str) -> String {
     match super::url_recovery::safe_origin(uri) {
         Some(origin) => format!("{origin}\nCtrl+click to open"),
@@ -271,197 +262,6 @@ pub(crate) fn show_hyperlink_target_on_hover(terminal: &vte4::Terminal) {
             None => {}
         }
     });
-}
-
-pub(crate) fn osc8_uri(tag: &gtk::TextTag) -> Option<String> {
-    // The String is owned by the tag and lives for exactly as long as it does.
-    unsafe {
-        tag.data::<String>(OSC8_URI_DATA_KEY)
-            .map(|value| value.as_ref().clone())
-    }
-}
-
-/// Find the URL surrounding `iter` (whitespace/`<>`-delimited), stripping
-/// wrapping quotes/brackets and trailing sentence punctuation. Returns the
-/// adjusted bounds and the URL text.
-pub fn get_url_bounds_at_position(
-    buffer: &TextBuffer,
-    iter: &gtk::TextIter,
-) -> Option<(gtk::TextIter, gtk::TextIter, String)> {
-    let mut start = *iter;
-    let mut end = *iter;
-
-    while !start.starts_line() {
-        let ch = start.char();
-        if ch == ' ' || ch == '\n' || ch == '\t' || ch == '<' || ch == '>' {
-            start.forward_char();
-            break;
-        }
-        if !start.backward_char() {
-            break;
-        }
-    }
-
-    while !end.ends_line() {
-        let ch = end.char();
-        if ch == ' ' || ch == '\n' || ch == '\t' || ch == '<' || ch == '>' {
-            break;
-        }
-        if !end.forward_char() {
-            break;
-        }
-    }
-
-    if start.offset() >= end.offset() {
-        return None;
-    }
-
-    let raw = buffer.text(&start, &end, false).to_string();
-    let (byte_start, byte_end, url) = clip_plain_url(&raw)?;
-    let prefix = raw[..byte_start].chars().count();
-    let suffix = raw[byte_end..].chars().count();
-    for _ in 0..prefix {
-        start.forward_char();
-    }
-    for _ in 0..suffix {
-        end.backward_char();
-    }
-    if start.offset() >= end.offset() {
-        return None;
-    }
-    Some((start, end, url.to_string()))
-}
-
-/// URL at `iter`: prefer a validated OSC 8 tag, else plain-text detection.
-pub fn get_url_at_position(buffer: &TextBuffer, iter: &gtk::TextIter) -> Option<String> {
-    for tag in iter.tags() {
-        if let Some(uri) = osc8_uri(&tag).filter(|uri| is_openable_url(uri)) {
-            return Some(uri);
-        }
-    }
-    get_url_bounds_at_position(buffer, iter).map(|(_, _, url)| url)
-}
-
-/// If `iter` lies inside a validated OSC 8 tag span, return that span's bounds
-/// and the URI. Used by the hover handler to underline OSC 8 hyperlinks the
-/// same way plain-text URLs are underlined.
-pub fn get_osc8_bounds_at_position(
-    _buffer: &TextBuffer,
-    iter: &gtk::TextIter,
-) -> Option<(gtk::TextIter, gtk::TextIter, String)> {
-    let tag = iter
-        .tags()
-        .into_iter()
-        .find(|tag| osc8_uri(tag).is_some_and(|uri| is_openable_url(&uri)))?;
-    let uri = osc8_uri(&tag)?;
-    let mut start = *iter;
-    if !start.starts_tag(Some(&tag)) {
-        start.backward_to_tag_toggle(Some(&tag));
-    }
-    let mut end = *iter;
-    if !end.ends_tag(Some(&tag)) {
-        end.forward_to_tag_toggle(Some(&tag));
-    }
-    if start.offset() >= end.offset() {
-        return None;
-    }
-    Some((start, end, uri))
-}
-
-/// Attach Ctrl+click-to-open and hover-underline controllers to a read-only
-/// output/command `TextView`.
-pub fn attach_url_handlers(view: &gtk::TextView) {
-    let buffer = view.buffer();
-    let opener = LinkOpener::new(view);
-    let on_changed = opener.clone();
-    let hover_owner = view.downgrade();
-    buffer.connect_changed(move |_| {
-        on_changed.invalidate();
-        if let Some(view) = hover_owner.upgrade() {
-            view.set_tooltip_text(None);
-        }
-    });
-
-    let click = gtk::GestureClick::new();
-    click.set_button(1);
-    click.set_propagation_phase(gtk::PropagationPhase::Capture);
-    {
-        let buffer = buffer.clone();
-        let view = view.clone();
-        click.connect_pressed(move |controller, n_press, x, y| {
-            let (bx, by) =
-                view.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
-            let iter = view.iter_at_location(bx, by);
-            if n_press == 1 {
-                let state = controller.current_event_state();
-                if state.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
-                    if let Some(iter) = iter {
-                        if let Some(url) = get_url_at_position(&buffer, &iter) {
-                            opener.open(&url);
-                            controller.set_state(gtk::EventSequenceState::Claimed);
-                            return;
-                        }
-                    }
-                }
-            } else if n_press == 2 {
-                // Smart selection: grab the whole semantic token instead of
-                // GTK's default plain-word selection.
-                if let Some(iter) = iter {
-                    if let Some((start, end)) = get_semantic_bounds_at_position(&buffer, &iter) {
-                        buffer.select_range(&start, &end);
-                        controller.set_state(gtk::EventSequenceState::Claimed);
-                        return;
-                    }
-                }
-            }
-            controller.set_state(gtk::EventSequenceState::Denied);
-        });
-    }
-    view.add_controller(click);
-
-    let url_tag = gtk::TextTag::new(Some("url-hover"));
-    url_tag.set_underline(gtk::pango::Underline::Single);
-    buffer.tag_table().add(&url_tag);
-
-    let motion = gtk::EventControllerMotion::new();
-    {
-        let view = view.clone();
-        let buffer = buffer.clone();
-        let tag = url_tag.clone();
-        motion.connect_motion(move |_, x, y| {
-            let (bx, by) =
-                view.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
-            let start = buffer.start_iter();
-            let end = buffer.end_iter();
-            buffer.remove_tag(&tag, &start, &end);
-
-            if let Some(iter) = view.iter_at_location(bx, by) {
-                if let Some((us, ue, target)) = get_osc8_bounds_at_position(&buffer, &iter)
-                    .or_else(|| get_url_bounds_at_position(&buffer, &iter))
-                {
-                    buffer.apply_tag(&tag, &us, &ue);
-                    view.set_tooltip_text(Some(&hyperlink_tooltip(&target)));
-                    view.set_cursor(gtk::gdk::Cursor::from_name("pointer", None).as_ref());
-                    return;
-                }
-            }
-            view.set_tooltip_text(None);
-            view.set_cursor(gtk::gdk::Cursor::from_name("text", None).as_ref());
-        });
-    }
-    {
-        let view = view.clone();
-        let buffer = buffer.clone();
-        let tag = url_tag;
-        motion.connect_leave(move |_| {
-            let start = buffer.start_iter();
-            let end = buffer.end_iter();
-            buffer.remove_tag(&tag, &start, &end);
-            view.set_tooltip_text(None);
-            view.set_cursor(gtk::gdk::Cursor::from_name("text", None).as_ref());
-        });
-    }
-    view.add_controller(motion);
 }
 
 #[cfg(test)]

@@ -4,6 +4,7 @@
 #![cfg(any(not(test), anvil_vte_oracle))]
 #![allow(dead_code)]
 
+mod child_pipe;
 mod composer_geometry;
 mod pane_restore;
 

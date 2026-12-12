@@ -1,6 +1,32 @@
-//! ansi — small ANSI helpers used to build the plain-text shadow
-//! (`BlockData.output`) consumed by search / export / "copy block".
-//! All SGR→TextTag rendering lives in VTE now; see `block_view/blocks.rs`.
+//! ANSI helpers for terminal palette queries and the plain-text output
+//! used by search, export and block copying.
+
+use relm4::gtk::gdk::RGBA;
+
+pub(crate) fn ansi256_to_rgb(idx: u8, palette: &[RGBA; 16]) -> (u8, u8, u8) {
+    match idx {
+        0..=15 => {
+            let c = palette[idx as usize];
+            (
+                (c.red() * 255.0) as u8,
+                (c.green() * 255.0) as u8,
+                (c.blue() * 255.0) as u8,
+            )
+        }
+        16..=231 => {
+            let idx = idx - 16;
+            let levels = [0, 95, 135, 175, 215, 255];
+            let r = levels[(idx / 36) as usize];
+            let g = levels[((idx % 36) / 6) as usize];
+            let b = levels[(idx % 6) as usize];
+            (r, g, b)
+        }
+        232..=255 => {
+            let gray = 8 + (idx - 232) * 10;
+            (gray, gray, gray)
+        }
+    }
+}
 
 pub(crate) fn skip_osc_sequence(bytes: &[u8], mut i: usize) -> usize {
     i += 2;

@@ -69,8 +69,6 @@ mod ime_gate;
 mod native_transcript_scroll;
 mod onboarding;
 mod output_compare;
-#[allow(dead_code)]
-mod palette;
 mod paste_feedback;
 mod prepared_search;
 mod resize_presentation;
@@ -105,8 +103,6 @@ pub(crate) use export::SessionExportFormat;
 pub(crate) use find::*;
 pub(crate) use history::{PaneHistoryInit, BLOCK_HISTORY_PERSIST_OPERATION};
 use onboarding::BlockOnboarding;
-#[allow(unused_imports)]
-pub(crate) use palette::*;
 pub(crate) use scroll::*;
 use selection_hold::SelectionFeedHold;
 pub(crate) use unified_chrome::format_block_duration;
@@ -2099,7 +2095,7 @@ fn build_color_query_reply(config: &Config, dynamic: DynamicColors, kind: ColorK
         ColorKind::Background => config.background,
         ColorKind::Cursor => config.cursor,
         ColorKind::Palette(idx) => {
-            let (r, g, b) = crate::terminal::ansi::ansi256_to_rgb(idx, &config.palette);
+            let (r, g, b) = ansi::ansi256_to_rgb(idx, &config.palette);
             RGBA::new(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0)
         }
     });

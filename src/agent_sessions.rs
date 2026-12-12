@@ -2150,16 +2150,7 @@ impl Manager {
     }
 }
 
-pub(crate) fn show(
-    parent: &impl IsA<gtk::Window>,
-    current_directory: Option<PathBuf>,
-    library: Rc<RefCell<SessionLibraryStore>>,
-    existing: HashSet<RuntimeIdentity>,
-    launch: impl Fn(ResumeRequest) + 'static,
-) {
-    show_inner(parent, current_directory, library, existing, launch, true);
-}
-
+#[cfg(test)]
 fn show_inner(
     parent: &impl IsA<gtk::Window>,
     current_directory: Option<PathBuf>,

@@ -6,7 +6,6 @@
 //! as component Output messages instead of forge's callback-Vec observer model.
 
 use gtk::gdk::RGBA;
-use gtk::gio;
 use gtk::prelude::*;
 use gtk::Orientation;
 use relm4::gtk;
@@ -84,18 +83,6 @@ pub(crate) fn create_terminal(config: &Config) -> Terminal {
     terminal
 }
 
-/// Wrap a terminal in an hbox with a scrollbar on the right side.
-pub(crate) fn wrap_with_scrollbar(terminal: &Terminal) -> gtk::Box {
-    let hbox = gtk::Box::new(Orientation::Horizontal, 0);
-    hbox.set_hexpand(true);
-    hbox.set_vexpand(true);
-    hbox.add_css_class("terminal-box");
-    let scrollbar = gtk::Scrollbar::new(Orientation::Vertical, terminal.vadjustment().as_ref());
-    hbox.append(terminal);
-    hbox.append(&scrollbar);
-    hbox
-}
-
 /// Mount the production VTE/scrollbar grid in its caller-owned pane root.
 /// Widget assembly only: no PTY, child process, signal routing or ownership policy.
 pub(crate) fn mount_terminal_grid(root: &gtk::Box, terminal: &Terminal) -> gtk::Box {
@@ -110,21 +97,6 @@ pub(crate) fn mount_terminal_grid(root: &gtk::Box, terminal: &Terminal) -> gtk::
     grid.append(&scrollbar);
     root.append(&grid);
     grid
-}
-
-pub(crate) fn terminal_working_directory(terminal: &Terminal) -> Option<String> {
-    if let Some(uri) = terminal.current_directory_uri() {
-        let file = gio::File::for_uri(uri.as_str());
-        if let Some(path) = file
-            .path()
-            .map(|p| p.to_string_lossy().to_string())
-            .filter(|s| !s.is_empty())
-        {
-            return Some(path);
-        }
-    }
-    let pid: i32 = unsafe { *terminal.data::<i32>("child-pid")?.as_ref() };
-    jterm_core::process::process_cwd(pid)
 }
 
 pub(crate) use super::legacy_view::setup_terminal_click_handler;

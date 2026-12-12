@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
+use crate::child_pipe::{ChildPipe, PipeControl};
 use adw::prelude::*;
 use relm4::adw;
 use relm4::gtk;
@@ -373,38 +374,6 @@ impl CellPipeControl {
             .get_or_insert_with(std::time::Instant::now);
     }
 
-    fn check(&self) -> io::Result<()> {
-        if self
-            .retired
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .is_some_and(|when| when.elapsed() >= Duration::from_millis(100))
-        {
-            Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "notebook pipe remained open after cell exit",
-            ))
-        } else {
-            Ok(())
-        }
-    }
-
-    fn wrap<T: std::os::fd::AsRawFd>(&self, inner: T) -> io::Result<CellPipe<T>> {
-        let fd = inner.as_raw_fd();
-        // SAFETY: `inner` continues to own fd; only its file status changes.
-        let flags = unsafe { nix::libc::fcntl(fd, nix::libc::F_GETFL) };
-        if flags < 0
-            || unsafe { nix::libc::fcntl(fd, nix::libc::F_SETFL, flags | nix::libc::O_NONBLOCK) }
-                < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(CellPipe {
-            inner,
-            control: self.clone(),
-        })
-    }
-
     fn send_output(
         &self,
         sender: &mpsc::SyncSender<WorkerEvent>,
@@ -444,70 +413,25 @@ impl CellPipeControl {
     }
 }
 
-struct CellPipe<T> {
-    inner: T,
-    control: CellPipeControl,
-}
-
-impl<T: std::os::fd::AsRawFd> CellPipe<T> {
-    fn wait_ready(&self, events: nix::libc::c_short) -> io::Result<()> {
-        self.control.check()?;
-        let mut poll = nix::libc::pollfd {
-            fd: self.inner.as_raw_fd(),
-            events,
-            revents: 0,
-        };
-        // SAFETY: poll points to one live descriptor still owned by `inner`.
-        let result = unsafe { nix::libc::poll(&mut poll, 1, 10) };
-        if result < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
-            }
-        }
-        self.control.check()
-    }
-}
-
-impl<T: Read + std::os::fd::AsRawFd> Read for CellPipe<T> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if buffer.is_empty() {
-            return Ok(0);
-        }
-        loop {
-            self.control.check()?;
-            match self.inner.read(buffer) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    self.wait_ready(nix::libc::POLLIN)?
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                result => return result,
-            }
+impl PipeControl for CellPipeControl {
+    fn check(&self) -> io::Result<()> {
+        if self
+            .retired
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some_and(|when| when.elapsed() >= Duration::from_millis(100))
+        {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "notebook pipe remained open after cell exit",
+            ))
+        } else {
+            Ok(())
         }
     }
 }
 
-impl<T: Write + std::os::fd::AsRawFd> Write for CellPipe<T> {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        if buffer.is_empty() {
-            return Ok(0);
-        }
-        loop {
-            self.control.check()?;
-            match self.inner.write(buffer) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    self.wait_ready(nix::libc::POLLOUT)?
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                result => return result,
-            }
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
-}
+type CellPipe<T> = ChildPipe<T, CellPipeControl>;
 
 fn stream_cell_output<T: Read + std::os::fd::AsRawFd>(
     mut output: CellPipe<T>,
@@ -2273,6 +2197,13 @@ mod pipe_cleanup_tests {
         let error = reader.read(&mut tail).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(1));
+        // Empty I/O is still a no-op on a retired pipe.
+        assert_eq!(reader.read(&mut []).unwrap(), 0);
+        assert_eq!(reader.write(&[]).unwrap(), 0);
+        assert_eq!(
+            reader.write(b"x").unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
         // The peer is still owned and open; timeout did not depend on its EOF.
         writer.write_all(b"still-owned").unwrap();
     }

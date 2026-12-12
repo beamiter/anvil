@@ -1,14 +1,6 @@
-//! Semantic ("smart") double-click selection for finished-block text views.
-//!
-//! GTK's default double-click selects a plain alnum word. This detects the
-//! semantic token under the cursor — URL, path, file:line:col, IPv4, IPv6,
-//! MAC, ISO-8601 timestamp, semver, duration, byte size, percent, git SHA, key=value, quoted string, … — so one double-click grabs the whole unit.
-//! Ported from forge's `block_view/select.rs`.
+//! Regression cases for semantic double-click selection.
 
-use gtk::prelude::*;
-use gtk::TextBuffer;
 use regex::Regex;
-use relm4::gtk;
 use std::sync::LazyLock;
 
 struct Pat {
@@ -146,29 +138,6 @@ fn file_line_is_semver_prefix(line: &str, start: usize, end: usize) -> bool {
     }
     matches!(line.as_bytes().get(end), Some(b'.'))
         && matches!(line.as_bytes().get(end + 1), Some(b'0'..=b'9'))
-}
-
-/// Resolve the semantic token at `iter` to a pair of buffer iters to select.
-pub fn get_semantic_bounds_at_position(
-    buffer: &TextBuffer,
-    iter: &gtk::TextIter,
-) -> Option<(gtk::TextIter, gtk::TextIter)> {
-    let mut line_start = *iter;
-    line_start.set_line_offset(0);
-    let mut line_end = *iter;
-    if !line_end.ends_line() {
-        line_end.forward_to_line_end();
-    }
-    let line_text = buffer.text(&line_start, &line_end, false).to_string();
-    let click_char = iter.line_offset() as usize;
-
-    let (s, e) = semantic_span(&line_text, click_char)?;
-
-    let mut sel_start = line_start;
-    sel_start.forward_chars(s as i32);
-    let mut sel_end = line_start;
-    sel_end.forward_chars(e as i32);
-    Some((sel_start, sel_end))
 }
 
 #[cfg(test)]

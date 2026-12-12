@@ -21,6 +21,7 @@ A11Y = "organism_ui::tests::live_settings_reuse_body_preserve_focus_and_stop_dis
 CONTEXT_QUEUE = "workspace_context_ui::tests::pending_context_additions_preserve_order_capacity_and_cancellation"
 IME_TESTS = {
     CONTEXT_QUEUE,
+    "block_view::focus_restore::tests::popover_reparent_preserves_exact_native_pty_input_owner",
     "block_view::chat::tests::native_ime_commit_cancel_and_independent_ptys",
     "block_view::chat::tests::native_ime_send_button_preserves_composition",
     "block_view::chat::tests::native_chat_passthrough_initial_focus_accepts_composition",

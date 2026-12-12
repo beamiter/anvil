@@ -29,7 +29,7 @@ attach only at the *next* prompt.
 ## What it provides
 
 Each script emits two escape sequence families that anvil parses to drive its
-block view (`src/terminal/ansi.rs`):
+block view (`src/block_view/mod.rs`):
 
 - **OSC 133 (FTCS)** — `;A` at prompt render, `;B` when prompt finishes,
   `;C;id=<id>` when a command starts executing, and

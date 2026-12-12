@@ -47,8 +47,6 @@ regex = "1"
 regex-syntax = "0.8"
 fuzzy-matcher = "0.3"
 unicode-width = "0.2"
-unicode-bidi = "0.3"
-unicode-bidi-mirroring = "0.4"
 io-lifetimes = "3"
 env_logger = "0.11"
 
@@ -58,6 +56,9 @@ jterm_runtime = { version = "0.1.0", features = ["linux-pty"], git = "https://gi
 tokio = { version = "1", default-features = false, features = ["sync"] }
 
 [dev-dependencies]
+# Offline replay tests in src/terminal/grid.rs.
+unicode-bidi = "0.3"
+unicode-bidi-mirroring = "0.4"
 jterm_core = { version = "0.2.0", features = ["session-parity-tests"], git = "https://github.com/beamiter/jterm_core.git", rev = "1d427dad76d4d0bb4255cee8b87820c707b288ec" }
 
 [profile.dev]

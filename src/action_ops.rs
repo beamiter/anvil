@@ -229,6 +229,22 @@ impl AppModel {
         crate::search::parse_find_query(text)
     }
 
+    fn toggle_palette(&mut self, mode: palette::PaletteMode, sender: &ComponentSender<Self>) {
+        self.refresh_workflows_async(sender);
+        let history = self.config.borrow().command_history_path.clone();
+        let live_history = self
+            .active_terminal()
+            .map(TermCtl::command_history)
+            .unwrap_or_default();
+        self.command_palette
+            .emit(dialogs::command_palette::PaletteMsg::Toggle {
+                workflow_target: self.active_pane_id(),
+                mode,
+                history_path: history.map(std::path::PathBuf::from),
+                live_history,
+            });
+    }
+
     pub(crate) fn execute_action(&mut self, action: Action, sender: &ComponentSender<AppModel>) {
         match action {
             Action::NewTab => {
@@ -337,68 +353,14 @@ impl AppModel {
                     self.show_toast(format!("Cannot open Vim9 IDE: {error}"));
                 }
             }
-            Action::ToggleCommandPalette => {
-                self.refresh_workflows_async(sender);
-                let history = self.config.borrow().command_history_path.clone();
-                let live_history = self
-                    .active_terminal()
-                    .map(TermCtl::command_history)
-                    .unwrap_or_default();
-                self.command_palette
-                    .emit(dialogs::command_palette::PaletteMsg::Toggle {
-                        workflow_target: self.workflow_target_pane(),
-                        // Match Forge's command center: the default entry point
-                        // searches actions, history, workflows and AI together.
-                        // Prefixes still narrow the same surface immediately.
-                        mode: palette::PaletteMode::All,
-                        history_path: history.map(std::path::PathBuf::from),
-                        live_history,
-                    });
-            }
-            Action::OpenPalette => {
-                self.refresh_workflows_async(sender);
-                let history = self.config.borrow().command_history_path.clone();
-                let live_history = self
-                    .active_terminal()
-                    .map(TermCtl::command_history)
-                    .unwrap_or_default();
-                self.command_palette
-                    .emit(dialogs::command_palette::PaletteMsg::Toggle {
-                        workflow_target: self.workflow_target_pane(),
-                        mode: palette::PaletteMode::All,
-                        history_path: history.map(std::path::PathBuf::from),
-                        live_history,
-                    });
+            Action::ToggleCommandPalette | Action::OpenPalette => {
+                self.toggle_palette(palette::PaletteMode::All, sender);
             }
             Action::OpenHistoryPalette => {
-                self.refresh_workflows_async(sender);
-                let history = self.config.borrow().command_history_path.clone();
-                let live_history = self
-                    .active_terminal()
-                    .map(TermCtl::command_history)
-                    .unwrap_or_default();
-                self.command_palette
-                    .emit(dialogs::command_palette::PaletteMsg::Toggle {
-                        workflow_target: self.workflow_target_pane(),
-                        mode: palette::PaletteMode::History,
-                        history_path: history.map(std::path::PathBuf::from),
-                        live_history,
-                    });
+                self.toggle_palette(palette::PaletteMode::History, sender);
             }
             Action::OpenWorkflows => {
-                self.refresh_workflows_async(sender);
-                let history = self.config.borrow().command_history_path.clone();
-                let live_history = self
-                    .active_terminal()
-                    .map(TermCtl::command_history)
-                    .unwrap_or_default();
-                self.command_palette
-                    .emit(dialogs::command_palette::PaletteMsg::Toggle {
-                        workflow_target: self.workflow_target_pane(),
-                        mode: palette::PaletteMode::Workflows,
-                        history_path: history.map(std::path::PathBuf::from),
-                        live_history,
-                    });
+                self.toggle_palette(palette::PaletteMode::Workflows, sender);
             }
             Action::AsciiOrganismHello => {
                 self.greet_ascii_organism(self.active_pane_id());

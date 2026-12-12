@@ -194,11 +194,11 @@ impl Stage {
         let stage = self.clone();
         let canvas = canvas.downgrade();
         gtk::glib::timeout_add_local(interval, move || {
-            if !stage
+            if stage
                 .active
                 .borrow()
                 .as_ref()
-                .is_some_and(|active| active.started == started)
+                .is_none_or(|active| active.started != started)
             {
                 return gtk::glib::ControlFlow::Break;
             }

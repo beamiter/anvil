@@ -270,15 +270,18 @@ for test_name in "${tests[@]}"; do
         fixture_a11y="test"
     fi
     fixture_im_module="${GTK_IM_MODULE-}"
-    if [[ "${test_name}" == block_view::chat::tests::native_ime_commit_cancel_and_independent_ptys || "${test_name}" == block_view::chat::tests::native_ime_send_button_preserves_composition || "${test_name}" == block_view::chat::tests::native_chat_passthrough_initial_focus_accepts_composition || "${test_name}" == block_view::chat::tests::native_ime_initial_and_returning_stack_tab_keep_same_owner ]]; then
-        fixture_im_module=simple
-    fi
-    if [[ "${test_name}" == block_view::focus_restore::tests::popover_reparent_preserves_exact_native_pty_input_owner ]]; then
-        fixture_im_module=simple
-    fi
+    case "${test_name}" in
+        block_view::chat::tests::native_ime_commit_cancel_and_independent_ptys|\
+        block_view::chat::tests::native_ime_send_button_preserves_composition|\
+        block_view::chat::tests::native_chat_passthrough_initial_focus_accepts_composition|\
+        block_view::chat::tests::native_ime_initial_and_returning_stack_tab_keep_same_owner|\
+        block_view::focus_restore::tests::popover_reparent_preserves_exact_native_pty_input_owner|\
+        workspace_context_ui::tests::pending_context_additions_preserve_order_capacity_and_cancellation)
+            fixture_im_module=simple
+            ;;
+    esac
     fixture_g_debug="${G_DEBUG-}"
     if [[ "${test_name}" == workspace_context_ui::tests::pending_context_additions_preserve_order_capacity_and_cancellation ]]; then
-        fixture_im_module=simple
         fixture_g_debug="${fixture_g_debug:+$fixture_g_debug,}fatal-warnings"
     fi
     G_DEBUG="${fixture_g_debug}" GTK_IM_MODULE="${fixture_im_module}" GTK_A11Y="${fixture_a11y}" run_case "${test_name}" \

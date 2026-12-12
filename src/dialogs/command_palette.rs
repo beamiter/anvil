@@ -947,7 +947,7 @@ mod tests {
             3
         );
         for message in [
-            "Search(generation,",
+            "sender.input(PaletteMsg::Search(generation))",
             "AcceptSelected(generation)",
             "Move(generation,",
             "Close(generation)",

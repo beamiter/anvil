@@ -19,6 +19,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use crate::child_pipe::{ChildPipe, PipeControl};
 use crate::config::RemoteHost;
 use crate::file_tree::FileEntry;
 
@@ -2021,7 +2022,9 @@ impl PipeDeadline {
         // Leave a short drain window for bytes already in the kernel pipes.
         *self.retired.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
     }
+}
 
+impl PipeControl for PipeDeadline {
     fn check(&self) -> io::Result<()> {
         let retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
         if std::time::Instant::now() >= *self.deadline.lock().unwrap_or_else(|e| e.into_inner())
@@ -2034,88 +2037,9 @@ impl PipeDeadline {
         }
         Ok(())
     }
-
-    fn wrap<T: std::os::fd::AsRawFd>(&self, inner: T) -> io::Result<DeadlinePipe<T>> {
-        let fd = inner.as_raw_fd();
-        // SAFETY: fd remains owned by `inner`; only its file status changes.
-        let flags = unsafe { nix::libc::fcntl(fd, nix::libc::F_GETFL) };
-        if flags < 0
-            || unsafe { nix::libc::fcntl(fd, nix::libc::F_SETFL, flags | nix::libc::O_NONBLOCK) }
-                < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(DeadlinePipe {
-            inner,
-            control: self.clone(),
-        })
-    }
 }
 
-struct DeadlinePipe<T> {
-    inner: T,
-    control: PipeDeadline,
-}
-
-impl<T: std::os::fd::AsRawFd> DeadlinePipe<T> {
-    fn wait_ready(&self, events: nix::libc::c_short) -> io::Result<()> {
-        self.control.check()?;
-        let mut poll = nix::libc::pollfd {
-            fd: self.inner.as_raw_fd(),
-            events,
-            revents: 0,
-        };
-        // A short bounded poll also observes retire/cancel without a wake pipe.
-        let result = unsafe { nix::libc::poll(&mut poll, 1, 10) };
-        if result < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
-            }
-        }
-        self.control.check()
-    }
-}
-
-impl<T: Read + std::os::fd::AsRawFd> Read for DeadlinePipe<T> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if buffer.is_empty() {
-            return Ok(0);
-        }
-        loop {
-            self.control.check()?;
-            match self.inner.read(buffer) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    self.wait_ready(nix::libc::POLLIN)?
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                result => return result,
-            }
-        }
-    }
-}
-
-impl<T: Write + std::os::fd::AsRawFd> Write for DeadlinePipe<T> {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        if buffer.is_empty() {
-            return Ok(0);
-        }
-        loop {
-            self.control.check()?;
-            match self.inner.write(buffer) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    self.wait_ready(nix::libc::POLLOUT)?
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                result => return result,
-            }
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
-}
+type DeadlinePipe<T> = ChildPipe<T, PipeDeadline>;
 
 /// Kill the child and (Unix) its whole process group, which it was made to
 /// lead at spawn: one signal reaps the probe and every descendant that did
