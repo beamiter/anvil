@@ -8317,6 +8317,28 @@ mod chat_geometry_tests {
                 }
             }
             if !mode.is_unified() {
+                // Reflowing a short command must not push the previous card
+                // off screen by reserving the entire PTY grid for its output.
+                terminal.feed(b"\x1b[2J\x1b[Hone\r\ntwo\r\nthree");
+                settle();
+                for width in [640, 760] {
+                    window.set_default_size(width, 480);
+                    settle();
+                    for state in [BlockState::CollectingOutput, BlockState::PostCommand] {
+                        let grid = active
+                            .layout_shared(&terminal, window.width(), 400, state, false)
+                            .unwrap();
+                        terminal.resize(grid.0, grid.1).unwrap();
+                        settle();
+                        let (_, top, _, cell_height) = terminal.cell_metrics();
+                        let visible = active.live_visible_height_px();
+                        assert!(visible >= live_rows_height_px(cell_height, 3, top * 2));
+                        assert!(
+                            visible < live_rows_height_px(cell_height, i64::from(grid.1), top * 2)
+                        );
+                        assert_eq!(pty.test_slave_winsize(), grid);
+                    }
+                }
                 terminal.update_theme(&config, 1.45);
                 let layout = |state| {
                     active

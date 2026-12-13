@@ -342,6 +342,11 @@ impl SharedActiveTerminal {
             return 0;
         };
         let (y, height) = screen.line_yrange(&last);
+        // During reflow GTK can report the end of the entire buffer as y
+        // for an unmeasured row. Keep the cell-based height until it settles.
+        if height <= 0 {
+            return 0;
+        }
         y + height + screen.top_margin() + screen.bottom_margin()
     }
 
