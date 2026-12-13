@@ -2,11 +2,11 @@
 use super::{Ink, Pose, Size, Stage};
 
 impl Stage {
-    fn text(&mut self, x: isize, y: isize, text: &str) {
+    pub(super) fn text(&mut self, x: isize, y: isize, text: &str) {
         self.paint(x, y, text, Ink::Effect);
     }
 
-    fn dim(&mut self, x: isize, y: isize, text: &str) {
+    pub(super) fn dim(&mut self, x: isize, y: isize, text: &str) {
         self.paint(x, y, text, Ink::Dim);
     }
 

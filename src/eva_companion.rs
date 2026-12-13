@@ -1,8 +1,12 @@
+use relm4::adw::StyleManager;
 use relm4::gtk;
 #[path = "gtk_close.rs"]
 mod close_rules;
 #[path = "gtk_expression_stage.rs"]
 mod expression_stage;
+#[path = "gtk_resident_layout.rs"]
+mod resident_layout;
+use resident_layout::Tier;
 #[path = "gtk_latency_trace.rs"]
 mod latency_trace;
 #[path = "eva_companion_scope.rs"]
@@ -437,24 +441,12 @@ struct State {
     blocked: bool,
     geometry: (i32, i32, bool, i32, i32, i32, i32),
     last_exclusions: Vec<Rect>,
-    compact: bool,
+    tier: Tier,
     high_contrast: bool,
     on_light: bool,
-    frame: Option<atlas::Frame>,
-    compact_frame: Option<atlas::Frame>,
-    compact_art_markup: String,
-    compact_large_markup: String,
-    compact_large: bool,
-    compact_animated: bool,
     resident_visible: bool,
     resident_owner: Option<(u64, u64, u64, u64, u64)>,
     resident_style: Option<(atlas::Skin, atlas::Motion, bool, bool)>,
-    full_markup: String,
-    compact_markup: String,
-    compact_work_markup: String,
-    compact_work: bool,
-    pango_serial: u32,
-    pango_context_id: usize,
     revision: u64,
     latency: Option<latency_trace::Trace>,
     pending_frames: crate::gtk_presentation::PendingFrames<FrameDomain>,
@@ -767,24 +759,12 @@ fn install_bound(
         blocked: false,
         geometry: (0, 0, false, 0, 0, 0, 0),
         last_exclusions: Vec::new(),
-        compact: false,
+        tier: Tier::Full,
         high_contrast: false,
         on_light: false,
-        frame: None,
-        compact_frame: None,
-        compact_art_markup: String::new(),
-        compact_large_markup: String::new(),
-        compact_large: false,
-        compact_animated: false,
         resident_visible: false,
         resident_owner: None,
         resident_style: None,
-        full_markup: String::new(),
-        compact_markup: String::new(),
-        compact_work_markup: String::new(),
-        compact_work: false,
-        pango_serial: 0,
-        pango_context_id: 0,
         revision: 0,
         latency: latency_trace::Trace::requested(),
         pending_frames: crate::gtk_presentation::PendingFrames::default(),
@@ -821,11 +801,13 @@ fn install_bound(
     controls.add_css_class("eva-companion-card");
     let dock = work_dock::WorkDock::install(window, overlay, &menu, &controls, wake.clone());
     let status = gtk::Label::new(Some("Eva connecting — shared body hidden"));
+    status.add_css_class("eva-connection");
+    status.set_xalign(0.);
     status.set_wrap(true);
     status.set_max_width_chars(42);
     controls.append(&status);
     let expression_stage =
-        expression_stage::Stage::attach(&controls, window, overlay, &clip, &state);
+        expression_stage::Stage::attach(&controls, window, overlay, &clip, &dock, &state);
     let owner_diagnostics =
         work_controls::OwnerDiagnosticsControls::attach(&controls, window, &state);
     let ask_controls = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -1148,6 +1130,7 @@ fn install_bound(
         });
     }
     let send = gtk::Button::with_label("Send");
+    send.add_css_class("eva-send");
     send.set_valign(gtk::Align::Start);
     row.append(&send);
     ask_controls.append(&row);
@@ -1673,11 +1656,9 @@ fn install_bound(
             overlay.connect_unmap(changed);
         }
     }
-    let mut full_layout = body.create_pango_layout(None);
-    let mut compact_layout = body.create_pango_layout(None);
-    let mut compact_work_layout = body.create_pango_layout(None);
-    let mut compact_art_layout = body.create_pango_layout(None);
-    let mut compact_large_layout = body.create_pango_layout(None);
+    let mut measurements = resident_layout::Measurements::new(&body);
+    let mut resident = host::expressions::LiveBody::default();
+    let mut held_position = false;
     let mut menu_tooltip = "Open Eva companion".to_owned();
     let window = window.downgrade();
     let overlay = overlay.downgrade();
@@ -2668,8 +2649,7 @@ fn install_bound(
             body.set_visible(false);
             status.set_text("Eva hidden — unsupported pose");
             s.next = None;
-            s.frame = None;
-            s.compact_frame = None;
+            resident.clear();
             s.resident_visible = false;
             body.set_tooltip_text(None);
             body.update_property(&[gtk::accessible::Property::Label("")]);
@@ -2681,7 +2661,8 @@ fn install_bound(
             return gtk::glib::ControlFlow::Continue;
         };
         let work_pose = s.client.gate.work_pose();
-        let previous_work_pose = s.last_resident_pose.and_then(|(_, work)| work);
+        let current_position = s.client.gate.holds_work_position();
+        let previous_position = std::mem::replace(&mut held_position, current_position);
         let pose_changed = {
             let State {
                 last_resident_pose,
@@ -2733,62 +2714,9 @@ fn install_bound(
         );
         let style_changed = s.resident_style != Some(style);
         s.resident_style = Some(style);
-        let semantic_changed = pose_changed || owner_changed || style_changed;
-        let due = s.next.is_some_and(|deadline| now >= deadline);
-        let active = s.resident_visible && !expression_updates.is_active();
-        // Inactive fixed grids retain measured bounds. Only visible artwork
-        // advances its sampler and frame deadline.
-        let mut sampled = (s.frame.is_none(), s.compact_frame.is_none());
-        if active && (semantic_changed || due) {
-            sampled.0 |= !s.compact_animated;
-            sampled.1 |= s.compact_animated;
-        }
-        let mut paint_changed = sampled.0 || sampled.1 || semantic_changed;
-        if paint_changed {
-            refresh_resident_body(
-                &mut s,
-                request,
-                work_pose,
-                (
-                    &full_layout,
-                    &compact_art_layout,
-                    &compact_layout,
-                    &compact_work_layout,
-                    &compact_large_layout,
-                ),
-                sampled,
-                semantic_changed,
-            );
-        }
-        let context = body.pango_context();
-        let context_id = context.as_ptr() as usize;
-        if context_id != s.pango_context_id {
-            full_layout = body.create_pango_layout(None);
-            compact_layout = body.create_pango_layout(None);
-            compact_work_layout = body.create_pango_layout(None);
-            compact_art_layout = body.create_pango_layout(None);
-            compact_large_layout = body.create_pango_layout(None);
-            compact_large_layout.set_markup(&s.compact_large_markup);
-            compact_art_layout.set_markup(&s.compact_art_markup);
-            full_layout.set_markup(&s.full_markup);
-            compact_layout.set_markup(&s.compact_markup);
-            compact_work_layout.set_markup(&s.compact_work_markup);
-            s.pango_context_id = context_id;
-        }
-        let serial = context.serial();
-        if serial != s.pango_serial {
-            full_layout.context_changed();
-            compact_layout.context_changed();
-            compact_work_layout.context_changed();
-            compact_art_layout.context_changed();
-            compact_large_layout.context_changed();
-            s.pango_serial = serial;
-        }
-        let full_size = measured_extent(&full_layout);
-        let compact_size = measured_extent(&compact_layout);
-        let compact_work_size = measured_extent(&compact_work_layout);
-        let compact_art_size = measured_extent(&compact_art_layout);
-        let compact_large_size = padded_extent(measured_extent(&compact_large_layout), 8);
+        // Size the fixed grids without sampling every representation. A
+        // resize keeps the action's epoch and only replaces its glyphs.
+        let sizes = measurements.sizes(&body, s.skin, work_pose);
         let size = (overlay.width(), overlay.height());
         let dock_open = dock.is_open();
         let dock_bounds = dock.body_exclusion();
@@ -2842,18 +2770,11 @@ fn install_bound(
             });
         }
         let placement = if !blocked && window.is_mapped() && overlay.is_mapped() {
-            let preferred = resident_body_placement(
-                size,
-                &exclusions,
-                full_size,
-                [compact_large_size, compact_art_size],
-                compact_size,
-                compact_work_size,
-                work_pose.is_some(),
-            );
+            let preferred =
+                resident_layout::preferred(size, &exclusions, sizes, work_pose.is_some());
             let previous = task_cue_continues(
-                previous_work_pose,
-                work_pose,
+                previous_position,
+                current_position,
                 s.resident_visible && body.is_visible() && body.is_mapped(),
                 owner_changed,
                 s.pending_recall,
@@ -2866,64 +2787,29 @@ fn install_bound(
                         width: s.geometry.5 as f64,
                         height: s.geometry.6 as f64,
                     },
-                    s.compact,
-                    s.compact_work,
-                    s.compact_animated,
-                    s.compact_large,
+                    s.tier,
                 )
             });
-            retain_task_placement(
-                size,
-                &exclusions,
-                [
-                    full_size,
-                    compact_large_size,
-                    compact_art_size,
-                    compact_work_size,
-                    compact_size,
-                ],
-                previous,
-                preferred,
-            )
+            resident_layout::retain(size, &exclusions, sizes, previous, preferred)
         } else {
             None
         };
         if size != (s.geometry.0, s.geometry.1) || exclusions != s.last_exclusions {
-            log::debug!(target: "eva_native_geometry", "viewport={size:?} grids={:?} blocked={blocked} regions={} placement={placement:?} exclusions={exclusions:?}", [full_size, compact_large_size, compact_art_size, compact_work_size, compact_size], exclusions.len());
+            log::debug!(target: "eva_native_geometry", "viewport={size:?} grids={sizes:?} blocked={blocked} regions={} placement={placement:?} exclusions={exclusions:?}", exclusions.len());
         }
         let safe = placement.is_some();
-        let (candidate, compact, compact_work, compact_animated, compact_large) = placement
-            .unwrap_or((
-                Rect {
-                    x: 0.,
-                    y: 0.,
-                    width: 1.,
-                    height: 1.,
-                },
-                false,
-                false,
-                false,
-                false,
-            ));
+        let (candidate, tier) = placement.unwrap_or((
+            Rect {
+                x: 0.,
+                y: 0.,
+                width: 1.,
+                height: 1.,
+            },
+            Tier::Full,
+        ));
         let on_light = safe && light_surface(overlay.upcast_ref(), &overlay, candidate);
-        if on_light != s.on_light {
-            s.on_light = on_light;
-            refresh_resident_body(
-                &mut s,
-                request,
-                work_pose,
-                (
-                    &full_layout,
-                    &compact_art_layout,
-                    &compact_layout,
-                    &compact_work_layout,
-                    &compact_large_layout,
-                ),
-                (false, false),
-                true,
-            );
-            paint_changed = true;
-        }
+        let surface_changed = on_light != s.on_light;
+        s.on_light = on_light;
         let layout = (
             size.0,
             size.1,
@@ -2933,19 +2819,11 @@ fn install_bound(
             candidate.width as i32,
             candidate.height as i32,
         );
-        let mode_changed = s.compact != compact
-            || s.compact_work != compact_work
-            || s.compact_animated != compact_animated
-            || s.compact_large != compact_large;
-        if mode_changed {
-            s.compact = compact;
-            s.compact_work = compact_work;
-            s.compact_animated = compact_animated;
-            s.compact_large = compact_large;
-        }
+        let mode_changed = s.tier != tier;
+        s.tier = tier;
         clip.set_margin_start(candidate.x.max(0.) as i32);
         clip.set_margin_top(candidate.y.max(0.) as i32);
-        clip.set_inset(if compact_large { 8 } else { 0 });
+        clip.set_inset(tier.inset());
         clip.set_bounds(
             candidate.width.ceil() as i32,
             candidate.height.ceil() as i32,
@@ -2978,6 +2856,7 @@ fn install_bound(
         }
         let visible = safe && s.client.gate.token().is_some() && !expression_updates.is_active();
         if !visible {
+            resident.clear();
             hide_resident_body(&mut s, &body, notice_menu.upgrade().as_ref(), &menu_tooltip);
             s.queue_presentation_probe(&overlay, false, now);
             return gtk::glib::ControlFlow::Continue;
@@ -3001,89 +2880,58 @@ fn install_bound(
         let was_visible = s.resident_visible && body.is_visible();
         let activated = activate_resident_clock(&mut s.started, was_visible, now);
         if activated {
-            if request.elapsed_ms != 0 {
-                sampled = (false, false);
-            }
             request.elapsed_ms = 0;
+            resident.clear();
         }
-        let selected = (!compact_animated, compact_animated);
-        let refresh_selected = (activated || mode_changed)
-            && ((selected.0 && !sampled.0) || (selected.1 && !sampled.1));
-        if refresh_selected {
-            refresh_resident_body(
-                &mut s,
-                request,
-                work_pose,
-                (
-                    &full_layout,
-                    &compact_art_layout,
-                    &compact_layout,
-                    &compact_work_layout,
-                    &compact_large_layout,
-                ),
-                selected,
-                false,
-            );
-            sampled.0 |= selected.0;
-            sampled.1 |= selected.1;
-            paint_changed = true;
-        }
-        s.resident_visible = true;
-        if (selected.0 && sampled.0) || (selected.1 && sampled.1) {
-            s.next = resident_deadline(
-                s.frame.as_ref(),
-                s.compact_frame.as_ref(),
-                compact,
-                compact_animated,
-                now,
-            );
-        } else if compact && !compact_animated {
-            s.next = None;
-        }
-        if let Some(menu) = notice_menu.upgrade() {
-            let frame = if compact_animated {
-                s.compact_frame.as_ref()
-            } else {
-                s.frame.as_ref()
-            };
-            let tooltip = resident_tooltip(
-                &menu_tooltip,
-                frame.map(|frame| frame.accessible_label.as_str()),
-            );
-            if menu.tooltip_text().as_deref() != Some(tooltip.as_str()) {
-                menu.set_tooltip_text(Some(&tooltip));
-                menu.update_property(&[gtk::accessible::Property::Label(&tooltip)]);
+        // A sketch has a frozen silhouette. Sample only a still label,
+        // including when there is no safe room for the visible caption.
+        let grid = tier.grid().unwrap_or_else(|| {
+            request.motion = atlas::Motion::Static;
+            host::expressions::BodyGrid::Mini
+        });
+        let revision = resident.glyph_revision();
+        let changed =
+            resident.update_grid(request, work_pose, grid, s.client.gate.local_calm_idle());
+        let frame = resident.frame().expect("known visible resident pose");
+        let redraw = activated
+            || revision != resident.glyph_revision()
+            || mode_changed
+            || style_changed
+            || surface_changed;
+        if redraw {
+            let text = tier.markup(frame, s.skin, work_pose, s.high_contrast, on_light);
+            if !measurements.fits(tier, &text) {
+                hide_resident_body(&mut s, &body, notice_menu.upgrade().as_ref(), &menu_tooltip);
+                s.queue_presentation_probe(&overlay, false, now);
+                s.wake.notify();
+                return gtk::glib::ControlFlow::Continue;
             }
-        }
-        if paint_changed || !body.is_visible() || mode_changed {
-            let text = if compact_large {
-                &s.compact_large_markup
-            } else if compact_animated {
-                &s.compact_art_markup
-            } else if compact_work {
-                &s.compact_work_markup
-            } else if compact {
-                &s.compact_markup
-            } else {
-                &s.full_markup
-            };
-            if body.label() != *text {
+            if body.label() != text {
                 if animation_due && body.is_mapped() && !mode_changed {
                     if let Some(trace) = &s.latency {
                         trace.animation_submitted();
                     }
                 }
-                body.set_markup(text);
+                body.set_markup(&text);
             }
-            let frame = if compact_animated {
-                s.compact_frame.as_ref()
-            } else {
-                s.frame.as_ref()
-            };
-            if let Some(frame) = frame {
-                body.set_tooltip_text(Some(&frame.accessible_label));
-                body.update_property(&[gtk::accessible::Property::Label(&frame.accessible_label)]);
+        }
+        s.resident_visible = true;
+        s.next = resident_deadline(frame, tier, s.started, request.elapsed_ms);
+        let label = host::expressions::display_label(frame);
+        if let Some(menu) = notice_menu.upgrade() {
+            let tooltip = resident_tooltip(&menu_tooltip, Some(label));
+            if menu.tooltip_text().as_deref() != Some(tooltip.as_str()) {
+                menu.set_tooltip_text(Some(&tooltip));
+                menu.update_property(&[gtk::accessible::Property::Label(&tooltip)]);
             }
+        }
+        if changed || redraw || !body.is_visible() {
+            if body.tooltip_text().as_deref() != Some(label) {
+                body.set_tooltip_text(Some(label));
+            }
+            // GtkLabel replaces its accessible name with the raw character
+            // grid on set_markup, even when the tooltip hasn't changed.
+            body.update_property(&[gtk::accessible::Property::Label(label)]);
             body.set_visible(true);
         }
         if body.is_mapped() {
@@ -3142,82 +2990,6 @@ fn install_bound(
 #[cfg(test)]
 use crate::eva_companion_paint::markup;
 
-fn refresh_resident_body(
-    state: &mut State,
-    request: atlas::Request,
-    work: Option<host::TaskStatus>,
-    layouts: (
-        &gtk::pango::Layout,
-        &gtk::pango::Layout,
-        &gtk::pango::Layout,
-        &gtk::pango::Layout,
-        &gtk::pango::Layout,
-    ),
-    sample: (bool, bool),
-    repaint: bool,
-) {
-    let local_calm_idle = state.client.gate.local_calm_idle();
-    if sample.0 {
-        state.frame = host::expressions::sample_body(request, work, false, local_calm_idle);
-    }
-    if sample.1 {
-        state.compact_frame = host::expressions::sample_body(request, work, true, local_calm_idle);
-    }
-    if sample.0 || repaint {
-        if let Some(frame) = state.frame.as_ref() {
-            let next = crate::eva_companion_paint::markup_on_surface(
-                frame,
-                state.skin,
-                state.high_contrast,
-                state.on_light,
-            );
-            if state.full_markup != next {
-                layouts.0.set_markup(&next);
-                state.full_markup = next;
-            }
-        }
-    }
-    if sample.1 || repaint {
-        if let Some(frame) = state.compact_frame.as_ref() {
-            let next = crate::eva_companion_paint::markup_on_surface(
-                frame,
-                state.skin,
-                state.high_contrast,
-                state.on_light,
-            );
-            if state.compact_art_markup != next {
-                layouts.1.set_markup(&next);
-                state.compact_art_markup = next;
-            }
-            let larger = crate::eva_companion_paint::markup_on_surface_at_size(
-                frame,
-                state.skin,
-                state.high_contrast,
-                state.on_light,
-                9000,
-            );
-            if state.compact_large_markup != larger {
-                layouts.4.set_markup(&larger);
-                state.compact_large_markup = larger;
-            }
-        }
-    }
-    if repaint || state.compact_markup.is_empty() {
-        let sketch = compact_body_markup(state.skin, None, state.high_contrast, state.on_light);
-        let sketch_work =
-            compact_body_markup(state.skin, work, state.high_contrast, state.on_light);
-        for (current, next, layout) in [
-            (&mut state.compact_markup, sketch, layouts.2),
-            (&mut state.compact_work_markup, sketch_work, layouts.3),
-        ] {
-            if *current != next {
-                layout.set_markup(&next);
-                *current = next;
-            }
-        }
-    }
-}
-
 fn update_resident_owner(
     previous: &mut Option<(u64, u64, u64, u64, u64)>,
     visible: &mut bool,
@@ -3244,22 +3016,15 @@ fn activate_resident_clock(started: &mut Instant, was_visible: bool, now: Instan
 }
 
 fn resident_deadline(
-    full: Option<&atlas::Frame>,
-    compact: Option<&atlas::Frame>,
-    small: bool,
-    animated: bool,
-    now: Instant,
+    frame: &atlas::Frame,
+    tier: Tier,
+    started: Instant,
+    elapsed_ms: u64,
 ) -> Option<Instant> {
-    let frame = if animated {
-        compact
-    } else if small {
-        None
-    } else {
-        full
-    };
-    frame
-        .and_then(|frame| frame.next_frame_in_ms)
-        .map(|ms| now + Duration::from_millis(ms.max(1)))
+    tier.grid()?;
+    started.checked_add(Duration::from_millis(
+        elapsed_ms.saturating_add(frame.next_frame_in_ms?),
+    ))
 }
 
 fn hide_current_resident(state: &mut State) {
@@ -3320,92 +3085,16 @@ fn padded_extent(size: (i32, i32), inset: i32) -> (i32, i32) {
     )
 }
 
-fn resident_body_placement(
-    size: (i32, i32),
-    exclusions: &[Rect],
-    full: (i32, i32),
-    compact_art: [(i32, i32); 2],
-    sketch: (i32, i32),
-    sketch_work: (i32, i32),
-    has_work: bool,
-) -> Option<(Rect, bool, bool, bool, bool)> {
-    let mut attempted = Vec::with_capacity(5);
-    for (dimensions, small, work, animated, large) in [
-        (full, false, false, false, false),
-        (compact_art[0], true, false, true, true),
-        (compact_art[1], true, false, true, false),
-        (sketch_work, true, has_work, false, false),
-        (sketch, true, false, false, false),
-    ] {
-        if attempted.contains(&dimensions) {
-            continue;
-        }
-        attempted.push(dimensions);
-        if let Some(bounds) = safe_size(size, exclusions, dimensions) {
-            return Some((bounds, small, work, animated, large));
-        }
-    }
-    None
-}
 fn task_cue_continues(
-    previous: Option<host::TaskStatus>,
-    current: Option<host::TaskStatus>,
+    previous: bool,
+    current: bool,
     visible: bool,
     owner_changed: bool,
     recalling: bool,
 ) -> bool {
-    previous.is_some() && current.is_some() && visible && !owner_changed && !recalling
+    previous && current && visible && !owner_changed && !recalling
 }
 
-fn retain_task_placement(
-    size: (i32, i32),
-    exclusions: &[Rect],
-    dimensions: [(i32, i32); 5],
-    previous: Option<(Rect, bool, bool, bool, bool)>,
-    preferred: Option<(Rect, bool, bool, bool, bool)>,
-) -> Option<(Rect, bool, bool, bool, bool)> {
-    let preferred = preferred?;
-    let Some((anchor, small, work, animated, large)) = previous else {
-        return Some(preferred);
-    };
-    let tier = match (small, work, animated, large) {
-        (false, false, false, false) => 0,
-        (true, false, true, true) => 1,
-        (true, false, true, false) => 2,
-        (true, true, false, false) => 3,
-        (true, false, false, false) => 4,
-        _ => return Some(preferred),
-    };
-    // A plain sketch must give way to a representation with a visible task cue.
-    if tier == 4 && (!preferred.1 || preferred.2 || preferred.3) {
-        return Some(preferred);
-    }
-    let (width, height) = dimensions[tier];
-    let bounds = Rect {
-        x: anchor.x,
-        y: anchor.y,
-        width: width as f64,
-        height: height as f64,
-    };
-    let viewport = Rect {
-        x: 0.,
-        y: 0.,
-        width: size.0 as f64,
-        height: size.1 as f64,
-    };
-    if viewport.valid()
-        && bounds.valid()
-        && viewport.contains(bounds)
-        && exclusions.len() <= host::MAX_REGIONS
-        && exclusions
-            .iter()
-            .all(|region| region.valid() && !region.overlaps(bounds))
-    {
-        Some((bounds, small, work, animated, large))
-    } else {
-        Some(preferred)
-    }
-}
 fn update_resident_clock(
     previous: &mut Option<(atlas::Pose, Option<host::TaskStatus>)>,
     started: &mut Instant,
@@ -6070,37 +5759,12 @@ mod tests {
 
     #[test]
     fn task_anchor_continuity_requires_the_same_visible_owner_and_real_cues() {
-        use host::TaskStatus::{Running, Succeeded};
-        assert!(task_cue_continues(
-            Some(Running),
-            Some(Succeeded),
-            true,
-            false,
-            false
-        ));
-        assert!(!task_cue_continues(None, Some(Running), true, false, false));
-        assert!(!task_cue_continues(Some(Running), None, true, false, false));
-        assert!(!task_cue_continues(
-            Some(Running),
-            Some(Succeeded),
-            false,
-            false,
-            false
-        ));
-        assert!(!task_cue_continues(
-            Some(Running),
-            Some(Succeeded),
-            true,
-            true,
-            false
-        ));
-        assert!(!task_cue_continues(
-            Some(Running),
-            Some(Succeeded),
-            true,
-            false,
-            true
-        ));
+        assert!(task_cue_continues(true, true, true, false, false));
+        assert!(!task_cue_continues(false, true, true, false, false));
+        assert!(!task_cue_continues(true, false, true, false, false));
+        assert!(!task_cue_continues(true, true, false, false, false));
+        assert!(!task_cue_continues(true, true, true, true, false));
+        assert!(!task_cue_continues(true, true, true, false, true));
     }
 
     #[test]
@@ -6112,10 +5776,7 @@ mod tests {
                 width: 90.,
                 height: 66.,
             },
-            true,
-            false,
-            true,
-            false,
+            Tier::Compact,
         );
         let full = (
             Rect {
@@ -6124,21 +5785,25 @@ mod tests {
                 width: 222.,
                 height: 236.,
             },
-            false,
-            false,
-            false,
-            false,
+            Tier::Full,
         );
-        let sizes = [(222, 236), (131, 100), (90, 66), (52, 57), (52, 43)];
+        let sizes = [
+            (222, 236),
+            (131, 100),
+            (90, 66),
+            (53, 44),
+            (52, 57),
+            (52, 43),
+        ];
         assert_eq!(
-            retain_task_placement((800, 600), &[], sizes, Some(old), Some(full)),
+            resident_layout::retain((800, 600), &[], sizes, Some(old), Some(full)),
             Some(old)
         );
         assert_eq!(
-            retain_task_placement((800, 600), &[], sizes, None, Some(full)),
+            resident_layout::retain((800, 600), &[], sizes, None, Some(full)),
             Some(full)
         );
-        assert!(retain_task_placement((800, 600), &[], sizes, Some(old), None).is_none());
+        assert!(resident_layout::retain((800, 600), &[], sizes, Some(old), None).is_none());
     }
 
     #[test]
@@ -6150,10 +5815,7 @@ mod tests {
                 width: 90.,
                 height: 66.,
             },
-            true,
-            false,
-            true,
-            false,
+            Tier::Compact,
         );
         let full = (
             Rect {
@@ -6162,13 +5824,17 @@ mod tests {
                 width: 222.,
                 height: 236.,
             },
-            false,
-            false,
-            false,
-            false,
+            Tier::Full,
         );
-        let sizes = [(222, 236), (131, 100), (120, 100), (52, 57), (52, 43)];
-        let held = retain_task_placement((800, 600), &[], sizes, Some(old), Some(full)).unwrap();
+        let sizes = [
+            (222, 236),
+            (131, 100),
+            (120, 100),
+            (53, 44),
+            (52, 57),
+            (52, 43),
+        ];
+        let held = resident_layout::retain((800, 600), &[], sizes, Some(old), Some(full)).unwrap();
         assert_eq!(
             (held.0.x, held.0.y, held.0.width, held.0.height),
             (20., 100., 120., 100.)
@@ -6181,7 +5847,7 @@ mod tests {
         };
         assert!(!new_control.overlaps(old.0));
         assert_eq!(
-            retain_task_placement((800, 600), &[new_control], sizes, Some(old), Some(full)),
+            resident_layout::retain((800, 600), &[new_control], sizes, Some(old), Some(full)),
             Some(full)
         );
         let label = (
@@ -6191,13 +5857,10 @@ mod tests {
                 width: 52.,
                 height: 57.,
             },
-            true,
-            true,
-            false,
-            false,
+            Tier::Caption,
         );
         assert_eq!(
-            retain_task_placement((100, 250), &[], sizes, Some(old), Some(label)),
+            resident_layout::retain((100, 250), &[], sizes, Some(old), Some(label)),
             Some(label)
         );
     }
@@ -6211,10 +5874,7 @@ mod tests {
                 width: 52.,
                 height: 43.,
             },
-            true,
-            false,
-            false,
-            false,
+            Tier::Sketch,
         );
         let full = (
             Rect {
@@ -6223,14 +5883,18 @@ mod tests {
                 width: 222.,
                 height: 236.,
             },
-            false,
-            false,
-            false,
-            false,
+            Tier::Full,
         );
-        let sizes = [(222, 236), (131, 100), (90, 66), (52, 57), (52, 43)];
+        let sizes = [
+            (222, 236),
+            (131, 100),
+            (90, 66),
+            (53, 44),
+            (52, 57),
+            (52, 43),
+        ];
         assert_eq!(
-            retain_task_placement((800, 600), &[], sizes, Some(old), Some(full)),
+            resident_layout::retain((800, 600), &[], sizes, Some(old), Some(full)),
             Some(full)
         );
         let moved = (
@@ -6240,40 +5904,46 @@ mod tests {
                 width: 52.,
                 height: 43.,
             },
-            true,
-            false,
-            false,
-            false,
+            Tier::Sketch,
         );
         assert_eq!(
-            retain_task_placement((800, 600), &[], sizes, Some(old), Some(moved)),
+            resident_layout::retain((800, 600), &[], sizes, Some(old), Some(moved)),
             Some(old)
         );
     }
     #[test]
     fn compact_art_has_priority_and_preserves_the_measured_sketch_fallbacks() {
-        let choose = |size| {
-            resident_body_placement(
-                size,
-                &[],
-                (400, 250),
-                [(200, 100), (160, 70)],
-                (80, 40),
-                (100, 55),
-                true,
-            )
-            .unwrap()
-        };
-        let (_, small, work, animated, large) = choose((800, 600));
-        assert!(!small && !work && !animated && !large);
-        let (_, small, work, animated, large) = choose((300, 300));
-        assert!(small && !work && animated && large);
-        let (_, small, work, animated, large) = choose((190, 180));
-        assert!(small && !work && animated && !large);
-        let (_, small, work, animated, large) = choose((130, 135));
-        assert!(small && work && !animated && !large);
-        let (_, small, work, animated, large) = choose((90, 120));
-        assert!(small && !work && !animated && !large);
+        let sizes = [
+            (400, 250),
+            (200, 100),
+            (160, 70),
+            (60, 44),
+            (100, 40),
+            (50, 36),
+        ];
+        for (size, tier) in [
+            ((800, 600), Tier::Full),
+            ((300, 300), Tier::Inset),
+            ((190, 180), Tier::Compact),
+            ((130, 135), Tier::Mini),
+            ((90, 120), Tier::Mini),
+            ((104, 43), Tier::Caption),
+            ((56, 40), Tier::Sketch),
+        ] {
+            assert_eq!(
+                resident_layout::preferred(size, &[], sizes, true)
+                    .unwrap()
+                    .1,
+                tier
+            );
+        }
+        assert_eq!(
+            resident_layout::preferred((104, 43), &[], sizes, false)
+                .unwrap()
+                .1,
+            Tier::Sketch
+        );
+        assert!(resident_layout::preferred((49, 38), &[], sizes, true).is_none());
         assert_eq!(padded_extent((100, 50), 8), (116, 66));
         let blocked = Rect {
             x: 0.,
@@ -6281,16 +5951,7 @@ mod tests {
             width: 800.,
             height: 600.,
         };
-        assert!(resident_body_placement(
-            (800, 600),
-            &[blocked],
-            (400, 250),
-            [(200, 100), (160, 70)],
-            (80, 40),
-            (100, 55),
-            true
-        )
-        .is_none());
+        assert!(resident_layout::preferred((800, 600), &[blocked], sizes, true).is_none());
     }
     #[test]
     fn resident_owner_and_visibility_rebase_but_resizing_keeps_elapsed_time() {
@@ -6354,27 +6015,33 @@ mod tests {
 
     #[test]
     fn only_the_visible_art_frame_sets_the_resident_deadline() {
-        let request = atlas::Request::new(atlas::Skin::Cat, atlas::Pose::LookAt);
-        let mut full =
-            host::expressions::sample_resident(request, Some(host::TaskStatus::Running)).unwrap();
-        let mut compact =
-            host::expressions::sample_compact(request, Some(host::TaskStatus::Running)).unwrap();
-        let now = Instant::now();
-        full.next_frame_in_ms = Some(300);
-        compact.next_frame_in_ms = Some(900);
-        assert_eq!(
-            resident_deadline(Some(&full), Some(&compact), false, false, now),
-            Some(now + Duration::from_millis(300))
-        );
-        assert_eq!(
-            resident_deadline(Some(&full), Some(&compact), true, true, now),
-            Some(now + Duration::from_millis(900))
-        );
-        assert!(resident_deadline(Some(&full), Some(&compact), true, false, now).is_none());
-        compact.next_frame_in_ms = None;
-        assert!(resident_deadline(Some(&full), Some(&compact), true, true, now).is_none());
+        let mut r = atlas::Request::new(atlas::Skin::Cat, atlas::Pose::Idle);
+        r.motion = atlas::Motion::Calm;
+        r.elapsed_ms = 5050;
+        let started = Instant::now();
+        for tier in [
+            Tier::Full,
+            Tier::Inset,
+            Tier::Compact,
+            Tier::Mini,
+            Tier::Caption,
+            Tier::Sketch,
+        ] {
+            let mut sampled = host::expressions::sample_grid(
+                r,
+                None,
+                tier.grid().unwrap_or(host::expressions::BodyGrid::Mini),
+                true,
+            )
+            .unwrap();
+            assert_eq!(
+                resident_deadline(&sampled, tier, started, r.elapsed_ms),
+                tier.grid().map(|_| started + Duration::from_millis(5200))
+            );
+            sampled.next_frame_in_ms = None;
+            assert!(resident_deadline(&sampled, tier, started, r.elapsed_ms).is_none());
+        }
     }
-
     #[test]
     fn resident_clock_restarts_for_task_kind_even_when_the_pose_is_unchanged() {
         let now = Instant::now();
@@ -6535,13 +6202,17 @@ mod tests {
             width: 300.,
             height: 240.,
         };
-        assert!(resident_body_placement(
+        assert!(resident_layout::preferred(
             (300, 240),
             &[exclusion],
-            (400, 250),
-            [(200, 100), (160, 70)],
-            (80, 40),
-            (100, 55),
+            [
+                (400, 250),
+                (200, 100),
+                (160, 70),
+                (60, 44),
+                (100, 55),
+                (80, 40)
+            ],
             true
         )
         .is_none());

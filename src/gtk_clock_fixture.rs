@@ -62,9 +62,12 @@ fn native_clock_recreation_uses_exact_adapter() {
     for window in [&primary, &secondary] {
         window.add_css_class("clock-fixture");
         let overlay = gtk::Overlay::new();
-        overlay.set_child(Some(&gtk::Label::new(Some(
-            "Native GTK window lifecycle fixture",
-        ))));
+        // Protect just the caption. A fill-aligned label would reserve
+        // the whole viewport and correctly leave no room for a resident.
+        let caption = gtk::Label::new(Some("Native GTK window lifecycle fixture"));
+        caption.set_halign(gtk::Align::Center);
+        caption.set_valign(gtk::Align::Center);
+        overlay.set_child(Some(&caption));
         window.set_child(Some(&overlay));
         super::install(window, &overlay, &frontend);
         window.present();

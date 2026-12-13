@@ -29,6 +29,7 @@ impl Stage {
         window: &gtk::Window,
         overlay: &gtk::Overlay,
         body: &impl IsA<gtk::Widget>,
+        dock: &Rc<super::work_dock::WorkDock>,
         state: &Rc<RefCell<State>>,
     ) -> Self {
         let stage = Self {
@@ -38,7 +39,11 @@ impl Stage {
             body: body.as_ref().downgrade(),
             wake: {
                 let state = Rc::downgrade(state);
+                let dock = Rc::downgrade(dock);
                 Rc::new(move |covered| {
+                    if let Some(dock) = dock.upgrade() {
+                        dock.set_performing(covered);
+                    }
                     if let Some(state) = state.upgrade() {
                         if let Ok(mut state) = state.try_borrow_mut() {
                             if covered {
@@ -53,11 +58,15 @@ impl Stage {
             },
         };
         let buttons = gtk::Grid::builder()
-            .column_spacing(4)
-            .row_spacing(4)
+            .column_homogeneous(true)
+            .column_spacing(6)
+            .row_spacing(5)
+            .hexpand(true)
             .build();
+        buttons.add_css_class("eva-performances");
         for (index, expression) in Expression::ALL.into_iter().enumerate() {
             let button = gtk::Button::with_label(expression.label());
+            button.set_hexpand(true);
             button.set_tooltip_text(Some("Play a fullscreen ASCII expression · Escape to close"));
             let stage = stage.clone();
             let state = Rc::downgrade(state);
@@ -290,6 +299,7 @@ impl Stage {
             }
         });
         let close = gtk::Button::with_label("Close · Esc");
+        close.add_css_class("eva-expression-close");
         close.set_halign(gtk::Align::End);
         close.set_valign(gtk::Align::Start);
         close.set_margin_top(12);

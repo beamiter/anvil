@@ -183,19 +183,57 @@ pub(super) fn set_eyes(frame: &mut Frame, glyph: char) {
     }
 }
 
-/// Sample an owned resident at the active size. Only a negotiated neutral
-/// Calm idle moves its blink onto the local clock. Explicit poses, including
-/// an authored Blink in a Wave, always keep their own timing and label.
+/// The same action clock and work facts can be presented at three
+/// resolutions. A grid change must never grant, retire or move a body.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BodyGrid {
+    Full,
+    Compact,
+    Mini,
+}
+
+impl BodyGrid {
+    pub const ALL: [Self; 3] = [Self::Full, Self::Compact, Self::Mini];
+
+    pub const fn dimensions(self) -> (usize, usize) {
+        match self {
+            Self::Full => (atlas::WIDTH, atlas::HEIGHT),
+            Self::Compact => (super::COMPACT_COLS, super::COMPACT_ROWS),
+            Self::Mini => (super::MINI_COLS, super::MINI_ROWS),
+        }
+    }
+
+    fn legacy(compact: bool) -> Self {
+        if compact {
+            Self::Compact
+        } else {
+            Self::Full
+        }
+    }
+}
+
 pub fn sample_body(
-    mut request: Request,
+    request: Request,
     work: Option<crate::TaskStatus>,
     compact: bool,
     local_calm_idle: bool,
 ) -> Option<Frame> {
-    let renderer = if compact {
-        super::sample_compact
-    } else {
-        super::sample_resident
+    sample_grid(request, work, BodyGrid::legacy(compact), local_calm_idle)
+}
+
+/// Sample an owned resident at the active size. Only a negotiated neutral
+/// Calm idle moves its blink onto the local clock. Explicit poses, including
+/// an authored Blink in a Wave, always keep their own timing and label.
+pub fn sample_grid(
+    mut request: Request,
+    work: Option<crate::TaskStatus>,
+    grid: BodyGrid,
+    local_calm_idle: bool,
+) -> Option<Frame> {
+    let renderer = match grid {
+        BodyGrid::Full => super::sample_resident,
+        BodyGrid::Compact => super::sample_compact,
+        BodyGrid::Mini => super::sample_mini,
     };
     if !local_calm_idle
         || request.pose != Pose::Idle
@@ -267,13 +305,23 @@ impl LiveBody {
         self.update_body(request, work, true, false)
     }
 
-    /// Include the negotiated clock policy in the cache key. A reconnect
-    /// may change policy without changing the current pose or its age.
     pub fn update_body(
         &mut self,
         request: Request,
         work: Option<crate::TaskStatus>,
         compact: bool,
+        local_calm_idle: bool,
+    ) -> bool {
+        self.update_grid(request, work, BodyGrid::legacy(compact), local_calm_idle)
+    }
+
+    /// A resize or a fresh negotiation can change the grid or clock policy
+    /// without changing the pose or its age. Invalidate even a static hold.
+    pub fn update_grid(
+        &mut self,
+        request: Request,
+        work: Option<crate::TaskStatus>,
+        grid: BodyGrid,
         local_calm_idle: bool,
     ) -> bool {
         if !request.visible {
@@ -289,7 +337,7 @@ impl LiveBody {
             if same_scene
                 && self.local_calm_idle == local_calm_idle
                 && *old_work == work
-                && compact == (frame.width == super::COMPACT_COLS)
+                && grid.dimensions() == (frame.width, frame.height)
                 && request.elapsed_ms >= previous.elapsed_ms
             {
                 let elapsed = request.elapsed_ms - previous.elapsed_ms;
@@ -301,7 +349,7 @@ impl LiveBody {
             }
         }
         self.local_calm_idle = local_calm_idle;
-        let Some(frame) = sample_body(request, work, compact, local_calm_idle) else {
+        let Some(frame) = sample_grid(request, work, grid, local_calm_idle) else {
             let changed = self.current.is_some();
             self.clear();
             return changed;

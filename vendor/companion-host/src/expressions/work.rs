@@ -1,9 +1,18 @@
 //! Owner-scoped task cues. A pose on its own is never a receipt.
-use super::sample_live;
+use super::{live::set_eyes, sample_live};
 use crate::{
     atlas::{Cell, Frame, Ink, Layer, Motion, Pose, Request, Skin},
     TaskStatus,
 };
+
+/// The renderer's neutral mood key is useful to diagnostics, not a
+/// second status for a screen reader. Keep the semantic label borrowed.
+pub fn display_label(frame: &Frame) -> &str {
+    frame
+        .accessible_label
+        .strip_suffix(" · neutral")
+        .unwrap_or(&frame.accessible_label)
+}
 
 pub fn work_label(status: TaskStatus) -> &'static str {
     match status {
@@ -15,9 +24,40 @@ pub fn work_label(status: TaskStatus) -> &'static str {
     }
 }
 
+/// A failure can remain current for hours. Settle on the original guard
+/// posture after two showers in Full or one slower shower in Calm. Only
+/// the art clock stops. The owner keeps the receipt until the fact changes.
+pub(super) fn settle_guard(mut request: Request) -> Request {
+    if request.pose == Pose::GuardFailure {
+        let cycle = request.pose.durations().iter().sum::<u64>();
+        let scale = if request.skin == Skin::Night { 2 } else { 1 };
+        if request.elapsed_ms >= cycle * scale {
+            request.motion = Motion::Static;
+        }
+    }
+    request
+}
+
+/// The margin at the left of the wide portrait is outside the body.
+/// A folded sheet is drawn only for an actual pending review.
+fn review_sheet(frame: &mut Frame) {
+    for (y, text) in [".-.", "|=|", "|?|", "'-'"].into_iter().enumerate() {
+        let at = (8 + y) * frame.width + 1;
+        for (cell, glyph) in frame.cells[at..].iter_mut().zip(text.chars()) {
+            debug_assert_eq!(cell.glyph, ' ');
+            *cell = Cell {
+                glyph,
+                ink: Ink::Effect,
+                layer: Layer::Effect,
+            };
+        }
+    }
+}
+
 /// Only a negotiated, matching hint adds a status badge. The face, marker
 /// and label have one owner and occupy the existing 40 x 22 body.
-pub fn sample_resident(mut request: Request, work: Option<TaskStatus>) -> Option<Frame> {
+pub fn sample_resident(request: Request, work: Option<TaskStatus>) -> Option<Frame> {
+    let mut request = settle_guard(request);
     let Some(status) = work.filter(|status| status.matches_pose(request.pose.key())) else {
         let mut frame = visible_action(request)?;
         // Commands, gestures and handoffs can all select the same atlas pose.
@@ -33,8 +73,18 @@ pub fn sample_resident(mut request: Request, work: Option<TaskStatus>) -> Option
     if request.pose == Pose::LookAt {
         // An acknowledged watch holds its gaze. The marker owns its cadence.
         request.motion = Motion::Static;
+        if status == TaskStatus::NeedsReview {
+            // The running and review facts share the wire pose. Look back at
+            // the user instead of pointing at a target while awaiting review.
+            request.pose = Pose::Idle;
+            request.mood = crate::atlas::Mood::Neutral;
+        }
     }
     let mut frame = visible_action(request)?;
+    if status == TaskStatus::NeedsReview {
+        set_eyes(&mut frame, 'O');
+        review_sheet(&mut frame);
+    }
     let badge = work_badge(original, status, &mut frame);
     for (cell, glyph) in frame.cells[frame.width + 1..].iter_mut().zip(badge.chars()) {
         debug_assert_eq!(cell.glyph, ' ');
@@ -44,7 +94,7 @@ pub fn sample_resident(mut request: Request, work: Option<TaskStatus>) -> Option
             layer: Layer::Effect,
         };
     }
-    frame.accessible_label = resident_label(request, Some(status));
+    frame.accessible_label = resident_label(original, Some(status));
     Some(frame)
 }
 

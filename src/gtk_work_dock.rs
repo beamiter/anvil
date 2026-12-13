@@ -1,6 +1,6 @@
 //! One native work card. A floating visual layer covers the narrow terminal
 //! without remounting it, while the wide layout reserves a separate column.
-use super::{gtk, native_pane_id, work_wake::WakeSender};
+use super::{gtk, native_pane_id, work_wake::WakeSender, StyleManager};
 use gtk::prelude::*;
 use std::{cell::Cell, rc::Rc};
 
@@ -72,6 +72,32 @@ fn contained_panel_bounds(
         .then_some(bounds)
 }
 
+// Only the work card opts into the workspace colors. System high
+// contrast takes precedence in both side and full-window layouts.
+fn set_card_palette(panel: &gtk::Box, high_contrast: bool) {
+    if high_contrast {
+        panel.remove_css_class("eva-rail");
+    } else {
+        panel.add_css_class("eva-rail");
+    }
+}
+
+fn follow_contrast(panel: &gtk::Box) {
+    let style = StyleManager::for_display(&panel.display());
+    set_card_palette(panel, style.is_high_contrast());
+    let weak = panel.downgrade();
+    let handler = Cell::new(Some(style.connect_high_contrast_notify(move |style| {
+        if let Some(panel) = weak.upgrade() {
+            set_card_palette(&panel, style.is_high_contrast());
+        }
+    })));
+    panel.connect_destroy(move |_| {
+        if let Some(handler) = handler.take() {
+            style.disconnect(handler);
+        }
+    });
+}
+
 pub(super) struct WorkDock {
     overlay: gtk::Overlay,
     row: gtk::Box,
@@ -84,6 +110,7 @@ pub(super) struct WorkDock {
     mode: Cell<Layout>,
     panel_layout: Cell<Layout>,
     active: Cell<bool>,
+    performing: Cell<bool>,
     wake: WakeSender,
 }
 
@@ -113,6 +140,7 @@ impl WorkDock {
 
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
         panel.add_css_class("eva-work-surface");
+        follow_contrast(&panel);
         panel.set_halign(gtk::Align::Fill);
         panel.set_valign(gtk::Align::Fill);
         panel.set_vexpand(true);
@@ -146,6 +174,7 @@ impl WorkDock {
             mode: Cell::new(Layout::Closed),
             panel_layout: Cell::new(Layout::Closed),
             active: Cell::new(false),
+            performing: Cell::new(false),
             wake,
         });
         {
@@ -267,6 +296,14 @@ impl WorkDock {
         self.refresh(None);
     }
 
+    /// A resize can reparent this panel above an already playing stage.
+    /// Keep its logical layout and draft but don't draw it or refocus the
+    /// editor until the stage has gone away.
+    pub(super) fn set_performing(&self, performing: bool) {
+        self.performing.set(performing);
+        self.panel.set_visible(self.is_open() && !performing);
+    }
+
     pub fn refresh(&self, grid: Option<&Grid>) {
         let previous = self.mode.get();
         let reserve = if previous == Layout::Side {
@@ -310,9 +347,13 @@ impl WorkDock {
             }
             self.panel_layout.set(next);
         }
-        self.panel.set_visible(next != Layout::Closed);
+        self.panel
+            .set_visible(next != Layout::Closed && !self.performing.get());
         self.side.set_visible(next == Layout::Side);
         self.row.set_sensitive(next != Layout::Full);
+        if self.performing.get() {
+            return;
+        }
         let focus = if next == Layout::Closed {
             self.last_terminal_focus.upgrade()
         } else {
@@ -360,6 +401,24 @@ mod tests {
 
     #[test]
     #[ignore = "requires a native GTK display"]
+    fn contrast_changes_leave_the_card_and_editor_in_place() {
+        gtk::init().expect("GTK display");
+        let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        panel.add_css_class("eva-work-surface");
+        let editor = gtk::TextView::new();
+        editor.buffer().set_text("unfinished");
+        panel.append(&editor);
+        for high_contrast in [false, true, false] {
+            set_card_palette(&panel, high_contrast);
+            assert_eq!(panel.has_css_class("eva-rail"), !high_contrast);
+            assert!(panel.has_css_class("eva-work-surface"));
+            assert!(editor.is_ancestor(&panel));
+            assert_eq!(editor.buffer().char_count(), 10);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native GTK display"]
     fn side_card_keeps_its_width_with_expanding_wide_controls() {
         gtk::init().expect("GTK display");
         let window = gtk::Window::new();
@@ -384,6 +443,48 @@ mod tests {
 
     #[test]
     #[ignore = "requires a native GTK display"]
+    fn a_remounted_card_cannot_cover_a_performance_or_refocus_its_editor() {
+        gtk::init().expect("GTK display");
+        let window = gtk::Window::new();
+        let overlay = gtk::Overlay::new();
+        window.set_child(Some(&overlay));
+        let menu = gtk::ToggleButton::new();
+        let controls = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let editor = gtk::TextView::new();
+        editor.buffer().set_text("my draft");
+        controls.append(&editor);
+        let dock = WorkDock::install(&window, &overlay, &menu, &controls, WakeSender::default());
+        dock.set_input(&editor);
+        window.present();
+        menu.set_active(true);
+        dock.side.append(&dock.panel);
+        dock.side.set_visible(true);
+        dock.mode.set(Layout::Side);
+        dock.panel_layout.set(Layout::Side);
+        let close = gtk::Button::with_label("Close");
+        overlay.add_overlay(&close);
+        close.grab_focus();
+        dock.set_performing(true);
+        dock.refresh(None);
+        assert!(dock.is_open());
+        assert!(dock.panel_layout.get() == Layout::Full);
+        assert!(!dock.panel.is_visible());
+        assert_eq!(
+            gtk::prelude::GtkWindowExt::focus(&window),
+            Some(close.upcast())
+        );
+        dock.set_performing(false);
+        assert!(dock.panel.is_visible());
+        assert_eq!(editor.buffer().char_count(), 8);
+        dock.set_performing(true);
+        dock.close();
+        dock.set_performing(false);
+        assert!(!dock.panel.is_visible());
+        window.close();
+    }
+
+    #[test]
+    #[ignore = "requires a native GTK display"]
     fn closed_card_keeps_native_parent_and_reopens_in_place() {
         gtk::init().expect("GTK display");
         let window = gtk::Window::new();
@@ -393,6 +494,8 @@ mod tests {
         let controls = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let dock = WorkDock::install(&window, &overlay, &menu, &controls, WakeSender::default());
 
+        // is_visible also checks the ancestors of the panel.
+        window.present();
         menu.set_active(true);
         dock.refresh(None);
         assert!(dock.is_open());
@@ -408,5 +511,6 @@ mod tests {
         assert!(dock.is_open());
         assert!(dock.panel.is_visible());
         assert_eq!(dock.panel.parent(), Some(parent));
+        window.close();
     }
 }

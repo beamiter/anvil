@@ -428,6 +428,63 @@ button.eva-companion-dock label { color:inherit; font-size:11px; }
 .eva-work-surface dropdown > button label,.eva-work-surface dropdown > button image { color:@view_fg_color; }
 .eva-work-header { padding:8px; border-bottom:1px solid alpha(@window_fg_color,0.18); }
 
+/* Every performance paints a dark canvas, even on a light desktop. */
+button.eva-expression-close {
+  color:#f5f8ff;
+  background:#1b2d43;
+  border:1px solid #7792b5;
+  border-radius:7px;
+  box-shadow:none;
+}
+button.eva-expression-close label { color:inherit; }
+button.eva-expression-close:hover { background:#294769; }
+button.eva-expression-close:focus-visible { outline:2px solid #e2eeff; outline-offset:2px; }
+
+/* Match the workspace rail without changing the desktop theme or the
+   terminal canvas. High-contrast desktops keep their native controls. */
+.eva-work-surface.eva-rail {
+  background:#162133;
+  color:#e1e9f6;
+  box-shadow:inset 1px 0 #30415a;
+}
+.eva-rail .eva-work-header { background:#111d2e; border-bottom-color:#2b3b52; }
+.eva-rail .eva-work-header > label { font-weight:700; color:#eff4ff; }
+.eva-rail .eva-connection { color:#b5c8e0; }
+.eva-rail button:not(.destructive-action):not(.suggested-action), .eva-rail dropdown > button {
+  color:#dce6f7;
+  background:#24334a;
+  border-radius:7px;
+  box-shadow:none;
+}
+.eva-rail .eva-performances button:not(.destructive-action):not(.suggested-action) {
+  min-height:27px;
+  padding:2px 5px;
+  background:#101c2d;
+  box-shadow:inset 0 0 0 1px #30445f;
+}
+.eva-rail button:not(.destructive-action):not(.suggested-action):hover,
+.eva-rail .eva-performances button:not(:disabled):hover { background:#2b4575; color:#f1f6ff; }
+.eva-rail button:not(.destructive-action):not(.suggested-action):active { background:#304f86; }
+.eva-rail button.eva-send:not(:disabled) { background:#83b2ff; color:#0d1a30; }
+.eva-rail button.eva-send:not(:disabled):hover { background:#a3c5ff; color:#0d1a30; }
+.eva-rail dropdown > button label, .eva-rail dropdown > button image { color:inherit; }
+.eva-rail button:disabled, .eva-rail textview:disabled { opacity:0.64; }
+.eva-rail entry, .eva-rail spinbutton, .eva-rail textview, .eva-rail textview text,
+.eva-rail list, .eva-rail .view, .eva-rail popover > contents {
+  background:#0e1725;
+  color:#e1e9f6;
+  caret-color:#e1e9f6;
+  border-color:#354861;
+}
+.eva-rail textview.eva-message-input { border:1px solid #354861; border-radius:7px; }
+.eva-rail textview.eva-message-input text { background:transparent; }
+.eva-rail entry selection, .eva-rail textview text selection, .eva-rail row:selected {
+  background:#395ca9; color:#fff;
+}
+.eva-rail row:hover { background:#283d6f; }
+.eva-rail button:focus-visible, .eva-rail entry:focus-within, .eva-rail textview:focus-within,
+.eva-rail expander > title:focus-visible { outline:2px solid #91baff; outline-offset:-2px; }
+
 /* Agent workspace: stable native navigation beside the central transcript. */
 .agent-workspace-navigation searchentry, .agent-workspace-navigation searchentry text { font-family: "DejaVu Sans", sans-serif; font-size: 12px; min-width: 0; }
 .agent-workspace-navigation button, .agent-workspace-navigation menubutton > button { min-width: 0; min-height: 24px; padding: 2px 5px; }

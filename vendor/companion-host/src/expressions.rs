@@ -1,13 +1,16 @@
 //! Local ASCII animation. Only an explicit expression selection opens a stage.
 mod compact;
 mod live;
+mod mini;
 mod playback;
 mod scenery;
+mod sky;
 mod work;
 pub use compact::{sample_compact, COMPACT_COLS, COMPACT_ROWS};
-pub use live::{sample_body, sample_live, LiveBody};
+pub use live::{sample_body, sample_grid, sample_live, BodyGrid, LiveBody};
+pub use mini::{sample_mini, MINI_COLS, MINI_ROWS};
 pub use playback::Playback;
-pub use work::{sample_resident, work_label};
+pub use work::{display_label, sample_resident, work_label};
 
 use crate::atlas::{self, Direction, Ink, Mood, Motion, Pose, Skin};
 use std::time::Duration;
@@ -51,10 +54,12 @@ pub enum Expression {
     Affectionate,
     Surprised,
     Shy,
+    PaperPlane,
+    RainShelter,
 }
 
 impl Expression {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::Happy,
         Self::Angry,
         Self::Quiet,
@@ -63,15 +68,17 @@ impl Expression {
         Self::Affectionate,
         Self::Surprised,
         Self::Shy,
+        Self::PaperPlane,
+        Self::RainShelter,
     ];
 
     fn mood(self) -> Mood {
         match self {
             Self::Happy => Mood::Happy,
             Self::Angry => Mood::Angry,
-            Self::Quiet => Mood::Neutral,
+            Self::Quiet | Self::RainShelter => Mood::Neutral,
             Self::Sleepy => Mood::Sleepy,
-            Self::Curious => Mood::Curious,
+            Self::Curious | Self::PaperPlane => Mood::Curious,
             Self::Affectionate => Mood::Affectionate,
             Self::Surprised => Mood::Surprised,
             Self::Shy => Mood::Shy,
@@ -79,10 +86,11 @@ impl Expression {
     }
 
     pub fn key(self) -> &'static str {
-        if self == Self::Quiet {
-            "quiet"
-        } else {
-            self.mood().key()
+        match self {
+            Self::Quiet => "quiet",
+            Self::PaperPlane => "paper_plane",
+            Self::RainShelter => "rain_shelter",
+            _ => self.mood().key(),
         }
     }
 
@@ -96,6 +104,8 @@ impl Expression {
             Self::Affectionate => "Send love",
             Self::Surprised => "Star shower",
             Self::Shy => "Peekaboo",
+            Self::PaperPlane => "Paper plane",
+            Self::RainShelter => "Rain shelter",
         }
     }
 
@@ -113,6 +123,8 @@ impl Expression {
             Self::Affectionate => ([255, 147, 191], [38, 16, 37]),
             Self::Surprised => ([255, 219, 130], [16, 21, 50]),
             Self::Shy => ([223, 179, 255], [32, 20, 43]),
+            Self::PaperPlane => ([255, 241, 198], [13, 31, 57]),
+            Self::RainShelter => ([255, 193, 109], [12, 28, 42]),
         }
     }
 }
@@ -189,7 +201,8 @@ impl Performance {
             Expression::Happy => DANCE.len() as u64 * BEAT_MS,
             Expression::Angry => STOMP.len() as u64 * BEAT_MS,
             Expression::Quiet => 4_500,
-            Expression::Sleepy => 5_600,
+            Expression::Sleepy | Expression::RainShelter => 5_600,
+            Expression::PaperPlane => 6_000,
             Expression::Curious | Expression::Surprised => 4_800,
             Expression::Affectionate | Expression::Shy => 4_000,
         })
@@ -199,7 +212,10 @@ impl Performance {
     pub fn frame_interval(&self) -> Option<Duration> {
         let ms = match (self.motion, self.expression) {
             (Motion::Static, _) => return None,
-            (_, Expression::Sleepy) => 600,
+            (Motion::Calm, Expression::PaperPlane) | (_, Expression::Sleepy) => 600,
+            (Motion::Calm, Expression::RainShelter) => 700,
+            (Motion::Full, Expression::PaperPlane) => 120,
+            (Motion::Full, Expression::RainShelter) => 160,
             (_, Expression::Quiet) | (Motion::Calm, _) => BEAT_MS,
             (_, Expression::Happy | Expression::Angry) => 80,
             (_, Expression::Shy) => 200,
@@ -271,6 +287,8 @@ impl Performance {
             }
             Expression::Affectionate => Cue::Hearts(ms),
             Expression::Surprised => Cue::Stars(ms),
+            Expression::PaperPlane => Cue::Flight(ms / if full { 120 } else { 600 }),
+            Expression::RainShelter => Cue::Rain(ms / if full { 160 } else { 700 }),
             Expression::Shy => {
                 let t = (ms / 200) as isize;
                 let pose = match t % 10 {
@@ -339,6 +357,8 @@ impl Performance {
                     21,
                 )
             }
+            Cue::Flight(t) => stage.flight(t, full),
+            Cue::Rain(t) => stage.rain(t, full),
             Cue::Hearts(t) => stage.hearts(t, full),
             Cue::Stars(t) => stage.stars(t, full),
             Cue::Peek { side, sway, pose } => {
@@ -352,11 +372,14 @@ impl Performance {
         if matches!(
             cue,
             Cue::Chase { side: -1, .. } | Cue::Peek { side: -1, .. }
-        ) {
+        ) || matches!(cue, Cue::Flight(t) if full && sky::plane_position(t) < 12)
+        {
             request.direction = Direction::Left;
         }
         let mut body = atlas::sample(request)?;
-        if matches!(cue, Cue::Quiet { blink: true, .. }) {
+        if matches!(cue, Cue::Quiet { blink: true, .. })
+            || matches!(cue, Cue::Rain(t) if full && (t == 7 || t == 23))
+        {
             live::set_eyes(&mut body, '-');
         }
         let (x, feet) = match size {
@@ -393,6 +416,8 @@ enum Cue {
         distance: isize,
         reach: bool,
     },
+    Flight(u64),
+    Rain(u64),
     Hearts(u64),
     Stars(u64),
     Peek {
@@ -486,7 +511,11 @@ impl Stage {
             }
         }
         palette.colors[Ink::Effect as usize] = foreground;
-        palette.colors[Ink::Dim as usize] = foreground.map(|c| c / 2 + 24);
+        palette.colors[Ink::Dim as usize] = match performance.expression {
+            Expression::PaperPlane => [120, 171, 223],
+            Expression::RainShelter => [123, 182, 212],
+            _ => foreground.map(|c| c / 2 + 24),
+        };
         if performance.high_contrast {
             foreground = [255; 3];
             background = [0; 3];
