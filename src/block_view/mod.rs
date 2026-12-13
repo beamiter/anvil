@@ -30403,7 +30403,8 @@ started_at_ms=1700000000000;cmdline_url=echo%20stamped\x07",
                     observed.borrow_mut().push(kind)
                 })]));
             super::with_accepted_pty_input(&pty, bytes, || {
-                assert_eq!(pty.drain_test_slave(Duration::from_millis(20)), bytes);
+                // Admission can precede the writer thread's first time slice.
+                assert_eq!(pty.drain_test_slave_exact(bytes.len()), bytes);
                 effects.set(effects.get() + 1);
                 super::emit_human_input(&callbacks, kind);
             });
