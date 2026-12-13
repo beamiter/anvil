@@ -32,6 +32,25 @@ def pty_grid(child):
         os.close(fd)
 
 
+def wait_for_narrow_grid(child, wide_columns):
+    # GTK can publish the final column count before the pane finishes changing
+    # height. On a single CPU the PTY changed from 34×31 to 34×24 after 620 ms,
+    # invalidating the fresh highlight even though the width stayed constant.
+    previous = None
+    changed_at = time.monotonic()
+
+    def settled():
+        nonlocal previous, changed_at
+        grid = pty_grid(child)
+        now = time.monotonic()
+        if grid != previous:
+            previous, changed_at = grid, now
+        if 0 < grid.columns < wide_columns and grid.lines > 0 and now - changed_at >= 1.0:
+            return grid
+
+    return wait_for('the narrow PTY grid to settle', settled)
+
+
 def run(binary, root, mode="unified", legacy_environment=False):
     fixture = root / 'shell'
     fixture.write_text(
@@ -174,6 +193,7 @@ def run(binary, root, mode="unified", legacy_environment=False):
         xdotool('key', '--clearmodifiers', 'shift+Return')
         wait_for('previous hit in the live viewport', lambda: result('shared-find-probe live', '1 of 2'))
         if mode == 'unified':
+            find_grid = pty_grid(leader)
             xdotool('key', '--clearmodifiers', 'F6')
             wait_for('Agent Tasks replaces the live terminal while Find is open', lambda: not screen_view())
             time.sleep(.35)
@@ -182,13 +202,16 @@ def run(binary, root, mode="unified", legacy_environment=False):
                      lambda: result('shared-find-probe live', '1 of 2'))
             assert accessible_text(find_entry()) == needle
             assert Path(f'/proc/{leader}/fd/0').readlink() == tty
-            wide_columns = pty_grid(leader).columns
+            # The restored hit must already use the pane with its shelf back.
+            restored_grid = pty_grid(leader)
+            assert restored_grid == find_grid, (restored_grid, find_grid)
+            wide_columns = restored_grid.columns
             window = window_for(pid)
             xdotool('windowsize', '--sync', window, '390', '690')
             dimensions = xdotool('getwindowgeometry', '--shell', window).splitlines()
             assert 'WIDTH=390' in dimensions and 'HEIGHT=690' in dimensions, dimensions
             wait_for('all Find actions fit in a narrow window', lambda: find_actions_fit(pid, 390))
-            wait_for('PTY to adopt the narrower grid', lambda: 0 < pty_grid(leader).columns < wide_columns)
+            narrow_grid = wait_for_narrow_grid(leader, wide_columns)
             assert accessible_text(find_entry()) == 'shared-find-probe'
             # Submit a fresh query after the user resize so only navigation can
             # invalidate this search frame or cause another PTY resize.
@@ -197,17 +220,18 @@ def run(binary, root, mode="unified", legacy_environment=False):
             xdotool('type', '--clearmodifiers', '--delay', '2', needle)
             wait_for('first highlighted live hit at 390×690',
                      lambda: result('shared-find-probe live', '1 of 2', needle))
-            narrow_columns = pty_grid(leader).columns
+            assert pty_grid(leader) == narrow_grid
+            narrow_columns = narrow_grid.columns
             events = root / 'columns'
             checkpoint = len(events.read_text().splitlines())
             xdotool('key', '--clearmodifiers', 'Return')
             wait_for('next highlighted archived hit at 390×690',
                      lambda: result('shared-find-probe archived', '2 of 2', needle))
-            assert pty_grid(leader).columns == narrow_columns
+            assert pty_grid(leader) == narrow_grid
             xdotool('key', '--clearmodifiers', 'shift+Return')
             wait_for('previous highlighted live hit at 390×690',
                      lambda: result('shared-find-probe live', '1 of 2', needle))
-            assert pty_grid(leader).columns == narrow_columns
+            assert pty_grid(leader) == narrow_grid
             observed = events.read_text().splitlines()[checkpoint:]
             assert all(int(columns) == narrow_columns for columns in observed), (narrow_columns, observed)
             print(f'Anvil Unified Find at 390×690 kept {narrow_columns} PTY columns across Live → History → Live.')

@@ -1774,10 +1774,15 @@ impl SimpleComponent for AppModel {
         {
             let header = shell.canvas_header.clone();
             let composer = shell.block_shelf.clone();
+            let chrome_sender = sender.clone();
             workspace_stack.connect_visible_child_name_notify(move |workspace| {
                 let terminal = workspace.visible_child_name().as_deref() == Some("terminal");
                 header.set_visible(terminal);
-                if !terminal {
+                if terminal {
+                    // Restore the active pane's shelf before Find captures the
+                    // remounted grid. The next 1 Hz refresh can be too late.
+                    chrome_sender.input(AppMsg::RefreshSessionChrome);
+                } else {
                     composer.set_visible(false);
                 }
             });
