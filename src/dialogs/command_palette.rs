@@ -120,6 +120,7 @@ pub(crate) enum PaletteMsg {
 #[derive(Debug)]
 pub(crate) enum PaletteOutput {
     Action(Action),
+    QuickSelect(Option<u64>),
     AsciiOrganismHello(Option<u64>),
     InspectAsciiOrganism(Option<u64>),
     SetVteCompanionExpanded(Option<u64>, bool),
@@ -672,6 +673,7 @@ impl PaletteModel {
         self.close_opening(widgets);
         root.force_close();
         let output = match accept {
+            Accept::Action(Action::QuickSelect) => PaletteOutput::QuickSelect(workflow_target),
             Accept::Action(Action::AsciiOrganismHello) => {
                 PaletteOutput::AsciiOrganismHello(workflow_target)
             }

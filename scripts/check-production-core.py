@@ -16,7 +16,7 @@ def check(root):
         raise ValueError("Production jterm_core must use one exact Git revision, not a path")
     if dependency.get("git") != "https://github.com/beamiter/jterm_core.git":
         raise ValueError("Unexpected production core repository")
-    core_packages = {"jterm_core", "jterm_gtk_view", "jterm_runtime"}
+    core_packages = {"jterm_core", "jterm_engine", "jterm_gtk_view", "jterm_runtime"}
     for scope in (manifest, *manifest.get("target", {}).values()):
         for section in ("dependencies", "dev-dependencies", "build-dependencies"):
             entries = scope.get(section, {})

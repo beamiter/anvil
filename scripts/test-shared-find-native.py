@@ -127,6 +127,9 @@ def run(binary, root, mode="unified", legacy_environment=False):
             text = screen.get_text_iface()
             match_style, start, end = Atspi.Text.get_attribute_run(text, offset + 1, False)
             neighbor_style, _, _ = Atspi.Text.get_attribute_run(text, next_offset + 1, False)
+            # AT-SPI can return a missing run during a tab or viewport change.
+            if match_style is None or neighbor_style is None:
+                return False
             return (start, end) == (offset, next_offset) and (
                 match_style.get('bg-color') != neighbor_style.get('bg-color')
             )

@@ -43,7 +43,10 @@ jobs:
       - name: Build the shared GTK backend from the production lock
         run: cargo build --locked --release --features shared-terminal --bin anvil
       - name: Reject production VTE dependencies and ELF linkage
-        run: python3 scripts/check-no-vte.py target/release/anvil
+        run: |
+          # Offline metadata includes dev dependencies omitted by the binary build.
+          cargo fetch --locked --target "$(rustc --print host-tuple)"
+          python3 scripts/check-no-vte.py target/release/anvil
       - name: Verify ordinary tabs, shell exit, caret, input and scrollback under X11
         run: |
           core=$(python3 scripts/shared-core-path.py)

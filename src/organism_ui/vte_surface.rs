@@ -995,7 +995,12 @@ pub(super) fn exercise_existing_fixture(
         (later + super::HUMAN_INPUT_RETREAT).saturating_duration_since(Instant::now())
             + Duration::from_millis(80),
     );
-    assert_eq!(surface.glyph.opacity(), 1.0);
+    assert_eq!(
+        surface.glyph.opacity(),
+        1.0,
+        "retreat must restore the glyph: {}",
+        fixture_state(&surface, terminal)
+    );
     assert_eq!(allocation(), settled_allocation);
     assert!(entry.grab_focus());
     settle(Duration::from_millis(40));
@@ -1856,10 +1861,40 @@ fn exercise_expanded_presentation(
     // GtkPaned may allocate its child at the native minimum while translating
     // it left of the requested divider. Positive intersection is not enough:
     // neither a full body nor its fallback may paint outside that ancestor.
-    let clipped_position = 185;
-    split.set_position(clipped_position);
-    let clipped_layout = settled_fixture_layout(surface, &view.widget(), terminal, settle);
-    assert_eq!(split.position(), clipped_position);
+    // Start at the original 185px reproducer. Font metrics and the theme
+    // change the native minimum. If any label still starts inside the pane,
+    // move its logical left edge just beyond the divider's visible area.
+    // Establish the negative control independently of candidate_fits.
+    let mut clipped_position = 185;
+    let clipped_layout = loop {
+        split.set_position(clipped_position);
+        let layout = settled_fixture_layout(surface, &view.widget(), terminal, settle);
+        assert_eq!(split.position(), clipped_position);
+        let rightmost_start = surface
+            .candidates
+            .iter()
+            .map(|candidate| {
+                let x = candidate.layout_offsets().0 + candidate.layout().pixel_extents().1.x();
+                candidate
+                    .compute_point(split, &gtk::graphene::Point::new(x as f32, 0.0))
+                    .expect("mapped expanded candidate")
+                    .x()
+            })
+            .reduce(f32::max)
+            .expect("expanded candidates");
+        if rightmost_start < 0.0 {
+            break layout;
+        }
+        clipped_position -= rightmost_start.floor() as i32 + 1;
+        assert!(
+            clipped_position > 0,
+            "cannot partially clip labels: {layout:?}"
+        );
+    };
+    assert!(
+        surface.glyph_has_visible_area(),
+        "must exercise partial clipping"
+    );
     assert!(surface
         .candidates
         .iter()

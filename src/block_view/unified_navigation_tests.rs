@@ -335,7 +335,14 @@ fn unified_navigation_preserves_native_ownership_and_follows_live() {
         ]
         .map(|button| button.compute_bounds(&window).expect("mapped action"));
         for action in &bounds {
-            assert!(action.x() >= 0.0 && action.x() + action.width() <= window.width() as f32);
+            assert!(
+                action.width() > 0.0
+                    && action.height() > 0.0
+                    && action.x() >= 0.0
+                    && action.x() + action.width() <= window.width() as f32,
+                "{name} toolbar must retain every action at width {}: {bounds:?}",
+                window.width()
+            );
             assert!(action.y() >= nav.y() && action.y() + action.height() <= terminal.y());
         }
         if name == "wide" {
@@ -349,6 +356,8 @@ fn unified_navigation_preserves_native_ownership_and_follows_live() {
             (view.grid_size().0 as u16, view.grid_size().1 as u16)
         );
         if let Ok(directory) = std::env::var("ANVIL_UNIFIED_SCREENSHOT_DIR") {
+            // Changing keyboard focus invalidates the last render node.
+            settle();
             std::fs::create_dir_all(&directory).unwrap();
             let paintable = gtk::WidgetPaintable::new(Some(&window));
             let snapshot = gtk::Snapshot::new();

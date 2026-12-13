@@ -4003,7 +4003,7 @@ mod tests {
     fn snapshot_reader_rejects_symlinks_hard_links_and_fifos() {
         use nix::sys::stat::Mode;
         use nix::unistd::mkfifo;
-        use std::os::unix::fs::symlink;
+        use std::os::unix::fs::{symlink, PermissionsExt};
 
         let dir = TestDir::new("snapshot-file-types");
         let victim = dir.path().join("victim.json");
@@ -4011,6 +4011,8 @@ mod tests {
         let hard_link = dir.path().join("hard.state");
         let fifo = dir.path().join("fifo.state");
         fs::write(&victim, b"{}").unwrap();
+        // Keep the valid control file independent of the test runner's umask.
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(read_snapshot_bounded(&victim).unwrap(), "{}");
 
         symlink(&victim, &link).unwrap();

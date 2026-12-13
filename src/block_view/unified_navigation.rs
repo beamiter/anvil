@@ -224,6 +224,10 @@ impl NavigationBar {
         controls.set_selection_mode(gtk::SelectionMode::None);
         controls.set_activate_on_single_click(false);
         controls.set_focusable(false);
+        // On GTK 4.14 a non-homogeneous FlowBox can allocate invalid
+        // column widths as labels disappear during a resize. Equal slots
+        // also keep the icon targets aligned across rows in narrow splits.
+        controls.set_homogeneous(true);
         controls.set_min_children_per_line(7);
         controls.set_max_children_per_line(7);
         controls.set_column_spacing(4);

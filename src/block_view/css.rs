@@ -424,6 +424,9 @@ fn block_css(config: &Config) -> String {
             padding: 3px 6px;
             font-size: 0.85em;
         }}
+        .unified-navigation flowboxchild {{
+            padding: 0;
+        }}
         .unified-navigation button {{
             color: {fg_hex};
             min-width: 18px;

@@ -13367,6 +13367,56 @@ impl KeyCtx {
 
 #[allow(dead_code)]
 impl TermView {
+    /// Freeze the live grid one complete logical line at a time, then
+    /// borrow recent plain output without mounting any virtualized cards.
+    pub(crate) fn quick_select(&self) -> crate::quick_select::QuickSelect {
+        let mut picker = crate::quick_select::QuickSelect::new();
+        #[cfg(anvil_shared_terminal)]
+        if let Some(active) = self.active.borrow().shared_terminal() {
+            let include_history = active.scan_quick_select(&mut picker);
+            if !include_history {
+                return picker;
+            }
+        }
+        if !self.fullscreen.get() {
+            let records = self.render_backend.records();
+            if records.len() > 32 {
+                picker.mark_limited();
+            }
+            let cards = self.finished_blocks.borrow();
+            for (index, record) in records.iter().enumerate().rev().take(32) {
+                if cards
+                    .get(index)
+                    .is_some_and(|card| card.id == record.id() && card.is_output_collapsed())
+                {
+                    continue;
+                }
+                // Only retained display documents carry concealment ranges.
+                // A plain metadata snapshot (Unified) or a clipped display
+                // has no reliable reverse mapping to the rendered cells.
+                let BackendRecordRef::Block(block) = record else {
+                    continue;
+                };
+                let Some(document) = block
+                    .finished_document
+                    .as_deref()
+                    .filter(|_| !block.output_head_dropped)
+                else {
+                    picker.mark_limited();
+                    continue;
+                };
+                let hidden = document
+                    .archive
+                    .spans
+                    .iter()
+                    .filter(|span| span.style.flags.concealed())
+                    .map(|span| span.bytes.clone());
+                picker.scan_archive(&document.archive.text, hidden);
+            }
+        }
+        picker
+    }
+
     /// Replace the runtime configuration shared by the reader/finalize
     /// callbacks. Visual setters are dispatched separately; this updates
     /// behavioral options (scrollback preservation, output truncation, block

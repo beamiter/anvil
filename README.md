@@ -599,6 +599,7 @@ are currently active.
 | `Ctrl+1` ... `Ctrl+8` | First ... eighth tab |
 | `Ctrl+9` | Last tab |
 | `Ctrl+Shift+P` | Unified command palette (actions, history, workflows, AI) |
+| `Ctrl+Shift+Space` | Quick Select to copy a path, URL, address, hash or UUID |
 | `Ctrl+Shift+H` | History palette; `Ctrl+R` and `Ctrl+P` remain available to the shell |
 | `Ctrl+Shift+F` | Search terminal output with result count and previous/next controls (`/pattern/` enables regex). A trailing `+` means the count is from a bounded snapshot or a different regex engine than VTE. |
 | `Ctrl+Shift+G` | In block mode, search command and output lines across all finished blocks |
@@ -621,6 +622,23 @@ are currently active.
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Increase / decrease / reset font scale |
 | `Ctrl+Alt+-` / `Ctrl+Alt+=` | Decrease / increase window opacity |
 | `Ctrl+Up/Down` | Scroll terminal output |
+
+**Quick Select** (`Ctrl+Shift+Space`, also in the command palette) freezes
+matches from this pane when it opens. Filter by text or type, e.g. `path`,
+`url`, `address`, `hash` or `uuid`. Use ↑/↓ or Page Up/Down, then `Enter`
+to copy. `Alt+1` through `Alt+9` copy the corresponding filtered item.
+`Ctrl+Enter` copies all matches once each, one per line. `Esc` cancels.
+The filter stays local, including queries beginning with `?`. Copying
+never runs a command, opens a link or types into the shell.
+
+The snapshot starts with the terminal grid and can include output from
+up to 32 recent completed commands. Alternate-screen programs only
+contribute their own grid. The picker scans up to 128 KiB and shows at most
+128 distinct values, skipping tokens over 2,048 bytes. Reopen to refresh.
+A **Limited snapshot** can also mean a line was clipped or had hidden
+text. Links are matched by visible text. The picker never copies an
+invisible OSC 8 destination in place of its label.
+Rebind `quick_select` in the `[keybindings]` section of `config.toml`.
 
 Block mode also has context-sensitive navigation:
 

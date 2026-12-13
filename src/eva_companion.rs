@@ -2656,7 +2656,9 @@ fn install_bound(
             .is_some_and(|settings| !settings.is_gtk_enable_animations())
         {
             atlas::Motion::Static
-        } else if s.motion == atlas::Motion::Full && (s.client.gate.quiet() || s.client.gate.night()) {
+        } else if s.motion == atlas::Motion::Full
+            && (s.client.gate.quiet() || s.client.gate.night())
+        {
             atlas::Motion::Calm
         } else {
             s.motion
@@ -2890,8 +2892,8 @@ fn install_bound(
             log::debug!(target: "eva_native_geometry", "viewport={size:?} grids={:?} blocked={blocked} regions={} placement={placement:?} exclusions={exclusions:?}", [full_size, compact_large_size, compact_art_size, compact_work_size, compact_size], exclusions.len());
         }
         let safe = placement.is_some();
-        let (candidate, compact, compact_work, compact_animated, compact_large) =
-            placement.unwrap_or((
+        let (candidate, compact, compact_work, compact_animated, compact_large) = placement
+            .unwrap_or((
                 Rect {
                     x: 0.,
                     y: 0.,
@@ -3005,8 +3007,8 @@ fn install_bound(
             request.elapsed_ms = 0;
         }
         let selected = (!compact_animated, compact_animated);
-        let refresh_selected =
-            (activated || mode_changed) && ((selected.0 && !sampled.0) || (selected.1 && !sampled.1));
+        let refresh_selected = (activated || mode_changed)
+            && ((selected.0 && !sampled.0) || (selected.1 && !sampled.1));
         if refresh_selected {
             refresh_resident_body(
                 &mut s,
@@ -6578,10 +6580,21 @@ mod tests {
             assert!(compact && with_status);
             assert_eq!((bounds.width as i32, bounds.height as i32), labeled_size);
             let tight = (plain_size.0 + 48, plain_size.1 + 80);
-            let toolbar = Rect { x: 0., y: 0., width: tight.0 as f64, height: 80. };
-            let (bounds, compact, with_status) =
-                resident_placement(tight, &[toolbar], (9_999, 9_999), plain_size, labeled_size, true)
-                    .unwrap();
+            let toolbar = Rect {
+                x: 0.,
+                y: 0.,
+                width: tight.0 as f64,
+                height: 80.,
+            };
+            let (bounds, compact, with_status) = resident_placement(
+                tight,
+                &[toolbar],
+                (9_999, 9_999),
+                plain_size,
+                labeled_size,
+                true,
+            )
+            .unwrap();
             assert!(compact && !with_status);
             assert_eq!((bounds.width as i32, bounds.height as i32), plain_size);
             let exclusion = Rect {

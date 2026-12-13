@@ -78,8 +78,11 @@ impl Presses {
         }
         self.owned.contains(&key)
     }
-    fn claim(&mut self) {
+    fn claim_pressed(&mut self) {
         self.owned.extend(self.pressed.iter().copied());
+    }
+    fn claim(&mut self) {
+        self.claim_pressed();
         // GTK may omit keys pressed outside the window when focus returns.
         // Until a real release proves a kind is up, insertion must also own
         // an unseen held Enter. This is deliberately backend-independent.
@@ -165,6 +168,12 @@ fn key_id(key: gtk::gdk::Key, code: u32) -> Option<KeyId> {
 
 pub(crate) const RELEASE_HINT: &str = "Release Enter, then press it again.";
 
+/// Copying to the clipboard does not edit the prompt. Stop a confirming
+/// key's auto-repeat without swallowing a fresh Enter after a mouse click.
+pub(crate) fn claim_pressed() {
+    PRESSES.with(|state| state.borrow_mut().claim_pressed());
+}
+
 pub(crate) fn claim_held() {
     PRESSES.with(|state| state.borrow_mut().claim());
 }
@@ -240,6 +249,19 @@ pub(crate) fn watch_window(window: &impl IsA<gtk::Window>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clipboard_confirmation_only_owns_observed_keys() {
+        let mut state = Presses::default();
+        state.claim_pressed();
+        assert!(!state.press(KeyId::Main, EnterKind::Main));
+        state.claim_pressed();
+        assert!(state.press(KeyId::Main, EnterKind::Main));
+        assert!(!state.press(KeyId::Keypad, EnterKind::Keypad));
+        let release = state.release(KeyId::Main, Some(EnterKind::Main)).unwrap();
+        state.settle_release(release);
+        assert!(!state.press(KeyId::Main, EnterKind::Main));
+    }
+
     #[test]
     fn confirming_press_stays_owned_across_repeats_until_release_settles() {
         let mut state = Presses::default();

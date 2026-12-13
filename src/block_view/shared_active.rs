@@ -185,6 +185,29 @@ impl SharedActiveTerminal {
         self.output_start.set(None);
     }
 
+    /// Read the published grid, retaining grapheme heads and soft wraps.
+    /// Return whether the primary command archive belongs to this screen.
+    pub(super) fn scan_quick_select(&self, picker: &mut crate::quick_select::QuickSelect) -> bool {
+        self.terminal.inspect(|terminal| {
+            if terminal.publication_held() {
+                picker.mark_limited();
+                return false;
+            }
+            let Ok(frame) = terminal.frame() else {
+                picker.mark_limited();
+                return false;
+            };
+            let primary = !terminal.alternate_screen_active();
+            let clipped = primary
+                && terminal.history_rows() > 0
+                && terminal
+                    .history_page(0, 1)
+                    .map_or(true, |page| page.row(0).is_none_or(|row| row.wrapped));
+            picker.scan_cell_frame(&frame, clipped);
+            primary
+        })
+    }
+
     pub(super) fn find_snapshot(
         &self,
         screen_only: bool,

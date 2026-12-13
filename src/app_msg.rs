@@ -418,6 +418,7 @@ pub(crate) enum AppMsg {
     #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
     WorkspaceTasksReady(bool),
     PaletteRunWorkflow(std::path::PathBuf, Option<u64>),
+    QuickSelect(Option<u64>),
     AsciiOrganismHello(Option<u64>),
     InspectAsciiOrganism(Option<u64>),
     SetVteCompanionExpanded(Option<u64>, bool),

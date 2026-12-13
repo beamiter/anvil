@@ -92,6 +92,8 @@ mod preview_syntax;
 mod process;
 mod pty;
 mod pty_pair;
+mod quick_select;
+mod quick_select_dialog;
 mod remote_fs;
 mod review_input_ops;
 mod review_text;
@@ -1607,6 +1609,9 @@ impl SimpleComponent for AppModel {
             })
             .forward(sender.input_sender(), |output| match output {
                 dialogs::command_palette::PaletteOutput::Action(action) => AppMsg::Action(action),
+                dialogs::command_palette::PaletteOutput::QuickSelect(pane_id) => {
+                    AppMsg::QuickSelect(pane_id)
+                }
                 dialogs::command_palette::PaletteOutput::AsciiOrganismHello(pane_id) => {
                     AppMsg::AsciiOrganismHello(pane_id)
                 }
@@ -2108,7 +2113,8 @@ impl SimpleComponent for AppModel {
                 }
                 // Embedded Vim owns Quick Open before the shell's global
                 // command-palette binding can consume this capture event.
-                if crate::vim9_ide::native_dialog_owns_keyboard(&window)
+                if crate::quick_select_dialog::owns_keyboard(&window)
+                    || crate::vim9_ide::native_dialog_owns_keyboard(&window)
                     || crate::vim9_ide::embedded_owns_quick_open_key(&window, keyval, state)
                     || crate::vim9_ide::embedded_owns_font_key(&window, keyval, state)
                 {
@@ -3425,6 +3431,7 @@ impl SimpleComponent for AppModel {
             AppMsg::PaletteRunWorkflow(path, pane_id) => {
                 self.run_workflow_from_path(path, pane_id, &sender);
             }
+            AppMsg::QuickSelect(pane_id) => self.open_quick_select(pane_id),
             AppMsg::AsciiOrganismHello(pane_id) => self.greet_ascii_organism(pane_id),
             AppMsg::InspectAsciiOrganism(pane_id) => self.inspect_ascii_organism(pane_id),
             AppMsg::SetVteCompanionExpanded(pane_id, expanded) => {

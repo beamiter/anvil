@@ -85,6 +85,33 @@ impl AppModel {
         Some((self.active_pane_id()?, Rc::downgrade(&view)))
     }
 
+    pub(crate) fn open_quick_select(&self, target: Option<u64>) {
+        let Some(terminal) = self.clipboard_terminal().filter(|_| {
+            target.is_some()
+                && self.active_pane_id() == target
+                && self.workspace_stack.visible_child_name().as_deref() == Some("terminal")
+        }) else {
+            self.show_toast("Open Quick Select in a visible terminal pane.");
+            return;
+        };
+        let snapshot = match terminal {
+            TermCtl::Block(_) => terminal.term_view().map(|view| view.quick_select().into()),
+            #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+            TermCtl::Shared(view) => view
+                .pane()
+                .and_then(|pane| quick_select_dialog::screen(pane)),
+            #[cfg(all(anvil_shared_terminal, not(target_os = "linux")))]
+            TermCtl::Shared(_) => None,
+            #[cfg(anvil_legacy_renderer)]
+            TermCtl::Vte(_) => None,
+        };
+        if let Some(snapshot) = snapshot {
+            quick_select_dialog::present(&self.window, &terminal.widget(), snapshot);
+        } else {
+            self.show_toast("Quick Select needs an attached terminal.");
+        }
+    }
+
     pub(crate) fn toggle_search(&mut self) {
         let action = if self.workspace_stack.visible_child_name().as_deref() == Some("terminal") {
             search::SearchMsg::Toggle
@@ -284,6 +311,7 @@ impl AppModel {
             Action::EqualizePanes => self.equalize_panes(),
             Action::SwapPanes => self.swap_active_pane_with_next(),
             Action::MovePaneToNewTab => self.move_pane_to_new_tab(sender),
+            Action::QuickSelect => self.open_quick_select(self.active_pane_id()),
             Action::Copy => {
                 if self.ai_panel_contains_focus() {
                     self.ai_panel

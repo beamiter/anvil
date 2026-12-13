@@ -23,6 +23,7 @@ pub(crate) enum Action {
     CloseTab,
     ClosePaneOrTab,
     Copy,
+    QuickSelect,
     Paste,
     FontIncrease,
     FontDecrease,
@@ -161,6 +162,7 @@ impl Action {
             Action::CloseTab => "Close tab",
             Action::ClosePaneOrTab => "Close focused pane or tab",
             Action::Copy => "Copy",
+            Action::QuickSelect => "Quick Select · Copy paths, URLs, addresses, hashes and UUIDs",
             Action::Paste => "Paste",
             Action::FontIncrease => "Font size increase",
             Action::FontDecrease => "Font size decrease",
@@ -284,6 +286,7 @@ impl Action {
             Action::CloseTab => Some("close_tab"),
             Action::ClosePaneOrTab => Some("close_pane_or_tab"),
             Action::Copy => Some("copy"),
+            Action::QuickSelect => Some("quick_select"),
             Action::Paste => Some("paste"),
             Action::FontIncrease => Some("font_increase"),
             Action::FontDecrease => Some("font_decrease"),
@@ -406,6 +409,7 @@ impl Action {
             Action::CloseTab,
             Action::ClosePaneOrTab,
             Action::Copy,
+            Action::QuickSelect,
             Action::Paste,
             Action::FontIncrease,
             Action::FontDecrease,
@@ -514,6 +518,7 @@ impl Action {
             return Some(Action::OpenAgentSessions);
         }
         let alias = match key {
+            "edit:quick_select" => Some(Action::QuickSelect),
             "block:collapse_selected" => Some(Action::CollapseSelectedBlocks),
             "block:expand_selected" => Some(Action::ExpandSelectedBlocks),
             "history_palette" => Some(Action::OpenHistoryPalette),
@@ -626,6 +631,7 @@ impl KeybindingMap {
         bind("Ctrl+Shift+T", Action::NewTab);
         bind("Ctrl+Shift+W", Action::ClosePaneOrTab);
         bind("Ctrl+Shift+C", Action::Copy);
+        bind("Ctrl+Shift+Space", Action::QuickSelect);
         bind("Ctrl+Shift+V", Action::Paste);
         bind("Ctrl+=", Action::FontIncrease);
         bind("Ctrl+minus", Action::FontDecrease);
@@ -928,6 +934,26 @@ mod tests {
             assert_eq!(action.config_key(), Some(key));
             assert_eq!(Action::from_config_key(key), Some(action));
             assert!(Action::all_actions().contains(&action));
+        }
+    }
+
+    #[test]
+    fn quick_select_is_remappable_without_stealing_ctrl_space() {
+        let map = KeybindingMap::from_defaults();
+        let launch = jterm_core::keybindings::parse("Ctrl+Shift+Space").unwrap();
+        assert_eq!(map.lookup(&launch), Some(Action::QuickSelect));
+        assert_eq!(
+            map.lookup(&jterm_core::keybindings::parse("Ctrl+Space").unwrap()),
+            None
+        );
+        for name in ["quick_select", "edit:quick_select"] {
+            let overrides = format!("'{name}' = 'F10'").parse::<toml::Table>().unwrap();
+            let custom = KeybindingMap::from_user_overrides(&overrides).unwrap();
+            assert_eq!(custom.lookup(&launch), None);
+            assert_eq!(
+                custom.lookup(&jterm_core::keybindings::parse("F10").unwrap()),
+                Some(Action::QuickSelect)
+            );
         }
     }
 
@@ -1356,6 +1382,7 @@ history_palette = "F10"
             ("Ctrl+Shift+T", Action::NewTab),
             ("Ctrl+Shift+W", Action::ClosePaneOrTab),
             ("Ctrl+Shift+C", Action::Copy),
+            ("Ctrl+Shift+Space", Action::QuickSelect),
             ("Ctrl+Shift+V", Action::Paste),
             ("Ctrl+=", Action::FontIncrease),
             ("Ctrl+minus", Action::FontDecrease),
