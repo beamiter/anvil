@@ -160,22 +160,6 @@ pub(crate) enum Action {
 }
 
 impl Action {
-    /// Explicit local tab requests never select or save the configured default.
-    pub(crate) fn new_tab_mode(self) -> Option<crate::config::TerminalMode> {
-        use crate::config::TerminalMode;
-        match self {
-            Self::NewShellTab => Some(TerminalMode::Vte),
-            Self::NewBlockTab => Some(TerminalMode::Block),
-            Self::NewUnifiedTab => Some(TerminalMode::Unified),
-            Self::NewChatTab => Some(TerminalMode::Chat),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn available_in_safe_mode(self) -> bool {
-        self.new_tab_mode().is_none()
-    }
-
     pub(crate) fn name(&self) -> &'static str {
         match self {
             Action::NewTab => "New tab",
@@ -1075,61 +1059,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn new_tab_mode_palette_contract() {
-        use crate::config::TerminalMode;
-        let expected = [
-            (
-                Action::NewShellTab,
-                "New Shell tab",
-                "new_shell_tab",
-                TerminalMode::Vte,
-            ),
-            (
-                Action::NewBlockTab,
-                "New Block tab",
-                "new_block_tab",
-                TerminalMode::Block,
-            ),
-            (
-                Action::NewUnifiedTab,
-                "New Unified tab",
-                "new_unified_tab",
-                TerminalMode::Unified,
-            ),
-            (
-                Action::NewChatTab,
-                "New Chat tab",
-                "new_chat_tab",
-                TerminalMode::Chat,
-            ),
-        ];
+    fn explicit_tab_actions_have_independent_bindings() {
         let actions = Action::all_actions();
         let defaults = KeybindingMap::from_defaults();
         let mut overrides = toml::Table::new();
-        for (index, (action, label, key, mode)) in expected.into_iter().enumerate() {
+        for (index, (action, key)) in [
+            (Action::NewShellTab, "new_shell_tab"),
+            (Action::NewBlockTab, "new_block_tab"),
+            (Action::NewUnifiedTab, "new_unified_tab"),
+            (Action::NewChatTab, "new_chat_tab"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert_eq!(actions[index + 1], action);
-            assert_eq!(action.name(), label);
             assert_eq!(action.config_key(), Some(key));
-            assert_eq!(action.new_tab_mode(), Some(mode));
-            assert!(!action.available_in_safe_mode());
-            for query in [label.to_string(), format!("> {label}")] {
-                let entries = crate::palette::gather(
-                    &crate::palette::Query::parse(&query, crate::palette::PaletteMode::All),
-                    &defaults,
-                    &[],
-                    &[],
-                    100,
-                );
-                assert!(
-                    matches!(entries.first().map(|entry| &entry.accept), Some(crate::palette::Accept::Action(found)) if *found == action)
-                );
-            }
             assert!(!defaults.bindings.values().any(|bound| *bound == action));
             let chord = format!("Ctrl+Alt+F{}", index + 1);
             overrides.insert(key.into(), toml::Value::String(chord));
         }
-        assert_eq!(Action::NewTab.new_tab_mode(), None);
-        assert!(Action::NewTab.available_in_safe_mode());
         let bound = KeybindingMap::from_user_overrides(&overrides).unwrap();
         assert_eq!(
             bound.lookup(&parse("Ctrl+Shift+T").unwrap()),

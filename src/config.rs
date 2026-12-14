@@ -61,6 +61,24 @@ pub enum TerminalMode {
     Chat,
 }
 
+// Keep the standalone chord table independent of the GTK configuration.
+impl crate::keybindings::Action {
+    /// Explicit local tab requests never select or save the configured default.
+    pub(crate) fn new_tab_mode(self) -> Option<TerminalMode> {
+        match self {
+            Self::NewShellTab => Some(TerminalMode::Vte),
+            Self::NewBlockTab => Some(TerminalMode::Block),
+            Self::NewUnifiedTab => Some(TerminalMode::Unified),
+            Self::NewChatTab => Some(TerminalMode::Chat),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn available_in_safe_mode(self) -> bool {
+        self.new_tab_mode().is_none()
+    }
+}
+
 impl TerminalMode {
     pub(crate) const PRESENTATIONS: [Self; 4] = [Self::Vte, Self::Block, Self::Unified, Self::Chat];
 
@@ -1025,9 +1043,8 @@ pub(crate) fn builtin_themes() -> Vec<Theme> {
     }
     // "default" is the existing GTK spelling of the family's dark preset.
     // Resolve the named terminal colors once, never per presentation or frame.
-    let rgba = |[r, g, b]: [u8; 3]| {
-        RGBA::new(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0)
-    };
+    let rgba =
+        |[r, g, b]: [u8; 3]| RGBA::new(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0);
     let shared = |name: &str| {
         let key = if name == "default" { "dark" } else { name };
         let colors = jterm_core::theme::Theme::get_builtin(key)?.terminal;
@@ -1052,9 +1069,8 @@ pub(crate) fn builtin_themes() -> Vec<Theme> {
         cursor: RGBA::parse("#3c3836").unwrap(),
         cursor_foreground: RGBA::parse("#fbf1c7").unwrap(),
         palette: parse_palette([
-            "#fbf1c7", "#cc241d", "#98971a", "#d79921", "#458588", "#b16286", "#689d6a",
-            "#7c6f64", "#928374", "#9d0006", "#79740e", "#b57614", "#076678", "#8f3f71",
-            "#427b58", "#3c3836",
+            "#fbf1c7", "#cc241d", "#98971a", "#d79921", "#458588", "#b16286", "#689d6a", "#7c6f64",
+            "#928374", "#9d0006", "#79740e", "#b57614", "#076678", "#8f3f71", "#427b58", "#3c3836",
         ]),
     });
     CACHED.with(|c| *c.borrow_mut() = Some(themes.clone()));

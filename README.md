@@ -327,6 +327,13 @@ It keeps the original shell running and leaves the saved default unchanged.
 The configuration key `terminal_mode` and `--mode` both accept `shell`, `block`,
 `unified` and `chat`. The older `vte` spelling still selects Shell.
 
+Session restore keeps the mode of each local pane, including split panes.
+Changing the new-tab default leaves saved panes in their original modes.
+An explicit `anvil --mode shell` overrides the mode for this window, including
+restored local panes, without changing the saved preference. Add `--no-restore`
+to start fresh. Selecting the current mode on the top bar returns focus to
+the existing terminal.
+
 Chat mode is an independent opt-in presentation with right command capsules,
 wide result cards, and a bottom-docked live shell. Select `--mode chat` or
 `terminal_mode = "chat"`; see [Chat mode](docs/chat-mode.md). It applies to

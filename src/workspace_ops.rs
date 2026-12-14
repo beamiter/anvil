@@ -816,11 +816,10 @@ fn restored_leaf_mode_with_saved(
     saved: &str,
     remote_integrated: bool,
 ) -> TerminalMode {
-    if !remote_integrated && TerminalMode::parse(saved) == Some(TerminalMode::Unified) {
-        TerminalMode::Unified
-    } else {
-        restored_leaf_mode(configured, remote_integrated)
-    }
+    restored_leaf_mode(
+        TerminalMode::parse(saved).unwrap_or(configured),
+        remote_integrated,
+    )
 }
 
 fn restored_leaf_remote_integrated(
@@ -1325,14 +1324,21 @@ impl AppModel {
     pub(crate) fn restore_tab(
         &mut self,
         saved: &session::SavedTab,
+        override_saved_mode: bool,
         sender: &ComponentSender<AppModel>,
     ) {
         let id = self.next_id;
         self.next_id += 1;
         let mut panes = Vec::new();
         let mut restored_remote = None;
-        let root_widget =
-            self.build_pane_layout(&saved.layout, id, &mut panes, &mut restored_remote, sender);
+        let root_widget = self.build_pane_layout(
+            &saved.layout,
+            id,
+            &mut panes,
+            &mut restored_remote,
+            override_saved_mode,
+            sender,
+        );
         let restored_dividers = crate::pane_restore::RestoredPaneDividers::capture(&root_widget);
         let holder = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         holder.set_hexpand(true);
@@ -1365,30 +1371,15 @@ impl AppModel {
     /// Recursively build the GTK widget tree for a persisted `PaneLayout`,
     /// pushing each created leaf into `panes` in tree order.
     ///
-    /// Pane mode used to be persisted with the session.  That made a mode
-    /// change in config appear to have no effect: restoring an old VTE pane
-    /// recreated it as VTE even when `terminal_mode = "block"`.  The current
-    /// configuration is the authority for every newly-created local backend,
-    /// including restored panes; remote-integrated restores keep Block mode so
-    /// OSC session metadata remains available. The snapshot otherwise restores
-    /// only layout and shell state.
-    pub(crate) fn build_pane_layout(
+    /// Explicit window overrides take priority over the per-pane modes.
+    /// Managed remotes and integrated remote commands still use Block.
+    fn build_pane_layout(
         &mut self,
         node: &session::PaneLayout,
         tab_id: u64,
         panes: &mut Vec<Pane>,
         restored_remote: &mut Option<RemoteConn>,
-        sender: &ComponentSender<AppModel>,
-    ) -> gtk::Widget {
-        self.build_pane_layout_node(node, tab_id, panes, restored_remote, sender)
-    }
-
-    fn build_pane_layout_node(
-        &mut self,
-        node: &session::PaneLayout,
-        tab_id: u64,
-        panes: &mut Vec<Pane>,
-        restored_remote: &mut Option<RemoteConn>,
+        override_saved_mode: bool,
         sender: &ComponentSender<AppModel>,
     ) -> gtk::Widget {
         match node {
@@ -1466,10 +1457,8 @@ impl AppModel {
                 let missing_managed_remote = remote_name.is_some();
                 let replay_argv =
                     replay_argv_for_unmanaged_leaf(remote_name.as_deref(), cmds.as_deref());
-                // Explicit old Unified snapshots retain their backend/history.
-                // Other local leaves keep configured fallback; remote-integrated panes stay on Block because
-                // their OSC cwd/session/reconnect signals are part of the
-                // restore contract even in VTE compatibility mode.
+                // Each local pane keeps its own presentation. Remote-integrated
+                // panes still require the Block lifecycle for reconnect and cwd.
                 let external_cwd = missing_managed_remote
                     || *cwd_external
                     || replay_argv.is_some_and(process::command_uses_external_cwd);
@@ -1481,7 +1470,7 @@ impl AppModel {
                 );
                 let mode = restored_leaf_mode_with_saved(
                     self.config.borrow().terminal_mode,
-                    saved_mode,
+                    if override_saved_mode { "" } else { saved_mode },
                     remote_integrated,
                 );
                 // OSC 7 from ssh/mosh/container shells reports a path in that
@@ -1543,10 +1532,22 @@ impl AppModel {
                 let paned = gtk::Paned::new(o);
                 paned.set_hexpand(true);
                 paned.set_vexpand(true);
-                let start_w =
-                    self.build_pane_layout_node(start, tab_id, panes, restored_remote, sender);
-                let end_w =
-                    self.build_pane_layout_node(end, tab_id, panes, restored_remote, sender);
+                let start_w = self.build_pane_layout(
+                    start,
+                    tab_id,
+                    panes,
+                    restored_remote,
+                    override_saved_mode,
+                    sender,
+                );
+                let end_w = self.build_pane_layout(
+                    end,
+                    tab_id,
+                    panes,
+                    restored_remote,
+                    override_saved_mode,
+                    sender,
+                );
                 paned.set_start_child(Some(&start_w));
                 paned.set_end_child(Some(&end_w));
                 paned.set_position(*position);
@@ -1590,7 +1591,7 @@ impl AppModel {
             }
         } else {
             // Count every emitted leaf, including placeholders, in the same
-            // order that build_pane_layout_node will recreate the panes.
+            // order that build_pane_layout will recreate the panes.
             let index = focus.leaf_count;
             focus.leaf_count += 1;
             let pane = widget.and_then(|widget| tab.panes.iter().find(|p| p.widget() == *widget));
@@ -1620,13 +1621,7 @@ impl AppModel {
                             .as_deref()
                             .is_some_and(process::command_uses_external_cwd);
                     (
-                        match p.mode {
-                            TerminalMode::Vte => "vte",
-                            TerminalMode::Block => "block",
-                            TerminalMode::Unified => "unified",
-                            TerminalMode::Chat => "chat",
-                        }
-                        .to_string(),
+                        p.mode.as_str().to_owned(),
                         p.cwd.clone(),
                         cwd_external,
                         remote
@@ -4585,45 +4580,27 @@ mod pane_tree_tests {
     }
 
     #[test]
-    fn restored_splits_use_the_configured_backend_for_every_leaf() {
-        for _ in 0..3 {
-            assert!(matches!(
-                restored_leaf_mode(TerminalMode::Block, false),
-                TerminalMode::Block
-            ));
-            assert!(matches!(
-                restored_leaf_mode(TerminalMode::Vte, false),
-                TerminalMode::Vte
-            ));
-            assert!(matches!(
-                restored_leaf_mode(TerminalMode::Unified, false),
-                TerminalMode::Unified
-            ));
+    fn restored_local_panes_keep_all_presentations_and_remote_panes_keep_block() {
+        for configured in TerminalMode::PRESENTATIONS {
+            for saved in TerminalMode::PRESENTATIONS {
+                for wire in [saved.as_str(), saved.presentation_label()] {
+                    assert_eq!(
+                        restored_leaf_mode_with_saved(configured, wire, false),
+                        saved
+                    );
+                    assert_eq!(
+                        restored_leaf_mode_with_saved(configured, wire, true),
+                        TerminalMode::Block
+                    );
+                }
+            }
+            for wire in ["", "future-mode"] {
+                assert_eq!(
+                    restored_leaf_mode_with_saved(configured, wire, false),
+                    configured
+                );
+            }
         }
-    }
-
-    #[test]
-    fn saved_unified_identity_survives_the_new_block_default() {
-        assert_eq!(
-            restored_leaf_mode_with_saved(TerminalMode::Block, "unified", false),
-            TerminalMode::Unified
-        );
-        assert_eq!(
-            restored_leaf_mode_with_saved(TerminalMode::Chat, "unified", false),
-            TerminalMode::Unified
-        );
-        assert_eq!(
-            restored_leaf_mode_with_saved(TerminalMode::Block, "future-mode", false),
-            TerminalMode::Block
-        );
-        assert_eq!(
-            restored_leaf_mode_with_saved(TerminalMode::Chat, "block", false),
-            TerminalMode::Chat
-        );
-        assert_eq!(
-            restored_leaf_mode_with_saved(TerminalMode::Unified, "unified", true),
-            TerminalMode::Block
-        );
     }
 
     #[test]

@@ -1193,6 +1193,7 @@ impl SimpleComponent for AppModel {
         } else {
             load_config()
         };
+        let saved_mode = config.terminal_mode_for_save();
         if !init.safe_mode {
             if let Some(mode) = init.mode {
                 config.set_terminal_mode(match mode {
@@ -1216,6 +1217,14 @@ impl SimpleComponent for AppModel {
         let ordinary_shell = false;
         let explicit_command = init.execute.is_some() && shared_explicit_command_admitted();
         config.prepare_workspace_startup(init.safe_mode, ordinary_shell || explicit_command);
+        // The command line can override this window without changing Settings.
+        if init.mode.is_some() {
+            config.terminal_mode_preference = Some(saved_mode);
+        }
+        let override_saved_mode = init.mode.is_some()
+            || std::env::var("ANVIL_MODE")
+                .ok()
+                .is_some_and(|value| TerminalMode::parse(&value).is_some());
         let startup = config.startup_commands.clone();
         let requested_cwd = init.working_directory.as_ref().map(|path| {
             path.to_str()
@@ -2371,7 +2380,7 @@ impl SimpleComponent for AppModel {
                         .emit(dialogs::ai_panel::AiPanelMsg::Restore(snapshot));
                 }
                 for tab in &saved.tabs {
-                    model.restore_tab(tab, &sender);
+                    model.restore_tab(tab, override_saved_mode, &sender);
                 }
                 let active_id = model
                     .tabs
@@ -2501,13 +2510,16 @@ impl SimpleComponent for AppModel {
                 self.add_tab(startup, &sender);
             }
             AppMsg::NewTabInMode(mode) => {
-                if !self.safe_mode
-                    && self
+                if !self.safe_mode {
+                    if self
                         .active_terminal()
-                        .is_none_or(|term| term.mode() != mode)
-                {
-                    let startup = self.config.borrow().startup_commands.clone();
-                    self.add_tab_in_mode(startup, Some(mode), &sender);
+                        .is_some_and(|term| term.mode() == mode)
+                    {
+                        sender.input(AppMsg::FocusShell);
+                    } else {
+                        let startup = self.config.borrow().startup_commands.clone();
+                        self.add_tab_in_mode(startup, Some(mode), &sender);
+                    }
                 }
             }
             #[cfg(anvil_shared_terminal)]

@@ -64,7 +64,7 @@ impl Welcome {
 ///
 /// A Block pane waits until its history result is known before revealing the
 /// card, which prevents restored panes from flashing an empty state.  Once a
-/// completed block is observed, `Dismissed` is absorbing: clearing, filtering,
+/// command starts or a completed block is observed, `Dismissed` is absorbing: clearing, filtering,
 /// or evicting every card must not make this pane replay onboarding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BlockOnboardingPhase {
@@ -77,12 +77,15 @@ pub(crate) enum BlockOnboardingPhase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BlockOnboardingEvent {
     HistoryResolved { restored_finished_block: bool },
+    CommandStarted,
     FinishedBlockObserved,
     HumanInputObserved,
 }
 
 fn transition(phase: BlockOnboardingPhase, event: BlockOnboardingEvent) -> BlockOnboardingPhase {
-    use BlockOnboardingEvent::{FinishedBlockObserved, HistoryResolved, HumanInputObserved};
+    use BlockOnboardingEvent::{
+        CommandStarted, FinishedBlockObserved, HistoryResolved, HumanInputObserved,
+    };
     use BlockOnboardingPhase::{AwaitingHistory, Disabled, Dismissed, Visible};
 
     match (phase, event) {
@@ -90,7 +93,8 @@ fn transition(phase: BlockOnboardingPhase, event: BlockOnboardingEvent) -> Block
         (Dismissed, _) => Dismissed,
         (
             _,
-            FinishedBlockObserved
+            CommandStarted
+            | FinishedBlockObserved
             | HumanInputObserved
             | HistoryResolved {
                 restored_finished_block: true,
@@ -325,12 +329,17 @@ impl BlockOnboarding {
     /// Resolve the construction-time history gate.
     ///
     /// An empty (or failed/disabled) restore reveals the card only if no live
-    /// block completed while the load was pending.  A restored card permanently
+    /// command started while the load was pending.  A restored card permanently
     /// dismisses it.
     pub(crate) fn history_resolved(&self, restored_finished_block: bool) {
         self.apply(BlockOnboardingEvent::HistoryResolved {
             restored_finished_block,
         });
+    }
+
+    /// A running command owns the surface even before its first output.
+    pub(crate) fn command_started(&self) {
+        self.apply(BlockOnboardingEvent::CommandStarted);
     }
 
     /// Permanently dismiss the card after the first completed block is mounted.
@@ -523,7 +532,9 @@ mod tests {
 
     #[test]
     fn block_onboarding_state_is_block_only_and_one_way() {
-        use BlockOnboardingEvent::{FinishedBlockObserved, HistoryResolved, HumanInputObserved};
+        use BlockOnboardingEvent::{
+            CommandStarted, FinishedBlockObserved, HistoryResolved, HumanInputObserved,
+        };
         use BlockOnboardingPhase::{AwaitingHistory, Disabled, Dismissed, Visible};
 
         assert_eq!(transition(Disabled, FinishedBlockObserved), Disabled);
@@ -536,6 +547,9 @@ mod tests {
             ),
             Visible
         );
+        assert_eq!(transition(Disabled, CommandStarted), Disabled);
+        assert_eq!(transition(Visible, CommandStarted), Dismissed);
+        assert_eq!(transition(AwaitingHistory, CommandStarted), Dismissed);
         assert_eq!(transition(Visible, FinishedBlockObserved), Dismissed);
         assert_eq!(transition(Visible, HumanInputObserved), Dismissed);
         assert_eq!(transition(AwaitingHistory, HumanInputObserved), Dismissed);

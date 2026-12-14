@@ -490,6 +490,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn new_tab_mode_palette_contract() {
+        use crate::config::TerminalMode;
+        let defaults = KeybindingMap::from_defaults();
+        for (action, label, mode) in [
+            (Action::NewShellTab, "New Shell tab", TerminalMode::Vte),
+            (Action::NewBlockTab, "New Block tab", TerminalMode::Block),
+            (
+                Action::NewUnifiedTab,
+                "New Unified tab",
+                TerminalMode::Unified,
+            ),
+            (Action::NewChatTab, "New Chat tab", TerminalMode::Chat),
+        ] {
+            assert_eq!(action.name(), label);
+            assert_eq!(action.new_tab_mode(), Some(mode));
+            assert!(!action.available_in_safe_mode());
+            for query in [label.to_string(), format!("> {label}")] {
+                let entries = gather(
+                    &Query::parse(&query, PaletteMode::All),
+                    &defaults,
+                    &[],
+                    &[],
+                    100,
+                );
+                assert!(
+                    matches!(entries.first().map(|entry| &entry.accept), Some(Accept::Action(found)) if *found == action)
+                );
+            }
+        }
+        assert_eq!(Action::NewTab.new_tab_mode(), None);
+        assert!(Action::NewTab.available_in_safe_mode());
+    }
+
+    #[test]
     fn prefix_overrides_default_mode() {
         let q = Query::parse(">tab", PaletteMode::History);
         assert_eq!(q.mode, PaletteMode::Commands);

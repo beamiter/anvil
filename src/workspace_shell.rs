@@ -1022,7 +1022,7 @@ impl Chrome {
                 }
                 control.set_focus_on_click(false);
                 control.set_tooltip_text(Some(&format!(
-                    "Open a new {title} tab. Keep the current shell running."
+                    "Focus this terminal if it is in {title} mode, or open a new {title} tab."
                 )));
                 let sender = sender.clone();
                 let menu = popup.downgrade();
@@ -2363,7 +2363,6 @@ pub(crate) fn apply_content_style(scale: f64, config: &Config) {
         provider.load_from_string(&css);
     });
 }
-
 
 pub(crate) fn recent_fixture() -> gtk::Box {
     let list = gtk::Box::new(gtk::Orientation::Vertical, 0);

@@ -115,7 +115,10 @@ mod imp {
                 if let Some(document) = self.document.borrow().as_ref() {
                     return (
                         measured.0,
-                        measured.1.max(document.natural_width()),
+                        // GtkTextView reserves caret space even for read-only
+                        // text. Leave room for that pixel and glyph rounding
+                        // without increasing the minimum width of a split.
+                        measured.1.max(document.natural_width().saturating_add(2)),
                         measured.2,
                         measured.3,
                     );
