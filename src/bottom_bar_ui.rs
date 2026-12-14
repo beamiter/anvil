@@ -81,7 +81,7 @@ impl AppModel {
             title: tab.map(|tab| tab.display_title()).unwrap_or_default(),
             cwd: cwd.as_deref(),
             home: home.as_deref(),
-            mode: self.config.borrow().terminal_mode.as_str(),
+            mode: pane.map_or("block", |pane| pane.terminal.mode().as_str()),
             tab_index: self.active,
             tab_count: self.tabs.len(),
             pane_count: tab.map_or(0, |tab| tab.panes.len()),
@@ -90,10 +90,7 @@ impl AppModel {
         if self.window.title().as_deref() != Some(title.window_title.as_str()) {
             self.window.set_title(Some(&title.window_title));
         }
-        let presentation = match pane.map(|pane| &pane.terminal) {
-            Some(TermCtl::Block(controller)) => controller.model().mode(),
-            _ => TerminalMode::Block,
-        };
+        let presentation = pane.map_or(TerminalMode::Block, |pane| pane.terminal.mode());
         let private = tab.is_some_and(|tab| tab.private_title);
         let window_presented = window_is_presented(self.window.upcast_ref());
         let bottom_bar_visible = window_presented && self.bottom_bar.is_mapped();
@@ -143,7 +140,7 @@ impl AppModel {
                 .map(String::as_str)
                 .unwrap_or("Not reported"),
             presentation: pane
-                .map(|pane| pane.terminal.mode().as_str())
+                .map(|pane| pane.terminal.mode().presentation_label())
                 .unwrap_or("No session"),
             process: if private { None } else { process.as_deref() },
             last_exit: pane.and_then(|pane| pane.last_exit),

@@ -1479,8 +1479,10 @@ impl SimpleComponent for AppModel {
                     ui_font_scale: font_groups::ui_scale(font_scale, config.borrow().ui_font_scale),
                     opacity: window_opacity,
                     scrollback: config.borrow().terminal_scrollback_lines as f64,
-                    terminal_mode: usize::from(config.borrow().terminal_mode == TerminalMode::Chat)
-                        as u32,
+                    terminal_mode: config
+                        .borrow()
+                        .terminal_mode_for_save()
+                        .presentation_index(),
                     block_compact: config.borrow().block_compact,
                     command_history: config.borrow().command_history_enabled,
                     eva_companion_enabled: config.borrow().eva_companion_enabled,
@@ -1767,6 +1769,7 @@ impl SimpleComponent for AppModel {
             &sidebar_box,
             &side_stack,
             &config.borrow(),
+            init.safe_mode,
         );
         shell.set_command_palette_shortcut(&kbmap.borrow());
         #[cfg(anvil_shared_terminal)]
@@ -2495,6 +2498,16 @@ impl SimpleComponent for AppModel {
             AppMsg::NewTab => {
                 let startup = self.config.borrow().startup_commands.clone();
                 self.add_tab(startup, &sender);
+            }
+            AppMsg::NewTabInMode(mode) => {
+                if !self.safe_mode
+                    && self
+                        .active_terminal()
+                        .is_none_or(|term| term.mode() != mode)
+                {
+                    let startup = self.config.borrow().startup_commands.clone();
+                    self.add_tab_in_mode(startup, Some(mode), &sender);
+                }
             }
             #[cfg(anvil_shared_terminal)]
             AppMsg::NewSharedTerminalTab => self.add_shared_terminal_tab(&sender),

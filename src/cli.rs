@@ -70,11 +70,11 @@ fn set_utility(utility: &mut Option<Command>, command: Command) -> Result<(), St
 fn parse_mode(value: &str) -> Result<Mode, String> {
     match value.to_ascii_lowercase().as_str() {
         "block" => Ok(Mode::Block),
-        "vte" => Ok(Mode::Vte),
+        "shell" | "vte" => Ok(Mode::Vte),
         "unified" => Ok(Mode::Unified),
         "chat" => Ok(Mode::Chat),
         _ => Err(format!(
-            "invalid terminal mode '{value}' (use block or chat)"
+            "invalid terminal mode '{value}' (use shell, block, unified or chat)"
         )),
     }
 }
@@ -175,7 +175,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<ParsedAr
                 let mode = args
                     .get(index)
                     .and_then(|value| value.to_str())
-                    .ok_or_else(|| "--mode requires 'block' or 'chat'".to_string())?;
+                    .ok_or_else(|| "--mode requires shell, block, unified or chat".to_string())?;
                 launch.mode = Some(parse_mode(mode)?);
             }
             "-e" | "--execute" | "--" => {
@@ -318,7 +318,7 @@ Launch options:
   -d, --working-directory PATH Start in PATH (directory, or file with --ide)
   -e, --execute COMMAND ...    Run a command instead of the configured shell
       --ide                   Open the native Vim9 IDE for a directory or file
-      --mode block|chat
+      --mode shell|block|unified|chat
                                Override the terminal backend for this window
       --no-restore             Start a fresh workspace
       --safe-mode              Use isolated VTE defaults without restore or persistence
@@ -364,6 +364,19 @@ mod tests {
 
     fn parse_command(args: &[&str]) -> Result<Command, String> {
         parse_strs(args).map(|parsed| parsed.command)
+    }
+
+    #[test]
+    fn terminal_choices_accept_the_same_names_as_settings() {
+        for (label, expected) in [
+            ("Shell", Mode::Vte),
+            ("Block", Mode::Block),
+            ("Unified", Mode::Unified),
+            ("Chat", Mode::Chat),
+            ("vte", Mode::Vte),
+        ] {
+            assert_eq!(parse_mode(label).unwrap(), expected);
+        }
     }
 
     #[test]

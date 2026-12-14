@@ -1133,3 +1133,10 @@ window.anvil-font-sync toastoverlay toast button:hover {
   padding: 1px 6px; font-family: monospace; font-size: 11px;
   border-radius: 4px; border: 1px solid #2b3c55; background: #141f30;
 }
+.shell-block-composer.terminal-toolbar {
+    min-height: 0;
+    padding: 4px 8px;
+    margin: 0 12px 6px;
+    border-radius: 8px;
+    box-shadow: none;
+}

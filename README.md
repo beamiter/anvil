@@ -314,6 +314,12 @@ Legacy renderer comparisons use test builds and builds using
 older `JTERM_SHARED_RUNTIME`, `JTERM_SHARED_ACTIVE_TERMINAL` or
 `JTERM_SHARED_TRANSCRIPT` environment values are present.
 
+In Settings → **New tab · Ctrl+Shift+T**, choose Shell, Block, Unified or Chat.
+The top bar opens a different mode in a new tab in the current directory.
+It keeps the original shell running and leaves the saved default unchanged.
+The configuration key `terminal_mode` and `--mode` both accept `shell`, `block`,
+`unified` and `chat`. The older `vte` spelling still selects Shell.
+
 Chat mode is an independent opt-in presentation with right command capsules,
 wide result cards, and a bottom-docked live shell. Select `--mode chat` or
 `terminal_mode = "chat"`; see [Chat mode](docs/chat-mode.md). It applies to

@@ -16,7 +16,7 @@ _anvil()
             return
             ;;
         --mode)
-            COMPREPLY=($(compgen -W "block chat" -- "${current}"))
+            COMPREPLY=($(compgen -W "shell block unified chat" -- "${current}"))
             return
             ;;
         --shell-integration|--generate-completion|--completion)
@@ -32,7 +32,7 @@ _anvil()
     case "${current}" in
         --mode=*)
             local value="${current#*=}"
-            COMPREPLY=($(compgen -W "block chat" -- "${value}"))
+            COMPREPLY=($(compgen -W "shell block unified chat" -- "${value}"))
             COMPREPLY=("${COMPREPLY[@]/#/--mode=}")
             return
             ;;

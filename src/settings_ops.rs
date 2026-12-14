@@ -164,12 +164,12 @@ impl AppModel {
             self.show_toast("Terminal mode is fixed to VTE in safe mode.");
             return;
         }
-        self.config.borrow_mut().set_terminal_mode(match mode {
-            1 => TerminalMode::Chat,
-            _ => TerminalMode::Block,
-        });
+        let Some(&mode) = TerminalMode::PRESENTATIONS.get(mode) else {
+            return;
+        };
+        self.config.borrow_mut().set_terminal_mode(mode);
         self.persist_config();
-        self.show_toast("Terminal backend will apply to new and restored local panes.");
+        self.show_toast("Saved the default mode for new local tabs.");
     }
 
     pub(crate) fn apply_settings_block_compact(&mut self, enabled: bool) {

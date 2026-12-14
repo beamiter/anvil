@@ -922,6 +922,15 @@ impl AppModel {
         initial_commands: Option<String>,
         sender: &ComponentSender<AppModel>,
     ) {
+        self.add_tab_in_mode(initial_commands, None, sender);
+    }
+
+    pub(crate) fn add_tab_in_mode(
+        &mut self,
+        initial_commands: Option<String>,
+        mode: Option<TerminalMode>,
+        sender: &ComponentSender<AppModel>,
+    ) {
         // New tabs inherit the active pane's working directory (matches
         // DuplicateTab), so Ctrl+Shift+T opens where the user already is.
         let cwd = self
@@ -929,10 +938,13 @@ impl AppModel {
             .get(self.active)
             .and_then(|t| t.panes.get(t.active_pane))
             .and_then(Pane::working_directory_for_launch);
-        self.add_tab_with(
+        self.add_tab_full_inner(
+            mode,
             InitialCommands::from_config(initial_commands.as_deref()),
             cwd,
             self.shell_argv.clone(),
+            None,
+            Vec::new(),
             sender,
         );
     }
@@ -1025,6 +1037,7 @@ impl AppModel {
         sender: &ComponentSender<AppModel>,
     ) {
         self.add_tab_full_inner(
+            None,
             initial_commands,
             working_directory,
             shell_argv,
@@ -1041,6 +1054,7 @@ impl AppModel {
         sender: &ComponentSender<AppModel>,
     ) {
         self.add_tab_full_inner(
+            None,
             InitialCommands::default(),
             working_directory,
             argv,
@@ -1118,6 +1132,7 @@ impl AppModel {
     ) -> Option<(u64, u64)> {
         let argv = std::iter::once(launch.program).chain(launch.args).collect();
         self.add_tab_full_inner(
+            None,
             InitialCommands::default(),
             Some(launch.cwd.to_string_lossy().into_owned()),
             Rc::new(argv),
@@ -1152,6 +1167,7 @@ impl AppModel {
         sender: &ComponentSender<AppModel>,
     ) {
         self.add_tab_full_inner(
+            None,
             InitialCommands::default(),
             None,
             Rc::new(argv),
@@ -1181,6 +1197,7 @@ impl AppModel {
         sender: &ComponentSender<AppModel>,
     ) -> Option<(u64, u64)> {
         let (tab_id, pane_id) = self.add_tab_full_inner(
+            None,
             InitialCommands::default(),
             working_directory,
             Rc::new(argv),
@@ -1209,6 +1226,7 @@ impl AppModel {
     #[allow(clippy::too_many_arguments)]
     fn add_tab_full_inner(
         &mut self,
+        mode_override: Option<TerminalMode>,
         initial_commands: InitialCommands,
         working_directory: Option<String>,
         shell_argv: Rc<Vec<String>>,
@@ -1228,7 +1246,7 @@ impl AppModel {
         let mode = if command_title.is_some() {
             TerminalMode::Vte
         } else {
-            self.config.borrow().terminal_mode
+            mode_override.unwrap_or_else(|| self.config.borrow().terminal_mode)
         };
         let shared_kind = match &command {
             None => Some(SharedPaneKind::ConfiguredShell),

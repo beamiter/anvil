@@ -8,6 +8,7 @@ use crate::keybindings::Action;
 #[derive(Debug, Clone)]
 pub(crate) enum AppMsg {
     NewTab,
+    NewTabInMode(crate::config::TerminalMode),
     #[cfg(anvil_shared_terminal)]
     NewSharedTerminalTab,
     ShowLocalSourcePreview,

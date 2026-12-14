@@ -447,7 +447,7 @@ impl AppModel {
                         ),
                         opacity: self.window_opacity,
                         scrollback: config.terminal_scrollback_lines as f64,
-                        terminal_mode: u32::from(config.terminal_mode == TerminalMode::Chat),
+                        terminal_mode: config.terminal_mode_for_save().presentation_index(),
                         block_compact: config.block_compact,
                         command_history: config.command_history_enabled,
                         eva_companion_enabled: self.config.borrow().eva_companion_enabled,

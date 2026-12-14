@@ -1824,7 +1824,7 @@ fn validate_table(path: &Path, table: &toml::Table) -> ConfigValidationReport {
         &mut report,
         table,
         "terminal_mode",
-        &["block", "vte", "unified", "chat"],
+        &["shell", "block", "unified", "chat", "vte"],
     );
     check_enum(
         &mut report,

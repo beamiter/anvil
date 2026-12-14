@@ -62,8 +62,25 @@ pub enum TerminalMode {
 }
 
 impl TerminalMode {
-    /// Public VTE is an accepted old spelling of Block. Explicit Unified keeps
-    /// its persistent backend; the GUI still labels both native forms Block.
+    pub(crate) const PRESENTATIONS: [Self; 4] = [Self::Vte, Self::Block, Self::Unified, Self::Chat];
+
+    pub(crate) fn presentation_label(&self) -> &'static str {
+        match self {
+            Self::Vte => "Shell",
+            Self::Block => "Block",
+            Self::Unified => "Unified",
+            Self::Chat => "Chat",
+        }
+    }
+
+    pub(crate) fn presentation_index(&self) -> u32 {
+        Self::PRESENTATIONS
+            .iter()
+            .position(|mode| mode == self)
+            .expect("listed mode") as u32
+    }
+
+    /// Fall back to Block only when the ordinary shell backend is unavailable.
     pub(crate) fn workspace_backend(self) -> Self {
         match self {
             Self::Vte => Self::Block,
@@ -82,7 +99,7 @@ impl TerminalMode {
     pub(crate) fn parse(value: &str) -> Option<Self> {
         match value.to_ascii_lowercase().as_str() {
             "block" => Some(Self::Block),
-            "vte" => Some(Self::Vte),
+            "shell" | "vte" => Some(Self::Vte),
             "unified" => Some(Self::Unified),
             "chat" => Some(Self::Chat),
             _ => None,
@@ -2564,6 +2581,17 @@ mod tests {
 
     #[test]
     fn terminal_mode_parses_and_round_trips_every_backend() {
+        for (index, mode) in TerminalMode::PRESENTATIONS.iter().enumerate() {
+            assert_eq!(mode.presentation_index(), index as u32);
+            assert_eq!(
+                mode.presentation_label(),
+                ["Shell", "Block", "Unified", "Chat"][index]
+            );
+            assert_eq!(
+                TerminalMode::parse(mode.presentation_label()).as_ref(),
+                Some(mode)
+            );
+        }
         for (text, mode) in [
             ("block", TerminalMode::Block),
             ("vte", TerminalMode::Vte),

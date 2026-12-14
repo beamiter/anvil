@@ -2229,12 +2229,9 @@ impl Component for SettingsModel {
 
                     #[name(terminal_mode_row)]
                     adw::ComboRow {
-                        set_title: "Terminal presentation",
-                        set_subtitle: "Applies to new and restored local panes; running shells keep their mode",
-                        set_model: Some(&gtk::StringList::new(&[
-                            "Block",
-                            "Chat",
-                        ])),
+                        set_title: "New tab · Ctrl+Shift+T",
+                        set_subtitle: "Default for new local terminals. Running shells keep their mode.",
+                        set_model: Some(&gtk::StringList::new(&crate::config::TerminalMode::PRESENTATIONS.map(|m| m.presentation_label()))),
                         set_selected: model.values.terminal_mode,
                         set_sensitive: !model.values.safe_mode,
                         connect_selected_notify[sender] => move |row| {

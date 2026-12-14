@@ -48,8 +48,7 @@ pub(crate) struct Chrome {
     path: gtk::Label,
     workspace_name: gtk::Label,
     mode: gtk::Label,
-    block_mode: gtk::Button,
-    chat_mode: gtk::Button,
+    mode_buttons: Vec<(TerminalMode, gtk::Button)>,
     context_details: gtk::Label,
     context_state: gtk::Label,
     context_copy: gtk::Button,
@@ -918,6 +917,7 @@ impl Chrome {
         navigation: &gtk::Box,
         side_stack: &gtk::Stack,
         config: &Config,
+        safe_mode: bool,
     ) -> Self {
         let drawers = std::rc::Rc::new(DrawerControl::default());
         drawers
@@ -1000,21 +1000,45 @@ impl Chrome {
         modes.add_css_class("shell-modes");
         modes.set_valign(gtk::Align::Center);
         modes.set_height_request(tokens::MODE_CONTROL_HEIGHT as i32);
+        let compact_modes = gtk::MenuButton::new();
+        compact_modes.set_icon_name("utilities-terminal-symbolic");
+        compact_modes.set_valign(gtk::Align::Center);
+        compact_modes.set_tooltip_text(Some("Open a tab in another mode"));
+        compact_modes.set_visible(false);
+        let popup = gtk::Popover::new();
+        let choices = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        popup.set_child(Some(&choices));
+        compact_modes.set_popover(Some(&popup));
+        compact_modes.set_sensitive(!safe_mode);
+        modes.set_sensitive(!safe_mode);
         let mut mode_buttons = Vec::new();
-        for (title, index) in [("Block", 0), ("Chat", 1)] {
-            let mode_button = gtk::Button::with_label(title);
-            mode_button.add_css_class("flat");
-            fixed_chrome_width(&mode_button, tokens::MODE_CONTROL_MIN_WIDTH);
-            mode_button.set_focus_on_click(false);
-            mode_button.set_tooltip_text(Some(
-                "Choose the presentation for new panes; existing shells remain running",
-            ));
-            let mode_sender = sender.clone();
-            mode_button
-                .connect_clicked(move |_| mode_sender.input(AppMsg::SettingsTerminalMode(index)));
-            modes.append(&mode_button);
-            mode_buttons.push(mode_button);
+        for mode in TerminalMode::PRESENTATIONS {
+            let title = mode.presentation_label();
+            for (container, compact) in [(&modes, false), (&choices, true)] {
+                let control = gtk::Button::with_label(title);
+                control.add_css_class("flat");
+                if !compact {
+                    fixed_chrome_width(&control, tokens::MODE_CONTROL_MIN_WIDTH);
+                }
+                control.set_focus_on_click(false);
+                control.set_tooltip_text(Some(&format!(
+                    "Open a new {title} tab. Keep the current shell running."
+                )));
+                let sender = sender.clone();
+                let menu = popup.downgrade();
+                control.connect_clicked(move |_| {
+                    if compact {
+                        if let Some(menu) = menu.upgrade() {
+                            menu.popdown();
+                        }
+                    }
+                    sender.input(AppMsg::NewTabInMode(mode));
+                });
+                container.append(&control);
+                mode_buttons.push((mode, control));
+            }
         }
+        top.append(&compact_modes);
         top.append(&modes);
         top.append(&button(
             "preferences-system-symbolic",
@@ -1078,6 +1102,7 @@ impl Chrome {
         let path_width_gate = path.downgrade();
         let identity_width_gate = identity.downgrade();
         let brand_width_gate = brand.upcast_ref::<gtk::Widget>().downgrade();
+        let compact_modes = compact_modes.downgrade();
         let modes_width_gate = modes.upcast_ref::<gtk::Widget>().downgrade();
         let title_allocation = title_overlay.downgrade();
         let title_visibility_epoch = std::rc::Rc::new(std::cell::Cell::new(0_u64));
@@ -1092,6 +1117,7 @@ impl Chrome {
             let identity = identity_width_gate.clone();
             let brand = brand_width_gate.clone();
             let modes = modes_width_gate.clone();
+            let compact_modes = compact_modes.clone();
             let title = title_allocation.clone();
             // The observer is itself a non-measuring overlay. Changing a
             // sibling's visibility during this allocation can leave that
@@ -1118,7 +1144,10 @@ impl Chrome {
                     reallocate |= identity.width_request() != requested;
                     identity.set_width_request(requested);
                 }
-                for (widget, threshold) in [(brand, 520), (modes, 520)] {
+                if let Some(compact) = compact_modes.upgrade() {
+                    compact.set_visible(width < 660);
+                }
+                for (widget, threshold) in [(brand, 520), (modes, 660)] {
                     if let Some(widget) = widget.upgrade() {
                         let visible = width >= threshold;
                         reallocate |= widget.is_visible() != visible;
@@ -1126,8 +1155,8 @@ impl Chrome {
                     }
                 }
                 if let Some(search) = search.upgrade() {
-                    let visible = width >= 920;
-                    let launcher_width = (width - 560).clamp(280, 440);
+                    let visible = width >= 1080;
+                    let launcher_width = (width - 840).clamp(230, 440);
                     if search.width_request() != launcher_width {
                         search.set_width_request(launcher_width);
                         reallocate = true;
@@ -1377,23 +1406,18 @@ impl Chrome {
         center.append(&header);
         center.append(terminal_stack);
         terminal_stack.set_vexpand(true);
-        // Block keeps the existing terminal as its sole input owner. Its
-        // matching composer frame exposes shared tools and an honest hint;
-        // it is never a second text editor or a second submission path.
-        let block_shelf = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        // Shell and Unified edit directly on the terminal grid. Keep the
+        // shared tool menu available without a second, inactive composer.
+        let block_shelf = gtk::Box::new(gtk::Orientation::Vertical, 0);
         block_shelf.add_css_class("shell-block-composer");
+        block_shelf.add_css_class("terminal-toolbar");
         block_shelf.set_vexpand(false);
         block_shelf.set_valign(gtk::Align::End);
-        block_shelf.set_height_request(tokens::COMPOSER_HEIGHT as i32);
-        block_shelf.append(&label(
-            "Type in the terminal above",
-            "shell-block-input-hint",
-        ));
         let send = unavailable("Send");
-        send.set_tooltip_text(Some("Use Enter in the active terminal to submit"));
+        send.set_visible(false);
         let focus_sender = sender.clone();
         let (block_tools, _) = composer_tools(
-            false,
+            true,
             &send,
             None,
             std::rc::Rc::new(move || focus_sender.input(AppMsg::FocusShell)),
@@ -1673,8 +1697,7 @@ impl Chrome {
             path,
             workspace_name,
             mode,
-            block_mode: mode_buttons.remove(0),
-            chat_mode: mode_buttons.remove(0),
+            mode_buttons,
             context_details,
             context_state,
             context_copy,
@@ -2141,19 +2164,15 @@ impl Chrome {
                 }
             }
         }
-        if mode == TerminalMode::Chat {
-            self.block_mode.remove_css_class("shell-current-mode");
-            self.chat_mode.add_css_class("shell-current-mode");
-        } else {
-            self.chat_mode.remove_css_class("shell-current-mode");
-            self.block_mode.add_css_class("shell-current-mode");
+        for (value, button) in &self.mode_buttons {
+            if *value == mode {
+                button.add_css_class("shell-current-mode");
+            } else {
+                button.remove_css_class("shell-current-mode");
+            }
         }
-        let mode = if mode == TerminalMode::Chat {
-            "Chat"
-        } else {
-            "Block"
-        };
-        self.presentation_navigation.set_label(mode);
+        self.presentation_navigation
+            .set_label(mode.presentation_label());
     }
 }
 
