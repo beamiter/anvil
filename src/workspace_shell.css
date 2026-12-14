@@ -1,4 +1,4 @@
-.workspace-titlebar { min-height:41px; padding:0 10px 0 5px; background:#0f1726; color:#d7dfed; font-family:"DejaVu Sans",sans-serif; font-size:10px; border-bottom:1px solid #263347; }
+.workspace-titlebar { min-height:41px; padding:0 10px 0 5px; background:#141f30; color:#e6edf7; font-family:"DejaVu Sans",sans-serif; font-size:10px; border-bottom:1px solid #263347; }
 .workspace-titlebar button { min-height:26px; min-width:20px; border-radius:7px; padding:0 6px; color:#c0cbe0; }
 .workspace-titlebar .shell-window-control { min-height:24px; min-width:24px; padding:0; opacity:0.8; background:transparent; }
 .workspace-titlebar .shell-window-control:hover { background:#28364f; }
@@ -12,14 +12,15 @@
 .shell-brand-icon { color:#8c9bff; margin-left:8px; }
 .shell-brand-badge { color:#7587a4; font-size:7px; margin-left:5px; }
 .shell-top-path { color:#8f9fb8; font-size:10px; margin-right:8px; }
-.shell-search { background:#1c2638; border:1px solid #2d3a50; margin:0; padding:0 9px; min-width:90px; min-height:26px; border-radius:7px; color:#9cabc2; }
-.shell-search label { font-family:"DejaVu Sans",sans-serif; font-size:10px; }
+.shell-search { background:#0e1625; border:1px solid #2b3c55; margin:0; padding:0 9px; min-width:90px; min-height:26px; border-radius:7px; color:#9cabc2; }
+.shell-search label { font-family:"DejaVu Sans",sans-serif; font-size:12px; font-weight:400; color:#a4b5cd; }
+.shell-search label.shell-keycap { font-family:monospace; font-size:11px; background:#141f30; margin:4px 0; padding:0 6px; }
 .shell-search image { -gtk-icon-size:12px; }
 .shell-keycap { font-size:8px; padding:1px 4px; border:1px solid #3a465b; border-radius:3px; color:#8795ad; }
-.shell-modes { background:#141e30; border-radius:7px; }
+.shell-modes { background:#212e43; border-radius:7px; }
 .shell-modes button:hover { background:#283d6f; color:#fff; }
-.shell-modes button.shell-current-mode { background:#5c7ef0; color:white; box-shadow:0 0 7px rgba(92,126,240,0.26); }
-.workspace-rail { background:#0d1522; padding:12px 0 10px; border-right:1px solid #263246; color:#8998b1; }
+.shell-modes button.shell-current-mode { background:#4569cf; color:white; box-shadow:none; }
+.workspace-rail { background:#0b1321; padding:10px 0; border-right:1px solid #263246; color:#8998b1; }
 .workspace-rail button { min-width:34px; min-height:34px; border-radius:8px; padding:0; margin:0 10px; color:#8795ad; }
 .workspace-rail image { -gtk-icon-size:16px; }
 .shell-selected { background:#283d6f; color:#dce7ff; }
@@ -69,7 +70,7 @@
 .workspace-body > paned > scrolledwindow { background:#162133; }
 window.anvil-font-sync,window.anvil-font-sync decoration { padding:0; margin:0; border:0; border-radius:0; box-shadow:none; }
 .workspace-titlebar label,.workspace-navigation label,.workspace-navigation entry,.workspace-navigation text,.workspace-inspector label,.workspace-canvas-header label,.shell-block-composer label,.chat-controls label { font-family:"DejaVu Sans",sans-serif; font-size:10px; font-weight:400; }
-.workspace-titlebar label.shell-brand { font-size:13px; font-weight:700; }
+.workspace-titlebar label.shell-brand { font-size:16px; font-weight:700; }
 .workspace-titlebar label.shell-brand-badge { font-size:7px; }
 .workspace-titlebar label.shell-keycap { font-size:8px; }
 .workspace-navigation label.shell-section,.workspace-inspector label.shell-section { font-size:8px; font-weight:600; }
@@ -77,9 +78,9 @@ window.anvil-font-sync,window.anvil-font-sync decoration { padding:0; margin:0; 
 .workspace-navigation label.shell-navigation-title { font-size:10px; font-weight:400; }
 .workspace-navigation label.shell-muted { font-size:8px; }
 .workspace-navigation label.shell-navigation-status { font-size:8px; }
-.workspace-navigation .sidebar-toggle label,.workspace-navigation searchentry text { font-size:9px; }
+.workspace-navigation .sidebar-toggle label,.workspace-navigation searchentry text,.workspace-navigation .tab-strip-btn label { font-size:11px; }
 .workspace-canvas-header label.shell-canvas-title { font-size:12px; font-weight:600; }
-.workspace-canvas-header label.shell-canvas-subtitle { font-size:9px; }
+.workspace-canvas-header label.shell-canvas-subtitle { font-size:11px; }
 .workspace-inspector label.shell-agent-title { font-size:11px; font-weight:600; }
 .workspace-inspector label.shell-muted { font-size:9px; }
 .workspace-inspector label.shell-neutral-badge { font-size:8px; }
@@ -245,7 +246,7 @@ window.anvil-font-sync,window.anvil-font-sync decoration { padding:0; margin:0; 
 
 /* Block reference v2: native command cards; Chat keeps its existing theme. */
 .workspace-center.block-workspace { background:#091323; color:#d5deec; }
-.block-workspace .workspace-canvas-header { background:#101c30; color:#d5deec; border-color:#293c57; }
+.block-workspace .workspace-canvas-header { background:#141f30; color:#e6edf7; border-color:#293c57; }
 .block-workspace .workspace-canvas-header label { color:#d5deec; }
 .block-workspace .workspace-canvas-header .shell-canvas-subtitle { color:#91a4bf; }
 .workspace-center .block-command-canvas { margin:0; border:none; border-radius:0; background:#091323; }
@@ -314,7 +315,8 @@ window.anvil-font-sync,window.anvil-font-sync decoration { padding:0; margin:0; 
 .workspace-titlebar { min-height:41px; }
 .workspace-titlebar .shell-search { min-height:26px; }
 .workspace-titlebar .shell-modes button { min-height:26px; min-width:0; }
-.workspace-rail button { margin-left:10px; margin-right:10px; }
+.workspace-titlebar .shell-modes button label { font-size:12px; font-weight:600; }
+.workspace-rail button { margin-left:7px; margin-right:7px; }
 .workspace-navigation.tab-strip { min-width:92px; }
 .shell-inspector-tabs { padding-left:13px; padding-right:13px; }
 .shell-agent-card { margin-left:13px; margin-right:13px; }
@@ -397,7 +399,7 @@ window.anvil-font-sync,window.anvil-font-sync decoration { padding:0; margin:0; 
 .block-command-canvas .sticky-running-header { background:#172338; border:1px solid #293c57; color:#91a4bf; }
 /* Docked composer: the prompt clip keeps a 16px well inside the dock and the
    control row keeps the shared 12/10px insets, exactly like Forge's dock. */
-.workspace-center .block-command-canvas .chat-composer { border-radius:12px; padding:8px 0; }
+.workspace-center .block-command-canvas .chat-composer { border-radius:10px; padding:6px 0; margin:4px 10px 10px; }
 .workspace-center .block-command-canvas .chat-composer .chat-controls { padding:0 10px 0 12px; }
 .workspace-center .block-command-canvas label.chat-running-status { font-size:12px; color:#91a4bf; margin:0 12px 4px; }
 .workspace-center .block-command-canvas .chat-controls button:not(.chat-send):not(.chat-stop),.workspace-center .block-command-canvas .chat-controls .chat-terminal-capsule { background:#19283c; background-image:none; border-color:#344864; color:#91a4bf; }
@@ -1100,4 +1102,34 @@ window.anvil-font-sync toastoverlay toast button:hover {
     linear-gradient(-45deg,transparent 75%,#253244 75%);
   background-size:16px 16px;
   background-position:0 0,0 8px,8px -8px,-8px 0;
+}
+
+.entry-glow { background: radial-gradient(ellipse at center, rgba(112, 165, 244, .115), transparent 70%); }
+
+/* A live prompt stays below both the session chooser and its compact hint. */
+.terminal-entry { font-family: "DejaVu Sans", sans-serif; color: #e6edf7; }
+.terminal-entry label.entry-symbol {
+  min-width: 56px; min-height: 56px; margin-bottom: 14px;
+  border: 1px solid #5779b0; border-radius: 15px;
+  background: linear-gradient(150deg, #243551, #162133);
+  box-shadow: 0 8px 28px rgba(112, 161, 245, .16);
+  color: #85afff; font-family: monospace; font-size: 21px; font-weight: bold;
+}
+.terminal-entry label.entry-title { font-size: 21px; font-weight: 700; color: #e6edf7; }
+.terminal-entry label.entry-description { margin: 9px 0 18px; font-size: 14px; color: #a4b5cd; }
+.terminal-entry button {
+  min-height: 32px; padding: 0 14px; background: #2c394e;
+  border: 1px solid #344762; border-radius: 9px; color: #e6edf7;
+  box-shadow: none;
+}
+.terminal-entry button label { font-size: 13px; font-weight: 600; color: inherit; }
+.terminal-entry button.entry-primary { color: #85afff; background: #1e304b; border-color: #5779b0; }
+.terminal-entry button:hover { background: #354c70; border-color: #7095cd; }
+.terminal-entry button:active { background: #243958; }
+.terminal-entry button:focus-visible { outline: 2px solid #85afff; outline-offset: 2px; }
+.terminal-entry .entry-shortcuts { margin-top: 22px; padding-top: 16px; border-top: 1px solid #25354d; }
+.terminal-entry .entry-shortcuts label { font-size: 12px; color: #a4b5cd; }
+.terminal-entry .entry-shortcuts label.entry-key {
+  padding: 1px 6px; font-family: monospace; font-size: 11px;
+  border-radius: 4px; border: 1px solid #2b3c55; background: #141f30;
 }

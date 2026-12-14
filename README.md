@@ -17,6 +17,13 @@ The project is currently at version `0.2.0`. Treat it as an early-stage daily
 driver: keep backups of important configuration and do not rely on session
 restoration as the only copy of work in progress.
 
+## 启动与输入
+
+打开空白 Block 终端就可以直接输入，第一条命令仍由底部的 Shell 处理。
+点击 **Use this shell** 可收起欢迎区，继续使用当前终端。**Connect over SSH**
+打开远程主机选择或配置提示，**New shell** 在新标签中打开终端。
+可用空间不足时显示精简提示。开始输入后，引导会自动消失。
+
 ## Agent Workspace
 
 默认左侧会话导航统一列出本地 Codex / Claude CLI、共享 API 对话和 Agent 任务；单击在中央打开真实会话。支持项目/搜索筛选、置顶、共享草稿、托管 CLI 的 Ctrl+] 断开与跨端重连，API / 原生 Agent 使用 Enter 换行、Ctrl+Enter 发送。API / 原生任务由共享 host 托管，关闭视图不重发请求；会话详情提供精确历史搜索、版本化 Context、审阅后新建 handoff、Changes / Run 证据和显式依赖队列。详见 [Agent Workspace 使用与架构](docs/AGENT_WORKSPACE.md)。 交付组合入口 **Missions** 使用共享 host 保存五仓计划、候选版本与验证证据，并接入已有 Needs-you；详见 [Mission 交付组合与验证边界](docs/AGENT_WORKSPACE_V3.md)。

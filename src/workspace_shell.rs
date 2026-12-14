@@ -617,9 +617,10 @@ pub(crate) fn composer_chrome_owns_font_scroll(root: &gtk::Widget) -> bool {
     })
 }
 
-/// One native tool row for both public presentations. The caller retains
-/// the only Send/Stop authority; Block supplies a disabled Send button.
+/// Keep the native Send/Stop owner and omit inactive attachment and model
+/// placeholders in the Block prompt.
 pub(crate) fn composer_tools(
+    block: bool,
     send: &gtk::Button,
     stop: Option<&gtk::Button>,
     focus_terminal: std::rc::Rc<dyn Fn()>,
@@ -634,6 +635,7 @@ pub(crate) fn composer_tools(
     fixed_chrome_width(&add, tokens::COMPOSER_PLUS_WIDTH);
     add.set_child(Some(&footer_icon(Icon::Plus)));
     secondary.append(&add);
+    add.set_visible(!block);
     let mut optional_tools = Vec::new();
     for (name, width) in [
         ("Attach", tokens::COMPOSER_ATTACH_WIDTH),
@@ -873,11 +875,15 @@ pub(crate) fn composer_tools(
         let available = available / chrome_geometry_scale();
         for widget in &optional_tools {
             if let Some(widget) = widget.upgrade() {
-                widget.set_visible(available >= f64::from(tokens::COMPOSER_SECONDARY_MIN_WIDTH));
+                widget.set_visible(
+                    !block && available >= f64::from(tokens::COMPOSER_SECONDARY_MIN_WIDTH),
+                );
             }
         }
         if let Some(model) = model.upgrade() {
-            model.set_visible(available >= f64::from(tokens::COMPOSER_MODEL_MIN_AVAILABLE));
+            model.set_visible(
+                !block && available >= f64::from(tokens::COMPOSER_MODEL_MIN_AVAILABLE),
+            );
         }
         if let Some(terminal) = terminal.upgrade() {
             // Its existing focus callback is also reachable in Tools.
@@ -952,7 +958,7 @@ impl Chrome {
         );
         app_icon.add_css_class("shell-brand-icon");
         identity.append(&app_icon);
-        let brand = label("anvil", "shell-brand");
+        let brand = label("Anvil", "shell-brand");
         identity.append(&brand);
 
         top.append(&identity);
@@ -982,6 +988,14 @@ impl Chrome {
             search_sender.input(AppMsg::Action(Action::ToggleCommandPalette))
         });
         top.append(&search);
+        let compact_search = button(
+            "system-search-symbolic",
+            "Open command center",
+            sender,
+            AppMsg::Action(Action::ToggleCommandPalette),
+        );
+        compact_search.set_visible(false);
+        top.append(&compact_search);
         let modes = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         modes.add_css_class("shell-modes");
         modes.set_valign(gtk::Align::Center);
@@ -1003,7 +1017,7 @@ impl Chrome {
         }
         top.append(&modes);
         top.append(&button(
-            "view-grid-symbolic",
+            "preferences-system-symbolic",
             "Settings",
             sender,
             AppMsg::Action(Action::ToggleSettings),
@@ -1038,11 +1052,11 @@ impl Chrome {
         title_spacer.set_hexpand(true);
         top.insert_child_after(&title_spacer, Some(&path));
         search.set_hexpand(false);
-        search.set_width_request(tokens::SEARCH_WIDTH as i32);
+        search.set_width_request(440);
         search.set_height_request(tokens::SEARCH_HEIGHT as i32);
         search.set_halign(gtk::Align::Center);
         search.set_valign(gtk::Align::Start);
-        search.set_margin_start((tokens::SEARCH_CENTER_OFFSET * 2.0) as i32);
+        search.set_margin_start(0);
         search.set_margin_top(tokens::SEARCH_TOP as i32);
         let title_overlay = gtk::Overlay::new();
         // The compact titlebar is measured independently of desktop-only
@@ -1060,6 +1074,7 @@ impl Chrome {
         title_overlay.add_overlay(&title_observer);
         title_overlay.set_measure_overlay(&title_observer, false);
         let search_width_gate = search.downgrade();
+        let compact_search = compact_search.downgrade();
         let path_width_gate = path.downgrade();
         let identity_width_gate = identity.downgrade();
         let brand_width_gate = brand.upcast_ref::<gtk::Widget>().downgrade();
@@ -1072,6 +1087,7 @@ impl Chrome {
             let current_epoch = title_visibility_epoch.clone();
             let observer = observer.downgrade();
             let search = search_width_gate.clone();
+            let compact_search = compact_search.clone();
             let path = path_width_gate.clone();
             let identity = identity_width_gate.clone();
             let brand = brand_width_gate.clone();
@@ -1110,13 +1126,24 @@ impl Chrome {
                     }
                 }
                 if let Some(search) = search.upgrade() {
-                    let visible = width >= 1024;
+                    let visible = width >= 920;
+                    let launcher_width = (width - 560).clamp(280, 440);
+                    if search.width_request() != launcher_width {
+                        search.set_width_request(launcher_width);
+                        reallocate = true;
+                    }
                     reallocate |= search.is_visible() != visible
                         || (visible && (search.width() <= 0 || search.height() <= 0));
+                    if let Some(compact) = compact_search.upgrade() {
+                        compact.set_visible(!visible);
+                        if !visible && search.has_focus() {
+                            compact.grab_focus();
+                        }
+                    }
                     search.set_visible(visible);
                 }
                 if let Some(path) = path.upgrade() {
-                    let visible = width >= 1120;
+                    let visible = width >= 1560;
                     reallocate |= path.is_visible() != visible;
                     path.set_visible(visible);
                 }
@@ -1180,7 +1207,6 @@ impl Chrome {
             gtk::Orientation::Vertical,
             tokens::NAVIGATION_ROW_GAP as i32,
         );
-        navigation_heading.append(&label("WORKSPACE", "shell-section"));
         let workspace = gtk::MenuButton::new();
         workspace.set_tooltip_text(Some("Switch active workspace session"));
         workspace.add_css_class("shell-navigation-row");
@@ -1323,6 +1349,7 @@ impl Chrome {
         header.set_height_request(tokens::CANVAS_HEADER_HEIGHT as i32);
         let headings = gtk::Box::new(gtk::Orientation::Vertical, 3);
         headings.set_hexpand(true);
+        headings.set_valign(gtk::Align::Center);
         let title = label("Workspace  /  Terminal", "shell-canvas-title");
         title.set_ellipsize(gtk::pango::EllipsizeMode::End);
         let mode = label("Block session · Local", "shell-canvas-subtitle");
@@ -1366,6 +1393,7 @@ impl Chrome {
         send.set_tooltip_text(Some("Use Enter in the active terminal to submit"));
         let focus_sender = sender.clone();
         let (block_tools, _) = composer_tools(
+            false,
             &send,
             None,
             std::rc::Rc::new(move || focus_sender.input(AppMsg::FocusShell)),
@@ -2056,13 +2084,7 @@ impl Chrome {
                 .update_property(&[gtk::accessible::Property::KeyShortcuts(&shortcut)]);
             format!("Open command center ({shortcut})")
         };
-        self.search_keycap.set_label(
-            &shortcut
-                .replace("Ctrl+", "Ctrl ")
-                .replace("Shift+", "⇧ ")
-                .replace("Alt+", "Alt ")
-                .replace("Super+", "Super "),
-        );
+        self.search_keycap.set_label(&shortcut);
         self.search_keycap.set_visible(!shortcut.is_empty());
         set_tooltip_if_changed(&self.search, &tooltip);
     }

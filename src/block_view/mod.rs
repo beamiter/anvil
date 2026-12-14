@@ -13894,7 +13894,9 @@ impl TermView {
         });
         let block_onboarding = BlockOnboarding::attach(
             &scroll_overlay,
-            matches!(mode, crate::config::TerminalMode::Block) && !direct_cli,
+            matches!(mode, crate::config::TerminalMode::Block)
+                && !direct_cli
+                && initial_commands.is_empty(),
         );
 
         // Streaming output would normally repaint away a live-VTE selection.
@@ -13950,6 +13952,7 @@ impl TermView {
             Rc::new(RefCell::new(Vec::new()));
         let focus_terminal = live_focus.downgrade();
         let (chat_controls, chat_hint) = crate::workspace_shell::composer_tools(
+            block_mode,
             &chat_send,
             Some(&chat_stop),
             Rc::new(move || {
@@ -32112,8 +32115,26 @@ mod search_navigation_tests;
 mod incremental_find_tests;
 
 impl TermView {
-    /// Share the same mutable map as key dispatch; menu rebuilds see reloads.
-    pub(crate) fn set_menu_keybindings(&self, map: Rc<RefCell<crate::keybindings::KeybindingMap>>) {
+    pub(crate) fn sync_welcome_shortcuts(&self, map: &crate::keybindings::KeybindingMap) {
+        self.block_onboarding.sync_shortcuts(map);
+    }
+
+    /// Use the live dispatch map for the launcher and each rebuilt context menu.
+    pub(crate) fn set_menu_keybindings(
+        self: &Rc<Self>,
+        map: Rc<RefCell<crate::keybindings::KeybindingMap>>,
+        dispatch: impl Fn(&gtk::Button, crate::keybindings::Action) + 'static,
+    ) {
+        let weak = Rc::downgrade(self);
+        self.block_onboarding.install_welcome(
+            &map.borrow(),
+            move || {
+                if let Some(view) = weak.upgrade() {
+                    view.grab_focus();
+                }
+            },
+            dispatch,
+        );
         *self.menu_keybindings.borrow_mut() = Some(map);
     }
 }

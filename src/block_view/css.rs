@@ -462,22 +462,21 @@ fn block_css(config: &Config) -> String {
             margin: 0 4px;
         }}
         .block-onboarding {{
-            color: {dim_fg};
-            background-color: rgba({fg_r},{fg_g},{fg_b},0.055);
-            border: 1px solid rgba({fg_r},{fg_g},{fg_b},0.12);
-            border-radius: 10px;
-            padding: 10px 14px;
+            background-color: #141f30;
+            border: 1px solid #2b3c55;
+            border-radius: 9px;
+            padding: 10px 18px;
         }}
         .block-onboarding-title {{
-            color: {fg_hex};
-            font-family: {font_stack};
-            font-size: 0.92em;
+            color: #85afff;
+            font-family: "DejaVu Sans", sans-serif;
+            font-size: 13px;
             font-weight: bold;
         }}
         .block-onboarding-body {{
-            color: {dim_fg};
-            font-family: {font_stack};
-            font-size: 0.78em;
+            color: #a4b5cd;
+            font-family: "DejaVu Sans", sans-serif;
+            font-size: 12px;
         }}
         .notice-dock {{
             background-color: {bg_hex};

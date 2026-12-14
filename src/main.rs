@@ -816,7 +816,10 @@ fn create_pane(
                 .launch(init)
                 .forward(sender.input_sender(), forward);
             if let Some(view) = controller.model().term_view() {
-                view.set_menu_keybindings(keybindings.clone());
+                let launcher = sender.clone();
+                view.set_menu_keybindings(keybindings.clone(), move |_, action| {
+                    launcher.input(AppMsg::Action(action));
+                });
                 organism_hub.attach_ascii_organism_to_view(&view, cwd_external);
             }
             TermCtl::Block(controller)

@@ -127,6 +127,9 @@ impl AppModel {
                 pane.terminal.emit(VteInput::SetFont(font_desc.clone()));
                 pane.terminal.emit(VteInput::SetScrollback(scrollback));
                 pane.terminal.emit(VteInput::ApplyTheme);
+                if let Some(view) = pane.terminal.term_view() {
+                    view.sync_welcome_shortcuts(&new_kb);
+                }
             }
         }
 
