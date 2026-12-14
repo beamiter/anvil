@@ -1023,104 +1023,40 @@ pub(crate) fn builtin_themes() -> Vec<Theme> {
     if let Some(themes) = CACHED.with(|c| c.borrow().clone()) {
         return themes;
     }
-    let themes = vec![
-        Theme {
-            name: "default".into(),
-            foreground: RGBA::parse("#f8f7e9").unwrap(),
-            background: RGBA::parse("#121616").unwrap(),
-            cursor: RGBA::parse("#7fb80e").unwrap(),
-            cursor_foreground: RGBA::parse("#1b315e").unwrap(),
-            palette: parse_palette([
-                "#130c0e", "#ed1941", "#45b97c", "#fdb933", "#2585a6", "#ae5039", "#009ad6",
-                "#fffef9", "#7c8577", "#f05b72", "#84bf96", "#ffc20e", "#7bbfea", "#f58f98",
-                "#33a3dc", "#f6f5ec",
-            ]),
-        },
-        Theme {
-            name: "light".into(),
-            foreground: RGBA::parse("#2e3440").unwrap(),
-            background: RGBA::parse("#eceff4").unwrap(),
-            cursor: RGBA::parse("#4c566a").unwrap(),
-            cursor_foreground: RGBA::parse("#eceff4").unwrap(),
-            palette: parse_palette([
-                "#3b4252", "#bf616a", "#a3be8c", "#ebcb8b", "#81a1c1", "#b48ead", "#88c0d0",
-                "#e5e9f0", "#4c566a", "#bf616a", "#a3be8c", "#ebcb8b", "#81a1c1", "#b48ead",
-                "#8fbcbb", "#eceff4",
-            ]),
-        },
-        Theme {
-            name: "solarized-dark".into(),
-            foreground: RGBA::parse("#839496").unwrap(),
-            background: RGBA::parse("#002b36").unwrap(),
-            cursor: RGBA::parse("#93a1a1").unwrap(),
-            cursor_foreground: RGBA::parse("#002b36").unwrap(),
-            palette: parse_palette([
-                "#073642", "#dc322f", "#859900", "#b58900", "#268bd2", "#d33682", "#2aa198",
-                "#eee8d5", "#002b36", "#cb4b16", "#586e75", "#657b83", "#839496", "#6c71c4",
-                "#93a1a1", "#fdf6e3",
-            ]),
-        },
-        Theme {
-            name: "solarized-light".into(),
-            foreground: RGBA::parse("#657b83").unwrap(),
-            background: RGBA::parse("#fdf6e3").unwrap(),
-            cursor: RGBA::parse("#586e75").unwrap(),
-            cursor_foreground: RGBA::parse("#fdf6e3").unwrap(),
-            palette: parse_palette([
-                "#073642", "#dc322f", "#859900", "#b58900", "#268bd2", "#d33682", "#2aa198",
-                "#eee8d5", "#002b36", "#cb4b16", "#586e75", "#657b83", "#839496", "#6c71c4",
-                "#93a1a1", "#fdf6e3",
-            ]),
-        },
-        Theme {
-            name: "gruvbox-dark".into(),
-            foreground: RGBA::parse("#ebdbb2").unwrap(),
-            background: RGBA::parse("#282828").unwrap(),
-            cursor: RGBA::parse("#ebdbb2").unwrap(),
-            cursor_foreground: RGBA::parse("#282828").unwrap(),
-            palette: parse_palette([
-                "#282828", "#cc241d", "#98971a", "#d79921", "#458588", "#b16286", "#689d6a",
-                "#a89984", "#928374", "#fb4934", "#b8bb26", "#fabd2f", "#83a598", "#d3869b",
-                "#8ec07c", "#ebdbb2",
-            ]),
-        },
-        Theme {
-            name: "gruvbox-light".into(),
-            foreground: RGBA::parse("#3c3836").unwrap(),
-            background: RGBA::parse("#fbf1c7").unwrap(),
-            cursor: RGBA::parse("#3c3836").unwrap(),
-            cursor_foreground: RGBA::parse("#fbf1c7").unwrap(),
-            palette: parse_palette([
-                "#fbf1c7", "#cc241d", "#98971a", "#d79921", "#458588", "#b16286", "#689d6a",
-                "#7c6f64", "#928374", "#9d0006", "#79740e", "#b57614", "#076678", "#8f3f71",
-                "#427b58", "#3c3836",
-            ]),
-        },
-        Theme {
-            name: "dracula".into(),
-            foreground: RGBA::parse("#f8f8f2").unwrap(),
-            background: RGBA::parse("#282a36").unwrap(),
-            cursor: RGBA::parse("#f8f8f2").unwrap(),
-            cursor_foreground: RGBA::parse("#282a36").unwrap(),
-            palette: parse_palette([
-                "#21222c", "#ff5555", "#50fa7b", "#f1fa8c", "#bd93f9", "#ff79c6", "#8be9fd",
-                "#f8f8f2", "#6272a4", "#ff6e6e", "#69ff94", "#ffffa5", "#d6acff", "#ff92df",
-                "#a4ffff", "#ffffff",
-            ]),
-        },
-        Theme {
-            name: "nord".into(),
-            foreground: RGBA::parse("#d8dee9").unwrap(),
-            background: RGBA::parse("#2e3440").unwrap(),
-            cursor: RGBA::parse("#d8dee9").unwrap(),
-            cursor_foreground: RGBA::parse("#2e3440").unwrap(),
-            palette: parse_palette([
-                "#3b4252", "#bf616a", "#a3be8c", "#ebcb8b", "#81a1c1", "#b48ead", "#88c0d0",
-                "#e5e9f0", "#4c566a", "#bf616a", "#a3be8c", "#ebcb8b", "#81a1c1", "#b48ead",
-                "#8fbcbb", "#eceff4",
-            ]),
-        },
-    ];
+    // "default" is the existing GTK spelling of the family's dark preset.
+    // Resolve the named terminal colors once, never per presentation or frame.
+    let rgba = |[r, g, b]: [u8; 3]| {
+        RGBA::new(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0)
+    };
+    let shared = |name: &str| {
+        let key = if name == "default" { "dark" } else { name };
+        let colors = jterm_core::theme::Theme::get_builtin(key)?.terminal;
+        Some(Theme {
+            name: name.to_owned(),
+            foreground: rgba(colors.foreground),
+            background: rgba(colors.background),
+            cursor: rgba(colors.cursor),
+            cursor_foreground: rgba(colors.background),
+            palette: colors.ansi_colors.map(rgba),
+        })
+    };
+    let mut themes: Vec<_> = std::iter::once("default")
+        .chain(jterm_core::theme::Theme::available_themes())
+        .filter_map(shared)
+        .collect();
+    // Keep the original GTK-only light variant for existing configurations.
+    themes.push(Theme {
+        name: "gruvbox-light".into(),
+        foreground: RGBA::parse("#3c3836").unwrap(),
+        background: RGBA::parse("#fbf1c7").unwrap(),
+        cursor: RGBA::parse("#3c3836").unwrap(),
+        cursor_foreground: RGBA::parse("#fbf1c7").unwrap(),
+        palette: parse_palette([
+            "#fbf1c7", "#cc241d", "#98971a", "#d79921", "#458588", "#b16286", "#689d6a",
+            "#7c6f64", "#928374", "#9d0006", "#79740e", "#b57614", "#076678", "#8f3f71",
+            "#427b58", "#3c3836",
+        ]),
+    });
     CACHED.with(|c| *c.borrow_mut() = Some(themes.clone()));
     themes
 }
@@ -2576,6 +2512,28 @@ mod tests {
             let fc = file_config_from_table(&table);
             assert_eq!(fc.opacity, Some(opacity));
             assert_eq!(fc.font_scale, Some(scale));
+        }
+    }
+
+    #[test]
+    fn terminal_theme_presets_match_the_shared_palette() {
+        let themes = builtin_themes();
+        assert_eq!(themes[0].name, "default");
+        assert!(themes.iter().any(|theme| theme.name == "gruvbox-light"));
+        let rgb = |color: &RGBA| {
+            [color.red(), color.green(), color.blue()].map(|value| (value * 255.0).round() as u8)
+        };
+        for key in jterm_core::theme::Theme::available_themes() {
+            let actual = themes.iter().find(|theme| theme.name == key).unwrap();
+            let expected = jterm_core::theme::Theme::get_builtin(key).unwrap().terminal;
+            assert_eq!(rgb(&actual.foreground), expected.foreground);
+            assert_eq!(rgb(&actual.background), expected.background);
+            assert_eq!(rgb(&actual.cursor), expected.cursor);
+            assert_eq!(actual.palette.each_ref().map(rgb), expected.ansi_colors);
+            if key == "dark" {
+                assert_eq!(themes[0].background, actual.background);
+                assert_eq!(themes[0].palette, actual.palette);
+            }
         }
     }
 

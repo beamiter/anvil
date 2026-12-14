@@ -2331,10 +2331,15 @@ pub(crate) fn apply_ui_font_scale(scale: f64) {
     }
 }
 
+#[cfg(test)]
+fn apply_content_font_scale(scale: f64) {
+    apply_content_style(scale, &Config::safe_defaults());
+}
+
 /// Authored message roles belong to the document, not the surrounding chrome
 /// or composer. Their owner is the existing transcript subtree; geometry and
 /// reading/follow intent remain with that retained canvas.
-pub(crate) fn apply_content_font_scale(scale: f64) {
+pub(crate) fn apply_content_style(scale: f64, config: &Config) {
     let Some(display) = gtk::gdk::Display::default() else {
         return;
     };
@@ -2349,57 +2354,16 @@ pub(crate) fn apply_content_font_scale(scale: f64) {
             );
             provider
         });
-        provider.load_from_string(&role_font_css(scale, ".anvil-content-font"));
+        let mut css = role_font_css(scale, ".anvil-content-font");
+        css.push_str(
+            &include_str!("terminal_palette.css")
+                .replace("@PAPER@", &config.background.to_string())
+                .replace("@INK@", &config.foreground.to_string()),
+        );
+        provider.load_from_string(&css);
     });
 }
 
-pub(crate) fn apply_canvas_palette(config: &mut Config) {
-    // This is called only on the pane's private configuration snapshot.
-    // A custom palette or explicit theme remains under the user's control.
-    if !matches!(
-        config.terminal_mode,
-        TerminalMode::Chat | TerminalMode::Block
-    ) || config.theme_name != "default"
-    {
-        return;
-    }
-    if let Some(default) = crate::config::builtin_themes()
-        .into_iter()
-        .find(|theme| theme.name == "default")
-    {
-        if config.foreground != default.foreground
-            || config.background != default.background
-            || config.palette != default.palette
-        {
-            return;
-        }
-    }
-    let rgba = |rgb: [u8; 3]| {
-        gtk::gdk::RGBA::new(
-            rgb[0] as f32 / 255.0,
-            rgb[1] as f32 / 255.0,
-            rgb[2] as f32 / 255.0,
-            1.0,
-        )
-    };
-    if config.terminal_mode == TerminalMode::Block {
-        // Private pane presentation only; ANSI palette, configured fonts and
-        // the persisted/user configuration keep their original authority.
-        config.foreground = rgba([0xD5, 0xDE, 0xEC]);
-        config.background = rgba([0x0E, 0x16, 0x21]);
-        return;
-    }
-    if let Some(light) = crate::config::builtin_themes()
-        .into_iter()
-        .find(|theme| theme.name == "light")
-    {
-        config.palette = light.palette;
-    }
-    config.foreground = rgba(tokens::color::CANVAS_TEXT);
-    config.background = rgba(tokens::color::CANVAS);
-    config.cursor = rgba(tokens::color::ACCENT);
-    config.cursor_foreground = rgba(tokens::color::COMPOSER);
-}
 
 pub(crate) fn recent_fixture() -> gtk::Box {
     let list = gtk::Box::new(gtk::Orientation::Vertical, 0);

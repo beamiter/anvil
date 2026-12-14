@@ -6238,7 +6238,6 @@ fn replace_runtime_config(current: &RefCell<Config>, next: &Config) -> bool {
     let pane_mode = current.borrow().terminal_mode;
     *current.borrow_mut() = next.clone();
     current.borrow_mut().terminal_mode = pane_mode;
-    crate::workspace_shell::apply_canvas_palette(&mut current.borrow_mut());
     density_changed
 }
 
@@ -13511,7 +13510,6 @@ impl TermView {
         // preference change. A managed remote Block pane must stay Block.
         let mut pane_config = config.clone();
         pane_config.terminal_mode = *mode;
-        crate::workspace_shell::apply_canvas_palette(&mut pane_config);
         let config = &pane_config;
         let direct_cli = crate::agent_cli::is_inline_launch(shell_argv);
         let chat_mode = *mode == crate::config::TerminalMode::Chat;

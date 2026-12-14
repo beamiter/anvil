@@ -1,0 +1,42 @@
+/* Loaded after the workspace skin. Only terminal surfaces follow the
+   palette. Keep outside controls and per-command status badges independent. */
+.workspace-center .term-view-root,
+.workspace-center .block-scroll,
+.workspace-center .block-list,
+.workspace-center .chat-canvas,
+.workspace-center .chat-native-surface,
+.workspace-center .chat-composer,
+.workspace-center .block-reference-card-surface,
+.workspace-center .block-reference-output,
+.workspace-center .block-reference-live {
+  background: @PAPER@;
+  color: @INK@;
+  border-color: alpha(@INK@, 0.22);
+}
+.workspace-center .chat-command-capsule,
+.workspace-center .block-reference-header {
+  background: mix(@PAPER@, @INK@, 0.06);
+  color: @INK@;
+  border-color: alpha(@INK@, 0.2);
+}
+.workspace-center .chat-result-card,
+.workspace-center .chat-result-card .chat-context,
+.workspace-center .block-reference-elapsed,
+.workspace-center .block-reference-gutter,
+.workspace-center .block-reference-live-command { color: @INK@; }
+.workspace-center .block-scroll scrollbar slider { background: alpha(@INK@, 0.36); }
+.workspace-center .block-scroll scrollbar slider:hover { background: alpha(@INK@, 0.60); }
+.workspace-center .workspace-canvas-header {
+  background: mix(@PAPER@, @INK@, 0.04);
+  border-color: alpha(@INK@, 0.18);
+  color: @INK@;
+}
+.workspace-center .workspace-canvas-header label,
+.workspace-center .workspace-canvas-header button { color: @INK@; }
+.workspace-center .workspace-canvas-header button:hover,
+.workspace-center .workspace-canvas-header button:checked { background: alpha(@INK@, 0.12); }
+.workspace-center .chat-context .chat-meta-chip {
+  color: @INK@;
+  background: alpha(@INK@, 0.07);
+  border-color: alpha(@INK@, 0.18);
+}

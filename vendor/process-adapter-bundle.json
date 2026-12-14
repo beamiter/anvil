@@ -29,7 +29,7 @@
     "src/gtk_spawn.rs": "Frontend ordinary legacy spawn controller isolated as a historical oracle; original adapter source base retained.",
     "vendor/companion-process/src/pty_session.rs": "Preserves completed empty process scans across bounded exit-drain retries and skips procfs records for processes that disappear during a member scan."
   },
-  "public_core_base": "7012bef0a4ec66827f62b1167c6b5c3a9b8c0a60",
+  "public_core_base": "fa340b281c4f09a49c36a3c3d8b0debb060f4b3b",
   "schema": 1,
   "scope": "Versioned process observer and GTK launch ownership. The GTK adapter also tracks child drain in the opt-in shared runtime. The file hashes identify these exact adapter sources.",
   "version": "0.1.0"

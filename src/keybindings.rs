@@ -20,6 +20,10 @@ struct ParsedOverride {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Action {
     NewTab,
+    NewShellTab,
+    NewBlockTab,
+    NewUnifiedTab,
+    NewChatTab,
     CloseTab,
     ClosePaneOrTab,
     Copy,
@@ -156,9 +160,30 @@ pub(crate) enum Action {
 }
 
 impl Action {
+    /// Explicit local tab requests never select or save the configured default.
+    pub(crate) fn new_tab_mode(self) -> Option<crate::config::TerminalMode> {
+        use crate::config::TerminalMode;
+        match self {
+            Self::NewShellTab => Some(TerminalMode::Vte),
+            Self::NewBlockTab => Some(TerminalMode::Block),
+            Self::NewUnifiedTab => Some(TerminalMode::Unified),
+            Self::NewChatTab => Some(TerminalMode::Chat),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn available_in_safe_mode(self) -> bool {
+        self.new_tab_mode().is_none()
+    }
+
     pub(crate) fn name(&self) -> &'static str {
         match self {
             Action::NewTab => "New tab",
+            Action::NewShellTab => "New Shell tab",
+            Action::NewBlockTab => "New Block tab",
+            Action::NewUnifiedTab => "New Unified tab",
+            Action::NewChatTab => "New Chat tab",
+
             Action::CloseTab => "Close tab",
             Action::ClosePaneOrTab => "Close focused pane or tab",
             Action::Copy => "Copy",
@@ -283,6 +308,11 @@ impl Action {
     pub(crate) fn config_key(&self) -> Option<&'static str> {
         match self {
             Action::NewTab => Some("new_tab"),
+            Action::NewShellTab => Some("new_shell_tab"),
+            Action::NewBlockTab => Some("new_block_tab"),
+            Action::NewUnifiedTab => Some("new_unified_tab"),
+            Action::NewChatTab => Some("new_chat_tab"),
+
             Action::CloseTab => Some("close_tab"),
             Action::ClosePaneOrTab => Some("close_pane_or_tab"),
             Action::Copy => Some("copy"),
@@ -406,6 +436,10 @@ impl Action {
     pub(crate) fn all_actions() -> Vec<Action> {
         vec![
             Action::NewTab,
+            Action::NewShellTab,
+            Action::NewBlockTab,
+            Action::NewUnifiedTab,
+            Action::NewChatTab,
             Action::CloseTab,
             Action::ClosePaneOrTab,
             Action::Copy,
@@ -909,6 +943,7 @@ impl KeybindingMap {
 
 #[cfg(test)]
 mod tests {
+
     #[test]
     fn eva_palette_titles_keep_existing_action_identity() {
         use jterm_core::keybindings::EvaAction;
@@ -1038,6 +1073,75 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn new_tab_mode_palette_contract() {
+        use crate::config::TerminalMode;
+        let expected = [
+            (
+                Action::NewShellTab,
+                "New Shell tab",
+                "new_shell_tab",
+                TerminalMode::Vte,
+            ),
+            (
+                Action::NewBlockTab,
+                "New Block tab",
+                "new_block_tab",
+                TerminalMode::Block,
+            ),
+            (
+                Action::NewUnifiedTab,
+                "New Unified tab",
+                "new_unified_tab",
+                TerminalMode::Unified,
+            ),
+            (
+                Action::NewChatTab,
+                "New Chat tab",
+                "new_chat_tab",
+                TerminalMode::Chat,
+            ),
+        ];
+        let actions = Action::all_actions();
+        let defaults = KeybindingMap::from_defaults();
+        let mut overrides = toml::Table::new();
+        for (index, (action, label, key, mode)) in expected.into_iter().enumerate() {
+            assert_eq!(actions[index + 1], action);
+            assert_eq!(action.name(), label);
+            assert_eq!(action.config_key(), Some(key));
+            assert_eq!(action.new_tab_mode(), Some(mode));
+            assert!(!action.available_in_safe_mode());
+            for query in [label.to_string(), format!("> {label}")] {
+                let entries = crate::palette::gather(
+                    &crate::palette::Query::parse(&query, crate::palette::PaletteMode::All),
+                    &defaults,
+                    &[],
+                    &[],
+                    100,
+                );
+                assert!(
+                    matches!(entries.first().map(|entry| &entry.accept), Some(crate::palette::Accept::Action(found)) if *found == action)
+                );
+            }
+            assert!(!defaults.bindings.values().any(|bound| *bound == action));
+            let chord = format!("Ctrl+Alt+F{}", index + 1);
+            overrides.insert(key.into(), toml::Value::String(chord));
+        }
+        assert_eq!(Action::NewTab.new_tab_mode(), None);
+        assert!(Action::NewTab.available_in_safe_mode());
+        let bound = KeybindingMap::from_user_overrides(&overrides).unwrap();
+        assert_eq!(
+            bound.lookup(&parse("Ctrl+Shift+T").unwrap()),
+            Some(Action::NewTab)
+        );
+        for (index, action) in actions[1..5].iter().enumerate() {
+            assert_eq!(
+                bound.lookup(&parse(&format!("Ctrl+Alt+F{}", index + 1)).unwrap()),
+                Some(*action)
+            );
+        }
+    }
     use jterm_core::keybindings::{CommonAction, ParseError, DEFAULT_CHORDS};
 
     #[test]

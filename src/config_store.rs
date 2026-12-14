@@ -1805,21 +1805,9 @@ fn validate_table(path: &Path, table: &toml::Table) -> ConfigValidationReport {
         check_safe_text(&mut report, table, key, max_bytes);
     }
     check_absolute_path(&mut report, table, "shell");
-    check_enum(
-        &mut report,
-        table,
-        "theme",
-        &[
-            "default",
-            "light",
-            "solarized-dark",
-            "solarized-light",
-            "gruvbox-dark",
-            "gruvbox-light",
-            "dracula",
-            "nord",
-        ],
-    );
+    let mut themes = jterm_core::theme::Theme::available_themes();
+    themes.extend(["default", "gruvbox-light"]);
+    check_enum(&mut report, table, "theme", &themes);
     check_enum(
         &mut report,
         table,

@@ -1608,6 +1608,7 @@ impl SimpleComponent for AppModel {
             });
         let command_palette = dialogs::command_palette::PaletteModel::builder()
             .launch(dialogs::command_palette::PaletteInit {
+                safe_mode: init.safe_mode,
                 parent: root.clone().upcast(),
                 keybindings: kbmap.clone(),
                 workflows: workflows.clone(),

@@ -83,6 +83,7 @@ impl FactoryComponent for PaletteRow {
 }
 
 pub(crate) struct PaletteInit {
+    pub(crate) safe_mode: bool,
     pub(crate) parent: gtk::Window,
     pub(crate) keybindings: Rc<RefCell<KeybindingMap>>,
     pub(crate) workflows: Rc<RefCell<Vec<Workflow>>>,
@@ -228,6 +229,7 @@ impl HistoryLoadState {
 }
 
 pub(crate) struct PaletteModel {
+    safe_mode: bool,
     parent: gtk::Window,
     keybindings: Rc<RefCell<KeybindingMap>>,
     workflows: Rc<RefCell<Vec<Workflow>>>,
@@ -399,6 +401,7 @@ impl Component for PaletteModel {
                     }
                 });
         let model = Self {
+            safe_mode: init.safe_mode,
             parent: init.parent,
             keybindings: init.keybindings,
             workflows: init.workflows,
@@ -609,6 +612,11 @@ impl PaletteModel {
         let mut rows = self.rows.guard();
         rows.clear();
         for entry in entries {
+            if self.safe_mode
+                && matches!(&entry.accept, Accept::Action(action) if !action.available_in_safe_mode())
+            {
+                continue;
+            }
             rows.push_back(PaletteRowInit { entry, generation });
         }
     }
@@ -762,6 +770,7 @@ pub(crate) fn exercise_companion_presentation_palette(
     let outputs = Rc::new(RefCell::new(Vec::new()));
     let palette = PaletteModel::builder()
         .launch(PaletteInit {
+            safe_mode: false,
             parent: parent.clone(),
             keybindings: Rc::new(RefCell::new(KeybindingMap::from_defaults())),
             workflows: Rc::new(RefCell::new(Vec::new())),

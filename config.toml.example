@@ -15,6 +15,7 @@ eva_companion_enabled = true
 
 # Appearance. Built-in themes: default, light, solarized-dark,
 # solarized-light, gruvbox-dark, gruvbox-light, dracula, nord.
+# Also available: dark (same as default), monokai, tokyo-night, one-dark, catppuccin-mocha.
 theme = "default"
 font = "JetBrainsMono Nerd Font Mono 12px"
 # Family used for icon glyphs `font` does not cover (Nerd Font powerline
@@ -160,6 +161,11 @@ remote_hosts = []
 # action replaces all of that action's built-in aliases with one shortcut.
 [keybindings]
 # new_tab = "Ctrl+Shift+T"
+# Optional one-off local modes, unbound by default.
+# new_shell_tab = "Ctrl+Shift+F1"
+# new_block_tab = "Ctrl+Shift+F2"
+# new_unified_tab = "Ctrl+Shift+F3"
+# new_chat_tab = "Ctrl+Shift+F4"
 # close_pane_or_tab = "Ctrl+Shift+W"
 # copy = "Ctrl+Shift+C"
 # paste = "Ctrl+Shift+V"

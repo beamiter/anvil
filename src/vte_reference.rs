@@ -211,6 +211,10 @@ pub(crate) fn observe_plain_click<T: PartialEq + 'static>(
     observer.set_propagation_phase(gtk4::PropagationPhase::Capture);
     let root = widget.as_ref().downgrade();
     let pending = RefCell::new(None);
+    let last_press = std::cell::Cell::new(None);
+    let generation = Rc::new(std::cell::Cell::new(0u64));
+    let hit = Rc::new(hit);
+    let activate = Rc::new(activate);
     observer.connect_event(move |_, event| {
         let plain = !event.modifier_state().intersects(
             M::CONTROL_MASK
@@ -227,10 +231,25 @@ pub(crate) fn observe_plain_click<T: PartialEq + 'static>(
         };
         let point = || event_point(&root.upgrade()?, event);
         let nearby = |x: f64, y: f64, px: f64, py: f64| (x - px).hypot(y - py) <= 4.0;
+        let settings = gtk4::Settings::default();
+        let interval = settings
+            .as_ref()
+            .map_or(250, |s| s.gtk_double_click_time())
+            .max(1) as u32;
+        let distance = settings
+            .as_ref()
+            .map_or(5, |s| s.gtk_double_click_distance())
+            .max(1) as f64;
         match event.event_type() {
             EventType::ButtonPress if primary() => {
+                generation.set(generation.get().wrapping_add(1));
+                let current = point().map(|(x, y)| (event.time(), x, y));
+                let repeated = current.is_some_and(|current| {
+                    click_continues_sequence(last_press.get(), current, interval, distance)
+                });
+                last_press.set(current);
                 pending.replace(
-                    plain
+                    (plain && !repeated)
                         .then(point)
                         .flatten()
                         .and_then(|(x, y)| hit(x, y).map(|target| (x, y, target))),
@@ -242,6 +261,7 @@ pub(crate) fn observe_plain_click<T: PartialEq + 'static>(
                 });
                 if moved {
                     pending.take();
+                    generation.set(generation.get().wrapping_add(1));
                 }
             }
             EventType::ButtonRelease if primary() => {
@@ -252,18 +272,50 @@ pub(crate) fn observe_plain_click<T: PartialEq + 'static>(
                                 && hit(x, y).is_some_and(|current| current == target)
                         })
                     {
-                        activate(target);
+                        // Wait out the desktop's double-click interval. A
+                        // subsequent press invalidates this single click before
+                        // preview activation can take focus from word selection.
+                        let token = generation.get();
+                        let generation = generation.clone();
+                        let root = root.clone();
+                        let hit = hit.clone();
+                        let activate = activate.clone();
+                        gtk4::glib::timeout_add_local_once(
+                            std::time::Duration::from_millis(u64::from(interval) + 1),
+                            move || {
+                                if generation.get() == token
+                                    && root.upgrade().is_some_and(|root| root.is_mapped())
+                                    && hit(px, py).is_some_and(|current| current == target)
+                                {
+                                    activate(target);
+                                }
+                            },
+                        );
                     }
                 }
             }
             EventType::LeaveNotify | EventType::GrabBroken => {
                 pending.take();
+                generation.set(generation.get().wrapping_add(1));
             }
             _ => {}
         }
         gtk4::glib::Propagation::Proceed
     });
     widget.add_controller(observer);
+}
+
+fn click_continues_sequence(
+    previous: Option<(u32, f64, f64)>,
+    current: (u32, f64, f64),
+    interval: u32,
+    distance: f64,
+) -> bool {
+    previous.is_some_and(|(time, x, y)| {
+        current.0.wrapping_sub(time) <= interval
+            && (current.1 - x).abs() <= distance
+            && (current.2 - y).abs() <= distance
+    })
 }
 
 pub(crate) fn event_point(widget: &gtk4::Widget, event: &gtk4::gdk::Event) -> Option<(f64, f64)> {
@@ -545,5 +597,44 @@ mod tests {
             );
         }
         window.close();
+    }
+}
+
+#[cfg(test)]
+mod plain_click_tests {
+    use super::click_continues_sequence;
+    #[test]
+    fn repeated_click_cancels_preview_without_delaying_unrelated_clicks() {
+        let start = Some((1000, 20.0, 30.0));
+        assert!(click_continues_sequence(
+            start,
+            (1100, 21.0, 31.0),
+            250,
+            5.0
+        ));
+        assert!(!click_continues_sequence(
+            start,
+            (1300, 21.0, 31.0),
+            250,
+            5.0
+        ));
+        assert!(!click_continues_sequence(
+            start,
+            (1100, 30.0, 30.0),
+            250,
+            5.0
+        ));
+        assert!(!click_continues_sequence(
+            None,
+            (1100, 20.0, 30.0),
+            250,
+            5.0
+        ));
+        assert!(click_continues_sequence(
+            Some((u32::MAX - 20, 1.0, 1.0)),
+            (20, 1.0, 1.0),
+            250,
+            5.0
+        ));
     }
 }

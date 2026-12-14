@@ -274,6 +274,15 @@ impl AppModel {
 
     pub(crate) fn execute_action(&mut self, action: Action, sender: &ComponentSender<AppModel>) {
         match action {
+            Action::NewShellTab
+            | Action::NewBlockTab
+            | Action::NewUnifiedTab
+            | Action::NewChatTab => {
+                if !self.safe_mode {
+                    let startup = self.config.borrow().startup_commands.clone();
+                    self.add_tab_in_mode(startup, action.new_tab_mode(), sender);
+                }
+            }
             Action::NewTab => {
                 let startup = self.config.borrow().startup_commands.clone();
                 self.add_tab(startup, sender);

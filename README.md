@@ -24,6 +24,8 @@ restoration as the only copy of work in progress.
 打开远程主机选择或配置提示，**New shell** 在新标签中打开终端。
 可用空间不足时显示精简提示。开始输入后，引导会自动消失。
 
+Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取路径和行号、网址、命令参数或中文词段。按住第二次点击向两侧拖动，可以整词扩展或缩回选区。普通文件预览会等待双击判定，避免选词时打开侧栏。Ctrl 点击仍可直接操作。
+
 ## Agent Workspace
 
 默认左侧会话导航统一列出本地 Codex / Claude CLI、共享 API 对话和 Agent 任务；单击在中央打开真实会话。支持项目/搜索筛选、置顶、共享草稿、托管 CLI 的 Ctrl+] 断开与跨端重连，API / 原生 Agent 使用 Enter 换行、Ctrl+Enter 发送。API / 原生任务由共享 host 托管，关闭视图不重发请求；会话详情提供精确历史搜索、版本化 Context、审阅后新建 handoff、Changes / Run 证据和显式依赖队列。详见 [Agent Workspace 使用与架构](docs/AGENT_WORKSPACE.md)。 交付组合入口 **Missions** 使用共享 host 保存五仓计划、候选版本与验证证据，并接入已有 Needs-you；详见 [Mission 交付组合与验证边界](docs/AGENT_WORKSPACE_V3.md)。
@@ -316,6 +318,11 @@ older `JTERM_SHARED_RUNTIME`, `JTERM_SHARED_ACTIVE_TERMINAL` or
 
 In Settings → **New tab · Ctrl+Shift+T**, choose Shell, Block, Unified or Chat.
 The top bar opens a different mode in a new tab in the current directory.
+The command palette also offers **New Shell tab**, **New Block tab**,
+**New Unified tab** and **New Chat tab**. Each opens a local tab, including when
+that mode is already active. These actions preserve the saved default and accept
+optional `[keybindings]` keys `new_shell_tab`, `new_block_tab`, `new_unified_tab`
+and `new_chat_tab`, with no default shortcuts. Safe mode disables these requests.
 It keeps the original shell running and leaves the saved default unchanged.
 The configuration key `terminal_mode` and `--mode` both accept `shell`, `block`,
 `unified` and `chat`. The older `vte` spelling still selects Shell.
@@ -790,8 +797,10 @@ provides the same process-local override. Separately,
 `anvil --check-config PATH [--json]` validates exactly that file without
 changing `ANVIL_CONFIG` or the active path.
 
-Built-in theme names are `default`, `light`, `solarized-dark`,
-`solarized-light`, `gruvbox-dark`, `gruvbox-light`, `dracula`, and `nord`.
+Shell, Block, Unified and Chat use the same terminal palette. The built-in
+themes are `dark` (also named `default`), `light`, `solarized-dark`,
+`solarized-light`, `gruvbox-dark`, `gruvbox-light`, `dracula`, `nord`,
+`monokai`, `tokyo-night`, `one-dark`, and `catppuccin-mocha`.
 The Settings dialog exposes appearance, scrollback, terminal backend, block
 density, command history, AI/Agent, notifications, and the OSC 52 clipboard
 policy. Advanced rendering, remote, and keybinding options remain TOML-only.
