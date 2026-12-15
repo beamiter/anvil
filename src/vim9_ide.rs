@@ -2,6 +2,7 @@
 //! GTK/Pango paints Vim's GUI RGB frame. The editor terminal owns the live
 //! PTY, input and compatibility display during views outside that contract.
 
+use crate::keybindings::{Action, KeybindingMap};
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 use jterm_core::runtime_wake::WakeSink;
@@ -562,6 +563,16 @@ pub(crate) fn native_dialog_owns_keyboard(window: &adw::ApplicationWindow) -> bo
         .is_some_and(|dialog| dialog.is_mapped())
 }
 
+/// The parent window resolves the user's live Paste binding. Deliver it
+/// to the focused editor before the shell's terminal dispatch can claim it.
+pub(crate) fn paste_focused_editor(window: &adw::ApplicationWindow) -> bool {
+    gtk::prelude::RootExt::focus(window).is_some_and(|focus| {
+        focus.is_mapped()
+            && EditorTerminal::owns_focus_widget(&focus)
+            && focus.activate_action("vim9.paste", None).is_ok()
+    })
+}
+
 /// Parent capture handlers must let the Vim terminal own its zoom keys.
 /// A search field or sibling shell continues using its usual application route.
 pub(crate) fn embedded_owns_font_key(
@@ -681,6 +692,11 @@ pub(crate) fn install_shell_host(application: &gtk::Application) {
     }
 }
 
+fn editor_config() -> (Vim9UiConfig, KeybindingMap) {
+    let (config, _, bindings) = crate::config::load_config();
+    (config.vim9, bindings)
+}
+
 fn open_pending_shell_vim(application: &gtk::Application) {
     for invocation in jterm_core::vim9::take_shell_vim_requests() {
         let destination = application.windows().into_iter().find_map(|window| {
@@ -694,12 +710,11 @@ fn open_pending_shell_vim(application: &gtk::Application) {
         if has_embedded_editor(&container) {
             continue;
         }
-        let config = crate::config::load_config().0.vim9;
         open_with_config_and_exit(
             application,
             Some(&window),
             invocation.request,
-            config,
+            editor_config(),
             None,
             Some(EmbeddedLaunch {
                 container,
@@ -721,12 +736,11 @@ pub(crate) fn run_shell(request: Vim9EntryRequest, application_id: &str) -> i32 
     let result = outcome.clone();
     application.connect_activate(move |application| {
         if let Some(request) = request.borrow_mut().take() {
-            let config = crate::config::load_config().0.vim9;
             open_with_config_and_exit(
                 application.upcast_ref(),
                 None,
                 request,
-                config,
+                editor_config(),
                 Some(result.clone()),
                 None,
             );
@@ -743,24 +757,31 @@ pub(crate) fn open(
     parent: Option<&adw::ApplicationWindow>,
     request: Vim9EntryRequest,
 ) {
-    let config = crate::config::load_config().0.vim9;
-    open_with_config(application, parent, request, config);
+    open_with_config_and_exit(application, parent, request, editor_config(), None, None);
 }
 
+#[cfg(test)]
 fn open_with_config(
     application: &gtk::Application,
     parent: Option<&adw::ApplicationWindow>,
     request: Vim9EntryRequest,
     config: Vim9UiConfig,
 ) {
-    open_with_config_and_exit(application, parent, request, config, None, None);
+    open_with_config_and_exit(
+        application,
+        parent,
+        request,
+        (config, KeybindingMap::from_defaults()),
+        None,
+        None,
+    );
 }
 
 fn open_with_config_and_exit(
     application: &gtk::Application,
     parent: Option<&adw::ApplicationWindow>,
     request: Vim9EntryRequest,
-    config: Vim9UiConfig,
+    (config, bindings): (Vim9UiConfig, KeybindingMap),
     shell_exit: Option<Rc<Cell<Option<i32>>>>,
     embedded: Option<EmbeddedLaunch>,
 ) {
@@ -836,6 +857,25 @@ fn open_with_config_and_exit(
         config.native_buffer,
         config.smooth_scroll,
     );
+
+    // Bind the action to this grid only. It must not target the waiting
+    // shell, a sibling split, a text field, or a later editor in this tab.
+    let actions = gio::SimpleActionGroup::new();
+    let paste = gio::SimpleAction::new("paste", None);
+    {
+        let editor = editor.downgrade();
+        let surface = native.surface.downgrade();
+        paste.connect_activate(move |_, _| {
+            if let (Some(editor), Some(surface)) = (editor.upgrade(), surface.upgrade()) {
+                if editor.has_focus() && !surface.is_preediting() {
+                    surface.cancel_scroll();
+                    editor.paste();
+                }
+            }
+        });
+    }
+    actions.add_action(&paste);
+    editor.insert_action_group("vim9", Some(&actions));
 
     // A wheel burst is coalesced until the next display frame. Stop that
     // pending burst before a toolbar/tab action or editing key can change the
@@ -1667,6 +1707,7 @@ fn open_with_config_and_exit(
         let close_buffer = close_buffer.clone();
         let native_surface = native.surface.clone();
         let weak = window.downgrade();
+        let standalone = embedded.is_none();
         keys.connect_key_pressed(move |_, key, _, modifiers| {
             // Composition keys belong to the native input method until its
             // preedit is committed or cancelled, including Escape and Enter.
@@ -1678,6 +1719,17 @@ fn open_with_config_and_exit(
                 window.visible_dialog().is_some() || navigation::native_text_has_focus(&window)
             }) {
                 return glib::Propagation::Proceed;
+            }
+            // Embedded editors receive the already resolved action from
+            // their parent. A standalone window has no shell key controller.
+            if standalone
+                && editor.has_focus()
+                && crate::keybindings::chord_from_gdk(key, modifiers)
+                    .and_then(|chord| bindings.lookup(&chord))
+                    == Some(Action::Paste)
+            {
+                editor.paste();
+                return glib::Propagation::Stop;
             }
             let ctrl = modifiers.contains(gdk::ModifierType::CONTROL_MASK);
             let shift = modifiers.contains(gdk::ModifierType::SHIFT_MASK);

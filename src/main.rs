@@ -2228,6 +2228,9 @@ impl SimpleComponent for AppModel {
                     return glib::Propagation::Proceed;
                 };
                 if let Some(action) = action {
+                    if action == Action::Paste && crate::vim9_ide::paste_focused_editor(&window) {
+                        return glib::Propagation::Stop;
+                    }
                     if !ai_panel_focused
                         && focused.as_ref().is_some_and(|focus| {
                             handle_native_editor_clipboard(action, focus, Some(&terminal_stack))

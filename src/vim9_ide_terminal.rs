@@ -128,6 +128,15 @@ impl EditorTerminal {
         });
     }
 
+    /// Use the editor PTY's own paste queue, including bracketed paste,
+    /// input ordering and cancellation on focus loss.
+    pub(super) fn paste(&self) {
+        #[cfg(target_os = "linux")]
+        self.0.pane.paste();
+        #[cfg(not(target_os = "linux"))]
+        self.0.paste_clipboard();
+    }
+
     pub(super) fn commit_text(&self, text: &str) {
         #[cfg(target_os = "linux")]
         if let Err(error) = self.0.pane.write_text(text) {

@@ -1457,7 +1457,7 @@ fn exercise_embedded_vim9_capture(font_only: bool) {
         app.upcast_ref(),
         Some(&window),
         invocation.request,
-        Vim9UiConfig::default(),
+        (Vim9UiConfig::default(), KeybindingMap::from_defaults()),
         None,
         Some(EmbeddedLaunch {
             container: pane.clone(),
