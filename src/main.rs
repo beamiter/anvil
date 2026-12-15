@@ -105,6 +105,7 @@ mod shared_terminal;
 mod sidebar;
 mod sidebar_toggle;
 mod startup_ui;
+mod tab_navigation;
 mod tab_strip;
 mod task_ops;
 mod terminal;
@@ -347,13 +348,14 @@ fn file_tree_navigation_shortcut(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CrossBlockSearchKeyPress {
+enum WindowToggleKeyPress {
     Proceed,
     DispatchToggle,
     SuppressHeldRepeat,
 }
 
-/// Window-capture state for the physical key that opened Block Search.
+/// Guard window toggles against held-key repetition. A single physical
+/// press can open Block Search or switch to the previous tab exactly once.
 ///
 /// `AdwDialog` is a widget presented inside this same window, so repeats from
 /// the opening press still cross the window controller before reaching the
@@ -361,20 +363,20 @@ enum CrossBlockSearchKeyPress {
 /// `AppMsg::Action` opens the dialog: subsequent press edges are repeats even
 /// if the user releases a modifier and changes their keysym/chord mid-hold.
 #[derive(Debug, Default)]
-struct CrossBlockSearchKeyLatch {
+struct WindowToggleKeyLatch {
     held_keycodes: HashSet<u32>,
 }
 
-impl CrossBlockSearchKeyLatch {
-    fn press(&mut self, keycode: u32, is_toggle: bool) -> CrossBlockSearchKeyPress {
+impl WindowToggleKeyLatch {
+    fn press(&mut self, keycode: u32, is_toggle: bool) -> WindowToggleKeyPress {
         if self.held_keycodes.contains(&keycode) {
-            return CrossBlockSearchKeyPress::SuppressHeldRepeat;
+            return WindowToggleKeyPress::SuppressHeldRepeat;
         }
         if is_toggle {
             self.held_keycodes.insert(keycode);
-            CrossBlockSearchKeyPress::DispatchToggle
+            WindowToggleKeyPress::DispatchToggle
         } else {
-            CrossBlockSearchKeyPress::Proceed
+            WindowToggleKeyPress::Proceed
         }
     }
 
@@ -468,6 +470,7 @@ struct AppModel {
     kbmap: Rc<RefCell<KeybindingMap>>,
     shell_argv: Rc<Vec<String>>,
     tabs: Vec<Tab>,
+    tab_navigation: tab_navigation::TabNavigation,
     agent_session_tabs: std::collections::HashMap<agent_sessions::RuntimeIdentity, u64>,
     desktop_sessions: Option<jterm_core::desktop_sessions::Bridge>,
     agent_session_library: Rc<RefCell<jterm_core::agent_sessions::SessionLibraryStore>>,
@@ -1870,6 +1873,7 @@ impl SimpleComponent for AppModel {
             kbmap,
             shell_argv,
             tabs: Vec::new(),
+            tab_navigation: Default::default(),
             agent_session_tabs: std::collections::HashMap::new(),
             desktop_sessions: None,
             agent_session_library,
@@ -2023,8 +2027,7 @@ impl SimpleComponent for AppModel {
         let task_feedback = &model.task_feedback;
         let block_history_notice = &model.block_history_notice;
         let widgets = view_output!();
-        let cross_block_search_key_latch =
-            Rc::new(RefCell::new(CrossBlockSearchKeyLatch::default()));
+        let window_toggle_key_latch = Rc::new(RefCell::new(WindowToggleKeyLatch::default()));
 
         // Route both the title-bar button and the window manager's close action
         // through the same running-process confirmation. ForceQuit flips the
@@ -2054,7 +2057,7 @@ impl SimpleComponent for AppModel {
         {
             let window_sender = sender.clone();
             let organism_hub = model.organism_hub.clone();
-            let cross_block_search_key_latch = cross_block_search_key_latch.clone();
+            let window_toggle_key_latch = window_toggle_key_latch.clone();
             root.connect_is_active_notify(move |window| {
                 let active = window.is_active();
                 // Revocation is a visibility safety boundary, so perform it
@@ -2066,7 +2069,7 @@ impl SimpleComponent for AppModel {
                     // A compositor may deactivate us without delivering the
                     // opening key's release. The next real press must not stay
                     // trapped behind a stale repeat guard.
-                    cross_block_search_key_latch.borrow_mut().reset();
+                    window_toggle_key_latch.borrow_mut().reset();
                 }
                 window_sender.input(AppMsg::WindowActive(active));
             });
@@ -2127,7 +2130,7 @@ impl SimpleComponent for AppModel {
             let file_tree_content_revision = model.file_tree_content_revision.clone();
             let file_tree_location = model.file_tree_location.clone();
             let file_tree_config = model.config.clone();
-            let cross_block_search_key_latch = cross_block_search_key_latch.clone();
+            let window_toggle_key_latch = window_toggle_key_latch.clone();
             key_controller.connect_key_pressed(move |_c, keyval, keycode, state| {
                 if crate::eva_companion::owns_keyboard(window.upcast_ref()) {
                     return glib::Propagation::Proceed;
@@ -2197,18 +2200,29 @@ impl SimpleComponent for AppModel {
                 // chord. `None` means no chord string could name this key.
                 let chord = chord_from_gdk(keyval, state);
                 let action = chord.as_ref().and_then(|chord| kb.borrow().lookup(chord));
-                match cross_block_search_key_latch
-                    .borrow_mut()
-                    .press(keycode, action == Some(Action::CrossBlockSearch))
-                {
-                    CrossBlockSearchKeyPress::DispatchToggle => {
-                        ksender.input(AppMsg::Action(Action::CrossBlockSearch));
+                // A bound toggle owns its press even without a destination.
+                // Extra desktop modifiers still belong to the window manager.
+                let action = action.filter(|action| {
+                    *action != Action::SwitchToLastUsedTab
+                        || !state.intersects(
+                            gtk::gdk::ModifierType::META_MASK
+                                | gtk::gdk::ModifierType::SUPER_MASK
+                                | gtk::gdk::ModifierType::HYPER_MASK,
+                        )
+                });
+                let toggle = matches!(
+                    action,
+                    Some(Action::CrossBlockSearch | Action::SwitchToLastUsedTab)
+                );
+                match window_toggle_key_latch.borrow_mut().press(keycode, toggle) {
+                    WindowToggleKeyPress::DispatchToggle => {
+                        ksender.input(AppMsg::Action(action.expect("matched toggle action")));
                         return glib::Propagation::Stop;
                     }
-                    CrossBlockSearchKeyPress::SuppressHeldRepeat => {
+                    WindowToggleKeyPress::SuppressHeldRepeat => {
                         return glib::Propagation::Stop;
                     }
-                    CrossBlockSearchKeyPress::Proceed => {}
+                    WindowToggleKeyPress::Proceed => {}
                 }
                 let Some(chord) = chord else {
                     return glib::Propagation::Proceed;
@@ -2242,9 +2256,9 @@ impl SimpleComponent for AppModel {
             });
         }
         {
-            let cross_block_search_key_latch = cross_block_search_key_latch.clone();
+            let window_toggle_key_latch = window_toggle_key_latch.clone();
             key_controller.connect_key_released(move |_, _, keycode, _| {
-                cross_block_search_key_latch.borrow_mut().release(keycode);
+                window_toggle_key_latch.borrow_mut().release(keycode);
             });
         }
         root.add_controller(key_controller);
@@ -2923,25 +2937,7 @@ impl SimpleComponent for AppModel {
             AppMsg::TabDragEnded {
                 source_tab_id,
                 drag_id,
-            } => {
-                if self
-                    .tab_drag_origin
-                    .is_some_and(|(tracked_source_id, _, tracked_drag_id)| {
-                        tracked_source_id == source_tab_id && tracked_drag_id == drag_id
-                    })
-                {
-                    let (_, original_active_id, _) = self
-                        .tab_drag_origin
-                        .take()
-                        .expect("matching drag identity was present");
-                    self.tab_drag_coordinator.invalidate_hover();
-                    if self.index_of(source_tab_id).is_some()
-                        && self.index_of(original_active_id).is_some()
-                    {
-                        self.select_tab(original_active_id, &sender);
-                    }
-                }
-            }
+            } => self.finish_tab_drag(source_tab_id, drag_id, &sender),
             AppMsg::PreviewTabDrop {
                 source_tab_id,
                 target_tab_id,
@@ -3932,58 +3928,69 @@ fn init_input_method_env() {
 }
 
 #[cfg(test)]
-mod cross_block_search_key_latch_tests {
+mod window_toggle_key_latch_tests {
     use super::*;
 
     #[test]
     fn opening_toggle_dispatches_once_per_physical_key_press() {
-        let mut latch = CrossBlockSearchKeyLatch::default();
+        let mut latch = WindowToggleKeyLatch::default();
+        assert_eq!(latch.press(42, true), WindowToggleKeyPress::DispatchToggle);
         assert_eq!(
             latch.press(42, true),
-            CrossBlockSearchKeyPress::DispatchToggle
-        );
-        assert_eq!(
-            latch.press(42, true),
-            CrossBlockSearchKeyPress::SuppressHeldRepeat,
+            WindowToggleKeyPress::SuppressHeldRepeat,
             "auto-repeat must not close the dialog opened by the first edge"
         );
         assert_eq!(
             latch.press(42, false),
-            CrossBlockSearchKeyPress::SuppressHeldRepeat,
+            WindowToggleKeyPress::SuppressHeldRepeat,
             "dropping Ctrl/Shift mid-hold must not leak the opener into the query"
         );
         assert_eq!(
             latch.press(7, false),
-            CrossBlockSearchKeyPress::Proceed,
+            WindowToggleKeyPress::Proceed,
             "an unrelated physical key remains available"
         );
 
         latch.release(7);
         assert_eq!(
             latch.press(42, true),
-            CrossBlockSearchKeyPress::SuppressHeldRepeat,
+            WindowToggleKeyPress::SuppressHeldRepeat,
             "only the opening physical key's release clears its guard"
         );
         latch.release(42);
         assert_eq!(
             latch.press(42, true),
-            CrossBlockSearchKeyPress::DispatchToggle,
+            WindowToggleKeyPress::DispatchToggle,
             "a new physical press may intentionally close the dialog"
         );
     }
 
     #[test]
+    fn overlapping_toggles_release_each_physical_trigger_independently() {
+        let mut latch = WindowToggleKeyLatch::default();
+        for key in [33, 42] {
+            assert_eq!(latch.press(key, true), WindowToggleKeyPress::DispatchToggle);
+            assert_eq!(
+                latch.press(key, false),
+                WindowToggleKeyPress::SuppressHeldRepeat
+            );
+        }
+        latch.release(42);
+        assert_eq!(
+            latch.press(33, false),
+            WindowToggleKeyPress::SuppressHeldRepeat
+        );
+        assert_eq!(latch.press(42, false), WindowToggleKeyPress::Proceed);
+        latch.release(33);
+        assert_eq!(latch.press(33, true), WindowToggleKeyPress::DispatchToggle);
+    }
+
+    #[test]
     fn deactivation_recovers_a_lost_toggle_release() {
-        let mut latch = CrossBlockSearchKeyLatch::default();
-        assert_eq!(
-            latch.press(99, true),
-            CrossBlockSearchKeyPress::DispatchToggle
-        );
+        let mut latch = WindowToggleKeyLatch::default();
+        assert_eq!(latch.press(99, true), WindowToggleKeyPress::DispatchToggle);
         latch.reset();
-        assert_eq!(
-            latch.press(99, true),
-            CrossBlockSearchKeyPress::DispatchToggle
-        );
+        assert_eq!(latch.press(99, true), WindowToggleKeyPress::DispatchToggle);
     }
 }
 

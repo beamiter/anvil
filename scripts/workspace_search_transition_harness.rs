@@ -5,6 +5,7 @@ use std::{
     marker::PhantomData,
     rc::Rc,
 };
+// @tab_navigation
 // @pane_layout
 extern crate self as log;
 #[macro_export]
@@ -267,6 +268,10 @@ impl WorkspaceStack {
             .push(Event::Surface(name.to_owned()));
     }
 }
+struct DragCoordinator;
+impl DragCoordinator {
+    fn invalidate_hover(&self) {}
+}
 struct AppModel {
     window: Window,
     stack: Stack,
@@ -274,6 +279,10 @@ struct AppModel {
     tasks_panel_visible: Cell<bool>,
     ai_panel_visible: Cell<bool>,
     tabs: Vec<Tab>,
+    tab_navigation: tab_navigation::TabNavigation,
+    tab_drag_origin: Option<(u64, u64, u64)>,
+    tab_drag_coordinator: DragCoordinator,
+    hidden_tabs: Vec<u64>,
     active: usize,
     search: Search,
     pending_split_spawns: HashMap<u64, (u64, u64)>,
@@ -328,7 +337,17 @@ impl AppModel {
         self.search.events.borrow_mut().push(Event::Quit);
     }
     fn file_tree_goto_current_cwd(&self, _: &ComponentSender<Self>) {}
-    fn rebuild_tab_strip(&self, _: &ComponentSender<Self>) {}
+    fn show_toast(&self, _: &str) {}
+    fn rebuild_tab_strip(&mut self, _: &ComponentSender<Self>) {
+        self.tab_navigation.refresh(
+            self.tabs.get(self.active).map(|tab| tab.id),
+            self.tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, tab)| !self.hidden_tabs.contains(&tab.id))
+                .map(|(index, tab)| (index, tab.id)),
+        );
+    }
     fn refresh_bottom_bar(&self) {}
 }
 fn model() -> (AppModel, Events) {
@@ -362,6 +381,10 @@ fn model() -> (AppModel, Events) {
             },
             tasks_panel_visible: Cell::new(false),
             ai_panel_visible: Cell::new(false),
+            tab_navigation: Default::default(),
+            tab_drag_origin: None,
+            tab_drag_coordinator: DragCoordinator,
+            hidden_tabs: Vec::new(),
             tabs: vec![Tab {
                 pinned: false,
                 bell: false,
@@ -607,6 +630,125 @@ fn tabs_model() -> (AppModel, Events) {
         })
         .collect();
     (m, e)
+}
+#[test]
+fn last_used_tab_with_no_previous_visit_leaves_the_terminal_untouched() {
+    let (mut m, events) = tabs_model();
+    let sender = ComponentSender(PhantomData);
+    m.select_tab(20, &sender);
+    events.borrow_mut().clear();
+    m.switch_to_last_used_tab(&sender);
+    assert_eq!(m.active_pane_id(), Some(21));
+    assert!(events.borrow().is_empty());
+}
+#[test]
+fn last_used_tab_round_trip_keeps_pane_focus_after_reordering_and_preview() {
+    let (mut m, _) = tabs_model();
+    let sender = ComponentSender(PhantomData);
+    m.select_tab(10, &sender);
+    m.select_tab(30, &sender);
+    m.cycle_pane_focus(1);
+    assert_eq!(m.active_pane_id(), Some(30));
+    m.reorder_tab(30, 0, &sender);
+    m.tab_drag_origin = Some((30, 30, 7));
+    m.select_tab(20, &sender);
+    assert_eq!(m.tab_navigation.last_used(), None);
+    m.finish_tab_drag(30, 6, &sender);
+    assert_eq!(m.active_pane_id(), Some(21));
+    m.finish_tab_drag(30, 7, &sender);
+    m.switch_to_last_used_tab(&sender);
+    assert_eq!(m.active_pane_id(), Some(11));
+    m.switch_to_last_used_tab(&sender);
+    assert_eq!(m.active_pane_id(), Some(30));
+}
+#[test]
+fn closing_drag_source_commits_surviving_preview_without_waiting_for_drag_end() {
+    for batch in [false, true] {
+        let (mut m, _) = tabs_model();
+        let sender = ComponentSender(PhantomData);
+        m.select_tab(10, &sender);
+        m.select_tab(30, &sender);
+        m.tab_drag_origin = Some((30, 30, 7));
+        m.select_tab(20, &sender);
+        if batch {
+            m.close_tabs(vec![30], &sender);
+        } else {
+            m.close_tab(30, &sender);
+        }
+        assert!(m.tab_drag_origin.is_none());
+        assert_eq!(m.active_pane_id(), Some(21));
+        m.switch_to_last_used_tab(&sender);
+        m.finish_tab_drag(30, 7, &sender);
+        assert_eq!(m.active_pane_id(), Some(11));
+        assert_eq!(m.tab_navigation.last_used(), Some(20));
+    }
+}
+#[test]
+fn closing_preview_never_records_the_temporary_neighbour() {
+    for batch in [false, true] {
+        let (mut m, _) = tabs_model();
+        let sender = ComponentSender(PhantomData);
+        m.select_tab(20, &sender);
+        m.select_tab(10, &sender);
+        m.tab_drag_origin = Some((10, 10, 7));
+        m.select_tab(20, &sender);
+        if batch {
+            m.close_tabs(vec![20], &sender);
+        } else {
+            m.close_tab(20, &sender);
+        }
+        assert_eq!(m.active_pane_id(), Some(31));
+        m.finish_tab_drag(10, 7, &sender);
+        m.switch_to_last_used_tab(&sender);
+        assert_eq!(m.active_pane_id(), Some(11));
+        assert_eq!(m.tab_navigation.last_used(), None);
+    }
+}
+#[test]
+fn last_used_tab_skips_closed_tabs_and_preserves_an_editor_veto() {
+    let (mut m, _) = tabs_model();
+    let sender = ComponentSender(PhantomData);
+    for id in [10, 20, 30] {
+        m.select_tab(id, &sender);
+    }
+    vim9_ide::configure(&[20]);
+    m.close_tabs(vec![20], &sender);
+    assert_eq!(m.tab_navigation.last_used(), Some(20));
+    vim9_ide::configure(&[]);
+    m.close_tab(20, &sender);
+    m.switch_to_last_used_tab(&sender);
+    assert_eq!(m.active_pane_id(), Some(11));
+    m.close_tabs(vec![10], &sender);
+    assert_eq!(m.active_pane_id(), Some(31));
+    assert_eq!(m.tab_navigation.last_used(), None);
+}
+#[test]
+fn tab_shortcuts_follow_filtered_rows_without_stealing_find_focus() {
+    let (mut m, events) = tabs_model();
+    let sender = ComponentSender(PhantomData);
+    for id in [10, 20, 30] {
+        m.select_tab(id, &sender);
+    }
+    m.hidden_tabs.push(20);
+    m.rebuild_tab_strip(&sender);
+    m.window.focus = Some(gtk::Widget(gtk::FIND_ENTRY));
+    events.borrow_mut().clear();
+    m.switch_to_last_used_tab(&sender);
+    assert_eq!(m.active_pane_id(), Some(11));
+    m.switch_tab(1, &sender);
+    assert_eq!(m.active_pane_id(), Some(31));
+    assert!(!events
+        .borrow()
+        .iter()
+        .any(|e| matches!(e, Event::Terminal(_, VteInput::GrabFocus))));
+    assert_eq!(
+        events
+            .borrow()
+            .iter()
+            .filter(|e| **e == Event::Replay)
+            .count(),
+        2
+    );
 }
 #[test]
 fn new_shells_and_detached_panes_stay_outside_the_pinned_group() {

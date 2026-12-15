@@ -2468,6 +2468,40 @@ impl AppModel {
         true
     }
 
+    pub(crate) fn finish_tab_drag(
+        &mut self,
+        source_id: u64,
+        drag_id: u64,
+        sender: &ComponentSender<AppModel>,
+    ) {
+        let Some((source, original, generation)) = self.tab_drag_origin else {
+            return;
+        };
+        if (source, generation) != (source_id, drag_id) {
+            return;
+        }
+        self.tab_drag_origin = None;
+        self.tab_drag_coordinator.invalidate_hover();
+        self.select_tab(original, sender);
+    }
+
+    /// Closing the source can destroy its GTK controller before drag-end.
+    /// Commit a surviving preview immediately in that case. An actual merge
+    /// passes no survivor because it explicitly selects its destination.
+    fn forget_removed_tab(&mut self, id: u64, active_id: Option<u64>) {
+        self.tab_navigation.forget(id);
+        if self
+            .tab_drag_origin
+            .is_some_and(|(source, original, _)| id == source || id == original)
+        {
+            self.tab_drag_origin = None;
+            self.tab_drag_coordinator.invalidate_hover();
+            if let Some(active) = active_id.filter(|&active| self.index_of(active).is_some()) {
+                self.tab_navigation.visit(active);
+            }
+        }
+    }
+
     /// A removed tab's numeric index can already name the destination. Carry
     /// the former pane identity across removal so search still gets rebound.
     fn select_tab_from_pane(
@@ -2478,6 +2512,11 @@ impl AppModel {
         take_terminal_focus: bool,
     ) {
         let Some(idx) = self.index_of(id) else { return };
+        // Drag previews and the temporary neighbour selected when a preview
+        // closes are both provisional until the drag ends.
+        if self.tab_drag_origin.is_none() {
+            self.tab_navigation.visit(id);
+        }
         let find_has_focus = gtk::prelude::RootExt::focus(&self.window)
             .is_some_and(|focus| widget_is_within(focus, self.search.widget().upcast_ref()));
         let next_pane_id = self.tabs[idx]
@@ -2581,6 +2620,7 @@ impl AppModel {
         );
         let restore_pane_focus = self.should_restore_pane_focus(idx);
         let tab = self.tabs.remove(idx);
+        self.forget_removed_tab(tab.id, active_id);
         self.stack.remove(&tab.holder);
         let closed_sessions = tab
             .panes
@@ -2859,6 +2899,7 @@ impl AppModel {
         self.begin_organism_focus_transfer(Some(plan.moved_pane_id), true);
         clear_root_focus_before_reparent(&source_widget);
         let mut source_tab = self.tabs.remove(source_index);
+        self.forget_removed_tab(source_tab.id, None);
         self.stack.remove(&source_tab.holder);
         source_tab.holder.remove(&source_widget);
         let moved = source_tab
@@ -2957,14 +2998,24 @@ impl AppModel {
     }
 
     pub(crate) fn switch_tab(&mut self, delta: i32, sender: &ComponentSender<AppModel>) {
-        if self.tabs.is_empty() {
+        let target = self.tab_navigation.step(self.active, delta);
+        if let Some(id) = target {
+            self.select_tab(id, sender);
+        } else {
             self.show_toast(switch_tab_empty_notice());
+        }
+    }
+
+    pub(crate) fn switch_to_last_used_tab(&mut self, sender: &ComponentSender<AppModel>) {
+        if self.tab_drag_origin.is_some() {
             return;
         }
-        let len = self.tabs.len() as i32;
-        let idx = ((self.active as i32 + delta) % len + len) % len;
-        let id = self.tabs[idx as usize].id;
-        self.select_tab(id, sender);
+        let target = self.tab_navigation.last_used();
+        if let Some(id) = target {
+            self.select_tab(id, sender);
+        } else {
+            self.show_toast("No previously used tab is visible.");
+        }
     }
 
     /// Reorder the active tab one slot left (-1) or right (+1) and keep it active.
@@ -3148,6 +3199,7 @@ impl AppModel {
                         .collect(),
                 );
                 let tab = self.tabs.remove(index);
+                self.forget_removed_tab(tab.id, active_id);
                 self.stack.remove(&tab.holder);
                 closed_sessions.extend(
                     tab.panes

@@ -187,6 +187,7 @@ remote_hosts = []
 # split_vertical = "Ctrl+Shift+D"
 # prev_tab = "Ctrl+PageUp"
 # next_tab = "Ctrl+PageDown"
+# switch_to_last_used_tab = "Ctrl+Alt+P"
 # scroll_up = "Ctrl+Up"
 # scroll_down = "Ctrl+Down"
 # show_remote_picker = "Ctrl+Shift+S"
@@ -222,14 +223,14 @@ remote_hosts = []
 # These actions have no default shortcut. The values below are examples only;
 # choose combinations that do not collide with the defaults above.
 # close_tab = "Ctrl+Alt+W"
-# open_palette = "Ctrl+Alt+P"
+# open_palette = "Ctrl+Alt+O"
 # open_ai_panel = "F6"  # compatibility action: opens but never closes the panel
 # close_selected_tabs = "Ctrl+Alt+X"
 # move_tab_left = "Ctrl+Alt+PageUp"
 # move_tab_right = "Ctrl+Alt+PageDown"
 # duplicate_tab = "Ctrl+Alt+U"
 # toggle_tab_marked = "Ctrl+Alt+M"
-# toggle_tab_pinned = "Ctrl+Alt+I"
+# toggle_tab_pinned = "Ctrl+Alt+Y"
 # cycle_pane_focus_forward = "Ctrl+Alt+period"
 # cycle_pane_focus_backward = "Ctrl+Alt+comma"
 # The three filter_* actions jump to the OLDEST matching block and stop there;

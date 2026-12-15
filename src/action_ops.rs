@@ -529,6 +529,7 @@ impl AppModel {
             Action::FilterTabs => self.open_tab_filter(),
             Action::PrevTab => self.switch_tab(-1, sender),
             Action::NextTab => self.switch_tab(1, sender),
+            Action::SwitchToLastUsedTab => self.switch_to_last_used_tab(sender),
             Action::ScrollUp => {
                 if let Some(t) = self.active_terminal() {
                     t.emit(VteInput::ScrollLines(-3));
@@ -607,14 +608,12 @@ impl AppModel {
                 );
             }
             Action::QuickSwitchTab(n) => {
-                if self.tabs.is_empty() {
+                let target = self.tab_navigation.numbered(n);
+                if let Some(id) = target {
+                    self.select_tab(id, sender);
+                } else {
                     self.show_toast(quick_switch_empty_notice());
-                    return;
                 }
-                let last = self.tabs.len() - 1;
-                let target = if n == 9 { last } else { (n as usize).min(last) };
-                let id = self.tabs[target].id;
-                self.select_tab(id, sender);
             }
             Action::ShowRemoteDesktop => {
                 if self.safe_mode {

@@ -506,6 +506,13 @@ impl AppModel {
             })
             .collect();
 
+        // Both keyboard navigation and the sidebar mirror use this exact
+        // projection, including filters and dedicated agent attachments.
+        self.tab_navigation.refresh(
+            self.tabs.get(self.active).map(|tab| tab.id),
+            rows.iter().map(|row| (row.target_index, row.id)),
+        );
+
         // The mirror is always a vertical list, whatever the strip's placement.
         let mirror_rows: Vec<_> = rows
             .iter()

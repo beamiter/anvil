@@ -3,6 +3,8 @@ use jterm_core::keybindings::{is_unbind_token, parse, Chord, KeySym, Mods, Named
 use relm4::gtk;
 use std::collections::HashMap;
 
+const LAST_USED_TAB_SHORTCUT: &str = "Ctrl+Alt+P";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct KeybindingOverrideIssue {
     /// Key inside `[keybindings]`, without the table prefix.
@@ -57,6 +59,7 @@ pub(crate) enum Action {
     SplitVertical,
     PrevTab,
     NextTab,
+    SwitchToLastUsedTab,
     ScrollUp,
     ScrollDown,
     CyclePaneFocusForward,
@@ -200,6 +203,7 @@ impl Action {
             Action::SplitVertical => "Split top/bottom",
             Action::PrevTab => "Previous tab",
             Action::NextTab => "Next tab",
+            Action::SwitchToLastUsedTab => "Switch to last used tab",
             Action::ScrollUp => "Scroll up",
             Action::ScrollDown => "Scroll down",
             Action::CyclePaneFocusForward => "Cycle pane focus forward",
@@ -329,6 +333,7 @@ impl Action {
             Action::SplitVertical => Some("split_vertical"),
             Action::PrevTab => Some("prev_tab"),
             Action::NextTab => Some("next_tab"),
+            Action::SwitchToLastUsedTab => Some("switch_to_last_used_tab"),
             Action::ScrollUp => Some("scroll_up"),
             Action::ScrollDown => Some("scroll_down"),
             Action::CyclePaneFocusForward => Some("cycle_pane_focus_forward"),
@@ -456,6 +461,7 @@ impl Action {
             Action::SplitVertical,
             Action::PrevTab,
             Action::NextTab,
+            Action::SwitchToLastUsedTab,
             Action::ScrollUp,
             Action::ScrollDown,
             Action::CyclePaneFocusForward,
@@ -679,6 +685,7 @@ impl KeybindingMap {
         bind("Ctrl+Shift+D", Action::SplitVertical);
         bind("Ctrl+Shift+Tab", Action::PrevTab);
         bind("Ctrl+Tab", Action::NextTab);
+        bind(LAST_USED_TAB_SHORTCUT, Action::SwitchToLastUsedTab);
         bind("Ctrl+Up", Action::ScrollUp);
         bind("Ctrl+Down", Action::ScrollDown);
         bind("Ctrl+PageUp", Action::PrevTab);
@@ -820,6 +827,23 @@ impl KeybindingMap {
         let mut candidate = self.clone();
         for action in overridden_actions.keys() {
             candidate.bindings.retain(|_, bound| bound != action);
+        }
+
+        // Older sample configs suggested Ctrl+Alt+P for open_palette. Never
+        // invalidate a previously valid table because of this new default.
+        // Also preserve the implicit Alt+Copy shortcut for a custom Ctrl+P.
+        let recent = parse(LAST_USED_TAB_SHORTCUT).expect("valid last-used tab shortcut");
+        if candidate.lookup(&recent) == Some(Action::SwitchToLastUsedTab)
+            && parsed.iter().any(|entry| {
+                entry.chord.is_some_and(|mut chord| {
+                    if entry.action == Action::Copy {
+                        chord.mods.alt = true;
+                    }
+                    chord == recent
+                })
+            })
+        {
+            candidate.bindings.remove(&recent);
         }
 
         let mut requested: HashMap<Chord, (&str, Action)> = HashMap::new();
@@ -1458,6 +1482,7 @@ history_palette = "F10"
             ("Ctrl+Shift+D", Action::SplitVertical),
             ("Ctrl+Shift+Tab", Action::PrevTab),
             ("Ctrl+Tab", Action::NextTab),
+            ("Ctrl+Alt+P", Action::SwitchToLastUsedTab),
             ("Ctrl+Up", Action::ScrollUp),
             ("Ctrl+Down", Action::ScrollDown),
             ("Ctrl+PageUp", Action::PrevTab),
@@ -1512,6 +1537,35 @@ history_palette = "F10"
             map.bindings.len(),
             cases.len() + 9,
             "unexpected or duplicate default binding"
+        );
+    }
+
+    #[test]
+    fn last_used_tab_yields_to_existing_bindings_and_can_be_remapped() {
+        let chord = parse("Ctrl+Alt+P").unwrap();
+        let load =
+            |text: &str| KeybindingMap::from_user_overrides(&text.parse::<toml::Table>().unwrap());
+        let map = load(r#"open_palette = "Ctrl+Alt+P""#).unwrap();
+        assert_eq!(map.lookup(&chord), Some(Action::OpenPalette));
+        assert!(map
+            .all_bound_actions()
+            .iter()
+            .any(|(action, hint)| *action == Action::SwitchToLastUsedTab && hint.is_empty()));
+        assert_eq!(load(r#"copy = "Ctrl+P""#).unwrap().lookup(&chord), None);
+        assert_eq!(
+            load("switch_to_last_used_tab = false")
+                .unwrap()
+                .lookup(&chord),
+            None
+        );
+        let custom = load(r#"switch_to_last_used_tab = "F8""#).unwrap();
+        assert_eq!(custom.lookup(&chord), None);
+        assert_eq!(
+            custom.lookup(&parse("F8").unwrap()),
+            Some(Action::SwitchToLastUsedTab)
+        );
+        assert!(
+            load("open_palette = 'Ctrl+Alt+P'\nswitch_to_last_used_tab = 'Ctrl+Alt+P'").is_err()
         );
     }
 

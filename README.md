@@ -644,6 +644,7 @@ are currently active.
 | `Ctrl+Shift+Z` | Toggle pane zoom |
 | `Ctrl+Shift+!` | Move the focused pane into a new tab |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
+| `Ctrl+Alt+P` | Switch to the last used visible tab |
 | `Ctrl+PageDown/PageUp` | Next / previous tab |
 | `Ctrl+1` ... `Ctrl+8` | First ... eighth tab |
 | `Ctrl+9` | Last tab |
@@ -671,6 +672,16 @@ are currently active.
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Increase / decrease / reset font scale |
 | `Ctrl+Alt+-` / `Ctrl+Alt+=` | Decrease / increase window opacity |
 | `Ctrl+Up/Down` | Scroll terminal output |
+
+Press `Ctrl+Alt+P` twice to switch to the previous tab and back. Each tab
+keeps its selected split. Reordering tabs, changing splits and previewing a
+drop target leave the pair intact. Tab shortcuts follow the filtered tab list
+and skip closed tabs. With no other visited tab visible, Anvil shows a hint
+and leaves the current tab and shell input unchanged.
+
+Choose **Switch to last used tab** in the command palette or set
+`switch_to_last_used_tab` under `[keybindings]` to a new chord or `false`.
+An existing custom binding for `Ctrl+Alt+P` takes precedence over the default.
 
 **Quick Select** (`Ctrl+Shift+Space`, also in the command palette) freezes
 matches from this pane when it opens. Filter by text or type, e.g. `path`,

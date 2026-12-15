@@ -34,12 +34,16 @@ def main():
     ).stdout)
     core = next(package for package in metadata['packages'] if package['name'] == 'jterm_core')
     pane_layout = Path(core['manifest_path']).parent / 'src/pane_layout.rs'
+    fixture = fixture.replace('// @tab_navigation',
+        '#[path = ' + json.dumps(str(ROOT / 'src/tab_navigation.rs')) + ']\nmod tab_navigation;')
     fixture = fixture.replace('// @pane_layout',
         '#[path = ' + json.dumps(str(pane_layout), ensure_ascii=False) + ']\nmod pane_layout;\n'
         'use pane_layout::{directional_focus_target, PaneDirection as Direction, PaneRect, Rect as PaneBounds};')
     methods = ['pub(crate) fn cycle_pane_focus(', 'pub(crate) fn focus_pane_directional(', 'pub(crate) fn close_pane(',
                'pub(crate) fn rollback_failed_split(', 'pub(crate) fn find_pane(',
                'pub(crate) fn insert_tab_after_active(', 'fn insert_unpinned_tab(',
+               'fn forget_removed_tab(', 'pub(crate) fn finish_tab_drag(',
+               'pub(crate) fn switch_to_last_used_tab(', 'pub(crate) fn switch_tab(', 'pub(crate) fn reorder_tab(',
                'fn detach_pane_from_tab(', 'pub(crate) fn close_tab(', 'pub(crate) fn close_tabs(', 'pub(crate) fn select_tab(']
     for marker in ['fn begin_search_pane_transition(', 'fn finish_search_pane_transition(', 'fn select_tab_from_pane(',
                    'fn should_restore_pane_focus(', 'pub(crate) fn cycle_visible_pane_focus(']:
@@ -68,7 +72,8 @@ def main():
     extracted += '\n' + item(workspace_ui, 'pub(crate) fn show_terminal_workspace(')
     extracted += '\n' + item(actions, 'pub(crate) fn toggle_search(')
     fixture = fixture.replace('// @methods', extracted)
-    helpers = ['fn active_index_after_remove(', 'fn replacement_pane(', 'fn tab_selection_after_close(']
+    helpers = ['fn switch_tab_empty_notice(', 'fn pinned_reorder_destination(',
+               'fn active_index_after_remove(', 'fn replacement_pane(', 'fn tab_selection_after_close(']
     fixture = fixture.replace('// @index', '\n'.join(item(source, marker) for marker in helpers))
     fixture = fixture.replace('// @focus_tree', item((ROOT / 'src/main.rs').read_text(), 'fn widget_is_within('))
     fixture = fixture.replace('// @changed', item((ROOT / 'src/search.rs').read_text(), 'pub(crate) fn active_pane_changed('))
