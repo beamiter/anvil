@@ -74,7 +74,11 @@ impl AppModel {
             self.window.upcast_ref(),
             pane.map(|pane| (pane.terminal.widget(), pane.terminal.grid_size().0)),
         );
-        let cwd = pane.and_then(Pane::local_cwd).map(std::path::PathBuf::from);
+        let private = tab.is_some_and(|tab| tab.private_title);
+        let cwd = pane
+            .filter(|_| !private)
+            .and_then(Pane::local_cwd)
+            .map(std::path::PathBuf::from);
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
         let title = jterm_core::title_bar::compose(&jterm_core::title_bar::Snapshot {
             app: "Anvil",
@@ -85,13 +89,12 @@ impl AppModel {
             tab_index: self.active,
             tab_count: self.tabs.len(),
             pane_count: tab.map_or(0, |tab| tab.panes.len()),
-            private: tab.is_some_and(|tab| tab.private_title),
+            private,
         });
         if self.window.title().as_deref() != Some(title.window_title.as_str()) {
             self.window.set_title(Some(&title.window_title));
         }
         let presentation = pane.map_or(TerminalMode::Block, |pane| pane.terminal.mode());
-        let private = tab.is_some_and(|tab| tab.private_title);
         let window_presented = window_is_presented(self.window.upcast_ref());
         let bottom_bar_visible = window_presented && self.bottom_bar.is_mapped();
         let context_visible = window_presented && self.shell.session_context_is_mapped();
@@ -116,7 +119,7 @@ impl AppModel {
             presentation,
             private,
         );
-        let process = (bottom_bar_visible || (context_visible && !private))
+        let process = (!private && (bottom_bar_visible || context_visible))
             .then(|| pane.and_then(Pane::foreground_process))
             .flatten();
         let grid = pane.map(|pane| pane.terminal.grid_size()).unwrap_or((0, 0));

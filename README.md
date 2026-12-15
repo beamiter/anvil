@@ -334,6 +334,17 @@ restored local panes, without changing the saved preference. Add `--no-restore`
 to start fresh. Selecting the current mode on the top bar returns focus to
 the existing terminal.
 
+Choose **Duplicate** on a tab to start a fresh local shell in the selected
+pane’s mode and available local directory. The foreground command stays in
+the original pane. New tabs and panes dragged out to the tab bar appear
+after the pinned group. Closing the selected split moves selection to the
+next numbered pane, or the previous one when closing the last in view.
+
+**Hide Title Details** masks the tab and split headers and hides the directory
+in the bottom bar. When tabs merge, either tab’s privacy setting protects the
+whole split. Moving a split back to the tab bar preserves that setting.
+Terminal content remains visible.
+
 Chat mode is an independent opt-in presentation with right command capsules,
 wide result cards, and a bottom-docked live shell. Select `--mode chat` or
 `terminal_mode = "chat"`; see [Chat mode](docs/chat-mode.md). It applies to
@@ -1333,6 +1344,9 @@ Press **Enter** in the search field to open the first matching task.
 Status filters show how many tasks match the current search in each view.
 **Agent terminal** and **Validation output** return to the task's existing
 terminal or validation pane, including panes in another tab.
+Closing a running local validation marks it cancelled, including when you
+close a split or several tabs together. Closing a hosted validation view
+leaves the hosted job running.
 Failed and waiting tasks show a reason preview in the list, with bounded full
 details available on hover.
 

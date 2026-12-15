@@ -3229,7 +3229,9 @@ impl SimpleComponent for AppModel {
                         } else {
                             "Tab title details visible"
                         });
+                        self.refresh_pane_headers(idx);
                         self.rebuild_tab_strip(&sender);
+                        self.refresh_bottom_bar();
                     }
                     return;
                 }

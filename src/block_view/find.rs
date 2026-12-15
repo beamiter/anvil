@@ -892,15 +892,33 @@ fn vte_cross_block_pattern(pattern: &str, options: CrossBlockSearchOptions) -> S
     }
 }
 
-#[cfg(anvil_shared_terminal)]
-fn paint_completed_command_matches(view: &gtk::TextView, expression: &regex::Regex, limit: usize) {
-    let buffer = view.buffer();
-    let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
-    let matches = expression
-        .find_iter(&text)
-        .take(limit)
-        .map(|matched| matched.range());
-    jterm_gtk_view::paint_finished_text_matches(view, matches);
+/// A completed GTK document has a single immutable text window. Count
+/// occurrences and collect byte spans in one pass. Adjacent spans can share
+/// a tag application without changing the number of navigation steps.
+fn plan_document_matches(
+    expression: &regex::Regex,
+    window: &super::BackendSearchWindow,
+    remaining: usize,
+    spans: &mut Vec<std::ops::Range<usize>>,
+) -> Option<WindowMatchPlan> {
+    let mut count = 0;
+    for found in expression.find_iter(&window.text).take(remaining) {
+        count += 1;
+        if let Some(last) = spans.last_mut().filter(|last| last.end == found.start()) {
+            last.end = found.end();
+        } else {
+            spans.push(found.range());
+        }
+    }
+    let reached_limit = count == remaining;
+    let incomplete = window.incomplete || reached_limit;
+    (count > 0).then_some(WindowMatchPlan {
+        count,
+        reached_limit,
+        incomplete,
+        initial_wrap: false,
+        wrap_before: (!incomplete).then_some(0),
+    })
 }
 
 #[cfg(anvil_shared_terminal)]
@@ -1708,7 +1726,7 @@ impl TermView {
         #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
         let mut highlighted_terminals = Vec::new();
         #[cfg(anvil_shared_terminal)]
-        let mut highlighted_commands = Vec::new();
+        let mut pending_highlights = Vec::new();
         let mut total = 0usize;
         let mut match_limited = false;
         let mut scan_limited = false;
@@ -1741,15 +1759,22 @@ impl TermView {
         let completed_incomplete = completed_batch.incomplete;
         #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
         let native_fallback = completed_batch.native_fallback;
-        for backend_surface in completed_batch.surfaces {
+        let mut completed = completed_batch.surfaces.into_iter();
+        while let Some(backend_surface) = completed.next() {
             scan_budget.consume_bytes(backend_surface.scanned_bytes);
-            let selected = plan_matching_windows(
-                &re,
-                &backend_surface.windows,
-                FIND_MATCH_LIMIT.saturating_sub(total),
-            );
+            let remaining = FIND_MATCH_LIMIT.saturating_sub(total);
+            let mut spans = Vec::new();
+            let selected = if backend_surface.presentation.is_native() {
+                plan_matching_windows(&re, &backend_surface.windows, remaining)
+            } else {
+                let [window] = backend_surface.windows.as_slice() else {
+                    scan_limited = true;
+                    break;
+                };
+                plan_document_matches(&re, window, remaining, &mut spans)
+            };
             if let Some(plan) = selected {
-                if backend_surface.reset_cursor {
+                if backend_surface.reset_cursor && backend_surface.presentation.is_native() {
                     backend_surface.presentation.clear_selection();
                 }
                 #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
@@ -1761,9 +1786,12 @@ impl TermView {
                     }
                 }
                 #[cfg(anvil_shared_terminal)]
-                if let Some(command) = backend_surface.presentation.document() {
-                    paint_completed_command_matches(command, &re, plan.count);
-                    highlighted_commands.push(command.clone());
+                if let Some(document) = backend_surface.presentation.document() {
+                    pending_highlights.push((
+                        document.clone(),
+                        backend_surface.reset_cursor,
+                        spans,
+                    ));
                 }
                 surfaces.push(FindSurface {
                     block_id: backend_surface.block_id,
@@ -1787,15 +1815,13 @@ impl TermView {
                     match_limited = true;
                     break;
                 }
-                if plan.incomplete || scan_budget.time_exhausted() {
-                    surfaces
-                        .last_mut()
-                        .expect("a matching backend surface was just appended")
-                        .complete = false;
+                if plan.incomplete {
                     scan_limited = true;
                     break;
                 }
-            } else if scan_budget.time_exhausted() {
+            }
+            // A deadline between surfaces cannot truncate one already counted.
+            if completed.len() > 0 && scan_budget.time_exhausted() {
                 scan_limited = true;
                 break;
             }
@@ -1952,6 +1978,21 @@ impl TermView {
             }
         }
 
+        // Finish scanning before mutating GTK. A slow tag or selection
+        // callback must not spend the live terminal's search budget or run
+        // while find_state is mutably borrowed.
+        #[cfg(anvil_shared_terminal)]
+        let highlighted_commands = pending_highlights
+            .into_iter()
+            .map(|(document, reset_cursor, spans)| {
+                if reset_cursor {
+                    let buffer = document.buffer();
+                    buffer.place_cursor(&buffer.start_iter());
+                }
+                jterm_gtk_view::paint_finished_text_matches(&document, spans.into_iter());
+                document
+            })
+            .collect();
         let capped = match_limited || scan_limited;
         let live_stamp = live_observed.then_some(live_stamp_at_start);
         {
@@ -3766,6 +3807,48 @@ mod tests {
         assert!(plan.incomplete);
         assert!(!plan.initial_wrap);
         assert_eq!(plan.wrap_before, None);
+    }
+
+    #[test]
+    fn search_document_paint_coalesces_utf8_without_collapsing_navigation() {
+        let regex = regex::Regex::new("界|🙂").unwrap();
+        let window = BackendSearchWindow {
+            text: "a界🙂 界界".to_string(),
+            incomplete: false,
+            initial_wrap: false,
+        };
+        for limit in 0..=5 {
+            let mut spans = Vec::new();
+            let plan = super::plan_document_matches(&regex, &window, limit, &mut spans);
+            assert_eq!(
+                plan,
+                plan_matching_windows(&regex, std::slice::from_ref(&window), limit)
+            );
+            assert_eq!(plan.map_or(0, |plan| plan.count), limit.min(4));
+            if limit == 3 {
+                assert_eq!(spans, vec![1..8, 9..12]);
+            } else if limit > 3 {
+                assert_eq!(spans, vec![1..8, 9..15]);
+            }
+        }
+    }
+
+    #[test]
+    fn search_document_paint_keeps_dense_matches_bounded() {
+        let regex = regex::Regex::new("x").unwrap();
+        let window = BackendSearchWindow {
+            text: "x".repeat(super::FIND_MATCH_LIMIT + 20),
+            incomplete: false,
+            initial_wrap: false,
+        };
+        let mut spans = Vec::new();
+        let plan =
+            super::plan_document_matches(&regex, &window, super::FIND_MATCH_LIMIT, &mut spans)
+                .unwrap();
+        assert!(plan.incomplete && plan.reached_limit);
+        assert_eq!(plan.count, super::FIND_MATCH_LIMIT);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0], 0..super::FIND_MATCH_LIMIT);
     }
 
     #[test]

@@ -165,6 +165,8 @@ mod vim9_ide {
 }
 struct Pane {
     id: u64,
+    task_session_id: Option<String>,
+    hosted: bool,
     terminal: Terminal,
 }
 impl Pane {
@@ -201,6 +203,7 @@ struct ZoomState {
     pane_widget: gtk::Widget,
 }
 struct Tab {
+    pinned: bool,
     bell: bool,
     activity: bool,
     holder: gtk::Widget,
@@ -212,7 +215,27 @@ struct Tab {
     remote: Option<Remote>,
 }
 fn visual_pane_order(tab: &Tab) -> Vec<usize> {
-    tab.visual_order.clone().unwrap_or_else(|| (0..tab.panes.len()).collect())
+    tab.visual_order
+        .clone()
+        .unwrap_or_else(|| (0..tab.panes.len()).collect())
+}
+fn detach_leaf_and_promote(holder: &gtk::Widget, _: &gtk::Widget) -> Option<()> {
+    (holder.0 != u64::MAX).then_some(())
+}
+fn detach_hidden_zoom_leaf(_: &mut Option<ZoomState>, _: &gtk::Widget) -> Option<()> {
+    Some(())
+}
+fn is_hosted_validation_view(pane: &Pane) -> bool {
+    pane.hosted
+}
+#[derive(Default)]
+struct TaskManager {
+    closed: Vec<String>,
+}
+impl TaskManager {
+    fn handle_terminal_session_closed(&mut self, session: &str) {
+        self.closed.push(session.into());
+    }
 }
 struct Agent {
     bound_tab: u64,
@@ -255,7 +278,10 @@ struct AppModel {
     search: Search,
     pending_split_spawns: HashMap<u64, (u64, u64)>,
     active_agent: RefCell<Option<Agent>>,
-    detach_fails: bool,
+    pending_validation_pins: HashMap<u64, ()>,
+    task_manager: TaskManager,
+    panel_syncs: Vec<Option<u64>>,
+    retitled: Vec<u64>,
 }
 // @index
 impl AppModel {
@@ -290,22 +316,20 @@ impl AppModel {
         self.tabs.iter().position(|t| t.id == id)
     }
     fn sync_organism_focus(&self) {}
-    fn note_task_terminal_closed(&self, _: u64) {}
+    fn announce_task_transitions(&self) {}
+    fn sync_tasks_panel(&mut self) {
+        self.panel_syncs.push(self.active_pane_id());
+    }
+    fn retitle_tab_from_active_pane(&mut self, ti: usize, _: &ComponentSender<Self>) {
+        let tab = &self.tabs[ti];
+        self.retitled.push(tab.panes[tab.active_pane].id);
+    }
     fn force_quit(&self, _: &ComponentSender<Self>) {
         self.search.events.borrow_mut().push(Event::Quit);
     }
     fn file_tree_goto_current_cwd(&self, _: &ComponentSender<Self>) {}
     fn rebuild_tab_strip(&self, _: &ComponentSender<Self>) {}
     fn refresh_bottom_bar(&self) {}
-    fn detach_pane_from_tab(&mut self, ti: usize, pi: usize) -> Option<Pane> {
-        if self.detach_fails {
-            return None;
-        }
-        let tab = &mut self.tabs[ti];
-        let removed = tab.panes.remove(pi);
-        tab.active_pane = active_index_after_remove(tab.active_pane, pi, tab.panes.len());
-        Some(removed)
-    }
 }
 fn model() -> (AppModel, Events) {
     vim9_ide::configure(&[]);
@@ -314,6 +338,8 @@ fn model() -> (AppModel, Events) {
     let panes = (1..=3)
         .map(|id| Pane {
             id,
+            hosted: false,
+            task_session_id: None,
             terminal: Terminal {
                 id,
                 events: events.clone(),
@@ -337,6 +363,7 @@ fn model() -> (AppModel, Events) {
             tasks_panel_visible: Cell::new(false),
             ai_panel_visible: Cell::new(false),
             tabs: vec![Tab {
+                pinned: false,
                 bell: false,
                 activity: false,
                 holder: gtk::Widget(0),
@@ -353,7 +380,10 @@ fn model() -> (AppModel, Events) {
             },
             pending_split_spawns: HashMap::new(),
             active_agent: RefCell::new(None),
-            detach_fails: false,
+            pending_validation_pins: HashMap::new(),
+            task_manager: TaskManager::default(),
+            panel_syncs: Vec::new(),
+            retitled: Vec::new(),
         },
         events,
     )
@@ -418,6 +448,37 @@ fn closing_active_split_replays_after_removal() {
     assert_eq!(m.tabs[0].panes[0].terminal.draft, "draft 2");
 }
 #[test]
+fn closing_selected_leaf_follows_the_next_header_then_previous_at_the_end() {
+    for (order, selected, expected) in [(vec![0, 2, 1], 0, 3), (vec![1, 0, 2], 2, 1)] {
+        let (mut m, e) = model();
+        m.tabs[0].visual_order = Some(order);
+        m.tabs[0].active_pane = selected;
+        m.close_pane(selected as u64 + 1, &ComponentSender(PhantomData));
+        assert_eq!(m.active_pane_id(), Some(expected));
+        assert_eq!(m.retitled, [expected]);
+        assert_eq!(
+            e.borrow().last(),
+            Some(&Event::Terminal(expected, VteInput::GrabFocus))
+        );
+    }
+}
+#[test]
+fn closing_a_local_task_split_releases_only_its_own_binding() {
+    let (mut m, _) = model();
+    m.tabs[0].panes[1].task_session_id = Some("local".into());
+    m.tabs[0].panes[2].task_session_id = Some("hosted".into());
+    m.tabs[0].panes[2].hosted = true;
+    m.pending_validation_pins.insert(2, ());
+    m.pending_validation_pins.insert(1, ());
+    m.close_pane(2, &ComponentSender(PhantomData));
+    m.close_pane(3, &ComponentSender(PhantomData));
+    assert_eq!(m.task_manager.closed, ["local"]);
+    assert!(m.pending_validation_pins.contains_key(&1));
+    assert!(!m.pending_validation_pins.contains_key(&2));
+    assert_eq!(m.active_pane_id(), Some(1));
+    assert!(m.retitled.is_empty());
+}
+#[test]
 fn closing_inactive_split_does_not_clear_search() {
     let (mut m, e) = model();
     m.close_pane(2, &ComponentSender(PhantomData));
@@ -437,7 +498,10 @@ fn closing_inactive_split_preserves_focus_outside_panes() {
     m.close_pane(2, &ComponentSender(PhantomData));
     assert_eq!(m.active_pane_id(), Some(1));
     assert_eq!(m.window.focus, Some(gtk::Widget(gtk::FIND_ENTRY)));
-    assert_eq!(*e.borrow(), vec![Event::Retained(vec![2]), Event::HistorySaveQueued(2)]);
+    assert_eq!(
+        *e.borrow(),
+        vec![Event::Retained(vec![2]), Event::HistorySaveQueued(2)]
+    );
 }
 #[test]
 fn closing_hidden_zoomed_split_leaves_the_visible_pane_and_focus_untouched() {
@@ -448,7 +512,10 @@ fn closing_hidden_zoomed_split_leaves_the_visible_pane_and_focus_untouched() {
     m.close_pane(2, &ComponentSender(PhantomData));
     assert_eq!(m.active_pane_id(), Some(1));
     assert!(m.tabs[0].zoom.is_some());
-    assert_eq!(*e.borrow(), vec![Event::Retained(vec![2]), Event::HistorySaveQueued(2)]);
+    assert_eq!(
+        *e.borrow(),
+        vec![Event::Retained(vec![2]), Event::HistorySaveQueued(2)]
+    );
 }
 #[test]
 fn embedded_editor_close_preserves_pane_and_search_until_confirmation() {
@@ -466,7 +533,9 @@ fn embedded_editor_close_preserves_pane_and_search_until_confirmation() {
 #[test]
 fn failed_detachment_restores_original_search() {
     let (mut m, e) = model();
-    m.detach_fails = true;
+    m.tabs[0].holder = gtk::Widget(u64::MAX);
+    m.tabs[0].panes[0].task_session_id = Some("running".into());
+    m.pending_validation_pins.insert(1, ());
     m.close_pane(1, &ComponentSender(PhantomData));
     assert_eq!(
         *e.borrow(),
@@ -477,6 +546,9 @@ fn failed_detachment_restores_original_search() {
         ]
     );
     assert_eq!(m.active_pane_id(), Some(1));
+    assert!(m.pending_validation_pins.contains_key(&1));
+    assert!(m.task_manager.closed.is_empty());
+    assert!(m.retitled.is_empty());
 }
 #[test]
 fn failed_split_rollback_rebinds_surviving_source() {
@@ -508,6 +580,7 @@ fn tabs_model() -> (AppModel, Events) {
     let (mut m, e) = model();
     m.tabs = (1..=3)
         .map(|n| Tab {
+            pinned: false,
             id: n * 10,
             holder: gtk::Widget(n * 10),
             active_pane: 1,
@@ -521,6 +594,8 @@ fn tabs_model() -> (AppModel, Events) {
                     let id = n * 10 + i;
                     Pane {
                         id,
+                        hosted: false,
+                        task_session_id: None,
                         terminal: Terminal {
                             id,
                             events: e.clone(),
@@ -534,9 +609,34 @@ fn tabs_model() -> (AppModel, Events) {
     (m, e)
 }
 #[test]
+fn new_shells_and_detached_panes_stay_outside_the_pinned_group() {
+    let (mut m, _) = tabs_model();
+    let ordinary = m.tabs.pop().unwrap();
+    m.tabs[0].pinned = true;
+    m.tabs[1].pinned = true;
+    m.insert_tab_after_active(ordinary);
+    assert_eq!(
+        m.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+        [10, 20, 30]
+    );
+    assert_eq!(m.active_pane_id(), Some(11));
+
+    let detached = m.tabs.pop().unwrap();
+    m.tabs[1].pinned = false;
+    m.active = 1;
+    m.insert_unpinned_tab(0, detached);
+    assert_eq!(
+        m.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+        [10, 30, 20]
+    );
+    assert_eq!(m.active_pane_id(), Some(21));
+}
+#[test]
 fn closing_selected_first_tab_clears_destroyed_owner_and_replays_once() {
     let (mut m, e) = tabs_model();
+    m.tabs[0].panes[1].task_session_id = Some("active".into());
     m.close_tab(10, &ComponentSender(PhantomData));
+    assert_eq!(m.task_manager.closed, ["active"]);
     assert_eq!(m.active_pane_id(), Some(21));
     assert_eq!(
         *e.borrow(),
@@ -566,9 +666,10 @@ fn closing_the_selected_tab_preserves_focus_in_the_files_editor() {
         assert_eq!(m.active_pane_id(), Some(21));
         assert_eq!(m.window.focus, Some(files_editor));
         assert!(matches!(e.borrow().last(), Some(Event::Replay)));
-        assert!(!e.borrow().iter().any(|event| {
-            matches!(event, Event::Terminal(_, VteInput::GrabFocus))
-        }));
+        assert!(!e
+            .borrow()
+            .iter()
+            .any(|event| { matches!(event, Event::Terminal(_, VteInput::GrabFocus)) }));
     }
 }
 #[test]
@@ -619,7 +720,13 @@ fn background_tab_close_preserves_focus_and_search() {
 #[test]
 fn batch_selected_close_replays_only_once_after_all_removals() {
     let (mut m, e) = tabs_model();
-    m.close_tabs(vec![10, 20], &ComponentSender(PhantomData));
+    m.tasks_panel_visible.set(true);
+    m.tabs[0].panes[0].task_session_id = Some("first".into());
+    m.tabs[1].panes[1].task_session_id = Some("second".into());
+    m.tabs[2].panes[0].task_session_id = Some("remaining".into());
+    m.close_tabs(vec![10, 20, 10], &ComponentSender(PhantomData));
+    assert_eq!(m.task_manager.closed, ["first", "second"]);
+    assert_eq!(m.panel_syncs, [Some(31)]);
     assert_eq!(m.active_pane_id(), Some(31));
     assert_eq!(
         *e.borrow(),
@@ -642,7 +749,11 @@ fn batch_selected_close_replays_only_once_after_all_removals() {
 fn batch_close_requests_each_selected_editor_before_any_workspace_mutation() {
     let (mut m, e) = tabs_model();
     vim9_ide::configure(&[10, 20]);
+    m.tabs[0].panes[1].task_session_id = Some("pending".into());
+    m.pending_validation_pins.insert(11, ());
     m.close_tabs(vec![10, 20, 99], &ComponentSender(PhantomData));
+    assert!(m.pending_validation_pins.contains_key(&11));
+    assert!(m.task_manager.closed.is_empty());
     assert_eq!(vim9_ide::requested(), vec![10, 20]);
     assert_eq!(m.active_pane_id(), Some(11));
     assert_eq!(m.tabs.len(), 3);
@@ -715,7 +826,14 @@ fn switching_tabs_rebinds_search_without_grabbing_the_focused_entry() {
     m.window.focus = Some(gtk::Widget(gtk::FIND_ENTRY));
     m.select_tab(30, &ComponentSender(PhantomData));
     assert_eq!(m.active_pane_id(), Some(31));
-    assert_eq!(*e.borrow(), vec![Event::Surface("terminal".into()), Event::Terminal(11, VteInput::SearchClear), Event::Replay]);
+    assert_eq!(
+        *e.borrow(),
+        vec![
+            Event::Surface("terminal".into()),
+            Event::Terminal(11, VteInput::SearchClear),
+            Event::Replay
+        ]
+    );
 }
 
 #[test]

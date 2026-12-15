@@ -595,6 +595,22 @@ fn abbreviate_prefix(path: &str, home: &str) -> String {
     }
 }
 
+/// Use the same redaction on full refresh and on later OSC title events.
+fn pane_header_details(
+    private: bool,
+    title: Option<&str>,
+    cwd: Option<&str>,
+    position: usize,
+) -> (String, Option<String>) {
+    if private {
+        return ("Private".into(), None);
+    }
+    (
+        pane_header_title(title, cwd, position),
+        cwd.map(abbreviate_home),
+    )
+}
+
 /// Header title for one pane: its OSC title, else its directory's last
 /// component, else a positional fallback.
 fn pane_header_title(osc_title: Option<&str>, cwd: Option<&str>, position: usize) -> String {
@@ -640,6 +656,16 @@ fn active_index_after_remove(active: usize, removed: usize, remaining: usize) ->
     }
 }
 
+/// The replacement for a closed leaf follows the same visual numbers as
+/// focus cycling. The final leaf falls back to its previous neighbour.
+fn replacement_pane(order: &[usize], removed: usize) -> Option<usize> {
+    let position = order.iter().position(|&index| index == removed)?;
+    order
+        .get(position + 1)
+        .or_else(|| position.checked_sub(1).and_then(|i| order.get(i)))
+        .copied()
+}
+
 /// Resolve a tab reorder without allowing either side of the pinned prefix to
 /// cross the boundary. `requested` is the target's index before source
 /// removal, matching the tab-row drop contract.
@@ -669,6 +695,7 @@ fn pinned_reorder_destination(pinned: &[bool], from: usize, requested: usize) ->
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DropTabIdentity {
     id: u64,
+    private_title: bool,
     pane_ids: Vec<u64>,
     zoomed: bool,
     remote_pane_id: Option<u64>,
@@ -679,6 +706,7 @@ impl DropTabIdentity {
     fn from_tab(tab: &Tab) -> Self {
         Self {
             id: tab.id,
+            private_title: tab.private_title,
             pane_ids: tab.panes.iter().map(|pane| pane.id).collect(),
             zoomed: tab.zoom.is_some(),
             remote_pane_id: tab.remote.as_ref().map(|remote| remote.pane_id),
@@ -710,6 +738,7 @@ fn tab_drop_preview_is_valid(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TabIntoPanePlan {
     source_tab_id: u64,
+    private_title: bool,
     moved_pane_id: u64,
     target_tab_id: u64,
     target_pane_id: u64,
@@ -747,6 +776,7 @@ fn plan_tab_into_pane(
     }
     Some(TabIntoPanePlan {
         source_tab_id,
+        private_title: source.private_title || target.private_title,
         moved_pane_id: *moved_pane_id,
         target_tab_id: target.id,
         target_pane_id,
@@ -1311,11 +1341,21 @@ impl AppModel {
         Some((id, pane_id))
     }
 
-    /// Insert a newly-created tab immediately after the active tab. Session
-    /// restoration intentionally bypasses this so its saved tab order remains
-    /// unchanged.
+    /// Session restoration bypasses this to preserve its saved tab order.
     pub(crate) fn insert_tab_after_active(&mut self, tab: Tab) {
-        let insert_at = self.active.saturating_add(1).min(self.tabs.len());
+        self.insert_unpinned_tab(self.active.saturating_add(1), tab);
+    }
+
+    /// Both new shells and detached panes belong after the pinned group.
+    /// A tab-row drop can also insert before the selected tab. Keep its
+    /// identity stable until the caller explicitly selects the new tab.
+    fn insert_unpinned_tab(&mut self, requested: usize, tab: Tab) {
+        debug_assert!(!tab.pinned);
+        let boundary = self.tabs.iter().take_while(|tab| tab.pinned).count();
+        let insert_at = requested.clamp(boundary, self.tabs.len());
+        if insert_at <= self.active && self.active < self.tabs.len() {
+            self.active += 1;
+        }
         self.tabs.insert(insert_at, tab);
     }
 
@@ -2515,11 +2555,6 @@ impl AppModel {
             self.pending_split_spawns.remove(&pane_id);
             self.close_command_suggestion_for_pane(pane_id);
             self.close_command_correction_for_pane(pane_id);
-            // Closing a task-terminal tab without a process-exit message is
-            // the close half of ember's exit/closed split: the task model
-            // records the terminal as closed (a running validation becomes
-            // Cancelled, never silently Passed).
-            self.note_task_terminal_closed(pane_id);
         }
         let closes_agent = self
             .active_agent
@@ -2547,9 +2582,15 @@ impl AppModel {
         let restore_pane_focus = self.should_restore_pane_focus(idx);
         let tab = self.tabs.remove(idx);
         self.stack.remove(&tab.holder);
+        let closed_sessions = tab
+            .panes
+            .iter()
+            .filter_map(|pane| self.release_task_terminal(pane))
+            .collect();
         drop(tab);
 
         if self.tabs.is_empty() {
+            self.note_task_terminals_closed(closed_sessions);
             self.force_quit(sender);
             return;
         }
@@ -2561,12 +2602,14 @@ impl AppModel {
             // Do not run a selection transition: the same stack child, search,
             // keyboard focus and organism owner are still authoritative.
             self.active = new_idx;
+            self.note_task_terminals_closed(closed_sessions);
             self.rebuild_tab_strip(sender);
             self.refresh_bottom_bar();
             return;
         }
         let new_id = self.tabs[new_idx].id;
         self.select_tab_from_pane(new_id, sender, previous_pane_id, restore_pane_focus);
+        self.note_task_terminals_closed(closed_sessions);
     }
 
     /// Re-label a tab from the pane it currently has selected.
@@ -2633,13 +2676,20 @@ impl AppModel {
             if !split {
                 continue;
             }
-            let title = pane_header_title(pane.title.as_deref(), pane.cwd.as_deref(), position);
-            let cwd = pane.cwd.as_deref().map(abbreviate_home);
+            let (title, cwd) = pane_header_details(
+                tab.private_title,
+                pane.title.as_deref(),
+                pane.cwd.as_deref(),
+                position,
+            );
             pane.frame.set_status(
                 position,
                 &title,
                 cwd.as_deref(),
-                pane.foreground_process().as_deref(),
+                (!tab.private_title)
+                    .then(|| pane.foreground_process())
+                    .flatten()
+                    .as_deref(),
             );
         }
     }
@@ -2657,8 +2707,12 @@ impl AppModel {
             return;
         };
         let pane = &tab.panes[pane_index];
-        let title = pane_header_title(pane.title.as_deref(), pane.cwd.as_deref(), position);
-        let cwd = pane.cwd.as_deref().map(abbreviate_home);
+        let (title, cwd) = pane_header_details(
+            tab.private_title,
+            pane.title.as_deref(),
+            pane.cwd.as_deref(),
+            position,
+        );
         pane.frame.set_title_and_cwd(&title, cwd.as_deref());
     }
 
@@ -2800,7 +2854,8 @@ impl AppModel {
 
         // The source tab may currently own the body, and the target becomes
         // selected at the end. End old ownership before either widget tree is
-        // detached; `select_tab` performs the final gated reclaim.
+        // detached. Keep the original pane identity across the index shift.
+        let previous_pane_id = self.active_pane_id();
         self.begin_organism_focus_transfer(Some(plan.moved_pane_id), true);
         clear_root_focus_before_reparent(&source_widget);
         let mut source_tab = self.tabs.remove(source_index);
@@ -2824,6 +2879,8 @@ impl AppModel {
         };
         {
             let target = &mut self.tabs[target_index];
+            // Apply privacy before deriving a title from the incoming pane.
+            target.private_title = plan.private_title;
             if let Some(remote) = moved_remote {
                 debug_assert!(target.remote.is_none());
                 target.remote = Some(remote);
@@ -2839,7 +2896,8 @@ impl AppModel {
                 session.bound_tab = plan.target_tab_id;
             }
         }
-        self.select_tab(plan.target_tab_id, sender);
+        self.show_terminal_workspace();
+        self.select_tab_from_pane(plan.target_tab_id, sender, previous_pane_id, true);
     }
 
     /// Foreground processes running in a tab's panes, formatted for one
@@ -2935,10 +2993,11 @@ impl AppModel {
         let Some(src) = self.tabs.get(self.active) else {
             return;
         };
-        let cwd = src
-            .panes
-            .get(src.active_pane)
-            .and_then(Pane::working_directory_for_launch);
+        let Some(source) = src.panes.get(src.active_pane) else {
+            return;
+        };
+        let cwd = source.working_directory_for_launch();
+        let mode = source.terminal.mode();
         let title = src.title.clone();
         let custom_title = src.custom_title;
         let private_title = src.private_title;
@@ -2947,7 +3006,6 @@ impl AppModel {
         self.next_id += 1;
         let pane_id = self.next_pane_id;
         self.next_pane_id += 1;
-        let mode = self.config.borrow().terminal_mode;
         let pane = create_pane(
             &self.config,
             &self.kbmap,
@@ -3070,6 +3128,7 @@ impl AppModel {
         };
         let active_id = self.tabs.get(self.active).map(|tab| tab.id);
         let restore_pane_focus = self.should_restore_pane_focus(self.active);
+        let mut closed_sessions = Vec::new();
         let mut index = 0;
         while index < self.tabs.len() {
             if selected.contains(&self.tabs[index].id) {
@@ -3090,12 +3149,18 @@ impl AppModel {
                 );
                 let tab = self.tabs.remove(index);
                 self.stack.remove(&tab.holder);
+                closed_sessions.extend(
+                    tab.panes
+                        .iter()
+                        .filter_map(|pane| self.release_task_terminal(pane)),
+                );
                 drop(tab);
             } else {
                 index += 1;
             }
         }
         if self.tabs.is_empty() {
+            self.note_task_terminals_closed(closed_sessions);
             self.force_quit(sender);
             return;
         }
@@ -3107,6 +3172,7 @@ impl AppModel {
             // The old numeric index may now name a different tab. Preserve the
             // surviving foreground directly instead of synthesizing a handoff.
             self.active = new_idx;
+            self.note_task_terminals_closed(closed_sessions);
             self.rebuild_tab_strip(sender);
             self.refresh_bottom_bar();
             return;
@@ -3117,6 +3183,7 @@ impl AppModel {
             previous_pane_id,
             restore_pane_focus,
         );
+        self.note_task_terminals_closed(closed_sessions);
     }
 
     pub(crate) fn find_pane(&self, pane_id: u64) -> Option<(usize, usize)> {
@@ -3391,16 +3458,9 @@ impl AppModel {
             .remote
             .as_ref()
             .is_some_and(|conn| conn.pane_id == pane_id);
-        let tab = &self.tabs[ti];
-        let next_index = active_index_after_remove(tab.active_pane, pi, tab.panes.len() - 1);
-        let next_pane_id = tab
-            .panes
-            .iter()
-            .filter(|pane| pane.id != pane_id)
-            .nth(next_index)
-            .map(|pane| pane.id);
+        let closed_active = self.tabs[ti].active_pane == pi;
         let search_transition =
-            ti == self.active && self.begin_search_pane_transition(next_pane_id);
+            ti == self.active && closed_active && self.begin_search_pane_transition(None);
         crate::gtk_process::retain_children(
             self.window.upcast_ref(),
             self.tabs[ti].panes[pi]
@@ -3423,9 +3483,16 @@ impl AppModel {
         if let Some(view) = removed.terminal.term_view() {
             view.save_history_before_close();
         }
+        let closed_session = self.release_task_terminal(&removed);
         drop(removed);
+        if let Some(session) = closed_session {
+            self.note_task_terminals_closed(vec![session]);
+        }
         self.forget_agent_session_pane(pane_id);
         self.finish_search_pane_transition(search_transition);
+        if closed_active {
+            self.retitle_tab_from_active_pane(ti, sender);
+        }
         // Numbering shifted, and dropping back to one pane hides the headers.
         self.refresh_pane_headers(ti);
         self.finish_organism_focus_transfer(focus_transfer);
@@ -3767,6 +3834,7 @@ impl AppModel {
         {
             return;
         }
+        let previous_pane_id = self.active_pane_id();
         let focus_transfer = self.begin_organism_focus_transfer(Some(plan.pane_id), true);
         let Some(moved) = self.detach_pane_from_tab(source_index, pane_index) else {
             log::error!("Failed to detach pane {pane_id} into a new tab");
@@ -3824,18 +3892,17 @@ impl AppModel {
                 };
                 source_index + 1
             }
-        }
-        .min(self.tabs.len());
-        self.tabs.insert(insert_at, new_tab);
-        // The source tab lost a pane and may be back to one; `select_tab`
-        // below only refreshes the destination.
+        };
+        self.insert_unpinned_tab(insert_at, new_tab);
+        // Selection below only refreshes the destination.
         if let Some(source_index) = self.index_of(plan.source_tab_id) {
             if let Some(title) = automatic_tab_title(&self.tabs[source_index], source_index) {
                 self.tabs[source_index].title = title;
             }
             self.refresh_pane_headers(source_index);
         }
-        self.select_tab(new_id, sender);
+        self.show_terminal_workspace();
+        self.select_tab_from_pane(new_id, sender, previous_pane_id, true);
     }
 
     /// Remove a non-final pane from both the GTK split tree and the tab model.
@@ -3847,6 +3914,12 @@ impl AppModel {
             return None;
         }
 
+        // Capture visual order while the original GTK tree is still intact.
+        let active = if tab.active_pane == pane_index {
+            replacement_pane(&visual_pane_order(tab), pane_index)?
+        } else {
+            tab.active_pane
+        };
         let leaf = tab.panes[pane_index].widget();
         if tab.zoom.is_some() {
             detach_hidden_zoom_leaf(&mut tab.zoom, &leaf)?;
@@ -3854,7 +3927,7 @@ impl AppModel {
             detach_leaf_and_promote(&tab.holder, &leaf)?;
         }
         let removed = tab.panes.remove(pane_index);
-        tab.active_pane = active_index_after_remove(tab.active_pane, pane_index, tab.panes.len());
+        tab.active_pane = active_index_after_remove(active, pane_index, tab.panes.len());
         Some(removed)
     }
 }
@@ -4019,6 +4092,7 @@ mod pane_tree_tests {
     ) -> DropTabIdentity {
         DropTabIdentity {
             id,
+            private_title: false,
             pane_ids: pane_ids.to_vec(),
             zoomed,
             remote_pane_id,
@@ -4262,6 +4336,7 @@ mod pane_tree_tests {
             plan,
             TabIntoPanePlan {
                 source_tab_id: 10,
+                private_title: false,
                 moved_pane_id: 100,
                 target_tab_id: 20,
                 target_pane_id: 201,
@@ -4277,6 +4352,22 @@ mod pane_tree_tests {
             Some(0)
         );
         assert!(tabs[0].pane_ids.contains(&plan.target_pane_id));
+    }
+
+    #[test]
+    fn merging_tabs_keeps_title_details_hidden_if_either_tab_was_private() {
+        for source in [false, true] {
+            for target in [false, true] {
+                let mut tabs = [
+                    drop_tab(10, &[100], false, None),
+                    drop_tab(20, &[200], false, None),
+                ];
+                tabs[0].private_title = source;
+                tabs[1].private_title = target;
+                let plan = plan_tab_into_pane(&tabs, 10, 200).unwrap();
+                assert_eq!(plan.private_title, source || target);
+            }
+        }
     }
 
     #[test]
@@ -4311,6 +4402,7 @@ mod pane_tree_tests {
             plan_tab_into_pane(&tabs, 10, 200),
             Some(TabIntoPanePlan {
                 source_tab_id: 10,
+                private_title: false,
                 moved_pane_id: 100,
                 target_tab_id: 20,
                 target_pane_id: 200,
@@ -4562,6 +4654,15 @@ mod pane_tree_tests {
         );
         assert_eq!(abbreviate_prefix("/etc", "/home/user"), "/etc");
         assert_eq!(abbreviate_prefix("/etc", ""), "/etc");
+    }
+
+    #[test]
+    fn private_pane_header_omits_osc_and_directory() {
+        let details = |private| {
+            super::pane_header_details(private, Some("vim secrets"), Some("/tmp/hidden"), 2)
+        };
+        assert_eq!(details(true), ("Private".into(), None));
+        assert_eq!(details(false).0, "vim secrets");
     }
 
     #[test]
@@ -4842,6 +4943,16 @@ mod pane_tree_tests {
         assert!(!preserved.contains("GrabFocus"));
         assert!(close.contains("self.force_quit(sender)"));
     }
+    #[test]
+    fn replacement_leaf_uses_header_order_after_nested_splits_and_swaps() {
+        let order = [1, 0, 3, 2];
+        assert_eq!(super::replacement_pane(&order, 1), Some(0));
+        assert_eq!(super::replacement_pane(&order, 0), Some(3));
+        assert_eq!(super::replacement_pane(&order, 2), Some(3));
+        assert_eq!(super::replacement_pane(&order, 4), None);
+        assert_eq!(super::replacement_pane(&[0], 0), None);
+    }
+
     #[test]
     fn batch_background_removals_preserve_foreground_on_both_sides() {
         // Original order:10,20,30,40,50; selected30 survives multiple removals.

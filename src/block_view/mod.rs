@@ -9791,8 +9791,17 @@ impl RenderBackend for BlockBackend {
                 }
                 let mut command_incomplete = false;
                 if !push_search_surface_before_deadline(&mut surfaces, deadline_exhausted, || {
-                    let command_prefix = utf8_prefix_bounded(&block.cmd_text, remaining);
-                    command_incomplete = command_prefix.len() < block.cmd_text.len();
+                    // Match the displayed UTF-8 byte offsets used by the document
+                    // when controls have been replaced with visible characters.
+                    let display = (!command.is_native()).then(|| {
+                        jterm_core::review_input::safe_multiline_display(
+                            &block.cmd_text,
+                            jterm_core::review_input::MAX_REVIEW_INPUT_BYTES,
+                        )
+                    });
+                    let text = display.as_deref().unwrap_or(&block.cmd_text);
+                    let command_prefix = utf8_prefix_bounded(text, remaining);
+                    command_incomplete = command_prefix.len() < text.len();
                     remaining = remaining.saturating_sub(command_prefix.len());
                     BackendSearchSurface {
                         block_id: block.id,
@@ -15056,14 +15065,9 @@ impl TermView {
             let pty = pty.clone();
             let token = cwd_token.to_owned();
             Rc::new(move |uri| {
-                let Ok((path, host)) = glib::filename_from_uri(uri) else {
+                let Some((path, authority)) = crate::terminal::parse_cwd_uri(uri, &token) else {
                     return;
                 };
-                let path = path.to_string_lossy().into_owned();
-                if path.is_empty() {
-                    return;
-                }
-                let authority = crate::terminal::classify_cwd_authority(host.as_deref(), &token);
                 let foreground_external = crate::process::foreground_uses_external_cwd(
                     pty.master_fd_raw(),
                     pty.pid_i32(),

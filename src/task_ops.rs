@@ -1554,30 +1554,28 @@ impl AppModel {
         self.pending_validation_pins.remove(&pane_id);
     }
 
-    /// A task-terminal pane is being removed without a process-exit message
-    /// (the user closed its tab). This is the close half of ember's
-    /// exit/closed split: a validation still marked Running becomes Cancelled
-    /// rather than silently retaining a stale Running state, and any retained
-    /// cwd pin is released. Safe to call after `note_task_terminal_exited`:
-    /// the reducer ignores closes for terminals already in a terminal state.
-    pub(crate) fn note_task_terminal_closed(&mut self, pane_id: u64) {
-        if self.pane(pane_id).is_some_and(is_hosted_validation_view) {
+    /// Only a successfully removed local pane can release a validation pin
+    /// or report a session close. A hosted view has no execution authority.
+    pub(crate) fn release_task_terminal(&mut self, pane: &Pane) -> Option<String> {
+        if is_hosted_validation_view(pane) {
+            return None;
+        }
+        self.pending_validation_pins.remove(&pane.id);
+        pane.task_session_id.clone()
+    }
+
+    /// Apply a whole close operation after tab selection settles. The panel
+    /// derives attachment availability and privacy from the surviving tabs.
+    /// A running validation becomes Cancelled. An earlier exit remains final.
+    pub(crate) fn note_task_terminals_closed(&mut self, sessions: Vec<String>) {
+        if sessions.is_empty() {
             return;
         }
         self.announce_task_transitions();
-        self.pending_validation_pins.remove(&pane_id);
-        let Some(session_id) = self
-            .pane(pane_id)
-            .and_then(|pane| pane.task_session_id.clone())
-        else {
-            return;
-        };
-        if self
-            .task_manager
-            .handle_terminal_session_closed(&session_id)
-            .is_some()
-            && self.tasks_panel_visible.get()
-        {
+        for session in sessions {
+            self.task_manager.handle_terminal_session_closed(&session);
+        }
+        if self.tasks_panel_visible.get() {
             self.sync_tasks_panel();
         }
         self.announce_task_transitions();

@@ -299,13 +299,9 @@ impl Component for VteTerminal {
             let companion = Rc::downgrade(&companion);
             terminal.connect_current_directory_uri_notify(move |_| {
                 if let Some(uri) = term_for_cwd.current_directory_uri() {
-                    if let Ok((path, host)) = gtk::glib::filename_from_uri(uri.as_str()) {
-                        let path = path.to_string_lossy().to_string();
-                        if path.is_empty() {
-                            return;
-                        }
-                        let authority =
-                            crate::terminal::classify_cwd_authority(host.as_deref(), &cwd_token);
+                    if let Some((path, authority)) =
+                        crate::terminal::parse_cwd_uri(uri.as_str(), &cwd_token)
+                    {
                         let foreground = crate::process::foreground_uses_external_cwd(
                             probe_for_cwd.pty_fd.get(),
                             probe_for_cwd.shell_pid.get(),

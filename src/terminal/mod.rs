@@ -91,6 +91,37 @@ pub(crate) fn classify_cwd_authority(host: Option<&str>, expected_token: &str) -
     }
 }
 
+/// GLib requires the last DNS label to start with a letter. Linux container
+/// hostnames are often a single hex label beginning with a digit. Only strip
+/// that exact local authority, and keep the report an unauthenticated claim.
+fn numeric_local_cwd_uri(uri: &str, local: &str) -> Option<(std::path::PathBuf, CwdAuthority)> {
+    let (host, path) = uri.strip_prefix("file://")?.split_once('/')?;
+    if !host.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        || host.len() > 63
+        || host.ends_with('-')
+        || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || !host.eq_ignore_ascii_case(local)
+        || path.contains(['\0', '?', '#'])
+    {
+        return None;
+    }
+    let (path, _) = relm4::gtk::glib::filename_from_uri(&format!("file:///{path}")).ok()?;
+    Some((path, CwdAuthority::ClaimedLocal))
+}
+
+/// Decode an OSC 7 report without passing embedded NULs across the C boundary.
+pub(crate) fn parse_cwd_uri(uri: &str, token: &str) -> Option<(String, CwdAuthority)> {
+    if uri.contains('\0') {
+        return None;
+    }
+    let (path, authority) = match relm4::gtk::glib::filename_from_uri(uri) {
+        Ok((path, host)) => (path, classify_cwd_authority(host.as_deref(), token)),
+        Err(_) => numeric_local_cwd_uri(uri, relm4::gtk::glib::host_name().as_str())?,
+    };
+    let path = path.to_string_lossy().into_owned();
+    (!path.is_empty()).then_some((path, authority))
+}
+
 /// Combine an OSC authority with the live foreground-process namespace.
 ///
 /// An authenticated token or a positively identified local foreground process
@@ -198,6 +229,63 @@ mod tests {
             classify_cwd_authority(Some(&format!("{local_short}.different.invalid")), token),
             CwdAuthority::External
         );
+    }
+
+    #[test]
+    fn numeric_local_osc7_host_stays_a_claim_and_decodes_the_path_once() {
+        let (path, authority) = super::numeric_local_cwd_uri(
+            "file://7163130AC83D/work/a%20b/%E7%9B%AE%23%2520",
+            "7163130ac83d",
+        )
+        .unwrap();
+        assert_eq!(path, Path::new("/work/a b/目#%20"));
+        assert_eq!(authority, CwdAuthority::ClaimedLocal);
+        assert!(resolve_cwd_external(authority, None));
+        assert!(resolve_cwd_external(authority, Some(true)));
+        assert!(!resolve_cwd_external(authority, Some(false)));
+        let host = relm4::gtk::glib::host_name();
+        assert_eq!(
+            super::parse_cwd_uri(&format!("file://{host}/tmp/a%20b"), "secret"),
+            Some(("/tmp/a b".into(), CwdAuthority::ClaimedLocal))
+        );
+    }
+
+    #[test]
+    fn numeric_local_osc7_rejects_other_authorities_and_malformed_paths() {
+        for uri in [
+            "file://7other/tmp",
+            "file://7node.remote/tmp",
+            "file://user@7node/tmp",
+            "file://7node@remote/tmp",
+            "file://7node:22/tmp",
+            "file://7%6Eode/tmp",
+            "file://7node",
+            "file://7node/a%00b",
+            "file://7node/a\0b",
+            "file://7node/a%2Fb",
+            "file://7node/a%ZZ",
+            "file://7node/a#fragment",
+            "file://7node/a?query",
+            "https://7node/tmp",
+        ] {
+            assert!(
+                super::numeric_local_cwd_uri(uri, "7node").is_none(),
+                "{uri:?}"
+            );
+        }
+        assert!(super::parse_cwd_uri("file:///tmp/a\0b", "secret").is_none());
+        for (host, authority) in [
+            ("anvil-secret", CwdAuthority::AuthenticatedLocal),
+            ("anvil-wrong", CwdAuthority::External),
+            ("remote.invalid", CwdAuthority::External),
+            ("localhost", CwdAuthority::ClaimedLocal),
+            ("", CwdAuthority::Missing),
+        ] {
+            assert_eq!(
+                super::parse_cwd_uri(&format!("file://{host}/work"), "secret"),
+                Some(("/work".into(), authority))
+            );
+        }
     }
 
     #[test]
