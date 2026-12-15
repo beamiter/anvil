@@ -96,11 +96,23 @@ pub(crate) fn classify_cwd_authority(host: Option<&str>, expected_token: &str) -
 /// that exact local authority, and keep the report an unauthenticated claim.
 fn numeric_local_cwd_uri(uri: &str, local: &str) -> Option<(std::path::PathBuf, CwdAuthority)> {
     let (host, path) = uri.strip_prefix("file://")?.split_once('/')?;
-    if !host.as_bytes().first().is_some_and(u8::is_ascii_digit)
-        || host.len() > 63
-        || host.ends_with('-')
-        || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        || !host.eq_ignore_ascii_case(local)
+    if !host.eq_ignore_ascii_case(local)
+        || host.len() > 253
+        || !host
+            .rsplit('.')
+            .next()?
+            .as_bytes()
+            .first()?
+            .is_ascii_digit()
+        || host.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
         || path.contains(['\0', '?', '#'])
     {
         return None;
@@ -109,16 +121,18 @@ fn numeric_local_cwd_uri(uri: &str, local: &str) -> Option<(std::path::PathBuf, 
     Some((path, CwdAuthority::ClaimedLocal))
 }
 
-/// Decode an OSC 7 report without passing embedded NULs across the C boundary.
+/// OSC 7 carries a path. GLib may silently discard a raw query or fragment,
+/// so reject these before decoding. Literal '?' and '#' must be escaped.
 pub(crate) fn parse_cwd_uri(uri: &str, token: &str) -> Option<(String, CwdAuthority)> {
-    if uri.contains('\0') {
+    if uri.contains(['\0', '?', '#']) {
         return None;
     }
     let (path, authority) = match relm4::gtk::glib::filename_from_uri(uri) {
         Ok((path, host)) => (path, classify_cwd_authority(host.as_deref(), token)),
         Err(_) => numeric_local_cwd_uri(uri, relm4::gtk::glib::host_name().as_str())?,
     };
-    let path = path.to_string_lossy().into_owned();
+    // A lossy conversion could point a new shell at a different directory.
+    let path = path.into_os_string().into_string().ok()?;
     (!path.is_empty()).then_some((path, authority))
 }
 
@@ -248,6 +262,31 @@ mod tests {
             super::parse_cwd_uri(&format!("file://{host}/tmp/a%20b"), "secret"),
             Some(("/tmp/a b".into(), CwdAuthority::ClaimedLocal))
         );
+    }
+
+    #[test]
+    fn osc7_never_truncates_or_substitutes_directory_names() {
+        let local = relm4::gtk::glib::host_name();
+        for host in ["", "localhost", "anvil-secret", local.as_str()] {
+            for suffix in ["?query", "#fragment", "%FF", "%00", "%ZZ"] {
+                let uri = format!("file://{host}/tmp/path{suffix}");
+                assert!(super::parse_cwd_uri(&uri, "secret").is_none(), "{uri}");
+            }
+            assert_eq!(
+                super::parse_cwd_uri(&format!("file://{host}/tmp/a%3Fb%23c"), "secret")
+                    .unwrap()
+                    .0,
+                "/tmp/a?b#c"
+            );
+        }
+        assert_eq!(
+            super::numeric_local_cwd_uri("file://node.7abc/work", "NODE.7abc"),
+            Some((PathBuf::from("/work"), CwdAuthority::ClaimedLocal))
+        );
+        for host in ["node..7abc", "-node.7abc", "node-.7abc", "node.7abc-"] {
+            let uri = format!("file://{host}/work");
+            assert!(super::numeric_local_cwd_uri(&uri, host).is_none());
+        }
     }
 
     #[test]
