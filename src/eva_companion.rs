@@ -5725,17 +5725,20 @@ mod tests {
 
     #[test]
     fn pane_shell_results_survive_other_pane_completion_without_identity_reuse() {
-        let mut a = ShellLifecycle::default();
         let mut b = ShellLifecycle::default();
-        let _ = a.start();
-        let _ = b.start();
-        let b_fact = b.finish(Some(1), true).unwrap();
-        let _ = a.finish(Some(0), true);
-        assert_eq!(b.latest, Some(b_fact));
-        assert_eq!(
-            active_shell_fact("A", Some("B"), true, a.latest, None),
-            None
-        );
+        let b_fact = {
+            let mut a = ShellLifecycle::default();
+            let _ = a.start();
+            let _ = b.start();
+            let b_fact = b.finish(Some(1), true).unwrap();
+            let _ = a.finish(Some(0), true);
+            assert_eq!(b.latest, Some(b_fact));
+            assert_eq!(
+                active_shell_fact("A", Some("B"), true, a.latest, None),
+                None
+            );
+            b_fact
+        };
         assert_eq!(
             active_shell_fact("B", Some("B"), true, b.latest, None),
             Some(b_fact)
@@ -5749,7 +5752,6 @@ mod tests {
             shell_task_id("host", "B", 1),
             shell_task_id("other", "B", 1)
         );
-        drop(a);
         assert_eq!(b.latest, Some(b_fact));
         b.sequence = u64::MAX;
         assert_eq!(b.start(), None);

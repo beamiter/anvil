@@ -9633,7 +9633,6 @@ impl RenderBackend for BlockBackend {
     }
 
     #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
-
     fn feed_legacy(&self, bytes: &[u8]) {
         #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
         if let Some(terminal) = self.legacy_surface_opt() {

@@ -382,10 +382,7 @@ mod tests {
     #[test]
     fn body_requires_a_nonzero_panel_allocation_inside_the_viewport() {
         let side = gtk::graphene::Rect::new(1048., 0., 352., 1000.);
-        assert_eq!(
-            contained_panel_bounds(side.clone(), (1400, 1000)),
-            Some(side.clone())
-        );
+        assert_eq!(contained_panel_bounds(side, (1400, 1000)), Some(side));
         for rect in [
             gtk::graphene::Rect::new(1048., 0., 0., 1000.),
             gtk::graphene::Rect::new(1048., 0., 352., 0.),

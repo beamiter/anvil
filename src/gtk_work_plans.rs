@@ -141,1026 +141,6 @@ struct Controls {
     model_action: RefCell<Option<DraftActionSink>>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use companion_host::plan_work_card::{
-        PlanRecoveryCode, PlanRecoveryView, ReportRetentionApproval, RetainedReportView,
-        RetainedReportsView,
-    };
-    use companion_host::{
-        PlanCatalogEntry, PreparedGoalCheck, PreparedGoalVerdict, RetainedPlanReportEntry,
-    };
-    use std::{cell::Cell, sync::Arc};
-
-    fn view(reports: Option<RetainedReportsView>) -> View {
-        View {
-            project_id: "project".into(),
-            rows: Vec::new(),
-            loaded: true,
-            pending: false,
-            preparation_supported: false,
-            repair_supported: false,
-            status: String::new(),
-            saved_plan: None,
-            review: None,
-            proposals: Vec::new(),
-            binding: None,
-            receiver_address: String::new(),
-            transfer: None,
-            retained_reports: reports,
-            report_retention: None,
-            plan_recovery: None,
-        }
-    }
-
-    #[test]
-    #[ignore = "requires a GTK display"]
-    fn eva_draft_requires_explicit_request_load_and_separate_save() {
-        gtk::init().expect("GTK display");
-        let parent = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        let actions = Rc::new(RefCell::new(Vec::new()));
-        let sink = actions.clone();
-        let pane = PlanPane::attach(
-            &parent,
-            Rc::new(move |revision, action| {
-                sink.borrow_mut().push((revision, action));
-                Ok(())
-            }),
-        );
-        let requests = Rc::new(RefCell::new(Vec::new()));
-        let sink = requests.clone();
-        pane.set_draft_action(Rc::new(move |revision, goal| {
-            sink.borrow_mut().push((revision, goal));
-            Ok(())
-        }));
-        let scope = ContextRef {
-            host_id: "host".into(),
-            pane_id: "pane".into(),
-            project_id: Some("project".into()),
-            task_id: None,
-            revision: 4,
-        };
-        pane.render(Some(&scope), Some(view(None)));
-        pane.render_model(Some(&scope), None, false);
-        let c = &pane.0;
-        c.model_goal.set_text("Inspect the build");
-        assert!(requests.borrow().is_empty());
-        c.model_request.emit_clicked();
-        assert_eq!(&*requests.borrow(), &[(4, "Inspect the build".to_owned())]);
-        pane.set_draft_action(Rc::new(|_, _| {
-            Err("Stop using selected material first.".into())
-        }));
-        c.model_request.emit_clicked();
-        assert_eq!(
-            c.model_status.text().as_str(),
-            "Stop using selected material first."
-        );
-        pane.render_model(Some(&scope), None, false);
-        assert_eq!(
-            c.model_status.text().as_str(),
-            "Stop using selected material first."
-        );
-        c.model_goal
-            .set_text("Edited goal clears the previous error");
-        let model = companion_host::plan_draft::PlanDraftView {
-            pending: false,
-            status: "Ready for review",
-            tasks: vec![DraftTask {
-                id: "inspect".into(),
-                role: "testing".into(),
-                description: "<untrusted> intended check".into(),
-                dependencies: vec![],
-            }],
-        };
-        pane.render_model(Some(&scope), Some(model.clone()), false);
-        assert!(c.draft.borrow().is_empty());
-        assert!(actions.borrow().is_empty());
-        assert!(c.model_tasks.text().contains("<untrusted>"));
-        c.draft.borrow_mut().push(DraftTask {
-            id: "manual".into(),
-            role: "research".into(),
-            description: "Authored task".into(),
-            dependencies: vec![],
-        });
-        c.goal.set_text("Unfinished independent author input");
-        c.model_load.emit_clicked();
-        assert_eq!(c.draft.borrow().len(), 2);
-        assert_eq!(
-            c.goal.text().as_str(),
-            "Unfinished independent author input"
-        );
-        c.goal.set_text("");
-        assert!(actions.borrow().is_empty());
-        c.save.emit_clicked();
-        assert!(
-            matches!(&actions.borrow()[0], (4, Action::Create { tasks }) if tasks.len() == 2 && tasks[0].id == "manual" && tasks[1].id == "inspect")
-        );
-        let revised = ContextRef {
-            revision: 5,
-            ..scope
-        };
-        pane.render(Some(&revised), Some(view(None)));
-        pane.render_model(Some(&revised), None, true);
-        assert_eq!(c.draft.borrow().len(), 2);
-        assert!(c.model_goal.text().is_empty());
-        c.model_goal.set_text("Do not submit while busy");
-        c.model_request.emit_clicked();
-        assert_eq!(requests.borrow().len(), 1);
-    }
-
-    #[test]
-    fn reviewed_append_is_atomic_on_duplicates_count_and_serialized_budget() {
-        let task = |id: &str| DraftTask {
-            id: id.into(),
-            role: "testing".into(),
-            description: "Intended check".into(),
-            dependencies: vec![],
-        };
-        let authored = vec![task("manual")];
-        assert!(append_reviewed_tasks(&authored, &[task("manual")]).is_err());
-        assert_eq!(authored[0].id, "manual");
-        let many = (0..32).map(|n| task(&format!("t-{n}"))).collect::<Vec<_>>();
-        assert!(append_reviewed_tasks(&many, &[task("new")]).is_err());
-        let mut huge = task("huge");
-        huge.description = "界".repeat(5500);
-        assert!(append_reviewed_tasks(&authored, &[huge]).is_err());
-        let appended = append_reviewed_tasks(&authored, &[task("proposed")]).unwrap();
-        assert_eq!(
-            appended.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
-            ["manual", "proposed"]
-        );
-    }
-
-    #[test]
-    fn preparation_gate_preserves_legacy_binding_and_allows_only_prepared_replacement() {
-        assert!(preparation_allowed(true, false, None, true));
-        assert!(preparation_allowed(true, false, Some(true), true));
-        assert!(!preparation_allowed(true, false, Some(false), true));
-        assert!(!preparation_allowed(false, false, Some(true), true));
-        assert!(!preparation_allowed(true, true, Some(true), true));
-        assert!(!preparation_allowed(true, false, None, false));
-    }
-
-    #[test]
-    #[ignore = "requires a GTK display"]
-    fn ready_node_preparation_needs_no_suggestion_and_never_approves_automatically() {
-        gtk::init().expect("GTK display");
-        let parent = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        let actions = Rc::new(RefCell::new(Vec::new()));
-        let observed = actions.clone();
-        let pane = PlanPane::attach(
-            &parent,
-            Rc::new(move |revision, action| {
-                observed.borrow_mut().push((revision, action));
-                Ok(())
-            }),
-        );
-        let scope = ContextRef {
-            host_id: "host".into(),
-            pane_id: "pane".into(),
-            project_id: Some("project".into()),
-            task_id: None,
-            revision: 7,
-        };
-        let mut current = view(None);
-        current.preparation_supported = true;
-        current.rows = vec![PlanCatalogEntry {
-            plan_id: "plan".into(),
-            label: "Plan".into(),
-            state: "ready".into(),
-            origin: scope.clone(),
-            control: None,
-            node_count: 2,
-            counts: None,
-            retirable: false,
-            detail: None,
-        }];
-        current.review = Some(Review {
-            plan_id: "plan".into(),
-            repair_failures: None,
-            prepared_goal_checks: Vec::new(),
-            graph: serde_json::json!({"tasks":[]}),
-            nodes: vec![
-                companion_host::PlanNodeView {
-                    node_id: "ready".into(),
-                    state: "ready".into(),
-                    operation_id: None,
-                    proof: None,
-                },
-                companion_host::PlanNodeView {
-                    node_id: "blocked".into(),
-                    state: "blocked".into(),
-                    operation_id: None,
-                    proof: None,
-                },
-            ],
-            retirement_digest: None,
-        });
-        pane.render(Some(&scope), Some(current.clone()));
-        let c = &pane.0;
-        select(&c.list, "plan");
-        select(&c.target, "ready");
-        c.update_buttons();
-        assert!(c.prepare.is_visible());
-        assert!(c.prepare.is_sensitive());
-        assert!(c.target.widget.is_visible());
-        assert!(!c.bind.is_sensitive());
-        assert!(!c.approve.is_sensitive());
-        assert!(actions.borrow().is_empty());
-        c.prepare.emit_clicked();
-        assert!(
-            matches!(&actions.borrow()[0],(7,Action::PrepareNode{plan_id,node_id}) if plan_id=="plan" && node_id=="ready")
-        );
-        // Goal evidence is a separate reviewed fact: no verdict may change
-        // this blocked node, emit another action, or approve the task.
-        {
-            let reviewed = current.review.as_mut().unwrap();
-            reviewed.nodes[1].operation_id = Some("operation-goal".into());
-            reviewed.nodes[1].proof = Some(companion_host::PlanOperationProof {
-                origin: scope.clone(),
-                task_id: Some("task-goal".into()),
-                owner_state: "unknown".into(),
-                report_revision: 1,
-                receipt: None,
-            });
-        }
-        let labels = [
-            "Saved goal check pending",
-            "Saved goal matches",
-            "Saved goal differs",
-        ];
-        for (verdict, label) in [
-            (PreparedGoalVerdict::Awaiting, labels[0]),
-            (PreparedGoalVerdict::Matched, labels[1]),
-            (PreparedGoalVerdict::Mismatch, labels[2]),
-        ] {
-            current.review.as_mut().unwrap().prepared_goal_checks = vec![PreparedGoalCheck {
-                node_id: "blocked".into(),
-                operation_id: "operation-goal".into(),
-                verdict,
-            }];
-            pane.render(Some(&scope), Some(current.clone()));
-            let text = c.graph.text();
-            assert!(text.contains("blocked · blocked") && text.contains(label));
-            assert!(labels
-                .iter()
-                .filter(|other| **other != label)
-                .all(|other| !text.contains(*other)));
-            assert_eq!(current.review.as_ref().unwrap().nodes[1].state, "blocked");
-            assert_eq!(actions.borrow().len(), 1);
-            assert!(!c.approve.is_sensitive());
-        }
-        current
-            .review
-            .as_mut()
-            .unwrap()
-            .prepared_goal_checks
-            .clear();
-        pane.render(Some(&scope), Some(current.clone()));
-        assert!(labels.iter().all(|label| !c.graph.text().contains(*label)));
-        current.review.as_mut().unwrap().prepared_goal_checks = vec![PreparedGoalCheck {
-            node_id: "blocked".into(),
-            operation_id: "other-operation".into(),
-            verdict: PreparedGoalVerdict::Mismatch,
-        }];
-        pane.render(Some(&scope), Some(current.clone()));
-        assert!(labels.iter().all(|label| !c.graph.text().contains(*label)));
-        assert_eq!(actions.borrow().len(), 1);
-        current
-            .review
-            .as_mut()
-            .unwrap()
-            .prepared_goal_checks
-            .clear();
-        current.pending = true;
-        pane.render(Some(&scope), Some(current.clone()));
-        c.prepare.emit_clicked();
-        assert_eq!(actions.borrow().len(), 1);
-        current.pending = false;
-        current.preparation_supported = false;
-        pane.render(Some(&scope), Some(current.clone()));
-        c.prepare.emit_clicked();
-        assert!(!c.prepare.is_visible());
-        assert_eq!(actions.borrow().len(), 1);
-        current.preparation_supported = true;
-        current.review.as_mut().unwrap().nodes[0].state = "in_flight".into();
-        pane.render(Some(&scope), Some(current));
-        c.prepare.emit_clicked();
-        assert_eq!(actions.borrow().len(), 1);
-        pane.render(None, None);
-        c.prepare.emit_clicked();
-        assert_eq!(actions.borrow().len(), 1);
-    }
-
-    #[test]
-    #[ignore = "requires a GTK display"]
-    fn repair_buttons_require_exact_review_scope_and_explicit_user_action() {
-        gtk::init().expect("GTK display");
-        let parent = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        let actions = Rc::new(RefCell::new(Vec::new()));
-        let observed = actions.clone();
-        let pane = PlanPane::attach(
-            &parent,
-            Rc::new(move |revision, action| {
-                observed.borrow_mut().push((revision, action));
-                Ok(())
-            }),
-        );
-        let scope = ContextRef {
-            host_id: "host".into(),
-            pane_id: "pane".into(),
-            project_id: Some("project".into()),
-            task_id: None,
-            revision: 7,
-        };
-        let node = companion_host::PlanNodeView {
-            node_id: "verify".into(),
-            operation_id: Some("operation".into()),
-            state: "failed".into(),
-            proof: Some(companion_host::PlanOperationProof {
-                origin: scope.clone(),
-                task_id: Some("task".into()),
-                owner_state: "failed".into(),
-                report_revision: 3,
-                receipt: Some(companion_host::PlanReceiptView {
-                    executor: "host".into(),
-                    reference: "task".into(),
-                    verified: false,
-                }),
-            }),
-        };
-        let mut current = view(None);
-        current.repair_supported = true;
-        current.rows = vec![PlanCatalogEntry {
-            plan_id: "plan".into(),
-            label: "Plan".into(),
-            origin: scope.clone(),
-            control: None,
-            node_count: 1,
-            state: "failed".into(),
-            counts: None,
-            retirable: false,
-            detail: None,
-        }];
-        current.review = Some(Review {
-            plan_id: "plan".into(),
-            graph: serde_json::json!({"tasks":[{"id":"verify","role":"testing","description":"Untrusted intended verification","dependencies":[]}]}),
-            nodes: vec![node],
-            repair_failures: None,
-            prepared_goal_checks: vec![],
-            retirement_digest: None,
-        });
-        pane.render(Some(&scope), Some(current.clone()));
-        let c = &pane.0;
-        select(&c.list, "plan");
-        assert_eq!(
-            c.repair_buttons.borrow().len(),
-            1,
-            "legacy offer remains available"
-        );
-        current.review.as_mut().unwrap().repair_failures = Some(vec![]);
-        pane.render(Some(&scope), Some(current.clone()));
-        assert!(
-            c.repair_buttons.borrow().is_empty(),
-            "negotiated empty evidence hides the offer"
-        );
-        current.review.as_mut().unwrap().repair_failures =
-            Some(vec![companion_host::PlanRepairFailure {
-                node_id: "verify".into(),
-                operation_id: "operation".into(),
-                repair_digest: "a".repeat(64),
-                validation_attempt: 1,
-                exit_code: 7,
-            }]);
-        pane.render(Some(&scope), Some(current.clone()));
-        assert_eq!(c.repair_buttons.borrow().len(), 1);
-        let line = c.repair_actions.first_child().unwrap();
-        let attempt = line
-            .first_child()
-            .unwrap()
-            .next_sibling()
-            .unwrap()
-            .downcast::<gtk::Label>()
-            .unwrap();
-        assert_eq!(
-            attempt.text().as_str(),
-            "Validation attempt 1 failed (exit 7)"
-        );
-        assert!(actions.borrow().is_empty());
-        assert!(!c.approve.is_sensitive());
-        let old = c.repair_buttons.borrow()[0].clone();
-        assert_eq!(old.label().unwrap().as_str(), "Prepare repair proposal");
-        old.emit_clicked();
-        assert!(
-            matches!(&actions.borrow()[0],(7,Action::ProposeRepair{plan_id,node_id}) if plan_id=="plan" && node_id=="verify")
-        );
-        current.pending = true;
-        pane.render(Some(&scope), Some(current.clone()));
-        assert!(!old.is_sensitive());
-        old.emit_clicked();
-        assert_eq!(actions.borrow().len(), 1);
-        current.pending = false;
-        let failure = &mut current
-            .review
-            .as_mut()
-            .unwrap()
-            .repair_failures
-            .as_mut()
-            .unwrap()[0];
-        failure.validation_attempt = 2;
-        failure.repair_digest = "b".repeat(64);
-        // Node state and proof remain identical; only authoritative failed attempt changes.
-        pane.render(Some(&scope), Some(current.clone()));
-        old.emit_clicked();
-        assert_eq!(
-            actions.borrow().len(),
-            1,
-            "detached old attempt cannot request the newer same-state repair"
-        );
-        let line = c.repair_actions.first_child().unwrap();
-        let attempt = line
-            .first_child()
-            .unwrap()
-            .next_sibling()
-            .unwrap()
-            .downcast::<gtk::Label>()
-            .unwrap();
-        assert_eq!(
-            attempt.text().as_str(),
-            "Validation attempt 2 failed (exit 7)"
-        );
-        let fresh = c.repair_buttons.borrow()[0].clone();
-        fresh.emit_clicked();
-        assert_eq!(actions.borrow().len(), 2);
-        current.repair_supported = false;
-        pane.render(Some(&scope), Some(current.clone()));
-        fresh.emit_clicked();
-        assert_eq!(actions.borrow().len(), 2);
-        assert!(c.repair_buttons.borrow().is_empty());
-        current.repair_supported = true;
-        current.review.as_mut().unwrap().nodes[0].state = "completed".into();
-        pane.render(Some(&scope), Some(current.clone()));
-        assert!(c.repair_buttons.borrow().is_empty());
-        let revised = ContextRef {
-            revision: 8,
-            ..scope
-        };
-        pane.render(Some(&revised), None);
-        fresh.emit_clicked();
-        assert_eq!(actions.borrow().len(), 2);
-    }
-
-    #[test]
-    #[ignore = "requires a GTK display"]
-    fn report_procedure_is_explicit_and_matches_open_report_and_selected_grant() {
-        gtk::init().expect("GTK display");
-        let parent = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        let actions = Rc::new(RefCell::new(Vec::new()));
-        let observed = actions.clone();
-        let pane = PlanPane::attach(
-            &parent,
-            Rc::new(move |rev, action| {
-                observed.borrow_mut().push((rev, action));
-                Ok(())
-            }),
-        );
-        let scope = ContextRef {
-            host_id: "host".into(),
-            pane_id: "pane".into(),
-            project_id: Some("project".into()),
-            task_id: None,
-            revision: 7,
-        };
-        let digest = "a".repeat(64);
-        let mut model = view(Some(RetainedReportsView {
-            loaded: true,
-            rows: vec![RetainedPlanReportEntry {
-                plan_id: "report".into(),
-                report_digest: digest.clone(),
-                available: true,
-                label: Some("Report".into()),
-            }],
-            report: Some(RetainedReportView {
-                plan_id: "report".into(),
-                procedure_digest: Some(digest.clone()),
-                text: Arc::from("Verified retained report"),
-            }),
-            ..Default::default()
-        }));
-        pane.render(Some(&scope), Some(model.clone()));
-        let c = &pane.0;
-        select(&c.report_list, "report");
-        assert!(actions.borrow().is_empty());
-        assert!(c.report_procedure.is_sensitive());
-        c.report_procedure.emit_clicked();
-        assert!(
-            matches!(&actions.borrow()[0],(7,Action::ReviewReportProcedure {plan_id,report_digest}) if plan_id=="report" && report_digest==&digest)
-        );
-        model.pending = true;
-        pane.render(Some(&scope), Some(model.clone()));
-        c.report_procedure.emit_clicked();
-        assert_eq!(actions.borrow().len(), 1);
-        model.pending = false;
-        model.retained_reports.as_mut().unwrap().rows[0].report_digest = "b".repeat(64);
-        pane.render(Some(&scope), Some(model.clone()));
-        c.report_procedure.emit_clicked();
-        assert_eq!(actions.borrow().len(), 1);
-        model.retained_reports.as_mut().unwrap().rows[0].report_digest = digest;
-        model
-            .retained_reports
-            .as_mut()
-            .unwrap()
-            .report
-            .as_mut()
-            .unwrap()
-            .procedure_digest = None;
-        pane.render(Some(&scope), Some(model));
-        c.report_procedure.emit_clicked();
-        assert_eq!(actions.borrow().len(), 1);
-        assert!(!c.report_procedure.is_visible());
-        pane.render(None, None);
-        c.report_procedure.emit_clicked();
-        assert_eq!(actions.borrow().len(), 1);
-    }
-
-    fn contents(controls: &Controls) -> String {
-        let buffer = controls.report_text.buffer();
-        let (start, end) = buffer.bounds();
-        buffer.text(&start, &end, true).to_string()
-    }
-
-    #[test]
-    #[ignore = "requires a GTK display"]
-    fn retained_reports_require_explicit_native_actions_and_clear_at_scope_boundaries() {
-        gtk::init().expect("GTK display");
-        let body = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        let window = gtk::Window::builder()
-            .child(&body)
-            .default_width(360)
-            .build();
-        let actions = Rc::new(RefCell::new(Vec::new()));
-        let observed = Rc::clone(&actions);
-        let pane = PlanPane::attach(
-            &body,
-            Rc::new(move |revision, action| {
-                observed.borrow_mut().push((revision, action));
-                Ok(())
-            }),
-        );
-        let controls = &pane.0;
-        let scope = ContextRef {
-            host_id: "host".into(),
-            pane_id: "pane".into(),
-            task_id: None,
-            project_id: Some("project".into()),
-            revision: 7,
-        };
-        pane.render(
-            Some(&scope),
-            Some(view(Some(RetainedReportsView::default()))),
-        );
-        controls.root.set_expanded(true);
-        controls.reports.set_expanded(true);
-        window.present();
-        while gtk::glib::MainContext::default().iteration(false) {}
-        assert!(
-            actions.borrow().is_empty(),
-            "showing reports must not fetch them"
-        );
-        controls.load_reports.emit_clicked();
-        assert!(matches!(&actions.borrow()[0], (7, Action::ListReports)));
-
-        let mut model = view(Some(RetainedReportsView {
-            loaded: true,
-            rows: vec![
-                RetainedPlanReportEntry {
-                    plan_id: "plan-available".into(),
-                    label: Some("Completed build".into()),
-                    report_digest: "a".repeat(64),
-                    available: true,
-                },
-                RetainedPlanReportEntry {
-                    plan_id: "plan-unavailable".into(),
-                    label: None,
-                    report_digest: "b".repeat(64),
-                    available: false,
-                },
-            ],
-            report: None,
-            status: String::new(),
-            release_supported: true,
-            release_approval: None,
-            ..Default::default()
-        }));
-        pane.render(Some(&scope), Some(model.clone()));
-        select(&controls.report_list, "plan-unavailable");
-        assert!(!controls.read_report.is_sensitive());
-        controls.read_report.emit_clicked();
-        assert_eq!(actions.borrow().len(), 1);
-        select(&controls.report_list, "plan-available");
-        assert!(controls.read_report.is_sensitive());
-        model.pending = true;
-        pane.render(Some(&scope), Some(model.clone()));
-        assert!(!controls.load_reports.is_sensitive());
-        assert!(!controls.read_report.is_sensitive());
-        controls.load_reports.emit_clicked();
-        controls.read_report.emit_clicked();
-        assert_eq!(actions.borrow().len(), 1);
-        model.pending = false;
-        pane.render(Some(&scope), Some(model.clone()));
-        controls.read_report.emit_clicked();
-        assert!(
-            matches!(&actions.borrow()[1], (7, Action::ReadReport { plan_id }) if plan_id == "plan-available")
-        );
-
-        let exact = "{\n  \"text\": \"<b>literal</b> 雪\"\n}";
-        model.retained_reports.as_mut().unwrap().report = Some(RetainedReportView {
-            procedure_digest: None,
-            plan_id: "plan-available".into(),
-            text: Arc::from(exact),
-        });
-        pane.render(Some(&scope), Some(model.clone()));
-        assert_eq!(contents(controls), exact);
-        assert!(!controls.report_text.is_editable());
-        assert_eq!(controls.report_scroll.max_content_height(), 320);
-        let rewrites = Rc::new(Cell::new(0));
-        let changed = Rc::clone(&rewrites);
-        controls
-            .report_text
-            .buffer()
-            .connect_changed(move |_| changed.set(changed.get() + 1));
-        pane.render(Some(&scope), Some(model.clone()));
-        model.pending = true;
-        pane.render(Some(&scope), Some(model.clone()));
-        assert_eq!(
-            rewrites.get(),
-            0,
-            "unchanged report text must retain its GTK buffer"
-        );
-        assert_eq!(actions.borrow().len(), 2);
-
-        let mut withdrawn = model.clone();
-        withdrawn.retained_reports = None;
-        pane.render(Some(&scope), Some(withdrawn));
-        assert!(!controls.reports.is_visible());
-        assert!(contents(controls).is_empty());
-        assert_eq!(&*controls.report_list.ids.borrow(), &[String::new()]);
-
-        model.pending = false;
-        pane.render(Some(&scope), Some(model));
-        assert_eq!(contents(controls), exact);
-        let revised = ContextRef {
-            revision: 8,
-            ..scope
-        };
-        pane.render(
-            Some(&revised),
-            Some(view(Some(RetainedReportsView::default()))),
-        );
-        assert!(contents(controls).is_empty());
-        assert_eq!(&*controls.report_list.ids.borrow(), &[String::new()]);
-        assert!(!controls.reports.is_expanded());
-        pane.render(None, None);
-        assert!(contents(controls).is_empty());
-        assert!(!controls.root.is_visible());
-        assert_eq!(actions.borrow().len(), 2);
-
-        let mut active = view(Some(RetainedReportsView::default()));
-        active.rows.push(PlanCatalogEntry {
-            plan_id: "plan-available".into(),
-            label: "Completed build".into(),
-            origin: revised.clone(),
-            control: None,
-            node_count: 0,
-            state: "completed".into(),
-            counts: None,
-            retirable: true,
-            detail: None,
-        });
-        active.review = Some(Review {
-            plan_id: "plan-available".into(),
-            repair_failures: None,
-            prepared_goal_checks: Vec::new(),
-            graph: serde_json::json!({"tasks": []}),
-            nodes: Vec::new(),
-            retirement_digest: Some("c".repeat(64)),
-        });
-        active.report_retention = Some(ReportRetentionView {
-            plan_id: "plan-available".into(),
-            can_seal: true,
-            can_preview: false,
-            approval: None,
-        });
-        pane.render(Some(&revised), Some(active.clone()));
-        select(&controls.list, "plan-available");
-        assert_eq!(actions.borrow().len(), 2);
-        controls.seal_report.emit_clicked();
-        assert!(
-            matches!(&actions.borrow()[2], (8, Action::SealReport { plan_id }) if plan_id == "plan-available")
-        );
-        active.report_retention.as_mut().unwrap().can_seal = false;
-        active.report_retention.as_mut().unwrap().can_preview = true;
-        pane.render(Some(&revised), Some(active.clone()));
-        controls.seal_report.emit_clicked();
-        assert_eq!(actions.borrow().len(), 3);
-        controls.preview_retention.emit_clicked();
-        assert!(
-            matches!(&actions.borrow()[3], (8, Action::PreviewReportRetention { plan_id }) if plan_id == "plan-available")
-        );
-        active.report_retention.as_mut().unwrap().approval = Some(ReportRetentionApproval {
-            report_digest: "d".repeat(64),
-            retention_digest: "e".repeat(64),
-        });
-        pane.render(Some(&revised), Some(active.clone()));
-        assert!(controls.retention_digest.text().contains(&"d".repeat(64)));
-        assert!(
-            controls
-                .retention_digest
-                .measure(gtk::Orientation::Horizontal, -1)
-                .0
-                < 280
-        );
-        assert!(!controls.confirm_retention.is_active());
-        controls.retire_retaining.emit_clicked();
-        assert_eq!(actions.borrow().len(), 4);
-        controls.confirm_retention.set_active(true);
-        active
-            .report_retention
-            .as_mut()
-            .unwrap()
-            .approval
-            .as_mut()
-            .unwrap()
-            .retention_digest = "f".repeat(64);
-        pane.render(Some(&revised), Some(active.clone()));
-        assert!(
-            !controls.confirm_retention.is_active(),
-            "changed approval needs fresh consent"
-        );
-        controls.retire_retaining.emit_clicked();
-        assert_eq!(actions.borrow().len(), 4);
-        controls.confirm_retention.set_active(true);
-        controls.retire_retaining.emit_clicked();
-        assert!(
-            matches!(&actions.borrow()[4], (8, Action::RetireRetainingReport { plan_id, retention_digest })
-            if plan_id == "plan-available" && retention_digest == &"f".repeat(64))
-        );
-        assert!(!controls.confirm_retention.is_active());
-        active.pending = true;
-        pane.render(Some(&revised), Some(active.clone()));
-        controls.preview_retention.emit_clicked();
-        controls.confirm_retention.set_active(true);
-        controls.retire_retaining.emit_clicked();
-        assert_eq!(actions.borrow().len(), 5);
-        active.pending = false;
-        active.report_retention = None;
-        pane.render(Some(&revised), Some(active));
-        assert!(controls.retention_digest.text().is_empty());
-        assert!(!controls.confirm_retention.is_active());
-        controls.seal_report.emit_clicked();
-        controls.preview_retention.emit_clicked();
-        controls.retire_retaining.emit_clicked();
-        assert_eq!(actions.borrow().len(), 5);
-        let mut release = view(Some(RetainedReportsView {
-            loaded: true,
-            rows: vec![RetainedPlanReportEntry {
-                plan_id: "plan-unavailable".into(),
-                label: None,
-                report_digest: "b".repeat(64),
-                available: false,
-            }],
-            report: None,
-            status: String::new(),
-            release_supported: true,
-            release_approval: None,
-            ..Default::default()
-        }));
-        pane.render(Some(&revised), Some(release.clone()));
-        select(&controls.report_list, "plan-unavailable");
-        assert!(!controls.read_report.is_sensitive());
-        assert!(controls.preview_release.is_sensitive());
-        assert_eq!(actions.borrow().len(), 5);
-        controls.preview_release.emit_clicked();
-        assert!(
-            matches!(&actions.borrow()[5], (8, Action::PreviewReportRelease { plan_id }) if plan_id == "plan-unavailable")
-        );
-        release.retained_reports.as_mut().unwrap().release_approval = Some(ReportReleaseApproval {
-            plan_id: "plan-unavailable".into(),
-            report_digest: "b".repeat(64),
-            release_digest: "c".repeat(64),
-        });
-        pane.render(Some(&revised), Some(release.clone()));
-        assert!(controls.release_digest.text().contains(&"b".repeat(64)));
-        assert!(!controls.confirm_release.is_active());
-        controls.release_report.emit_clicked();
-        assert_eq!(actions.borrow().len(), 6);
-        controls.confirm_release.set_active(true);
-        release
-            .retained_reports
-            .as_mut()
-            .unwrap()
-            .release_approval
-            .as_mut()
-            .unwrap()
-            .release_digest = "d".repeat(64);
-        pane.render(Some(&revised), Some(release.clone()));
-        assert!(!controls.confirm_release.is_active());
-        controls.release_report.emit_clicked();
-        assert_eq!(actions.borrow().len(), 6);
-        controls.confirm_release.set_active(true);
-        controls.release_report.emit_clicked();
-        assert!(
-            matches!(&actions.borrow()[6], (8, Action::ReleaseReport { plan_id, release_digest })
-            if plan_id == "plan-unavailable" && release_digest == &"d".repeat(64))
-        );
-        controls.confirm_release.set_active(true);
-        controls.report_list.widget.set_selected(0);
-        assert!(!controls.confirm_release.is_active());
-        select(&controls.report_list, "plan-unavailable");
-        controls.confirm_release.set_active(true);
-        release.retained_reports.as_mut().unwrap().release_supported = false;
-        pane.render(Some(&revised), Some(release));
-        assert!(!controls.confirm_release.is_active());
-        assert!(controls.release_digest.text().is_empty());
-        controls.preview_release.emit_clicked();
-        controls.release_report.emit_clicked();
-        assert_eq!(actions.borrow().len(), 7);
-        let mut recovery = view(None);
-        recovery.rows.push(PlanCatalogEntry {
-            plan_id: "plan-active".into(),
-            label: "Active build".into(),
-            origin: revised.clone(),
-            control: None,
-            node_count: 0,
-            state: "running".into(),
-            counts: None,
-            retirable: false,
-            detail: None,
-        });
-        recovery.review = Some(Review {
-            plan_id: "plan-active".into(),
-            repair_failures: None,
-            prepared_goal_checks: Vec::new(),
-            graph: serde_json::json!({"tasks": []}),
-            nodes: Vec::new(),
-            retirement_digest: None,
-        });
-        recovery.plan_recovery = Some(PlanRecoveryView { offer: None });
-        pane.render(Some(&revised), Some(recovery.clone()));
-        select(&controls.list, "plan-active");
-        assert_eq!(actions.borrow().len(), 7);
-        controls.recovery_export.emit_clicked();
-        assert!(
-            matches!(&actions.borrow()[7], (8, Action::ExportRecovery { plan_id }) if plan_id == "plan-active")
-        );
-        let code = "1a".repeat(16);
-        recovery.plan_recovery.as_mut().unwrap().offer = Some(PlanRecoveryCode {
-            plan_id: "plan-active".into(),
-            code: code.clone(),
-        });
-        pane.render(Some(&revised), Some(recovery.clone()));
-        assert_eq!(controls.recovery_offer.text().as_str(), code);
-        assert!(!controls.recovery_offer.is_editable());
-        controls.recovery_cancel.emit_clicked();
-        assert!(
-            matches!(&actions.borrow()[8], (8, Action::CancelRecovery { plan_id }) if plan_id == "plan-active")
-        );
-        controls.recovery_code.set_text(&"AB".repeat(16));
-        assert!(!controls.recovery_claim.is_sensitive());
-        controls.recovery_claim.emit_clicked();
-        assert_eq!(actions.borrow().len(), 9);
-        let claim = "2b".repeat(16);
-        controls.recovery_code.set_text(&claim);
-        assert!(controls.recovery_claim.is_sensitive());
-        controls.recovery_claim.emit_clicked();
-        assert!(
-            matches!(&actions.borrow()[9], (8, Action::ClaimRecovery { code }) if code == &claim)
-        );
-        recovery.pending = true;
-        pane.render(Some(&revised), Some(recovery.clone()));
-        controls.recovery_export.emit_clicked();
-        controls.recovery_cancel.emit_clicked();
-        controls.recovery_claim.emit_clicked();
-        assert_eq!(actions.borrow().len(), 10);
-        recovery.pending = false;
-        recovery.plan_recovery = None;
-        pane.render(Some(&revised), Some(recovery));
-        assert!(
-            controls.recovery_code.text().is_empty() && controls.recovery_offer.text().is_empty()
-        );
-        controls.recovery_claim.emit_clicked();
-        assert_eq!(actions.borrow().len(), 10);
-        controls.recovery_code.set_text(&claim);
-        let next_scope = ContextRef {
-            revision: 9,
-            ..revised
-        };
-        pane.render(Some(&next_scope), Some(view(None)));
-        assert!(
-            controls.recovery_code.text().is_empty() && controls.recovery_offer.text().is_empty()
-        );
-        let mut reports = view(Some(RetainedReportsView {
-            loaded: true,
-            rows: vec![RetainedPlanReportEntry {
-                plan_id: "plan-report-recovery".into(),
-                label: None,
-                report_digest: "c".repeat(64),
-                available: false,
-            }],
-            recovery_supported: true,
-            ..Default::default()
-        }));
-        pane.render(Some(&next_scope), Some(reports.clone()));
-        select(&controls.report_list, "plan-report-recovery");
-        assert!(!controls.read_report.is_sensitive());
-        assert!(controls.report_recovery_export.is_sensitive());
-        assert_eq!(actions.borrow().len(), 10);
-        controls.report_recovery_export.emit_clicked();
-        assert!(
-            matches!(&actions.borrow()[10], (9, Action::ExportReportRecovery { plan_id }) if plan_id == "plan-report-recovery")
-        );
-        let report_code = "3c".repeat(16);
-        reports.retained_reports.as_mut().unwrap().recovery_offer = Some(ReportRecoveryCode {
-            plan_id: "plan-report-recovery".into(),
-            report_digest: "c".repeat(64),
-            code: report_code.clone(),
-        });
-        pane.render(Some(&next_scope), Some(reports.clone()));
-        assert_eq!(controls.report_recovery_offer.text().as_str(), report_code);
-        assert!(!controls.report_recovery_offer.is_editable());
-        controls.report_list.widget.set_selected(0);
-        assert!(controls.report_recovery_offer.text().is_empty());
-        select(&controls.report_list, "plan-report-recovery");
-        reports
-            .retained_reports
-            .as_mut()
-            .unwrap()
-            .recovery_offer
-            .as_mut()
-            .unwrap()
-            .report_digest = "e".repeat(64);
-        pane.render(Some(&next_scope), Some(reports.clone()));
-        assert!(controls.report_recovery_offer.text().is_empty());
-        controls.report_recovery_cancel.emit_clicked();
-        assert_eq!(actions.borrow().len(), 11);
-        reports
-            .retained_reports
-            .as_mut()
-            .unwrap()
-            .recovery_offer
-            .as_mut()
-            .unwrap()
-            .report_digest = "c".repeat(64);
-        pane.render(Some(&next_scope), Some(reports));
-        controls.report_recovery_cancel.emit_clicked();
-        assert!(
-            matches!(&actions.borrow()[11], (9, Action::CancelReportRecovery { plan_id }) if plan_id == "plan-report-recovery")
-        );
-        let mut empty = view(Some(RetainedReportsView {
-            recovery_supported: true,
-            ..Default::default()
-        }));
-        pane.render(Some(&next_scope), Some(empty.clone()));
-        controls.report_recovery_code.set_text(&"AA".repeat(16));
-        assert!(!controls.report_recovery_claim.is_sensitive());
-        controls.report_recovery_claim.emit_clicked();
-        assert_eq!(actions.borrow().len(), 12);
-        let claim_report = "4d".repeat(16);
-        controls.report_recovery_code.set_text(&claim_report);
-        assert!(
-            controls.report_recovery_claim.is_sensitive(),
-            "empty catalogue can recover access"
-        );
-        controls.report_recovery_claim.emit_clicked();
-        assert!(
-            matches!(&actions.borrow()[12], (9, Action::ClaimReportRecovery { code }) if code == &claim_report)
-        );
-        empty.pending = true;
-        pane.render(Some(&next_scope), Some(empty.clone()));
-        controls.report_recovery_claim.emit_clicked();
-        assert_eq!(actions.borrow().len(), 13);
-        empty.pending = false;
-        let final_scope = ContextRef {
-            revision: 10,
-            ..next_scope
-        };
-        pane.render(Some(&final_scope), Some(empty.clone()));
-        assert!(controls.report_recovery_code.text().is_empty());
-        controls.report_recovery_code.set_text(&claim_report);
-        empty.retained_reports.as_mut().unwrap().recovery_supported = false;
-        pane.render(Some(&final_scope), Some(empty));
-        assert!(
-            controls.report_recovery_code.text().is_empty()
-                && controls.report_recovery_offer.text().is_empty()
-        );
-        controls.report_recovery_export.emit_clicked();
-        controls.report_recovery_claim.emit_clicked();
-        assert_eq!(actions.borrow().len(), 13);
-        window.close();
-    }
-}
-
 fn row() -> gtk::Box {
     gtk::Box::new(gtk::Orientation::Horizontal, 6)
 }
@@ -2779,5 +1759,1025 @@ impl Controls {
             .collect::<Vec<_>>();
         self.draft_summary.set_visible(!lines.is_empty());
         self.draft_summary.set_text(&lines.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use companion_host::plan_work_card::{
+        PlanRecoveryCode, PlanRecoveryView, ReportRetentionApproval, RetainedReportView,
+        RetainedReportsView,
+    };
+    use companion_host::{
+        PlanCatalogEntry, PreparedGoalCheck, PreparedGoalVerdict, RetainedPlanReportEntry,
+    };
+    use std::{cell::Cell, sync::Arc};
+
+    fn view(reports: Option<RetainedReportsView>) -> View {
+        View {
+            project_id: "project".into(),
+            rows: Vec::new(),
+            loaded: true,
+            pending: false,
+            preparation_supported: false,
+            repair_supported: false,
+            status: String::new(),
+            saved_plan: None,
+            review: None,
+            proposals: Vec::new(),
+            binding: None,
+            receiver_address: String::new(),
+            transfer: None,
+            retained_reports: reports,
+            report_retention: None,
+            plan_recovery: None,
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn eva_draft_requires_explicit_request_load_and_separate_save() {
+        gtk::init().expect("GTK display");
+        let parent = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let sink = actions.clone();
+        let pane = PlanPane::attach(
+            &parent,
+            Rc::new(move |revision, action| {
+                sink.borrow_mut().push((revision, action));
+                Ok(())
+            }),
+        );
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let sink = requests.clone();
+        pane.set_draft_action(Rc::new(move |revision, goal| {
+            sink.borrow_mut().push((revision, goal));
+            Ok(())
+        }));
+        let scope = ContextRef {
+            host_id: "host".into(),
+            pane_id: "pane".into(),
+            project_id: Some("project".into()),
+            task_id: None,
+            revision: 4,
+        };
+        pane.render(Some(&scope), Some(view(None)));
+        pane.render_model(Some(&scope), None, false);
+        let c = &pane.0;
+        c.model_goal.set_text("Inspect the build");
+        assert!(requests.borrow().is_empty());
+        c.model_request.emit_clicked();
+        assert_eq!(&*requests.borrow(), &[(4, "Inspect the build".to_owned())]);
+        pane.set_draft_action(Rc::new(|_, _| {
+            Err("Stop using selected material first.".into())
+        }));
+        c.model_request.emit_clicked();
+        assert_eq!(
+            c.model_status.text().as_str(),
+            "Stop using selected material first."
+        );
+        pane.render_model(Some(&scope), None, false);
+        assert_eq!(
+            c.model_status.text().as_str(),
+            "Stop using selected material first."
+        );
+        c.model_goal
+            .set_text("Edited goal clears the previous error");
+        let model = companion_host::plan_draft::PlanDraftView {
+            pending: false,
+            status: "Ready for review",
+            tasks: vec![DraftTask {
+                id: "inspect".into(),
+                role: "testing".into(),
+                description: "<untrusted> intended check".into(),
+                dependencies: vec![],
+            }],
+        };
+        pane.render_model(Some(&scope), Some(model.clone()), false);
+        assert!(c.draft.borrow().is_empty());
+        assert!(actions.borrow().is_empty());
+        assert!(c.model_tasks.text().contains("<untrusted>"));
+        c.draft.borrow_mut().push(DraftTask {
+            id: "manual".into(),
+            role: "research".into(),
+            description: "Authored task".into(),
+            dependencies: vec![],
+        });
+        c.goal.set_text("Unfinished independent author input");
+        c.model_load.emit_clicked();
+        assert_eq!(c.draft.borrow().len(), 2);
+        assert_eq!(
+            c.goal.text().as_str(),
+            "Unfinished independent author input"
+        );
+        c.goal.set_text("");
+        assert!(actions.borrow().is_empty());
+        c.save.emit_clicked();
+        assert!(
+            matches!(&actions.borrow()[0], (4, Action::Create { tasks }) if tasks.len() == 2 && tasks[0].id == "manual" && tasks[1].id == "inspect")
+        );
+        let revised = ContextRef {
+            revision: 5,
+            ..scope
+        };
+        pane.render(Some(&revised), Some(view(None)));
+        pane.render_model(Some(&revised), None, true);
+        assert_eq!(c.draft.borrow().len(), 2);
+        assert!(c.model_goal.text().is_empty());
+        c.model_goal.set_text("Do not submit while busy");
+        c.model_request.emit_clicked();
+        assert_eq!(requests.borrow().len(), 1);
+    }
+
+    #[test]
+    fn reviewed_append_is_atomic_on_duplicates_count_and_serialized_budget() {
+        let task = |id: &str| DraftTask {
+            id: id.into(),
+            role: "testing".into(),
+            description: "Intended check".into(),
+            dependencies: vec![],
+        };
+        let authored = vec![task("manual")];
+        assert!(append_reviewed_tasks(&authored, &[task("manual")]).is_err());
+        assert_eq!(authored[0].id, "manual");
+        let many = (0..32).map(|n| task(&format!("t-{n}"))).collect::<Vec<_>>();
+        assert!(append_reviewed_tasks(&many, &[task("new")]).is_err());
+        let mut huge = task("huge");
+        huge.description = "界".repeat(5500);
+        assert!(append_reviewed_tasks(&authored, &[huge]).is_err());
+        let appended = append_reviewed_tasks(&authored, &[task("proposed")]).unwrap();
+        assert_eq!(
+            appended.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            ["manual", "proposed"]
+        );
+    }
+
+    #[test]
+    fn preparation_gate_preserves_legacy_binding_and_allows_only_prepared_replacement() {
+        assert!(preparation_allowed(true, false, None, true));
+        assert!(preparation_allowed(true, false, Some(true), true));
+        assert!(!preparation_allowed(true, false, Some(false), true));
+        assert!(!preparation_allowed(false, false, Some(true), true));
+        assert!(!preparation_allowed(true, true, Some(true), true));
+        assert!(!preparation_allowed(true, false, None, false));
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn ready_node_preparation_needs_no_suggestion_and_never_approves_automatically() {
+        gtk::init().expect("GTK display");
+        let parent = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let observed = actions.clone();
+        let pane = PlanPane::attach(
+            &parent,
+            Rc::new(move |revision, action| {
+                observed.borrow_mut().push((revision, action));
+                Ok(())
+            }),
+        );
+        let scope = ContextRef {
+            host_id: "host".into(),
+            pane_id: "pane".into(),
+            project_id: Some("project".into()),
+            task_id: None,
+            revision: 7,
+        };
+        let mut current = view(None);
+        current.preparation_supported = true;
+        current.rows = vec![PlanCatalogEntry {
+            plan_id: "plan".into(),
+            label: "Plan".into(),
+            state: "ready".into(),
+            origin: scope.clone(),
+            control: None,
+            node_count: 2,
+            counts: None,
+            retirable: false,
+            detail: None,
+        }];
+        current.review = Some(Review {
+            plan_id: "plan".into(),
+            repair_failures: None,
+            prepared_goal_checks: Vec::new(),
+            graph: serde_json::json!({"tasks":[]}),
+            nodes: vec![
+                companion_host::PlanNodeView {
+                    node_id: "ready".into(),
+                    state: "ready".into(),
+                    operation_id: None,
+                    proof: None,
+                },
+                companion_host::PlanNodeView {
+                    node_id: "blocked".into(),
+                    state: "blocked".into(),
+                    operation_id: None,
+                    proof: None,
+                },
+            ],
+            retirement_digest: None,
+        });
+        pane.render(Some(&scope), Some(current.clone()));
+        let c = &pane.0;
+        select(&c.list, "plan");
+        select(&c.target, "ready");
+        c.update_buttons();
+        assert!(c.prepare.is_visible());
+        assert!(c.prepare.is_sensitive());
+        assert!(c.target.widget.is_visible());
+        assert!(!c.bind.is_sensitive());
+        assert!(!c.approve.is_sensitive());
+        assert!(actions.borrow().is_empty());
+        c.prepare.emit_clicked();
+        assert!(
+            matches!(&actions.borrow()[0],(7,Action::PrepareNode{plan_id,node_id}) if plan_id=="plan" && node_id=="ready")
+        );
+        // Goal evidence is a separate reviewed fact: no verdict may change
+        // this blocked node, emit another action, or approve the task.
+        {
+            let reviewed = current.review.as_mut().unwrap();
+            reviewed.nodes[1].operation_id = Some("operation-goal".into());
+            reviewed.nodes[1].proof = Some(companion_host::PlanOperationProof {
+                origin: scope.clone(),
+                task_id: Some("task-goal".into()),
+                owner_state: "unknown".into(),
+                report_revision: 1,
+                receipt: None,
+            });
+        }
+        let labels = [
+            "Saved goal check pending",
+            "Saved goal matches",
+            "Saved goal differs",
+        ];
+        for (verdict, label) in [
+            (PreparedGoalVerdict::Awaiting, labels[0]),
+            (PreparedGoalVerdict::Matched, labels[1]),
+            (PreparedGoalVerdict::Mismatch, labels[2]),
+        ] {
+            current.review.as_mut().unwrap().prepared_goal_checks = vec![PreparedGoalCheck {
+                node_id: "blocked".into(),
+                operation_id: "operation-goal".into(),
+                verdict,
+            }];
+            pane.render(Some(&scope), Some(current.clone()));
+            let text = c.graph.text();
+            assert!(text.contains("blocked · blocked") && text.contains(label));
+            assert!(labels
+                .iter()
+                .filter(|other| **other != label)
+                .all(|other| !text.contains(*other)));
+            assert_eq!(current.review.as_ref().unwrap().nodes[1].state, "blocked");
+            assert_eq!(actions.borrow().len(), 1);
+            assert!(!c.approve.is_sensitive());
+        }
+        current
+            .review
+            .as_mut()
+            .unwrap()
+            .prepared_goal_checks
+            .clear();
+        pane.render(Some(&scope), Some(current.clone()));
+        assert!(labels.iter().all(|label| !c.graph.text().contains(*label)));
+        current.review.as_mut().unwrap().prepared_goal_checks = vec![PreparedGoalCheck {
+            node_id: "blocked".into(),
+            operation_id: "other-operation".into(),
+            verdict: PreparedGoalVerdict::Mismatch,
+        }];
+        pane.render(Some(&scope), Some(current.clone()));
+        assert!(labels.iter().all(|label| !c.graph.text().contains(*label)));
+        assert_eq!(actions.borrow().len(), 1);
+        current
+            .review
+            .as_mut()
+            .unwrap()
+            .prepared_goal_checks
+            .clear();
+        current.pending = true;
+        pane.render(Some(&scope), Some(current.clone()));
+        c.prepare.emit_clicked();
+        assert_eq!(actions.borrow().len(), 1);
+        current.pending = false;
+        current.preparation_supported = false;
+        pane.render(Some(&scope), Some(current.clone()));
+        c.prepare.emit_clicked();
+        assert!(!c.prepare.is_visible());
+        assert_eq!(actions.borrow().len(), 1);
+        current.preparation_supported = true;
+        current.review.as_mut().unwrap().nodes[0].state = "in_flight".into();
+        pane.render(Some(&scope), Some(current));
+        c.prepare.emit_clicked();
+        assert_eq!(actions.borrow().len(), 1);
+        pane.render(None, None);
+        c.prepare.emit_clicked();
+        assert_eq!(actions.borrow().len(), 1);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn repair_buttons_require_exact_review_scope_and_explicit_user_action() {
+        gtk::init().expect("GTK display");
+        let parent = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let observed = actions.clone();
+        let pane = PlanPane::attach(
+            &parent,
+            Rc::new(move |revision, action| {
+                observed.borrow_mut().push((revision, action));
+                Ok(())
+            }),
+        );
+        let scope = ContextRef {
+            host_id: "host".into(),
+            pane_id: "pane".into(),
+            project_id: Some("project".into()),
+            task_id: None,
+            revision: 7,
+        };
+        let node = companion_host::PlanNodeView {
+            node_id: "verify".into(),
+            operation_id: Some("operation".into()),
+            state: "failed".into(),
+            proof: Some(companion_host::PlanOperationProof {
+                origin: scope.clone(),
+                task_id: Some("task".into()),
+                owner_state: "failed".into(),
+                report_revision: 3,
+                receipt: Some(companion_host::PlanReceiptView {
+                    executor: "host".into(),
+                    reference: "task".into(),
+                    verified: false,
+                }),
+            }),
+        };
+        let mut current = view(None);
+        current.repair_supported = true;
+        current.rows = vec![PlanCatalogEntry {
+            plan_id: "plan".into(),
+            label: "Plan".into(),
+            origin: scope.clone(),
+            control: None,
+            node_count: 1,
+            state: "failed".into(),
+            counts: None,
+            retirable: false,
+            detail: None,
+        }];
+        current.review = Some(Review {
+            plan_id: "plan".into(),
+            graph: serde_json::json!({"tasks":[{"id":"verify","role":"testing","description":"Untrusted intended verification","dependencies":[]}]}),
+            nodes: vec![node],
+            repair_failures: None,
+            prepared_goal_checks: vec![],
+            retirement_digest: None,
+        });
+        pane.render(Some(&scope), Some(current.clone()));
+        let c = &pane.0;
+        select(&c.list, "plan");
+        assert_eq!(
+            c.repair_buttons.borrow().len(),
+            1,
+            "legacy offer remains available"
+        );
+        current.review.as_mut().unwrap().repair_failures = Some(vec![]);
+        pane.render(Some(&scope), Some(current.clone()));
+        assert!(
+            c.repair_buttons.borrow().is_empty(),
+            "negotiated empty evidence hides the offer"
+        );
+        current.review.as_mut().unwrap().repair_failures =
+            Some(vec![companion_host::PlanRepairFailure {
+                node_id: "verify".into(),
+                operation_id: "operation".into(),
+                repair_digest: "a".repeat(64),
+                validation_attempt: 1,
+                exit_code: 7,
+            }]);
+        pane.render(Some(&scope), Some(current.clone()));
+        assert_eq!(c.repair_buttons.borrow().len(), 1);
+        let line = c.repair_actions.first_child().unwrap();
+        let attempt = line
+            .first_child()
+            .unwrap()
+            .next_sibling()
+            .unwrap()
+            .downcast::<gtk::Label>()
+            .unwrap();
+        assert_eq!(
+            attempt.text().as_str(),
+            "Validation attempt 1 failed (exit 7)"
+        );
+        assert!(actions.borrow().is_empty());
+        assert!(!c.approve.is_sensitive());
+        let old = c.repair_buttons.borrow()[0].clone();
+        assert_eq!(old.label().unwrap().as_str(), "Prepare repair proposal");
+        old.emit_clicked();
+        assert!(
+            matches!(&actions.borrow()[0],(7,Action::ProposeRepair{plan_id,node_id}) if plan_id=="plan" && node_id=="verify")
+        );
+        current.pending = true;
+        pane.render(Some(&scope), Some(current.clone()));
+        assert!(!old.is_sensitive());
+        old.emit_clicked();
+        assert_eq!(actions.borrow().len(), 1);
+        current.pending = false;
+        let failure = &mut current
+            .review
+            .as_mut()
+            .unwrap()
+            .repair_failures
+            .as_mut()
+            .unwrap()[0];
+        failure.validation_attempt = 2;
+        failure.repair_digest = "b".repeat(64);
+        // Node state and proof remain identical; only authoritative failed attempt changes.
+        pane.render(Some(&scope), Some(current.clone()));
+        old.emit_clicked();
+        assert_eq!(
+            actions.borrow().len(),
+            1,
+            "detached old attempt cannot request the newer same-state repair"
+        );
+        let line = c.repair_actions.first_child().unwrap();
+        let attempt = line
+            .first_child()
+            .unwrap()
+            .next_sibling()
+            .unwrap()
+            .downcast::<gtk::Label>()
+            .unwrap();
+        assert_eq!(
+            attempt.text().as_str(),
+            "Validation attempt 2 failed (exit 7)"
+        );
+        let fresh = c.repair_buttons.borrow()[0].clone();
+        fresh.emit_clicked();
+        assert_eq!(actions.borrow().len(), 2);
+        current.repair_supported = false;
+        pane.render(Some(&scope), Some(current.clone()));
+        fresh.emit_clicked();
+        assert_eq!(actions.borrow().len(), 2);
+        assert!(c.repair_buttons.borrow().is_empty());
+        current.repair_supported = true;
+        current.review.as_mut().unwrap().nodes[0].state = "completed".into();
+        pane.render(Some(&scope), Some(current.clone()));
+        assert!(c.repair_buttons.borrow().is_empty());
+        let revised = ContextRef {
+            revision: 8,
+            ..scope
+        };
+        pane.render(Some(&revised), None);
+        fresh.emit_clicked();
+        assert_eq!(actions.borrow().len(), 2);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn report_procedure_is_explicit_and_matches_open_report_and_selected_grant() {
+        gtk::init().expect("GTK display");
+        let parent = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let observed = actions.clone();
+        let pane = PlanPane::attach(
+            &parent,
+            Rc::new(move |rev, action| {
+                observed.borrow_mut().push((rev, action));
+                Ok(())
+            }),
+        );
+        let scope = ContextRef {
+            host_id: "host".into(),
+            pane_id: "pane".into(),
+            project_id: Some("project".into()),
+            task_id: None,
+            revision: 7,
+        };
+        let digest = "a".repeat(64);
+        let mut model = view(Some(RetainedReportsView {
+            loaded: true,
+            rows: vec![RetainedPlanReportEntry {
+                plan_id: "report".into(),
+                report_digest: digest.clone(),
+                available: true,
+                label: Some("Report".into()),
+            }],
+            report: Some(RetainedReportView {
+                plan_id: "report".into(),
+                procedure_digest: Some(digest.clone()),
+                text: Arc::from("Verified retained report"),
+            }),
+            ..Default::default()
+        }));
+        pane.render(Some(&scope), Some(model.clone()));
+        let c = &pane.0;
+        select(&c.report_list, "report");
+        assert!(actions.borrow().is_empty());
+        assert!(c.report_procedure.is_sensitive());
+        c.report_procedure.emit_clicked();
+        assert!(
+            matches!(&actions.borrow()[0],(7,Action::ReviewReportProcedure {plan_id,report_digest}) if plan_id=="report" && report_digest==&digest)
+        );
+        model.pending = true;
+        pane.render(Some(&scope), Some(model.clone()));
+        c.report_procedure.emit_clicked();
+        assert_eq!(actions.borrow().len(), 1);
+        model.pending = false;
+        model.retained_reports.as_mut().unwrap().rows[0].report_digest = "b".repeat(64);
+        pane.render(Some(&scope), Some(model.clone()));
+        c.report_procedure.emit_clicked();
+        assert_eq!(actions.borrow().len(), 1);
+        model.retained_reports.as_mut().unwrap().rows[0].report_digest = digest;
+        model
+            .retained_reports
+            .as_mut()
+            .unwrap()
+            .report
+            .as_mut()
+            .unwrap()
+            .procedure_digest = None;
+        pane.render(Some(&scope), Some(model));
+        c.report_procedure.emit_clicked();
+        assert_eq!(actions.borrow().len(), 1);
+        assert!(!c.report_procedure.is_visible());
+        pane.render(None, None);
+        c.report_procedure.emit_clicked();
+        assert_eq!(actions.borrow().len(), 1);
+    }
+
+    fn contents(controls: &Controls) -> String {
+        let buffer = controls.report_text.buffer();
+        let (start, end) = buffer.bounds();
+        buffer.text(&start, &end, true).to_string()
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn retained_reports_require_explicit_native_actions_and_clear_at_scope_boundaries() {
+        gtk::init().expect("GTK display");
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let window = gtk::Window::builder()
+            .child(&body)
+            .default_width(360)
+            .build();
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let observed = Rc::clone(&actions);
+        let pane = PlanPane::attach(
+            &body,
+            Rc::new(move |revision, action| {
+                observed.borrow_mut().push((revision, action));
+                Ok(())
+            }),
+        );
+        let controls = &pane.0;
+        let scope = ContextRef {
+            host_id: "host".into(),
+            pane_id: "pane".into(),
+            task_id: None,
+            project_id: Some("project".into()),
+            revision: 7,
+        };
+        pane.render(
+            Some(&scope),
+            Some(view(Some(RetainedReportsView::default()))),
+        );
+        controls.root.set_expanded(true);
+        controls.reports.set_expanded(true);
+        window.present();
+        while gtk::glib::MainContext::default().iteration(false) {}
+        assert!(
+            actions.borrow().is_empty(),
+            "showing reports must not fetch them"
+        );
+        controls.load_reports.emit_clicked();
+        assert!(matches!(&actions.borrow()[0], (7, Action::ListReports)));
+
+        let mut model = view(Some(RetainedReportsView {
+            loaded: true,
+            rows: vec![
+                RetainedPlanReportEntry {
+                    plan_id: "plan-available".into(),
+                    label: Some("Completed build".into()),
+                    report_digest: "a".repeat(64),
+                    available: true,
+                },
+                RetainedPlanReportEntry {
+                    plan_id: "plan-unavailable".into(),
+                    label: None,
+                    report_digest: "b".repeat(64),
+                    available: false,
+                },
+            ],
+            report: None,
+            status: String::new(),
+            release_supported: true,
+            release_approval: None,
+            ..Default::default()
+        }));
+        pane.render(Some(&scope), Some(model.clone()));
+        select(&controls.report_list, "plan-unavailable");
+        assert!(!controls.read_report.is_sensitive());
+        controls.read_report.emit_clicked();
+        assert_eq!(actions.borrow().len(), 1);
+        select(&controls.report_list, "plan-available");
+        assert!(controls.read_report.is_sensitive());
+        model.pending = true;
+        pane.render(Some(&scope), Some(model.clone()));
+        assert!(!controls.load_reports.is_sensitive());
+        assert!(!controls.read_report.is_sensitive());
+        controls.load_reports.emit_clicked();
+        controls.read_report.emit_clicked();
+        assert_eq!(actions.borrow().len(), 1);
+        model.pending = false;
+        pane.render(Some(&scope), Some(model.clone()));
+        controls.read_report.emit_clicked();
+        assert!(
+            matches!(&actions.borrow()[1], (7, Action::ReadReport { plan_id }) if plan_id == "plan-available")
+        );
+
+        let exact = "{\n  \"text\": \"<b>literal</b> 雪\"\n}";
+        model.retained_reports.as_mut().unwrap().report = Some(RetainedReportView {
+            procedure_digest: None,
+            plan_id: "plan-available".into(),
+            text: Arc::from(exact),
+        });
+        pane.render(Some(&scope), Some(model.clone()));
+        assert_eq!(contents(controls), exact);
+        assert!(!controls.report_text.is_editable());
+        assert_eq!(controls.report_scroll.max_content_height(), 320);
+        let rewrites = Rc::new(Cell::new(0));
+        let changed = Rc::clone(&rewrites);
+        controls
+            .report_text
+            .buffer()
+            .connect_changed(move |_| changed.set(changed.get() + 1));
+        pane.render(Some(&scope), Some(model.clone()));
+        model.pending = true;
+        pane.render(Some(&scope), Some(model.clone()));
+        assert_eq!(
+            rewrites.get(),
+            0,
+            "unchanged report text must retain its GTK buffer"
+        );
+        assert_eq!(actions.borrow().len(), 2);
+
+        let mut withdrawn = model.clone();
+        withdrawn.retained_reports = None;
+        pane.render(Some(&scope), Some(withdrawn));
+        assert!(!controls.reports.is_visible());
+        assert!(contents(controls).is_empty());
+        assert_eq!(&*controls.report_list.ids.borrow(), &[String::new()]);
+
+        model.pending = false;
+        pane.render(Some(&scope), Some(model));
+        assert_eq!(contents(controls), exact);
+        let revised = ContextRef {
+            revision: 8,
+            ..scope
+        };
+        pane.render(
+            Some(&revised),
+            Some(view(Some(RetainedReportsView::default()))),
+        );
+        assert!(contents(controls).is_empty());
+        assert_eq!(&*controls.report_list.ids.borrow(), &[String::new()]);
+        assert!(!controls.reports.is_expanded());
+        pane.render(None, None);
+        assert!(contents(controls).is_empty());
+        assert!(!controls.root.is_visible());
+        assert_eq!(actions.borrow().len(), 2);
+
+        let mut active = view(Some(RetainedReportsView::default()));
+        active.rows.push(PlanCatalogEntry {
+            plan_id: "plan-available".into(),
+            label: "Completed build".into(),
+            origin: revised.clone(),
+            control: None,
+            node_count: 0,
+            state: "completed".into(),
+            counts: None,
+            retirable: true,
+            detail: None,
+        });
+        active.review = Some(Review {
+            plan_id: "plan-available".into(),
+            repair_failures: None,
+            prepared_goal_checks: Vec::new(),
+            graph: serde_json::json!({"tasks": []}),
+            nodes: Vec::new(),
+            retirement_digest: Some("c".repeat(64)),
+        });
+        active.report_retention = Some(ReportRetentionView {
+            plan_id: "plan-available".into(),
+            can_seal: true,
+            can_preview: false,
+            approval: None,
+        });
+        pane.render(Some(&revised), Some(active.clone()));
+        select(&controls.list, "plan-available");
+        assert_eq!(actions.borrow().len(), 2);
+        controls.seal_report.emit_clicked();
+        assert!(
+            matches!(&actions.borrow()[2], (8, Action::SealReport { plan_id }) if plan_id == "plan-available")
+        );
+        active.report_retention.as_mut().unwrap().can_seal = false;
+        active.report_retention.as_mut().unwrap().can_preview = true;
+        pane.render(Some(&revised), Some(active.clone()));
+        controls.seal_report.emit_clicked();
+        assert_eq!(actions.borrow().len(), 3);
+        controls.preview_retention.emit_clicked();
+        assert!(
+            matches!(&actions.borrow()[3], (8, Action::PreviewReportRetention { plan_id }) if plan_id == "plan-available")
+        );
+        active.report_retention.as_mut().unwrap().approval = Some(ReportRetentionApproval {
+            report_digest: "d".repeat(64),
+            retention_digest: "e".repeat(64),
+        });
+        pane.render(Some(&revised), Some(active.clone()));
+        assert!(controls.retention_digest.text().contains(&"d".repeat(64)));
+        assert!(
+            controls
+                .retention_digest
+                .measure(gtk::Orientation::Horizontal, -1)
+                .0
+                < 280
+        );
+        assert!(!controls.confirm_retention.is_active());
+        controls.retire_retaining.emit_clicked();
+        assert_eq!(actions.borrow().len(), 4);
+        controls.confirm_retention.set_active(true);
+        active
+            .report_retention
+            .as_mut()
+            .unwrap()
+            .approval
+            .as_mut()
+            .unwrap()
+            .retention_digest = "f".repeat(64);
+        pane.render(Some(&revised), Some(active.clone()));
+        assert!(
+            !controls.confirm_retention.is_active(),
+            "changed approval needs fresh consent"
+        );
+        controls.retire_retaining.emit_clicked();
+        assert_eq!(actions.borrow().len(), 4);
+        controls.confirm_retention.set_active(true);
+        controls.retire_retaining.emit_clicked();
+        assert!(
+            matches!(&actions.borrow()[4], (8, Action::RetireRetainingReport { plan_id, retention_digest })
+            if plan_id == "plan-available" && retention_digest == &"f".repeat(64))
+        );
+        assert!(!controls.confirm_retention.is_active());
+        active.pending = true;
+        pane.render(Some(&revised), Some(active.clone()));
+        controls.preview_retention.emit_clicked();
+        controls.confirm_retention.set_active(true);
+        controls.retire_retaining.emit_clicked();
+        assert_eq!(actions.borrow().len(), 5);
+        active.pending = false;
+        active.report_retention = None;
+        pane.render(Some(&revised), Some(active));
+        assert!(controls.retention_digest.text().is_empty());
+        assert!(!controls.confirm_retention.is_active());
+        controls.seal_report.emit_clicked();
+        controls.preview_retention.emit_clicked();
+        controls.retire_retaining.emit_clicked();
+        assert_eq!(actions.borrow().len(), 5);
+        let mut release = view(Some(RetainedReportsView {
+            loaded: true,
+            rows: vec![RetainedPlanReportEntry {
+                plan_id: "plan-unavailable".into(),
+                label: None,
+                report_digest: "b".repeat(64),
+                available: false,
+            }],
+            report: None,
+            status: String::new(),
+            release_supported: true,
+            release_approval: None,
+            ..Default::default()
+        }));
+        pane.render(Some(&revised), Some(release.clone()));
+        select(&controls.report_list, "plan-unavailable");
+        assert!(!controls.read_report.is_sensitive());
+        assert!(controls.preview_release.is_sensitive());
+        assert_eq!(actions.borrow().len(), 5);
+        controls.preview_release.emit_clicked();
+        assert!(
+            matches!(&actions.borrow()[5], (8, Action::PreviewReportRelease { plan_id }) if plan_id == "plan-unavailable")
+        );
+        release.retained_reports.as_mut().unwrap().release_approval = Some(ReportReleaseApproval {
+            plan_id: "plan-unavailable".into(),
+            report_digest: "b".repeat(64),
+            release_digest: "c".repeat(64),
+        });
+        pane.render(Some(&revised), Some(release.clone()));
+        assert!(controls.release_digest.text().contains(&"b".repeat(64)));
+        assert!(!controls.confirm_release.is_active());
+        controls.release_report.emit_clicked();
+        assert_eq!(actions.borrow().len(), 6);
+        controls.confirm_release.set_active(true);
+        release
+            .retained_reports
+            .as_mut()
+            .unwrap()
+            .release_approval
+            .as_mut()
+            .unwrap()
+            .release_digest = "d".repeat(64);
+        pane.render(Some(&revised), Some(release.clone()));
+        assert!(!controls.confirm_release.is_active());
+        controls.release_report.emit_clicked();
+        assert_eq!(actions.borrow().len(), 6);
+        controls.confirm_release.set_active(true);
+        controls.release_report.emit_clicked();
+        assert!(
+            matches!(&actions.borrow()[6], (8, Action::ReleaseReport { plan_id, release_digest })
+            if plan_id == "plan-unavailable" && release_digest == &"d".repeat(64))
+        );
+        controls.confirm_release.set_active(true);
+        controls.report_list.widget.set_selected(0);
+        assert!(!controls.confirm_release.is_active());
+        select(&controls.report_list, "plan-unavailable");
+        controls.confirm_release.set_active(true);
+        release.retained_reports.as_mut().unwrap().release_supported = false;
+        pane.render(Some(&revised), Some(release));
+        assert!(!controls.confirm_release.is_active());
+        assert!(controls.release_digest.text().is_empty());
+        controls.preview_release.emit_clicked();
+        controls.release_report.emit_clicked();
+        assert_eq!(actions.borrow().len(), 7);
+        let mut recovery = view(None);
+        recovery.rows.push(PlanCatalogEntry {
+            plan_id: "plan-active".into(),
+            label: "Active build".into(),
+            origin: revised.clone(),
+            control: None,
+            node_count: 0,
+            state: "running".into(),
+            counts: None,
+            retirable: false,
+            detail: None,
+        });
+        recovery.review = Some(Review {
+            plan_id: "plan-active".into(),
+            repair_failures: None,
+            prepared_goal_checks: Vec::new(),
+            graph: serde_json::json!({"tasks": []}),
+            nodes: Vec::new(),
+            retirement_digest: None,
+        });
+        recovery.plan_recovery = Some(PlanRecoveryView { offer: None });
+        pane.render(Some(&revised), Some(recovery.clone()));
+        select(&controls.list, "plan-active");
+        assert_eq!(actions.borrow().len(), 7);
+        controls.recovery_export.emit_clicked();
+        assert!(
+            matches!(&actions.borrow()[7], (8, Action::ExportRecovery { plan_id }) if plan_id == "plan-active")
+        );
+        let code = "1a".repeat(16);
+        recovery.plan_recovery.as_mut().unwrap().offer = Some(PlanRecoveryCode {
+            plan_id: "plan-active".into(),
+            code: code.clone(),
+        });
+        pane.render(Some(&revised), Some(recovery.clone()));
+        assert_eq!(controls.recovery_offer.text().as_str(), code);
+        assert!(!controls.recovery_offer.is_editable());
+        controls.recovery_cancel.emit_clicked();
+        assert!(
+            matches!(&actions.borrow()[8], (8, Action::CancelRecovery { plan_id }) if plan_id == "plan-active")
+        );
+        controls.recovery_code.set_text(&"AB".repeat(16));
+        assert!(!controls.recovery_claim.is_sensitive());
+        controls.recovery_claim.emit_clicked();
+        assert_eq!(actions.borrow().len(), 9);
+        let claim = "2b".repeat(16);
+        controls.recovery_code.set_text(&claim);
+        assert!(controls.recovery_claim.is_sensitive());
+        controls.recovery_claim.emit_clicked();
+        assert!(
+            matches!(&actions.borrow()[9], (8, Action::ClaimRecovery { code }) if code == &claim)
+        );
+        recovery.pending = true;
+        pane.render(Some(&revised), Some(recovery.clone()));
+        controls.recovery_export.emit_clicked();
+        controls.recovery_cancel.emit_clicked();
+        controls.recovery_claim.emit_clicked();
+        assert_eq!(actions.borrow().len(), 10);
+        recovery.pending = false;
+        recovery.plan_recovery = None;
+        pane.render(Some(&revised), Some(recovery));
+        assert!(
+            controls.recovery_code.text().is_empty() && controls.recovery_offer.text().is_empty()
+        );
+        controls.recovery_claim.emit_clicked();
+        assert_eq!(actions.borrow().len(), 10);
+        controls.recovery_code.set_text(&claim);
+        let next_scope = ContextRef {
+            revision: 9,
+            ..revised
+        };
+        pane.render(Some(&next_scope), Some(view(None)));
+        assert!(
+            controls.recovery_code.text().is_empty() && controls.recovery_offer.text().is_empty()
+        );
+        let mut reports = view(Some(RetainedReportsView {
+            loaded: true,
+            rows: vec![RetainedPlanReportEntry {
+                plan_id: "plan-report-recovery".into(),
+                label: None,
+                report_digest: "c".repeat(64),
+                available: false,
+            }],
+            recovery_supported: true,
+            ..Default::default()
+        }));
+        pane.render(Some(&next_scope), Some(reports.clone()));
+        select(&controls.report_list, "plan-report-recovery");
+        assert!(!controls.read_report.is_sensitive());
+        assert!(controls.report_recovery_export.is_sensitive());
+        assert_eq!(actions.borrow().len(), 10);
+        controls.report_recovery_export.emit_clicked();
+        assert!(
+            matches!(&actions.borrow()[10], (9, Action::ExportReportRecovery { plan_id }) if plan_id == "plan-report-recovery")
+        );
+        let report_code = "3c".repeat(16);
+        reports.retained_reports.as_mut().unwrap().recovery_offer = Some(ReportRecoveryCode {
+            plan_id: "plan-report-recovery".into(),
+            report_digest: "c".repeat(64),
+            code: report_code.clone(),
+        });
+        pane.render(Some(&next_scope), Some(reports.clone()));
+        assert_eq!(controls.report_recovery_offer.text().as_str(), report_code);
+        assert!(!controls.report_recovery_offer.is_editable());
+        controls.report_list.widget.set_selected(0);
+        assert!(controls.report_recovery_offer.text().is_empty());
+        select(&controls.report_list, "plan-report-recovery");
+        reports
+            .retained_reports
+            .as_mut()
+            .unwrap()
+            .recovery_offer
+            .as_mut()
+            .unwrap()
+            .report_digest = "e".repeat(64);
+        pane.render(Some(&next_scope), Some(reports.clone()));
+        assert!(controls.report_recovery_offer.text().is_empty());
+        controls.report_recovery_cancel.emit_clicked();
+        assert_eq!(actions.borrow().len(), 11);
+        reports
+            .retained_reports
+            .as_mut()
+            .unwrap()
+            .recovery_offer
+            .as_mut()
+            .unwrap()
+            .report_digest = "c".repeat(64);
+        pane.render(Some(&next_scope), Some(reports));
+        controls.report_recovery_cancel.emit_clicked();
+        assert!(
+            matches!(&actions.borrow()[11], (9, Action::CancelReportRecovery { plan_id }) if plan_id == "plan-report-recovery")
+        );
+        let mut empty = view(Some(RetainedReportsView {
+            recovery_supported: true,
+            ..Default::default()
+        }));
+        pane.render(Some(&next_scope), Some(empty.clone()));
+        controls.report_recovery_code.set_text(&"AA".repeat(16));
+        assert!(!controls.report_recovery_claim.is_sensitive());
+        controls.report_recovery_claim.emit_clicked();
+        assert_eq!(actions.borrow().len(), 12);
+        let claim_report = "4d".repeat(16);
+        controls.report_recovery_code.set_text(&claim_report);
+        assert!(
+            controls.report_recovery_claim.is_sensitive(),
+            "empty catalogue can recover access"
+        );
+        controls.report_recovery_claim.emit_clicked();
+        assert!(
+            matches!(&actions.borrow()[12], (9, Action::ClaimReportRecovery { code }) if code == &claim_report)
+        );
+        empty.pending = true;
+        pane.render(Some(&next_scope), Some(empty.clone()));
+        controls.report_recovery_claim.emit_clicked();
+        assert_eq!(actions.borrow().len(), 13);
+        empty.pending = false;
+        let final_scope = ContextRef {
+            revision: 10,
+            ..next_scope
+        };
+        pane.render(Some(&final_scope), Some(empty.clone()));
+        assert!(controls.report_recovery_code.text().is_empty());
+        controls.report_recovery_code.set_text(&claim_report);
+        empty.retained_reports.as_mut().unwrap().recovery_supported = false;
+        pane.render(Some(&final_scope), Some(empty));
+        assert!(
+            controls.report_recovery_code.text().is_empty()
+                && controls.report_recovery_offer.text().is_empty()
+        );
+        controls.report_recovery_export.emit_clicked();
+        controls.report_recovery_claim.emit_clicked();
+        assert_eq!(actions.borrow().len(), 13);
+        window.close();
     }
 }

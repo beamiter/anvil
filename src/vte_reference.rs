@@ -52,11 +52,16 @@ fn soft_wraps_at(terminal: &Terminal, first: i64, selected: usize, rows: &[&str]
         }
         soft_wraps[index] = true;
     }
-    for index in selected..rows.len().saturating_sub(1) {
+    for (index, wrapped) in soft_wraps
+        .iter_mut()
+        .enumerate()
+        .take(rows.len().saturating_sub(1))
+        .skip(selected)
+    {
         if !joins(index) {
             break;
         }
-        soft_wraps[index] = true;
+        *wrapped = true;
     }
     soft_wraps
 }
