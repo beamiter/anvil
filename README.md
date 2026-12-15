@@ -366,6 +366,17 @@ notices. It temporarily hides while an alternate-screen program owns the
 surface and returns afterward, so it never covers the first TUI. Unified and
 conventional VTE panes never show it.
 
+With the terminal Find field focused (`Ctrl+Shift+F`), use `F3` or `Enter` for
+the next match and `Shift+F3` or `Shift+Enter` for the previous match. The
+Find shortcut leaves F3 available to applications when the terminal has focus.
+
+In cross-block search (`Ctrl+Shift+G`), a long result line shows the first
+match with nearby text. An ellipsis marks each clipped end. Completed text
+cards use the same line-by-line regular expression for the result, selection
+and highlights. Editing the query clears old results immediately. During a
+history refresh you can still move the selection, then jump once the results
+are current. Changing a bookmark leaves unfiltered results usable.
+
 Cross-block search combines `Aa` (case sensitive), `.*` (regular expression),
 and `W` (Unicode whole word) controls. `Ctrl+I` / `Ctrl+R` / `Ctrl+W` toggle
 them while the query keeps focus; the result scan and the VTE highlight used

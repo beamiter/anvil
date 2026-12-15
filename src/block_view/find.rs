@@ -830,22 +830,49 @@ pub struct CrossBlockSearchVersion {
     bookmark_revision: u64,
 }
 
-fn cross_block_search_version(
-    ids: impl IntoIterator<Item = u64>,
-    bookmark_revision: u64,
-) -> CrossBlockSearchVersion {
-    let mut version =
-        ids.into_iter()
-            .fold(CrossBlockSearchVersion::default(), |mut version, id| {
-                if version.len == 0 {
-                    version.oldest = Some(id);
-                }
-                version.len = version.len.saturating_add(1);
-                version.newest = Some(id);
-                version
-            });
-    version.bookmark_revision = bookmark_revision;
-    version
+impl CrossBlockSearchVersion {
+    /// A bookmark edit changes row membership only for Bookmarked searches.
+    /// Keep the full version for polling so external edits still refresh stars.
+    pub(crate) fn for_results(mut self, bookmarked_only: bool) -> Self {
+        if !bookmarked_only {
+            self.bookmark_revision = 0;
+        }
+        self
+    }
+
+    /// A locally handled star change must not hide a concurrent history rotation.
+    pub(crate) fn with_bookmarks_from(self, current: Self) -> Self {
+        Self {
+            bookmark_revision: current.bookmark_revision,
+            ..self
+        }
+    }
+}
+
+fn cross_block_search_version<I>(ids: I, bookmark_revision: u64) -> CrossBlockSearchVersion
+where
+    I: IntoIterator<Item = u64>,
+    I::IntoIter: DoubleEndedIterator + ExactSizeIterator,
+{
+    // Polling and every continuation need only the two endpoints. Traversing
+    // all records would also look up every retained Unified snapshot.
+    let mut ids = ids.into_iter();
+    let len = ids.len();
+    let oldest = ids.next();
+    CrossBlockSearchVersion {
+        len,
+        oldest,
+        newest: ids.next_back().or(oldest),
+        bookmark_revision,
+    }
+}
+
+fn pattern_options(options: CrossBlockSearchOptions) -> super::prepared_search::PatternOptions {
+    super::prepared_search::PatternOptions {
+        case_sensitive: options.case_sensitive,
+        regex: options.regex,
+        whole_word: options.whole_word,
+    }
 }
 
 fn cross_block_pattern(pattern: &str, options: CrossBlockSearchOptions) -> String {
@@ -865,29 +892,12 @@ fn vte_cross_block_pattern(pattern: &str, options: CrossBlockSearchOptions) -> S
     }
 }
 
-fn is_word_character(character: char) -> bool {
-    character == '_' || character.is_alphanumeric()
-}
-
-fn is_whole_word_match(text: &str, range: std::ops::Range<usize>) -> bool {
-    let before = text[..range.start].chars().next_back();
-    let after = text[range.end..].chars().next();
-    before.is_none_or(|character| !is_word_character(character))
-        && after.is_none_or(|character| !is_word_character(character))
-}
-
 #[cfg(anvil_shared_terminal)]
-fn paint_completed_command_matches(
-    view: &gtk::TextView,
-    expression: &regex::Regex,
-    whole_word: bool,
-    limit: usize,
-) {
+fn paint_completed_command_matches(view: &gtk::TextView, expression: &regex::Regex, limit: usize) {
     let buffer = view.buffer();
     let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
     let matches = expression
         .find_iter(&text)
-        .filter(|m| !whole_word || is_whole_word_match(&text, m.range()))
         .take(limit)
         .map(|matched| matched.range());
     jterm_gtk_view::paint_finished_text_matches(view, matches);
@@ -897,23 +907,19 @@ fn paint_completed_command_matches(
 fn select_completed_command_match(
     view: &gtk::TextView,
     expression: &regex::Regex,
-    whole_word: bool,
     occurrence: usize,
 ) -> bool {
     let buffer = view.buffer();
     let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
     expression
         .find_iter(&text)
-        .filter(|m| !whole_word || is_whole_word_match(&text, m.range()))
         .nth(occurrence)
         .is_some_and(|matched| jterm_gtk_view::select_finished_text_bytes(view, matched.range()))
 }
 
+#[cfg(all(test, anvil_vte_oracle))]
 fn cross_block_match_count(regex: &regex::Regex, line: &str, whole_word: bool) -> usize {
-    regex
-        .find_iter(line)
-        .filter(|matched| !whole_word || is_whole_word_match(line, matched.range()))
-        .count()
+    super::cross_block_matches::line_matches(regex, line, whole_word).count()
 }
 
 /// One result row from the built-in cross-block substring/regex scan. Carries enough
@@ -977,18 +983,9 @@ fn step_vte_to_occurrence_exact(terminal: &vte4::Terminal, occurrence: usize) ->
     }
 }
 
-/// Trim a line to a reasonable display width — the palette row is one
-/// horizontal line so an unbounded long line (think bundled JSON) would
-/// just blow out the dialog width. We truncate with a leading ellipsis if
-/// the match isn't near the start, but for the MVP we just hard-cap.
+/// Metadata browsing and command titles show the start of the line.
 fn snippet(line: &str) -> String {
-    const CAP: usize = 240;
-    let mut chars = line.chars();
-    let mut snippet: String = chars.by_ref().take(CAP).collect();
-    if chars.next().is_some() {
-        snippet.push('…');
-    }
-    snippet
+    super::cross_block_matches::snippet(line, 0..0)
 }
 
 fn command_preview(command: &str) -> String {
@@ -1401,21 +1398,22 @@ fn pattern_search_hits_with_budget<'a>(
                     );
                 }
                 scan_budget.consume_bytes(line.len());
-                let matches = cross_block_match_count(re, line, options.whole_word);
-                if matches > 0 {
+                if let Some((line_text, matches)) =
+                    super::cross_block_matches::line_hit(re, line, options.whole_word)
+                {
                     hits.push(CrossBlockHit {
                         block_id: record.id(),
                         is_output: false,
                         line_no: ln_idx + 1,
-                        line_text: snippet(line),
+                        line_text,
                         cmd_preview: cmd_preview.clone(),
                         exit_code,
                         duration_ms,
                         cwd: cwd.clone(),
                         occurrence,
                     });
+                    occurrence = occurrence.saturating_add(matches);
                 }
-                occurrence = occurrence.saturating_add(matches);
             }
         }
 
@@ -1450,21 +1448,22 @@ fn pattern_search_hits_with_budget<'a>(
                     );
                 }
                 scan_budget.consume_bytes(line.len());
-                let matches = cross_block_match_count(re, line, options.whole_word);
-                if matches > 0 {
+                if let Some((line_text, matches)) =
+                    super::cross_block_matches::line_hit(re, line, options.whole_word)
+                {
                     hits.push(CrossBlockHit {
                         block_id: record.id(),
                         is_output: true,
                         line_no: ln_idx + 1,
-                        line_text: snippet(line),
+                        line_text,
                         cmd_preview: cmd_preview.clone(),
                         exit_code,
                         duration_ms,
                         cwd: cwd.clone(),
                         occurrence,
                     });
+                    occurrence = occurrence.saturating_add(matches);
                 }
-                occurrence = occurrence.saturating_add(matches);
             }
         }
     }
@@ -1763,7 +1762,7 @@ impl TermView {
                 }
                 #[cfg(anvil_shared_terminal)]
                 if let Some(command) = backend_surface.presentation.document() {
-                    paint_completed_command_matches(command, &re, false, plan.count);
+                    paint_completed_command_matches(command, &re, plan.count);
                     highlighted_commands.push(command.clone());
                 }
                 surfaces.push(FindSurface {
@@ -1941,9 +1940,11 @@ impl TermView {
                 total += live.count;
             }
             match_limited = live.reached_limit;
-            scan_limited = !match_limited
-                && (live_raw_incomplete || live_prefix.incomplete || scan_budget.time_exhausted());
-            if live.count > 0 && (match_limited || live_raw_incomplete || live_prefix.incomplete) {
+            // This is the final source. take_prefix already applies the deadline.
+            // Time spent painting after a complete count cannot hide more hits
+            // and must not disable Previous from the first result.
+            scan_limited = !match_limited && (live_raw_incomplete || live_prefix.incomplete);
+            if live.count > 0 && (match_limited || scan_limited) {
                 surfaces
                     .last_mut()
                     .expect("a matching live surface was just appended")
@@ -2670,7 +2671,7 @@ impl TermView {
                     return FindFocusResult::Invalidated;
                 };
                 if occurrence >= surface.count
-                    || !select_completed_command_match(command, &expression, false, occurrence)
+                    || !select_completed_command_match(command, &expression, occurrence)
                 {
                     return FindFocusResult::Invalidated;
                 }
@@ -2933,11 +2934,7 @@ impl TermView {
         let mut prepared = self.prepared_search.borrow_mut();
         let re = prepared.prepare(
             pattern,
-            super::prepared_search::PatternOptions {
-                case_sensitive: options.case_sensitive,
-                regex: options.regex,
-                whole_word: options.whole_word,
-            },
+            pattern_options(options),
             CROSS_BLOCK_REGEX_SIZE_LIMIT,
         )?;
 
@@ -3148,23 +3145,34 @@ impl TermView {
         };
         #[cfg(anvil_shared_terminal)]
         if let Some(command) = target.presentation.document() {
-            let Ok(expression) = regex::RegexBuilder::new(&cross_block_pattern(pattern, options))
-                .case_insensitive(!options.case_sensitive)
-                .multi_line(true)
-                .build()
+            // Release the pattern cache before GTK can emit selection signals.
+            let Ok(expression) = self
+                .prepared_search
+                .borrow_mut()
+                .prepare(
+                    pattern,
+                    pattern_options(options),
+                    CROSS_BLOCK_REGEX_SIZE_LIMIT,
+                )
+                .cloned()
             else {
                 return false;
             };
-            if !select_completed_command_match(command, &expression, options.whole_word, occurrence)
-            {
+            let buffer = command.buffer();
+            let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+            let Some(hit) = super::cross_block_matches::activation(
+                &expression,
+                &text,
+                options.whole_word,
+                occurrence,
+                FIND_MATCH_LIMIT,
+            ) else {
+                return false;
+            };
+            if !jterm_gtk_view::select_finished_text_bytes(command, hit.selected) {
                 return false;
             }
-            paint_completed_command_matches(
-                command,
-                &expression,
-                options.whole_word,
-                FIND_MATCH_LIMIT,
-            );
+            jterm_gtk_view::paint_finished_text_matches(command, hit.highlights.into_iter());
             let mut state = self.find_state.borrow_mut();
             if !state.highlighted_commands.contains(command) {
                 state.highlighted_commands.push(command.clone());
@@ -3322,6 +3330,41 @@ pub(super) fn invalidate_find_state(
         active_vte,
     );
     find_state.borrow_mut().invalidated = active;
+}
+
+#[cfg(test)]
+mod search_version_tests {
+    use super::cross_block_search_version;
+
+    #[test]
+    fn probe_reads_at_most_two_record_ids() {
+        let mut reads = 0;
+        let ids = (0..100_000u32).map(|id| {
+            reads += 1;
+            u64::from(id)
+        });
+        let version = cross_block_search_version(ids, 0);
+        assert_eq!(reads, 2);
+        assert_eq!(
+            (version.len, version.oldest, version.newest),
+            (100_000, Some(0), Some(99_999))
+        );
+        let one = cross_block_search_version([12], 0);
+        assert_eq!((one.oldest, one.newest), (Some(12), Some(12)));
+        assert_eq!(cross_block_search_version([], 0), Default::default());
+    }
+
+    #[test]
+    fn bookmark_edits_invalidate_only_filtered_hits_and_never_mask_rotation() {
+        let before = cross_block_search_version([7, 8, 9], 4);
+        let star = cross_block_search_version([7, 8, 9], 5);
+        let rotated = cross_block_search_version([8, 9, 10], 5);
+        assert_eq!(before.for_results(false), star.for_results(false));
+        assert_ne!(before.for_results(true), star.for_results(true));
+        assert_ne!(before.for_results(false), rotated.for_results(false));
+        assert_eq!(before.with_bookmarks_from(rotated), star);
+        assert_ne!(before.with_bookmarks_from(rotated), rotated);
+    }
 }
 
 #[cfg(all(test, anvil_vte_oracle))]

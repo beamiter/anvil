@@ -50,6 +50,7 @@ mod chat;
 #[cfg(all(test, anvil_vte_oracle))]
 mod chat_layout_tests;
 mod command_row;
+mod cross_block_matches;
 mod cross_selection;
 #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
 mod ordered_reader;

@@ -817,6 +817,7 @@ pub(super) fn toggle(
     ));
     let search_generation = Rc::new(Cell::new(0_u64));
     let observed_version = Rc::new(Cell::new(view.cross_block_search_version()));
+    let result_lease = Rc::new(Cell::new(None));
     let bookmark_changed: BookmarkChangedCallback = Rc::new(RefCell::new(None));
     {
         let hits = hits.clone();
@@ -834,6 +835,8 @@ pub(super) fn toggle(
     }
     let rebuild = {
         let view = view.clone();
+        let observed_version = observed_version.clone();
+        let result_lease = result_lease.clone();
         let failed_toggle = failed_toggle.clone();
         let slow_toggle = slow_toggle.clone();
         let bookmarked_toggle = bookmarked_toggle.clone();
@@ -858,6 +861,10 @@ pub(super) fn toggle(
                 source.remove();
             }
             let generation = search_generation.get();
+            let current = view.cross_block_search_version();
+            observed_version.set(current);
+            let version = current.for_results(bookmarked_toggle.is_active());
+            result_lease.set(Some((generation, version)));
             let query = filter_entry.text().to_string();
             // The stale rows remain navigable during the refresh debounce.
             // Capture again when the rebuild actually executes so a key move
@@ -965,6 +972,15 @@ pub(super) fn toggle(
                                 search_generation.get(),
                                 cursor.borrow().is_some(),
                             ) {
+                                pending_scan_continue_idle.borrow_mut().take();
+                                return gtk::glib::ControlFlow::Break;
+                            }
+                            // Record indices cannot be resumed after retention rotates.
+                            if view
+                                .cross_block_search_version()
+                                .for_results(filters.bookmarked_only)
+                                != version
+                            {
                                 pending_scan_continue_idle.borrow_mut().take();
                                 return gtk::glib::ControlFlow::Break;
                             }
@@ -1132,7 +1148,11 @@ pub(super) fn toggle(
             // poll now so it cannot enqueue a duplicate 500 ms refresh. If the
             // result set depends on bookmarks, enqueue the ordinary
             // selection-preserving rebuild immediately.
-            observed_version.set(view.cross_block_search_version());
+            observed_version.set(
+                observed_version
+                    .get()
+                    .with_bookmarks_from(view.cross_block_search_version()),
+            );
             if bookmarked_filter_active {
                 schedule_rebuild(true);
             }
@@ -1146,7 +1166,8 @@ pub(super) fn toggle(
 
     {
         let schedule_rebuild = schedule_rebuild.clone();
-        filter_entry.connect_search_changed(move |_| schedule_rebuild(false));
+        // Drop the old rows immediately. The rebuild already has its own debounce.
+        filter_entry.connect_changed(move |_| schedule_rebuild(false));
     }
     {
         let schedule_rebuild = schedule_rebuild.clone();
@@ -1332,6 +1353,9 @@ pub(super) fn toggle(
 
     let jump = {
         let view = view.clone();
+        let result_lease = result_lease.clone();
+        let search_generation = search_generation.clone();
+        let bookmarked_toggle = bookmarked_toggle.clone();
         let hits = hits.clone();
         let filter_entry = filter_entry.clone();
         let regex_toggle = regex_toggle.clone();
@@ -1342,6 +1366,16 @@ pub(super) fn toggle(
             let Some(hit) = hits.borrow().get(index).cloned() else {
                 return JumpOutcome::KeepOpen;
             };
+            // Retain arrow navigation during a refresh, but never apply an
+            // occurrence from the old result list to a different record set.
+            let version = view
+                .cross_block_search_version()
+                .for_results(bookmarked_toggle.is_active());
+            if result_lease.get() != Some((search_generation.get(), version)) {
+                status_label.set_text(refresh_status());
+                filter_entry.grab_focus();
+                return JumpOutcome::KeepOpen;
+            }
             let pattern = filter_entry.text().to_string();
             let options = crate::block_view::CrossBlockSearchOptions {
                 case_sensitive: case_toggle.is_active(),

@@ -1,9 +1,45 @@
 //! Relm4 component for find-in-terminal controls.
 
 use relm4::gtk;
+use relm4::gtk::gdk::{Key, ModifierType};
 use relm4::gtk::prelude::*;
 use relm4::prelude::*;
 use std::rc::Weak;
+
+/// Only the Find entry owns these shortcuts. Leave modified function keys
+/// and input method events to the normal GTK dispatch path.
+fn find_f3_reverse(key: Key, state: ModifierType) -> Option<bool> {
+    let other = ModifierType::CONTROL_MASK
+        | ModifierType::ALT_MASK
+        | ModifierType::SUPER_MASK
+        | ModifierType::META_MASK
+        | ModifierType::HYPER_MASK;
+    (key == Key::F3 && !state.intersects(other)).then_some(state.contains(ModifierType::SHIFT_MASK))
+}
+
+#[test]
+fn search_entry_f3_respects_direction_and_leaves_other_keys_alone() {
+    assert_eq!(find_f3_reverse(Key::F3, ModifierType::empty()), Some(false));
+    assert_eq!(
+        find_f3_reverse(Key::F3, ModifierType::SHIFT_MASK | ModifierType::LOCK_MASK),
+        Some(true)
+    );
+    for modifier in [
+        ModifierType::CONTROL_MASK,
+        ModifierType::ALT_MASK,
+        ModifierType::META_MASK,
+        ModifierType::SUPER_MASK,
+        ModifierType::HYPER_MASK,
+    ] {
+        assert_eq!(find_f3_reverse(Key::F3, modifier), None);
+        assert_eq!(
+            find_f3_reverse(Key::F3, modifier | ModifierType::SHIFT_MASK),
+            None
+        );
+    }
+    assert_eq!(find_f3_reverse(Key::Return, ModifierType::empty()), None);
+    assert_eq!(find_f3_reverse(Key::a, ModifierType::empty()), None);
+}
 
 /// Find-bar text larger than this is rejected before VTE regex compilation
 /// or the block find scan ever sees it.
@@ -213,8 +249,10 @@ impl Component for SearchModel {
                         add_controller = gtk::EventControllerKey {
                             set_propagation_phase: gtk::PropagationPhase::Capture,
                             connect_key_pressed[sender] => move |_, key, _, state| {
-                                use gtk::gdk::{Key, ModifierType};
-                                if matches!(key, Key::Return | Key::KP_Enter)
+                                if let Some(reverse) = find_f3_reverse(key, state) {
+                                    sender.input(if reverse { SearchMsg::Previous } else { SearchMsg::Next });
+                                    gtk::glib::Propagation::Stop
+                                } else if matches!(key, Key::Return | Key::KP_Enter)
                                     && state.contains(ModifierType::SHIFT_MASK)
                                 {
                                     sender.input(SearchMsg::Previous);
@@ -273,12 +311,12 @@ impl Component for SearchModel {
                         gtk::Button {
                             set_icon_name: "go-up-symbolic",
                             set_focus_on_click: false,
-                            set_tooltip_text: Some("Previous match (Shift+Enter)"),
+                            set_tooltip_text: Some("Previous match (Shift+Enter or Shift+F3)"),
                             set_sensitive: false,
                             add_css_class: "flat",
                             update_property: &[
                                 gtk::accessible::Property::Label("Previous match"),
-                                gtk::accessible::Property::KeyShortcuts("Shift+Enter"),
+                                gtk::accessible::Property::KeyShortcuts("Shift+Enter Shift+F3"),
                             ],
                             connect_clicked => SearchMsg::Previous,
                         },
@@ -287,12 +325,12 @@ impl Component for SearchModel {
                         gtk::Button {
                             set_icon_name: "go-down-symbolic",
                             set_focus_on_click: false,
-                            set_tooltip_text: Some("Next match (Enter)"),
+                            set_tooltip_text: Some("Next match (Enter or F3)"),
                             set_sensitive: false,
                             add_css_class: "flat",
                             update_property: &[
                                 gtk::accessible::Property::Label("Next match"),
-                                gtk::accessible::Property::KeyShortcuts("Enter"),
+                                gtk::accessible::Property::KeyShortcuts("Enter F3"),
                             ],
                             connect_clicked => SearchMsg::Next,
                         },

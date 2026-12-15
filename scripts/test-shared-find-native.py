@@ -192,6 +192,11 @@ def run(binary, root, mode="unified", legacy_environment=False):
             assert result('shared-find-probe archived', '2 of 2')
         xdotool('key', '--clearmodifiers', 'shift+Return')
         wait_for('previous hit in the live viewport', lambda: result('shared-find-probe live', '1 of 2'))
+        xdotool('key', '--clearmodifiers', 'F3')
+        wait_for('F3 reveals the archived hit', lambda: result('shared-find-probe archived', '2 of 2'))
+        xdotool('key', '--clearmodifiers', 'shift+F3')
+        wait_for('Shift+F3 returns to the live hit', lambda: result('shared-find-probe live', '1 of 2'))
+        assert accessible_text(find_entry()) == needle
         if mode == 'unified':
             find_grid = pty_grid(leader)
             xdotool('key', '--clearmodifiers', 'F6')
