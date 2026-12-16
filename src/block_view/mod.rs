@@ -32132,18 +32132,27 @@ impl TermView {
     pub(crate) fn set_menu_keybindings(
         self: &Rc<Self>,
         map: Rc<RefCell<crate::keybindings::KeybindingMap>>,
+        allow_startup_welcome: bool,
+        show_welcome_by_default: bool,
+        on_toggle_welcome: impl Fn(bool) + 'static,
         dispatch: impl Fn(&gtk::Button, crate::keybindings::Action) + 'static,
     ) {
-        let weak = Rc::downgrade(self);
-        self.block_onboarding.install_welcome(
-            &map.borrow(),
-            move || {
-                if let Some(view) = weak.upgrade() {
-                    view.grab_focus();
-                }
-            },
-            dispatch,
-        );
+        if allow_startup_welcome {
+            let weak = Rc::downgrade(self);
+            self.block_onboarding.install_welcome_with_startup_toggle(
+                &map.borrow(),
+                show_welcome_by_default,
+                Some(on_toggle_welcome),
+                move || {
+                    if let Some(view) = weak.upgrade() {
+                        view.grab_focus();
+                    }
+                },
+                dispatch,
+            );
+        } else {
+            self.block_onboarding.disable();
+        }
         *self.menu_keybindings.borrow_mut() = Some(map);
     }
 }

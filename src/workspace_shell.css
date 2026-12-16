@@ -1104,34 +1104,73 @@ window.anvil-font-sync toastoverlay toast button:hover {
   background-position:0 0,0 8px,8px -8px,-8px 0;
 }
 
-.entry-glow { background: radial-gradient(ellipse at center, rgba(112, 165, 244, .115), transparent 70%); }
+.entry-glow { background: transparent; }
 
 /* A live prompt stays below both the session chooser and its compact hint. */
-.terminal-entry { font-family: "DejaVu Sans", sans-serif; color: #e6edf7; }
-.terminal-entry label.entry-symbol {
-  min-width: 56px; min-height: 56px; margin-bottom: 14px;
-  border: 1px solid #5779b0; border-radius: 15px;
-  background: linear-gradient(150deg, #243551, #162133);
-  box-shadow: 0 8px 28px rgba(112, 161, 245, .16);
-  color: #85afff; font-family: monospace; font-size: 21px; font-weight: bold;
+.terminal-entry {
+  font-family: "DejaVu Sans", sans-serif;
+  color: #e6edf7;
+  padding: 26px 32px 22px;
+  border-radius: 22px;
+  border: 1px solid rgba(155, 114, 203, .30);
+  background: linear-gradient(155deg, rgba(22, 34, 54, .88), rgba(20, 26, 46, .92) 55%, rgba(13, 19, 32, .94));
+  box-shadow: 0 20px 52px rgba(4, 9, 22, .48), 0 0 36px rgba(66, 133, 244, .14), inset 0 1px 0 rgba(168, 199, 250, .18);
 }
-.terminal-entry label.entry-title { font-size: 21px; font-weight: 700; color: #e6edf7; }
-.terminal-entry label.entry-description { margin: 9px 0 18px; font-size: 14px; color: #a4b5cd; }
+.terminal-entry label.entry-symbol {
+  min-width: 64px; min-height: 64px; margin-bottom: 12px;
+  border: 1px solid rgba(138, 180, 248, .50); border-radius: 18px;
+  background: linear-gradient(145deg, #253d68, #282452 60%, #192238);
+  box-shadow: 0 10px 30px rgba(66, 133, 244, .30), 0 0 28px rgba(155, 114, 203, .24), inset 0 1px 0 rgba(255, 255, 255, .20);
+  color: #c4d7ff; font-family: monospace; font-size: 22px; font-weight: bold;
+}
+.terminal-entry label.entry-kicker {
+  margin-bottom: 6px; padding: 2px 10px; border-radius: 999px;
+  border: 1px solid rgba(138, 180, 248, .30);
+  background: linear-gradient(90deg, rgba(66, 133, 244, .18), rgba(155, 114, 203, .18), rgba(217, 101, 112, .12));
+  color: #c4b5fd; font-size: 10px; font-weight: 700; letter-spacing: 1.4px;
+}
+.terminal-entry label.entry-title { font-size: 22px; font-weight: 700; color: #f1f5ff; }
+.terminal-entry label.entry-description { margin: 8px 0 20px; font-size: 14px; color: #a8b9d2; }
 .terminal-entry button {
-  min-height: 32px; padding: 0 14px; background: #2c394e;
-  border: 1px solid #344762; border-radius: 9px; color: #e6edf7;
+  min-height: 36px; padding: 0 16px;
+  background: rgba(38, 52, 76, .84);
+  border: 1px solid rgba(138, 180, 248, .24); border-radius: 11px; color: #e6edf7;
   box-shadow: none;
 }
 .terminal-entry button label { font-size: 13px; font-weight: 600; color: inherit; }
-.terminal-entry button.entry-primary { color: #85afff; background: #1e304b; border-color: #5779b0; }
-.terminal-entry button:hover { background: #354c70; border-color: #7095cd; }
+.terminal-entry button.entry-primary {
+  color: #f0f5ff;
+  background: linear-gradient(135deg, rgba(66, 133, 244, .42), rgba(155, 114, 203, .36));
+  border-color: rgba(138, 180, 248, .62);
+  box-shadow: 0 6px 22px rgba(66, 133, 244, .28), inset 0 1px 0 rgba(255, 255, 255, .18);
+}
+.terminal-entry button:hover {
+  background: rgba(54, 74, 108, .92);
+  border-color: rgba(138, 180, 248, .55);
+  box-shadow: 0 6px 18px rgba(66, 133, 244, .22);
+}
+.terminal-entry button.entry-primary:hover {
+  background: linear-gradient(135deg, rgba(66, 133, 244, .56), rgba(155, 114, 203, .50), rgba(217, 101, 112, .32));
+  border-color: rgba(196, 181, 253, .75);
+  box-shadow: 0 8px 26px rgba(66, 133, 244, .36), 0 0 20px rgba(155, 114, 203, .28);
+}
 .terminal-entry button:active { background: #243958; }
 .terminal-entry button:focus-visible { outline: 2px solid #85afff; outline-offset: 2px; }
-.terminal-entry .entry-shortcuts { margin-top: 22px; padding-top: 16px; border-top: 1px solid #25354d; }
+.terminal-entry .entry-shortcuts { margin-top: 20px; padding-top: 15px; border-top: 1px solid rgba(138, 180, 248, .18); }
 .terminal-entry .entry-shortcuts label { font-size: 12px; color: #a4b5cd; }
 .terminal-entry .entry-shortcuts label.entry-key {
   padding: 1px 6px; font-family: monospace; font-size: 11px;
-  border-radius: 4px; border: 1px solid #2b3c55; background: #141f30;
+  border-radius: 5px; border: 1px solid rgba(138, 180, 248, .24); background: rgba(16, 26, 44, .82);
+}
+.terminal-entry checkbutton.entry-startup-toggle {
+  margin-top: 16px; padding: 4px 12px; border-radius: 999px;
+  border: 1px solid rgba(138, 180, 248, .22);
+  background: rgba(17, 27, 45, .66);
+  color: #a4b5cd; font-size: 12px;
+}
+.terminal-entry checkbutton.entry-startup-toggle:hover {
+  border-color: rgba(138, 180, 248, .52);
+  color: #e6edf7;
 }
 .shell-block-composer.terminal-toolbar {
     min-height: 0;

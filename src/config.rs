@@ -827,6 +827,8 @@ pub struct Config {
     pub(crate) block_history_compress: bool,
     /// Compact (denser) block-mode spacing, matching Warp's compact density.
     pub(crate) block_compact: bool,
+    /// Show the startup welcome screen when opening the application.
+    pub(crate) show_welcome_on_startup: bool,
     pub(crate) eva_companion_enabled: bool,
     pub(crate) ascii_organism_enabled: bool,
     /// Optional gentle breaks; one foreground clock for the whole window.
@@ -982,6 +984,7 @@ impl Config {
             block_history_path: None,
             block_history_compress: true,
             block_compact: false,
+            show_welcome_on_startup: true,
             eva_companion_enabled: false,
             ascii_organism_enabled: false,
             ascii_organism_care_enabled: false,
@@ -1395,6 +1398,7 @@ struct FileConfig {
     block_history_path: Option<String>,
     block_history_compress: Option<bool>,
     block_compact: Option<bool>,
+    show_welcome_on_startup: Option<bool>,
     eva_companion_enabled: Option<bool>,
     ascii_organism_enabled: Option<bool>,
     ascii_organism_care_enabled: Option<bool>,
@@ -1591,6 +1595,9 @@ fn file_config_from_table(table: &toml::Table) -> FileConfig {
             .get("block_history_compress")
             .and_then(|v| v.as_bool()),
         block_compact: table.get("block_compact").and_then(|v| v.as_bool()),
+        show_welcome_on_startup: table
+            .get("show_welcome_on_startup")
+            .and_then(|v| v.as_bool()),
         eva_companion_enabled: table.get("eva_companion_enabled").and_then(|v| v.as_bool()),
         ascii_organism_enabled: table
             .get("ascii_organism_enabled")
@@ -2159,6 +2166,9 @@ fn resolve_file_config(fc: FileConfig) -> (Config, Vec<Theme>, KeybindingMap) {
     }
     .or(fc.block_compact)
     .unwrap_or(false);
+    let show_welcome_on_startup = env_bool("ANVIL_SHOW_WELCOME_ON_STARTUP")
+        .or(fc.show_welcome_on_startup)
+        .unwrap_or(true);
     let shell = resolve_setting_text(env_string("ANVIL_SHELL"), fc.shell, MAX_CONFIG_PATH_BYTES);
     let startup_commands =
         resolve_setting_text(None, fc.startup_commands, MAX_STARTUP_COMMANDS_BYTES);
@@ -2280,6 +2290,7 @@ fn resolve_file_config(fc: FileConfig) -> (Config, Vec<Theme>, KeybindingMap) {
         block_history_path,
         block_history_compress,
         block_compact,
+        show_welcome_on_startup,
         eva_companion_enabled,
         ascii_organism_enabled,
         ascii_organism_care_enabled,

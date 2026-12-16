@@ -183,6 +183,19 @@ impl AppModel {
         self.show_toast("Block density updated.");
     }
 
+    pub(crate) fn apply_settings_show_welcome_on_startup(&mut self, enabled: bool) {
+        if self.safe_mode {
+            return;
+        }
+        self.config.borrow_mut().show_welcome_on_startup = enabled;
+        self.persist_config();
+        self.show_toast(if enabled {
+            "Welcome page enabled for app startup."
+        } else {
+            "Welcome page disabled for future app launches."
+        });
+    }
+
     pub(crate) fn apply_settings_command_history(&mut self, enabled: bool) {
         if self.safe_mode {
             self.show_toast("Command history is disabled in safe mode.");

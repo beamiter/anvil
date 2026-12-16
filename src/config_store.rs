@@ -843,6 +843,10 @@ fn apply_config_to_table(config: &Config, table: &mut toml::Table) {
         toml::Value::Boolean(config.block_compact),
     );
     table.insert(
+        "show_welcome_on_startup".into(),
+        toml::Value::Boolean(config.show_welcome_on_startup),
+    );
+    table.insert(
         "eva_companion_enabled".into(),
         toml::Value::Boolean(config.eva_companion_enabled),
     );
@@ -1653,6 +1657,7 @@ fn validate_table(path: &Path, table: &toml::Table) -> ConfigValidationReport {
         "block_history_compress",
         "ui_font_size_absolute",
         "block_compact",
+        "show_welcome_on_startup",
         "eva_companion_enabled",
         "ascii_organism_enabled",
         "ascii_organism_care_enabled",
@@ -1742,6 +1747,7 @@ fn validate_table(path: &Path, table: &toml::Table) -> ConfigValidationReport {
         "block_history_compress",
         "ui_font_size_absolute",
         "block_compact",
+        "show_welcome_on_startup",
         "allow_remote_clipboard_write",
         "sidebar_visible",
         "agent_workspace_enabled",

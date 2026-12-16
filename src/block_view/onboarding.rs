@@ -22,10 +22,160 @@ struct Welcome {
     panel: gtk::Box,
     shortcuts: gtk::Box,
     observer: gtk::DrawingArea,
+    startup_toggle: Option<gtk::CheckButton>,
     collapsed: Cell<bool>,
+    aura_phase: Rc<Cell<f64>>,
+    aura_start_us: Rc<Cell<Option<i64>>>,
+    aura_tick_active: Rc<Cell<bool>>,
+    aura_visible: Rc<Cell<bool>>,
+}
+
+/// Paint a Gemini-inspired multi-lobe breathing glow aura, sweeping halo ring,
+/// and subtle starlight sparkles onto the full-pane backdrop DrawingArea.
+fn paint_gemini_aura(cr: &gtk::cairo::Context, width: f64, height: f64, phase: f64) {
+    if width <= 1.0 || height <= 1.0 {
+        return;
+    }
+    let cx = width * 0.5;
+    let cy = height * 0.48;
+    let scale = (width.min(height) / 560.0).clamp(0.55, 1.45);
+    let breath = 0.5 + 0.5 * (phase * 0.85).sin();
+
+    let draw_orb = |ox: f64, oy: f64, radius: f64, r: f64, g: f64, b: f64, peak_a: f64| {
+        let grad = gtk::cairo::RadialGradient::new(ox, oy, 0.0, ox, oy, radius);
+        grad.add_color_stop_rgba(0.0, r, g, b, peak_a);
+        grad.add_color_stop_rgba(0.45, r, g, b, peak_a * 0.42);
+        grad.add_color_stop_rgba(1.0, r, g, b, 0.0);
+        let _ = cr.set_source(&grad);
+        cr.arc(ox, oy, radius, 0.0, std::f64::consts::TAU);
+        let _ = cr.fill();
+    };
+
+    // 1. Gemini Sapphire Blue -> Luminous Sky orb
+    let orb1_x = cx + (-106.0 * (phase * 0.62).cos() - 28.0) * scale;
+    let orb1_y = cy + (-56.0 * (phase * 0.48).sin() - 22.0) * scale;
+    let orb1_r = (210.0 + 36.0 * (phase * 0.72).sin()) * scale;
+    draw_orb(orb1_x, orb1_y, orb1_r, 0.259, 0.522, 0.957, 0.22 + 0.09 * breath);
+
+    // 2. Nebula Violet / Amethyst orb
+    let orb2_x = cx + (112.0 * (phase * 0.53 + 1.8).cos() + 24.0) * scale;
+    let orb2_y = cy + (-40.0 * (phase * 0.67 + 0.9).sin() - 10.0) * scale;
+    let orb2_r = (205.0 + 34.0 * (phase * 0.64 + 1.5).sin()) * scale;
+    draw_orb(orb2_x, orb2_y, orb2_r, 0.608, 0.447, 0.796, 0.21 + 0.08 * (1.0 - breath));
+
+    // 3. Warm Gemini Rose / Coral orb
+    let orb3_x = cx + (74.0 * (phase * 0.46 + 3.4).sin()) * scale;
+    let orb3_y = cy + (68.0 + 26.0 * (phase * 0.74 + 2.2).cos()) * scale;
+    let orb3_r = (176.0 + 28.0 * (phase * 0.81 + 2.6).sin()) * scale;
+    draw_orb(orb3_x, orb3_y, orb3_r, 0.851, 0.396, 0.439, 0.14 + 0.07 * breath);
+
+    // 4. Electric Cyan core bloom behind the central emblem
+    let core_r = (158.0 + 30.0 * breath) * scale;
+    draw_orb(
+        cx,
+        cy - 24.0 * scale,
+        core_r,
+        0.220,
+        0.741,
+        0.973,
+        0.13 + 0.08 * breath,
+    );
+
+    // 5. Sweeping iridescent Gemini breathing halo ring
+    let ring_r = (205.0 + 12.0 * breath) * scale;
+    let segments = 64usize;
+    let base_angle = phase * 0.38;
+    cr.set_line_width(1.6 * scale);
+    let palette = [
+        (0.259, 0.522, 0.957), // Sapphire Blue
+        (0.220, 0.741, 0.973), // Luminous Cyan
+        (0.608, 0.447, 0.796), // Nebula Violet
+        (0.851, 0.396, 0.439), // Gemini Rose
+    ];
+    for i in 0..segments {
+        let f0 = i as f64 / segments as f64;
+        let f1 = (i + 1) as f64 / segments as f64;
+        let a0 = base_angle + f0 * std::f64::consts::TAU;
+        let a1 = base_angle + f1 * std::f64::consts::TAU + 0.015;
+        let p = f0 * palette.len() as f64;
+        let idx = (p.floor() as usize) % palette.len();
+        let next = (idx + 1) % palette.len();
+        let frac = p - p.floor();
+        let r = palette[idx].0 * (1.0 - frac) + palette[next].0 * frac;
+        let g = palette[idx].1 * (1.0 - frac) + palette[next].1 * frac;
+        let b = palette[idx].2 * (1.0 - frac) + palette[next].2 * frac;
+        let shimmer = 0.5 + 0.5 * (f0 * std::f64::consts::TAU * 2.0 + phase * 1.1).sin();
+        let alpha = (0.08 + 0.16 * shimmer) * (0.75 + 0.25 * breath);
+        cr.set_source_rgba(r, g, b, alpha);
+        cr.arc(cx, cy, ring_r, a0, a1);
+        let _ = cr.stroke();
+    }
+
+    // 6. Delicate 4-point Gemini starlight sparkles around the hero
+    let sparkles = [
+        (-228.0, -118.0, 5.5, 0.0, 0.659, 0.780, 0.980),
+        (232.0, -102.0, 6.2, 1.7, 0.769, 0.710, 0.992),
+        (-248.0, 82.0, 4.4, 3.1, 0.490, 0.827, 0.988),
+        (240.0, 94.0, 5.0, 4.5, 0.961, 0.722, 0.761),
+        (18.0, -172.0, 4.0, 2.3, 0.910, 0.941, 0.996),
+    ];
+    for (dx, dy, size, offset, r, g, b) in sparkles {
+        let twinkle = 0.5 + 0.5 * (phase * 1.55 + offset).sin();
+        let sx = cx + dx * scale;
+        let sy = cy + dy * scale;
+        let sr = size * scale * (0.78 + 0.32 * twinkle);
+        let alpha = 0.20 + 0.58 * twinkle;
+        cr.set_source_rgba(r, g, b, alpha);
+        cr.move_to(sx, sy - sr);
+        cr.curve_to(sx, sy - sr * 0.22, sx + sr * 0.22, sy, sx + sr, sy);
+        cr.curve_to(sx + sr * 0.22, sy, sx, sy + sr * 0.22, sx, sy + sr);
+        cr.curve_to(sx, sy + sr * 0.22, sx - sr * 0.22, sy, sx - sr, sy);
+        cr.curve_to(sx - sr * 0.22, sy, sx, sy - sr * 0.22, sx, sy - sr);
+        cr.close_path();
+        let _ = cr.fill();
+    }
 }
 
 impl Welcome {
+    fn sync_aura_animation(&self, expanded: bool) {
+        self.aura_visible.set(expanded);
+        let animate = expanded
+            && self.observer.is_mapped()
+            && self.observer.settings().is_gtk_enable_animations();
+        if !animate {
+            self.aura_start_us.set(None);
+            if expanded {
+                self.observer.queue_draw();
+            }
+            return;
+        }
+        if self.aura_tick_active.replace(true) {
+            return;
+        }
+        let phase = self.aura_phase.clone();
+        let start_us = self.aura_start_us.clone();
+        let active = self.aura_tick_active.clone();
+        let visible = self.aura_visible.clone();
+        self.observer.add_tick_callback(move |area, clock| {
+            if !visible.get() || !area.is_mapped() || !area.settings().is_gtk_enable_animations() {
+                active.set(false);
+                start_us.set(None);
+                return glib::ControlFlow::Break;
+            }
+            let now = clock.frame_time();
+            let origin = match start_us.get() {
+                Some(t) => t,
+                None => {
+                    start_us.set(Some(now));
+                    now
+                }
+            };
+            let elapsed = ((now - origin).max(0) as f64) / 1_000_000.0;
+            phase.set(0.85 + elapsed);
+            area.queue_draw();
+            glib::ControlFlow::Continue
+        });
+    }
     fn sync_shortcuts(&self, map: &KeybindingMap) {
         while let Some(child) = self.shortcuts.first_child() {
             self.shortcuts.remove(&child);
@@ -171,12 +321,16 @@ impl BlockOnboardingInner {
         let expanded = eligible && self.welcome.get().is_some_and(Welcome::fits);
         if let Some(welcome) = self.welcome.get() {
             welcome.layer.set_visible(expanded);
-            if self.phase.get() == BlockOnboardingPhase::Dismissed || welcome.collapsed.get() {
+            if self.phase.get() == BlockOnboardingPhase::Dismissed
+                || self.phase.get() == BlockOnboardingPhase::Disabled
+                || welcome.collapsed.get()
+            {
                 welcome.observer.set_visible(false);
             }
             welcome
                 .observer
                 .set_opacity(if expanded { 1.0 } else { 0.0 });
+            welcome.sync_aura_animation(expanded);
         }
         self.card.set_visible(eligible && !expanded);
     }
@@ -219,15 +373,39 @@ impl BlockOnboarding {
         }
     }
 
+    /// Permanently disable onboarding/welcome for non-startup panes or when the
+    /// user disabled the startup welcome page.
+    pub(crate) fn disable(&self) {
+        self.inner.phase.set(BlockOnboardingPhase::Disabled);
+        self.sync_visibility();
+    }
+
     /// Install a separate non-measuring layer. The compact status remains
     /// pointer-transparent and the live prompt keeps the keyboard throughout.
+    #[allow(dead_code)]
     pub(super) fn install_welcome(
         &self,
         map: &KeybindingMap,
         focus: impl Fn() + 'static,
         dispatch: impl Fn(&gtk::Button, Action) + 'static,
     ) {
-        if self.inner.welcome.get().is_some() {
+        self.install_welcome_with_startup_toggle(map, true, None::<fn(bool)>, focus, dispatch);
+    }
+
+    /// Install the startup welcome layer with an optional live-persisted
+    /// "Show welcome page on startup" checkbox.
+    pub(super) fn install_welcome_with_startup_toggle(
+        &self,
+        map: &KeybindingMap,
+        show_welcome_by_default: bool,
+        on_toggle_default: Option<impl Fn(bool) + 'static>,
+        focus: impl Fn() + 'static,
+        dispatch: impl Fn(&gtk::Button, Action) + 'static,
+    ) {
+        if let Some(welcome) = self.inner.welcome.get() {
+            if let Some(toggle) = welcome.startup_toggle.as_ref() {
+                toggle.set_active(show_welcome_by_default);
+            }
             self.sync_shortcuts(map);
             return;
         }
@@ -246,6 +424,11 @@ impl BlockOnboarding {
         symbol.add_css_class("entry-symbol");
         symbol.set_halign(gtk::Align::Center);
         panel.append(&symbol);
+        let kicker = gtk::Label::new(Some("✦  ANVIL TERMINAL"));
+        kicker.set_accessible_role(gtk::AccessibleRole::Presentation);
+        kicker.add_css_class("entry-kicker");
+        kicker.set_halign(gtk::Align::Center);
+        panel.append(&kicker);
         let title = gtk::Label::new(Some("Start a terminal session"));
         title.add_css_class("entry-title");
         panel.append(&title);
@@ -255,7 +438,7 @@ impl BlockOnboarding {
         description.set_justify(gtk::Justification::Center);
         description.add_css_class("entry-description");
         panel.append(&description);
-        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         actions.set_halign(gtk::Align::Center);
         let use_shell = gtk::Button::with_label("Use this shell");
         use_shell.add_css_class("entry-primary");
@@ -288,10 +471,38 @@ impl BlockOnboarding {
         shortcuts.set_halign(gtk::Align::Center);
         panel.append(&shortcuts);
 
+        let startup_toggle = on_toggle_default.map(|on_toggle| {
+            let toggle = gtk::CheckButton::with_label("Show welcome page on startup");
+            toggle.set_active(show_welcome_by_default);
+            toggle.set_focus_on_click(false);
+            toggle.set_halign(gtk::Align::Center);
+            toggle.add_css_class("entry-startup-toggle");
+            toggle.connect_toggled(move |button| {
+                on_toggle(button.is_active());
+            });
+            panel.append(&toggle);
+            toggle
+        });
+
         let welcome = self.inner.welcome.get_or_init(|| {
+            let aura_phase = Rc::new(Cell::new(0.85_f64));
+            let aura_start_us = Rc::new(Cell::new(None));
+            let aura_tick_active = Rc::new(Cell::new(false));
+            let aura_visible = Rc::new(Cell::new(false));
+
             let observer = gtk::DrawingArea::new();
             observer.add_css_class("entry-glow");
             observer.set_can_target(false);
+            let draw_phase = aura_phase.clone();
+            observer.set_draw_func(move |_, cr, width, height| {
+                paint_gemini_aura(cr, f64::from(width), f64::from(height), draw_phase.get());
+            });
+            let weak_map = Rc::downgrade(&self.inner);
+            observer.connect_map(move |_| {
+                if let Some(inner) = weak_map.upgrade() {
+                    inner.sync_visibility();
+                }
+            });
             let weak = Rc::downgrade(&self.inner);
             observer.connect_resize(move |_, _, _| {
                 // Reflow the sibling overlays outside the allocation pass.
@@ -312,7 +523,12 @@ impl BlockOnboarding {
                 panel,
                 shortcuts,
                 observer,
+                startup_toggle,
                 collapsed: Cell::default(),
+                aura_phase,
+                aura_start_us,
+                aura_tick_active,
+                aura_visible,
             }
         });
         welcome.sync_shortcuts(map);

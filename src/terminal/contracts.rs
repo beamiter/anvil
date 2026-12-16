@@ -14,6 +14,10 @@ use std::rc::Rc;
 pub struct InitialCommands(pub(super) Vec<String>);
 
 impl InitialCommands {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub(crate) fn from_config(configured: Option<&str>) -> Self {
         let commands = configured
             .into_iter()

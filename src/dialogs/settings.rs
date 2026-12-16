@@ -1844,6 +1844,7 @@ pub(crate) struct SettingsValues {
     pub(crate) scrollback: f64,
     pub(crate) terminal_mode: u32,
     pub(crate) block_compact: bool,
+    pub(crate) show_welcome_on_startup: bool,
     pub(crate) command_history: bool,
     pub(crate) eva_companion_enabled: bool,
     pub(crate) ascii_organism_enabled: bool,
@@ -1999,6 +2000,7 @@ pub(crate) enum SettingsMsg {
     Scrollback(f64),
     TerminalMode(u32),
     BlockCompact(bool),
+    ShowWelcomeOnStartup(bool),
     CommandHistory(bool),
     EvaCompanion(bool),
     AsciiOrganism(bool),
@@ -2045,6 +2047,7 @@ pub(crate) enum SettingsOutput {
     Scrollback(u32),
     TerminalMode(usize),
     BlockCompact(bool),
+    ShowWelcomeOnStartup(bool),
     CommandHistory(bool),
     EvaCompanion(bool),
     AsciiOrganism(bool),
@@ -2247,6 +2250,17 @@ impl Component for SettingsModel {
                         set_sensitive: !model.values.safe_mode,
                         connect_active_notify[sender] => move |row| {
                             sender.input(SettingsMsg::BlockCompact(row.is_active()));
+                        },
+                    },
+
+                    #[name(show_welcome_row)]
+                    adw::SwitchRow {
+                        set_title: "Welcome Page on Startup",
+                        set_subtitle: "Show the startup welcome page once when opening Anvil",
+                        set_active: model.values.show_welcome_on_startup,
+                        set_sensitive: !model.values.safe_mode,
+                        connect_active_notify[sender] => move |row| {
+                            sender.input(SettingsMsg::ShowWelcomeOnStartup(row.is_active()));
                         },
                     },
 
@@ -2618,6 +2632,12 @@ impl Component for SettingsModel {
                     .block_compact_row
                     .set_sensitive(!self.values.safe_mode);
                 widgets
+                    .show_welcome_row
+                    .set_active(self.values.show_welcome_on_startup);
+                widgets
+                    .show_welcome_row
+                    .set_sensitive(!self.values.safe_mode);
+                widgets
                     .command_history_row
                     .set_active(self.values.command_history);
                 widgets
@@ -2753,6 +2773,10 @@ impl Component for SettingsModel {
             SettingsMsg::BlockCompact(enabled) => {
                 self.values.block_compact = enabled;
                 let _ = sender.output(SettingsOutput::BlockCompact(enabled));
+            }
+            SettingsMsg::ShowWelcomeOnStartup(enabled) => {
+                self.values.show_welcome_on_startup = enabled;
+                let _ = sender.output(SettingsOutput::ShowWelcomeOnStartup(enabled));
             }
             SettingsMsg::CommandHistory(enabled) => {
                 self.values.command_history = enabled;
@@ -3540,6 +3564,7 @@ mod tests {
                 scrollback: 5000.0,
                 terminal_mode: 0,
                 block_compact: false,
+                show_welcome_on_startup: true,
                 command_history: true,
                 eva_companion_enabled: false,
                 ascii_organism_enabled: false,

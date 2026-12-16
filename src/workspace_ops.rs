@@ -1294,6 +1294,10 @@ impl AppModel {
             }
         };
         let title_cwd = working_directory.clone();
+        let allow_startup_welcome = {
+            let pending = std::mem::replace(&mut self.startup_welcome_pending, false);
+            pending && command.is_none() && initial_commands.is_empty() && !self.safe_mode
+        };
         let mut pane = create_pane(
             &self.config,
             &self.kbmap,
@@ -1309,6 +1313,7 @@ impl AppModel {
             false,
             env_extra,
             shared_kind,
+            allow_startup_welcome,
             sender,
         );
         if let Some(CommandTab::Task { role, .. }) = &command {
@@ -1454,6 +1459,7 @@ impl AppModel {
                     match connection.checked_launch_argv() {
                         Ok(shell_argv) => {
                             let shell_argv = Rc::new(shell_argv);
+                            self.startup_welcome_pending = false;
                             let pane = create_pane(
                                 &self.config,
                                 &self.kbmap,
@@ -1469,6 +1475,7 @@ impl AppModel {
                                 true,
                                 Vec::new(),
                                 None,
+                                false,
                                 sender,
                             );
                             if restored_remote.is_none() {
@@ -1525,6 +1532,7 @@ impl AppModel {
                         "Restored working directory is unavailable; skipping its command replay"
                     );
                 }
+                self.startup_welcome_pending = false;
                 let pane = create_pane(
                     &self.config,
                     &self.kbmap,
@@ -1552,6 +1560,7 @@ impl AppModel {
                     external_cwd,
                     Vec::new(),
                     Some(SharedPaneKind::ConfiguredShell),
+                    false,
                     sender,
                 );
                 let widget = pane.widget();
@@ -2150,6 +2159,7 @@ impl AppModel {
         // resumable session ids, and Agent observations. Keep them on the Block
         // backend even when the local compatibility backend is configured.
         let mode = TerminalMode::Block;
+        self.startup_welcome_pending = false;
         let pane = create_pane(
             &self.config,
             &self.kbmap,
@@ -2165,6 +2175,7 @@ impl AppModel {
             true,
             Vec::new(),
             None,
+            false,
             sender,
         );
         let holder = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -2326,6 +2337,7 @@ impl AppModel {
         let new_pane_id = self.next_pane_id;
         self.next_pane_id += 1;
         let mode = TerminalMode::Block;
+        self.startup_welcome_pending = false;
         let pane = create_pane(
             &self.config,
             &self.kbmap,
@@ -2341,6 +2353,7 @@ impl AppModel {
             true,
             Vec::new(),
             None,
+            false,
             sender,
         );
         if pane.terminal.term_view().is_some() {
@@ -3057,6 +3070,7 @@ impl AppModel {
         self.next_id += 1;
         let pane_id = self.next_pane_id;
         self.next_pane_id += 1;
+        self.startup_welcome_pending = false;
         let pane = create_pane(
             &self.config,
             &self.kbmap,
@@ -3072,6 +3086,7 @@ impl AppModel {
             false,
             Vec::new(),
             Some(SharedPaneKind::ConfiguredShell),
+            false,
             sender,
         );
         let holder = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -3310,6 +3325,7 @@ impl AppModel {
         let keybindings = self.kbmap.clone();
         let organism_hub = self.organism_hub.clone();
         let shell_argv = self.shell_argv.clone();
+        self.startup_welcome_pending = false;
         let split = prepare_then_commit(
             || {
                 let pane = create_pane(
@@ -3327,6 +3343,7 @@ impl AppModel {
                     false,
                     Vec::new(),
                     Some(SharedPaneKind::ConfiguredShell),
+                    false,
                     sender,
                 );
                 if let Some(error) = pane.terminal.synchronous_launch_error() {

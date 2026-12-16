@@ -146,6 +146,7 @@ pub(crate) enum AppMsg {
     SettingsScrollback(u32),
     SettingsTerminalMode(usize),
     SettingsBlockCompact(bool),
+    SettingsShowWelcomeOnStartup(bool),
     SettingsCommandHistory(bool),
     SettingsEvaCompanion(bool),
     SettingsAsciiOrganism(bool),

@@ -532,6 +532,7 @@ struct AppModel {
     block_history_notice: gtk::Box,
     block_history_notice_label: gtk::Label,
     safe_mode: bool,
+    startup_welcome_pending: bool,
     dyn_css: gtk::CssProvider,
     search: Controller<search::SearchModel>,
     tab_filter_control: Controller<sidebar::TabFilterModel>,
@@ -716,6 +717,7 @@ fn create_pane(
     cwd_external: bool,
     env_extra: Vec<(String, String)>,
     shared_kind: Option<SharedPaneKind<'_>>,
+    allow_startup_welcome: bool,
     sender: &ComponentSender<AppModel>,
 ) -> Pane {
     // New Block panes use the existing native retained command-card backend.
@@ -820,9 +822,18 @@ fn create_pane(
                 .forward(sender.input_sender(), forward);
             if let Some(view) = controller.model().term_view() {
                 let launcher = sender.clone();
-                view.set_menu_keybindings(keybindings.clone(), move |_, action| {
-                    launcher.input(AppMsg::Action(action));
-                });
+                let toggle_sender = sender.clone();
+                view.set_menu_keybindings(
+                    keybindings.clone(),
+                    allow_startup_welcome,
+                    config.borrow().show_welcome_on_startup,
+                    move |enabled| {
+                        toggle_sender.input(AppMsg::SettingsShowWelcomeOnStartup(enabled));
+                    },
+                    move |_, action| {
+                        launcher.input(AppMsg::Action(action));
+                    },
+                );
                 organism_hub.attach_ascii_organism_to_view(&view, cwd_external);
             }
             TermCtl::Block(controller)
@@ -1496,6 +1507,7 @@ impl SimpleComponent for AppModel {
                         .terminal_mode_for_save()
                         .presentation_index(),
                     block_compact: config.borrow().block_compact,
+                    show_welcome_on_startup: config.borrow().show_welcome_on_startup,
                     command_history: config.borrow().command_history_enabled,
                     eva_companion_enabled: config.borrow().eva_companion_enabled,
                     ascii_organism_enabled: config.borrow().ascii_organism_enabled,
@@ -1551,6 +1563,9 @@ impl SimpleComponent for AppModel {
                 }
                 dialogs::settings::SettingsOutput::BlockCompact(enabled) => {
                     AppMsg::SettingsBlockCompact(enabled)
+                }
+                dialogs::settings::SettingsOutput::ShowWelcomeOnStartup(enabled) => {
+                    AppMsg::SettingsShowWelcomeOnStartup(enabled)
                 }
                 dialogs::settings::SettingsOutput::CommandHistory(enabled) => {
                     AppMsg::SettingsCommandHistory(enabled)
@@ -1864,6 +1879,7 @@ impl SimpleComponent for AppModel {
             &ai_paned,
             &sender,
         );
+        let startup_welcome_pending = !init.safe_mode && config.borrow().show_welcome_on_startup;
         let mut model = AppModel {
             config,
             organism_hub,
@@ -1914,6 +1930,7 @@ impl SimpleComponent for AppModel {
             block_history_notice: history_notice.bar,
             block_history_notice_label: history_notice.label,
             safe_mode: init.safe_mode,
+            startup_welcome_pending,
             dyn_css,
             search,
             tab_filter_control,
@@ -3080,6 +3097,9 @@ impl SimpleComponent for AppModel {
             AppMsg::SettingsScrollback(lines) => self.apply_settings_scrollback(lines),
             AppMsg::SettingsTerminalMode(mode) => self.apply_settings_terminal_mode(mode),
             AppMsg::SettingsBlockCompact(enabled) => self.apply_settings_block_compact(enabled),
+            AppMsg::SettingsShowWelcomeOnStartup(enabled) => {
+                self.apply_settings_show_welcome_on_startup(enabled)
+            }
             AppMsg::SettingsCommandHistory(enabled) => self.apply_settings_command_history(enabled),
             AppMsg::SettingsEvaCompanion(enabled) => {
                 self.config.borrow_mut().eva_companion_enabled = enabled;
