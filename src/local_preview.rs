@@ -123,25 +123,11 @@ fn shared_text_at(document: &gtk4::TextView, x: f64, y: f64) -> Option<(String, 
     None
 }
 
-fn has_selection(widget: &gtk4::Widget) -> bool {
-    if let Some(text) = widget.downcast_ref::<gtk4::TextView>() {
-        return text.buffer().has_selection();
-    }
-    #[cfg(anvil_legacy_renderer)]
-    if let Some(terminal) = widget.downcast_ref::<vte4::Terminal>() {
-        return terminal.has_selection();
-    }
-    false
-}
-
-fn hit(window: &gtk4::Widget, x: f64, y: f64, plain: bool) -> Option<PreviewHit> {
+fn hit(window: &gtk4::Widget, x: f64, y: f64) -> Option<PreviewHit> {
     let mut picked = window.pick(x, y, gtk4::PickFlags::DEFAULT)?;
     loop {
         #[cfg(anvil_shared_terminal)]
         if let Some(document) = picked.downcast_ref::<gtk4::TextView>() {
-            if plain && has_selection(&picked) {
-                return None;
-            }
             let point =
                 window.compute_point(document, &gtk4::graphene::Point::new(x as f32, y as f32))?;
             let (text, byte) = shared_text_at(document, point.x().into(), point.y().into())?;
@@ -151,7 +137,7 @@ fn hit(window: &gtk4::Widget, x: f64, y: f64, plain: bool) -> Option<PreviewHit>
         }
         #[cfg(anvil_legacy_renderer)]
         if let Some(terminal) = picked.downcast_ref::<vte4::Terminal>() {
-            return native_hit(window, terminal, x, y, plain);
+            return native_hit(window, terminal, x, y);
         }
         picked = picked.parent()?;
     }
@@ -163,18 +149,14 @@ fn native_hit(
     terminal: &vte4::Terminal,
     x: f64,
     y: f64,
-    plain: bool,
 ) -> Option<PreviewHit> {
-    if !host_owns_click(terminal) || (plain && terminal.has_selection()) {
+    if !host_owns_click(terminal) {
         return None;
     }
     let point = window.compute_point(terminal, &gtk4::graphene::Point::new(x as f32, y as f32))?;
     // Explicit hyperlinks and the existing URL matcher take priority; never
     // reinterpret a refused remote OSC8 label as a local path.
     let explicit = terminal.check_hyperlink_at(point.x().into(), point.y().into());
-    if plain && explicit.is_some() {
-        return None;
-    }
     let reference = if explicit.is_none() {
         crate::vte_reference::hit(terminal, point.x().into(), point.y().into())
     } else {
@@ -2299,25 +2281,19 @@ pub(crate) fn install(
     let click_state = state.clone();
     crate::vte_reference::click(
         window,
-        move |x, y| hit(&weak_window.upgrade()?, x, y, false),
+        move |x, y| hit(&weak_window.upgrade()?, x, y),
         move |(screen, target)| show_candidate(&click_ui, &click_state, &screen, target),
     );
     let weak_window = window.downgrade();
-    let click_ui = ui.clone();
-    let click_state = state.clone();
-    crate::vte_reference::observe_plain_click(
-        window,
-        move |x, y| hit(&weak_window.upgrade()?, x, y, true),
-        move |(screen, target)| {
-            let ui = click_ui.clone();
-            let state = click_state.clone();
-            gtk4::glib::idle_add_local_once(move || {
-                if screen.is_mapped() && !has_selection(&screen) {
-                    show_candidate(&ui, &state, &screen, target);
-                }
-            });
-        },
-    );
+    crate::vte_reference::install_ctrl_hover(window, move |x, y| {
+        hit(&weak_window.upgrade()?, x, y).map(|(screen, target)| {
+            let label = jterm_core::review_input::safe_inline_display(
+                &target.path.display().to_string(),
+                160,
+            );
+            (screen, label)
+        })
+    });
     Box::new(move |path, source| {
         if state.restore.borrow().is_none() {
             *state.restore.borrow_mut() = Some((ui.capture)());

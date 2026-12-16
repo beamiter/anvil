@@ -4,12 +4,14 @@ In **Files**, right-click a single file in the local tree and choose
 **Preview file**. The sidebar reads that exact filename, including any
 literal colons.
 
-Left-click an unambiguous Unix path, relative path such as `src/App.tsx`, or
+Ctrl+left-click an unambiguous Unix path, relative path such as `src/App.tsx`, or
 common source filename such as `README.md` in an ordinary terminal or an
 embedded terminal's host-owned primary screen. The right inspector opens to
-**Local source preview**. Ctrl+left-click also selects a path. Confirm
-**Read local file** after checking which local path the terminal reference
-points to. Explicit OSC 8 links keep their existing click behavior.
+**Local source preview**. Holding Ctrl over a detected path shows a pointer
+cursor and preview tooltip; plain single-clicks remain ordinary terminal
+focus/selection gestures. Confirm **Read local file** after checking which local
+path the terminal reference points to. Explicit OSC 8 links keep their existing
+click behavior.
 
 Relative paths require an explicitly typed absolute local directory in the sidebar.
 Click **Prepare local target** to freeze the complete path, then separately
