@@ -1078,15 +1078,66 @@ window.anvil-font-sync toastoverlay toast button:hover {
   border:1px solid #283a54;
   background:#070d17;
 }
+.workspace-inspector .local-preview-md-code-header {
+  margin-bottom:2px;
+}
 .workspace-inspector label.local-preview-md-code-lang {
   font-size:8px;
   font-weight:600;
   color:#7f96b8;
 }
+.workspace-inspector button.local-preview-md-copy {
+  min-height:18px;
+  padding:1px 6px;
+  font-size:8.5px;
+}
 .workspace-inspector label.local-preview-md-code-text {
   font-family:"DejaVu Sans Mono",monospace;
   font-size:10px;
   color:#c8dcfa;
+}
+.workspace-inspector label.local-preview-md-task-done {
+  color:#7b8ea8;
+}
+.workspace-inspector .local-preview-md-table {
+  border:1px solid #283a54;
+  border-radius:6px;
+  background:#0a1220;
+  padding:4px;
+}
+.workspace-inspector label.local-preview-md-th {
+  font-size:9.5px;
+  font-weight:700;
+  color:#e4eefc;
+  padding:3px 7px;
+  background:#142136;
+}
+.workspace-inspector label.local-preview-md-td {
+  font-size:9.5px;
+  color:#c4d3e8;
+  padding:3px 7px;
+}
+.workspace-inspector .local-preview-outline {
+  border:1px solid #27374f;
+  border-radius:7px;
+  background:#0b1320;
+  padding:4px;
+}
+.workspace-inspector button.local-preview-outline-item {
+  min-height:20px;
+  padding:2px 6px;
+  border-color:transparent;
+  background:transparent;
+  color:#c6d5ec;
+}
+.workspace-inspector button.local-preview-outline-item:hover {
+  background:#1c2d4a;
+  border-color:#35507d;
+}
+.workspace-inspector label.local-preview-outline-line {
+  font-family:"DejaVu Sans Mono",monospace;
+  font-size:8.5px;
+  color:#7f96b8;
 }
 .workspace-inspector .local-preview-image-scroll {
   border:1px solid #27374f;

@@ -6,7 +6,8 @@ use crate::local_preview_content::{
 };
 use crate::preview_navigation::{match_background, ImageZoom, Occurrence, SourceMatches};
 use crate::preview_syntax::{
-    format_byte_size, parse_markdown_blocks, tokenize_line, Language, MdBlock, TokenKind,
+    extract_outline, format_byte_size, parse_markdown_blocks, parse_markdown_inlines,
+    tokenize_line_stateful, Language, LineLexState, MdBlock, MdInline, OutlineItem, TokenKind,
 };
 use crate::{local_preview_file, local_reference};
 use gtk4::prelude::*;
@@ -289,19 +290,25 @@ struct PreviewPanel {
     reload: gtk4::Button,
     wrap_toggle: gtk4::ToggleButton,
     markdown_toggle: gtk4::ToggleButton,
+    outline_toggle: gtk4::ToggleButton,
     copy_path: gtk4::Button,
     copy_text: gtk4::Button,
     copy_line: gtk4::Button,
+    outline_scroll: gtk4::ScrolledWindow,
+    outline_box: gtk4::Box,
     source_tools: gtk4::Box,
     line: gtk4::Entry,
     find: gtk4::ToggleButton,
     find_tools: gtk4::Box,
     find_query: gtk4::Entry,
     match_case: gtk4::CheckButton,
+    whole_word: gtk4::CheckButton,
     find_count: gtk4::Label,
     find_previous: gtk4::Button,
     find_next: gtk4::Button,
     matches: RefCell<SourceMatches>,
+    cached_source: RefCell<String>,
+    cached_outline: RefCell<Vec<OutlineItem>>,
     zoom_bar: gtk4::FlowBox,
     zoom: gtk4::DropDown,
     checker_toggle: gtk4::ToggleButton,
@@ -374,6 +381,99 @@ fn wrapped_label(text: &str) -> gtk4::Label {
         .wrap_mode(gtk4::pango::WrapMode::WordChar)
         .max_width_chars(36)
         .build()
+}
+
+fn md_wrapped_label(text: &str) -> gtk4::Label {
+    let mut plain = String::with_capacity(text.len());
+    let attrs = gtk4::pango::AttrList::new();
+    for inline in parse_markdown_inlines(text) {
+        let start = plain.len() as u32;
+        match inline {
+            MdInline::Plain(s) => plain.push_str(&s),
+            MdInline::Bold(s) => {
+                plain.push_str(&s);
+                let end = plain.len() as u32;
+                let mut attr = gtk4::pango::AttrInt::new_weight(gtk4::pango::Weight::Bold);
+                attr.set_start_index(start);
+                attr.set_end_index(end);
+                attrs.insert(attr);
+            }
+            MdInline::Italic(s) => {
+                plain.push_str(&s);
+                let end = plain.len() as u32;
+                let mut attr = gtk4::pango::AttrInt::new_style(gtk4::pango::Style::Italic);
+                attr.set_start_index(start);
+                attr.set_end_index(end);
+                attrs.insert(attr);
+            }
+            MdInline::Code(s) => {
+                plain.push_str(&s);
+                let end = plain.len() as u32;
+                let mut fam = gtk4::pango::AttrString::new_family("DejaVu Sans Mono");
+                fam.set_start_index(start);
+                fam.set_end_index(end);
+                attrs.insert(fam);
+                let mut fg = gtk4::pango::AttrColor::new_foreground(32000, 53000, 65535);
+                fg.set_start_index(start);
+                fg.set_end_index(end);
+                attrs.insert(fg);
+                let mut bg = gtk4::pango::AttrColor::new_background(5600, 9000, 14500);
+                bg.set_start_index(start);
+                bg.set_end_index(end);
+                attrs.insert(bg);
+            }
+            MdInline::Strike(s) => {
+                plain.push_str(&s);
+                let end = plain.len() as u32;
+                let mut attr = gtk4::pango::AttrInt::new_strikethrough(true);
+                attr.set_start_index(start);
+                attr.set_end_index(end);
+                attrs.insert(attr);
+            }
+        }
+    }
+    let lbl = gtk4::Label::builder()
+        .label(&plain)
+        .xalign(0.0)
+        .hexpand(true)
+        .wrap(true)
+        .wrap_mode(gtk4::pango::WrapMode::WordChar)
+        .selectable(true)
+        .build();
+    lbl.set_attributes(Some(&attrs));
+    lbl
+}
+
+fn highlighted_code_label(code: &str, lang_tag: &str) -> gtk4::Label {
+    let lbl = gtk4::Label::builder()
+        .label(code)
+        .xalign(0.0)
+        .selectable(true)
+        .build();
+    lbl.add_css_class("local-preview-md-code-text");
+    if let Some(lang) = Language::from_fence_tag(lang_tag) {
+        if code.len() <= 64_000 {
+            let attrs = gtk4::pango::AttrList::new();
+            let mut state = LineLexState::default();
+            let mut offset = 0usize;
+            for line in code.split('\n') {
+                for token in tokenize_line_stateful(line, lang, &mut state) {
+                    let [r, g, b] = token.kind.rgb();
+                    let mut fg = gtk4::pango::AttrColor::new_foreground(
+                        u16::from(r) * 257,
+                        u16::from(g) * 257,
+                        u16::from(b) * 257,
+                    );
+                    fg.set_start_index((offset + token.range.start) as u32);
+                    fg.set_end_index((offset + token.range.end) as u32);
+                    attrs.insert(fg);
+                }
+                offset += line.len() + 1;
+            }
+            lbl.set_attributes(Some(&attrs));
+        }
+    }
+    lbl
 }
 
 fn scroll_body() -> gtk4::ScrolledWindow {
@@ -512,6 +612,9 @@ impl PreviewPanel {
         let markdown_toggle = gtk4::ToggleButton::with_label("Rendered");
         markdown_toggle.set_tooltip_text(Some("Toggle inert rendered Markdown view"));
         markdown_toggle.set_visible(false);
+        let outline_toggle = gtk4::ToggleButton::with_label("Outline");
+        outline_toggle.set_tooltip_text(Some("Toggle document outline / symbols"));
+        outline_toggle.set_visible(false);
         let copy_path = gtk4::Button::with_label("Copy path");
         let copy_text = gtk4::Button::with_label("Copy text");
         copy_text.set_visible(false);
@@ -523,10 +626,22 @@ impl PreviewPanel {
         tools.append(&reload);
         tools.append(&wrap_toggle);
         tools.append(&markdown_toggle);
+        tools.append(&outline_toggle);
         tools.append(&copy_path);
         tools.append(&copy_text);
         tools.append(&copy_line);
         tools.set_visible(!from_terminal);
+
+        let outline_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        let outline_scroll = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .vscrollbar_policy(gtk4::PolicyType::Automatic)
+            .max_content_height(156)
+            .propagate_natural_height(true)
+            .child(&outline_box)
+            .visible(false)
+            .build();
+        outline_scroll.add_css_class("local-preview-outline");
 
         let source_tools = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
         let line = gtk4::Entry::builder()
@@ -560,9 +675,11 @@ impl PreviewPanel {
         let match_case = gtk4::CheckButton::with_label("Aa");
         match_case.set_tooltip_text(Some("Match case"));
         match_case.set_active(true);
+        let whole_word = gtk4::CheckButton::with_label("W");
+        whole_word.set_tooltip_text(Some("Match whole word"));
         let search_row = gtk4::FlowBox::builder()
             .min_children_per_line(1)
-            .max_children_per_line(4)
+            .max_children_per_line(5)
             .column_spacing(4)
             .row_spacing(4)
             .selection_mode(gtk4::SelectionMode::None)
@@ -570,6 +687,7 @@ impl PreviewPanel {
         search_row.append(&find_previous);
         search_row.append(&find_next);
         search_row.append(&match_case);
+        search_row.append(&whole_word);
         let find_count = wrapped_label("");
         find_count.add_css_class("dim-label");
         let find_tools = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
@@ -697,6 +815,7 @@ impl PreviewPanel {
         root.append(&read_status);
         root.append(&approval);
         root.append(&tools);
+        root.append(&outline_scroll);
         root.append(&source_tools);
         root.append(&find_tools);
         root.append(&zoom_bar);
@@ -720,19 +839,25 @@ impl PreviewPanel {
             reload,
             wrap_toggle,
             markdown_toggle,
+            outline_toggle,
             copy_path,
             copy_text,
             copy_line,
+            outline_scroll,
+            outline_box,
             source_tools,
             line,
             find,
             find_tools,
             find_query,
             match_case,
+            whole_word,
             find_count,
             find_previous,
             find_next,
             matches: RefCell::new(SourceMatches::default()),
+            cached_source: RefCell::new(String::new()),
+            cached_outline: RefCell::new(Vec::new()),
             zoom_bar,
             zoom,
             checker_toggle,
@@ -841,9 +966,8 @@ impl PreviewPanel {
             let shift = mods.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
             if ctrl {
                 if let Some(panel) = weak_press.upgrade() {
-                    if matches!(key, gtk4::gdk::Key::f | gtk4::gdk::Key::F)
-                        && panel.source_tools.is_visible()
-                    {
+                    let has_source = panel.loaded.get() && !panel.cached_source.borrow().is_empty();
+                    if matches!(key, gtk4::gdk::Key::f | gtk4::gdk::Key::F) && has_source {
                         if panel.markdown_toggle.is_active() {
                             panel.markdown_toggle.set_active(false);
                         }
@@ -852,9 +976,7 @@ impl PreviewPanel {
                         panel.find_query.select_region(0, -1);
                         return gtk4::glib::Propagation::Stop;
                     }
-                    if matches!(key, gtk4::gdk::Key::g | gtk4::gdk::Key::G)
-                        && panel.source_tools.is_visible()
-                    {
+                    if matches!(key, gtk4::gdk::Key::g | gtk4::gdk::Key::G) && has_source {
                         if panel.markdown_toggle.is_active() {
                             panel.markdown_toggle.set_active(false);
                         }
@@ -867,6 +989,38 @@ impl PreviewPanel {
                     {
                         panel.read();
                         return gtk4::glib::Propagation::Stop;
+                    }
+                }
+            }
+            if !ctrl {
+                if let Some(panel) = weak_press.upgrade() {
+                    if panel.zoom_bar.is_visible()
+                        && !panel.find_query.has_focus()
+                        && !panel.line.has_focus()
+                    {
+                        if matches!(
+                            key,
+                            gtk4::gdk::Key::plus | gtk4::gdk::Key::equal | gtk4::gdk::Key::KP_Add
+                        ) {
+                            let current = ImageZoom::OPTIONS
+                                .get(panel.zoom.selected() as usize)
+                                .copied()
+                                .unwrap_or_default();
+                            panel.zoom.set_selected(current.zoom_in().index() as u32);
+                            return gtk4::glib::Propagation::Stop;
+                        }
+                        if matches!(key, gtk4::gdk::Key::minus | gtk4::gdk::Key::KP_Subtract) {
+                            let current = ImageZoom::OPTIONS
+                                .get(panel.zoom.selected() as usize)
+                                .copied()
+                                .unwrap_or_default();
+                            panel.zoom.set_selected(current.zoom_out().index() as u32);
+                            return gtk4::glib::Propagation::Stop;
+                        }
+                        if matches!(key, gtk4::gdk::Key::_0 | gtk4::gdk::Key::KP_0) {
+                            panel.zoom.set_selected(ImageZoom::Fit.index() as u32);
+                            return gtk4::glib::Propagation::Stop;
+                        }
                     }
                 }
             }
@@ -931,7 +1085,7 @@ impl PreviewPanel {
             let Some(panel) = weak_click.upgrade() else {
                 return;
             };
-            if !panel.source_tools.is_visible() {
+            if !panel.source_tools.is_visible() || panel.text.buffer().has_selection() {
                 return;
             }
             let (_, by) = panel.text.window_to_buffer_coords(
@@ -982,6 +1136,89 @@ impl PreviewPanel {
                 }
             }
         });
+        let weak = Rc::downgrade(&panel);
+        panel.outline_toggle.connect_toggled(move |toggle| {
+            if let Some(panel) = weak.upgrade() {
+                panel.outline_scroll.set_visible(toggle.is_active());
+                if toggle.is_active() {
+                    panel.rebuild_outline_view();
+                }
+            }
+        });
+        // Double-click image toggles Fit <-> 100%.
+        let image_click = gtk4::GestureClick::new();
+        let weak_img_click = Rc::downgrade(&panel);
+        image_click.connect_released(move |_, n_press, _, _| {
+            if n_press != 2 {
+                return;
+            }
+            if let Some(panel) = weak_img_click.upgrade() {
+                let current = ImageZoom::OPTIONS
+                    .get(panel.zoom.selected() as usize)
+                    .copied()
+                    .unwrap_or_default();
+                panel
+                    .zoom
+                    .set_selected(current.toggle_fit_actual().index() as u32);
+            }
+        });
+        panel.image_scroll.add_controller(image_click);
+        // Ctrl+Scroll zooms image in/out smoothly.
+        let image_wheel =
+            gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
+        let weak_wheel = Rc::downgrade(&panel);
+        image_wheel.connect_scroll(move |ctrl, _, dy| {
+            if !ctrl
+                .current_event_state()
+                .contains(gtk4::gdk::ModifierType::CONTROL_MASK)
+            {
+                return gtk4::glib::Propagation::Proceed;
+            }
+            if let Some(panel) = weak_wheel.upgrade() {
+                let current = ImageZoom::OPTIONS
+                    .get(panel.zoom.selected() as usize)
+                    .copied()
+                    .unwrap_or_default();
+                let next = if dy < 0.0 {
+                    current.zoom_in()
+                } else {
+                    current.zoom_out()
+                };
+                panel.zoom.set_selected(next.index() as u32);
+                return gtk4::glib::Propagation::Stop;
+            }
+            gtk4::glib::Propagation::Proceed
+        });
+        panel.image_scroll.add_controller(image_wheel);
+        // Click-drag pans zoomed images.
+        let image_drag = gtk4::GestureDrag::new();
+        let drag_origin = Rc::new(Cell::new((0.0_f64, 0.0_f64)));
+        let drag_origin_begin = drag_origin.clone();
+        let weak_drag_begin = Rc::downgrade(&panel);
+        image_drag.connect_drag_begin(move |_, _, _| {
+            if let Some(panel) = weak_drag_begin.upgrade() {
+                drag_origin_begin.set((
+                    panel.image_scroll.hadjustment().value(),
+                    panel.image_scroll.vadjustment().value(),
+                ));
+            }
+        });
+        let weak_drag_update = Rc::downgrade(&panel);
+        image_drag.connect_drag_update(move |_, dx, dy| {
+            if let Some(panel) = weak_drag_update.upgrade() {
+                let (ox, oy) = drag_origin.get();
+                let hadj = panel.image_scroll.hadjustment();
+                let vadj = panel.image_scroll.vadjustment();
+                hadj.set_value(
+                    (ox - dx).clamp(hadj.lower(), (hadj.upper() - hadj.page_size()).max(0.0)),
+                );
+                vadj.set_value(
+                    (oy - dy).clamp(vadj.lower(), (vadj.upper() - vadj.page_size()).max(0.0)),
+                );
+            }
+        });
+        panel.image_scroll.add_controller(image_drag);
+
         let weak = Rc::downgrade(&panel);
         zoom_out.connect_clicked(move |_| {
             if let Some(panel) = weak.upgrade() {
@@ -1063,6 +1300,13 @@ impl PreviewPanel {
         });
         let weak = Rc::downgrade(&panel);
         panel.match_case.connect_toggled(move |_| {
+            if let Some(panel) = weak.upgrade() {
+                panel.matches.borrow_mut().clear_active();
+                panel.update_matches();
+            }
+        });
+        let weak = Rc::downgrade(&panel);
+        panel.whole_word.connect_toggled(move |_| {
             if let Some(panel) = weak.upgrade() {
                 panel.matches.borrow_mut().clear_active();
                 panel.update_matches();
@@ -1157,9 +1401,9 @@ impl PreviewPanel {
         if matches!(lang, Language::Plain) || source.len() > 300_000 {
             return;
         }
-        let mut in_block = false;
+        let mut state = LineLexState::default();
         for (row, line) in source.split('\n').enumerate() {
-            for token in tokenize_line(line, lang, &mut in_block) {
+            for token in tokenize_line_stateful(line, lang, &mut state) {
                 let tag_idx = match token.kind {
                     TokenKind::Keyword => 0,
                     TokenKind::Type => 1,
@@ -1193,18 +1437,51 @@ impl PreviewPanel {
         self.gutter.buffer().set_text(&buf);
     }
 
+    fn rebuild_outline_view(self: &Rc<Self>) {
+        while let Some(child) = self.outline_box.first_child() {
+            self.outline_box.remove(&child);
+        }
+        let items = self.cached_outline.borrow().clone();
+        for item in items {
+            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            let title = gtk4::Label::builder()
+                .label(&item.label)
+                .xalign(0.0)
+                .hexpand(true)
+                .ellipsize(gtk4::pango::EllipsizeMode::End)
+                .build();
+            let line_lbl = gtk4::Label::new(Some(&format!(":{}", item.line)));
+            line_lbl.add_css_class("local-preview-outline-line");
+            row.append(&title);
+            row.append(&line_lbl);
+            let btn = gtk4::Button::builder().child(&row).build();
+            btn.add_css_class("local-preview-outline-item");
+            if item.level > 1 {
+                btn.set_margin_start(((item.level - 1).min(4) as i32) * 10);
+            }
+            let weak = Rc::downgrade(self);
+            let target_line = item.line;
+            btn.connect_clicked(move |_| {
+                if let Some(panel) = weak.upgrade() {
+                    if panel.markdown_toggle.is_active() {
+                        panel.markdown_toggle.set_active(false);
+                    }
+                    panel.jump_to(target_line, None, true);
+                }
+            });
+            self.outline_box.append(&btn);
+        }
+    }
+
     fn rebuild_markdown_view(&self) {
         while let Some(child) = self.markdown_box.first_child() {
             self.markdown_box.remove(&child);
         }
-        let buffer = self.text.buffer();
-        let (start, end) = buffer.bounds();
-        let source = buffer.text(&start, &end, true);
+        let source = self.cached_source.borrow().clone();
         for block in parse_markdown_blocks(source.as_str()) {
             match block {
                 MdBlock::Heading { level, text } => {
-                    let lbl = wrapped_label(&text);
-                    lbl.set_selectable(true);
+                    let lbl = md_wrapped_label(&text);
                     lbl.add_css_class(match level {
                         1 => "local-preview-md-h1",
                         2 => "local-preview-md-h2",
@@ -1213,44 +1490,98 @@ impl PreviewPanel {
                     self.markdown_box.append(&lbl);
                 }
                 MdBlock::Paragraph(text) => {
-                    let lbl = wrapped_label(&text);
-                    lbl.set_selectable(true);
+                    let lbl = md_wrapped_label(&text);
                     lbl.add_css_class("local-preview-md-body");
                     self.markdown_box.append(&lbl);
                 }
                 MdBlock::Bullet(text) => {
-                    let lbl = wrapped_label(&format!("•  {text}"));
-                    lbl.set_selectable(true);
+                    let lbl = md_wrapped_label(&format!("•  {text}"));
                     lbl.set_margin_start(8);
                     lbl.add_css_class("local-preview-md-body");
                     self.markdown_box.append(&lbl);
                 }
+                MdBlock::Task { checked, text } => {
+                    let prefix = if checked { "☑" } else { "☐" };
+                    let lbl = md_wrapped_label(&format!("{prefix}  {text}"));
+                    lbl.set_margin_start(8);
+                    lbl.add_css_class("local-preview-md-body");
+                    if checked {
+                        lbl.add_css_class("local-preview-md-task-done");
+                    }
+                    self.markdown_box.append(&lbl);
+                }
                 MdBlock::Ordered { marker, text } => {
-                    let lbl = wrapped_label(&format!("{marker}  {text}"));
-                    lbl.set_selectable(true);
+                    let lbl = md_wrapped_label(&format!("{marker}  {text}"));
                     lbl.set_margin_start(8);
                     lbl.add_css_class("local-preview-md-body");
                     self.markdown_box.append(&lbl);
                 }
                 MdBlock::Quote(text) => {
-                    let lbl = wrapped_label(&text);
-                    lbl.set_selectable(true);
+                    let lbl = md_wrapped_label(&text);
                     lbl.add_css_class("local-preview-md-quote");
                     self.markdown_box.append(&lbl);
                 }
                 MdBlock::Code { lang, code } => {
                     let card = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
                     card.add_css_class("local-preview-md-code");
-                    if !lang.is_empty() {
-                        let lang_lbl = gtk4::Label::builder().label(&lang).xalign(0.0).build();
-                        lang_lbl.add_css_class("local-preview-md-code-lang");
-                        card.append(&lang_lbl);
-                    }
-                    let code_lbl = wrapped_label(&code);
-                    code_lbl.set_selectable(true);
-                    code_lbl.add_css_class("local-preview-md-code-text");
-                    card.append(&code_lbl);
+                    let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+                    header.add_css_class("local-preview-md-code-header");
+                    let lang_lbl = gtk4::Label::builder()
+                        .label(if lang.is_empty() {
+                            "code"
+                        } else {
+                            lang.as_str()
+                        })
+                        .xalign(0.0)
+                        .hexpand(true)
+                        .build();
+                    lang_lbl.add_css_class("local-preview-md-code-lang");
+                    let copy_btn = gtk4::Button::with_label("Copy");
+                    copy_btn.add_css_class("local-preview-md-copy");
+                    let code_copy = code.clone();
+                    copy_btn.connect_clicked(move |btn| {
+                        btn.clipboard().set_text(&code_copy);
+                        flash_copied(btn, "Copy");
+                    });
+                    header.append(&lang_lbl);
+                    header.append(&copy_btn);
+                    card.append(&header);
+                    let code_lbl = highlighted_code_label(&code, &lang);
+                    let code_scroll = gtk4::ScrolledWindow::builder()
+                        .hscrollbar_policy(gtk4::PolicyType::Automatic)
+                        .vscrollbar_policy(gtk4::PolicyType::Never)
+                        .hexpand(true)
+                        .child(&code_lbl)
+                        .build();
+                    card.append(&code_scroll);
                     self.markdown_box.append(&card);
+                }
+                MdBlock::Table { headers, rows } => {
+                    let grid = gtk4::Grid::builder()
+                        .column_spacing(4)
+                        .row_spacing(2)
+                        .hexpand(true)
+                        .build();
+                    grid.add_css_class("local-preview-md-table");
+                    for (c, head) in headers.iter().enumerate() {
+                        let lbl = md_wrapped_label(head);
+                        lbl.add_css_class("local-preview-md-th");
+                        grid.attach(&lbl, c as i32, 0, 1, 1);
+                    }
+                    for (r, row) in rows.iter().enumerate() {
+                        for (c, cell) in row.iter().enumerate() {
+                            let lbl = md_wrapped_label(cell);
+                            lbl.add_css_class("local-preview-md-td");
+                            grid.attach(&lbl, c as i32, (r + 1) as i32, 1, 1);
+                        }
+                    }
+                    let table_scroll = gtk4::ScrolledWindow::builder()
+                        .hscrollbar_policy(gtk4::PolicyType::Automatic)
+                        .vscrollbar_policy(gtk4::PolicyType::Never)
+                        .hexpand(true)
+                        .child(&grid)
+                        .build();
+                    self.markdown_box.append(&table_scroll);
                 }
                 MdBlock::Rule => {
                     let sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
@@ -1300,16 +1631,16 @@ impl PreviewPanel {
 
     fn update_matches(&self) {
         let query = self.find_query.text();
-        let buffer = self.text.buffer();
         let mut matches = self.matches.borrow_mut();
         if query.is_empty() || !self.source_tools.is_visible() {
-            matches.update("", "", true);
+            matches.update_with_options("", "", true, false);
         } else {
-            let (start, end) = buffer.bounds();
-            matches.update(
-                buffer.text(&start, &end, true).as_str(),
+            let source = self.cached_source.borrow();
+            matches.update_with_options(
+                source.as_str(),
                 query.as_str(),
                 self.match_case.is_active(),
+                self.whole_word.is_active(),
             );
         }
         drop(matches);
@@ -1383,6 +1714,25 @@ impl PreviewPanel {
         self.reload.set_sensitive(false);
         self.body.set_visible(false);
         self.text.buffer().set_text("");
+        self.gutter.buffer().set_text("");
+        self.cached_source.borrow_mut().clear();
+        self.cached_outline.borrow_mut().clear();
+        while let Some(child) = self.markdown_box.first_child() {
+            self.markdown_box.remove(&child);
+        }
+        while let Some(child) = self.outline_box.first_child() {
+            self.outline_box.remove(&child);
+        }
+        self.texture.replace(None);
+        self.picture.set_paintable(None::<&gtk4::gdk::Texture>);
+        self.source_tools.set_visible(false);
+        self.find_tools.set_visible(false);
+        self.zoom_bar.set_visible(false);
+        self.wrap_toggle.set_visible(false);
+        self.markdown_toggle.set_visible(false);
+        self.outline_toggle.set_visible(false);
+        self.outline_scroll.set_visible(false);
+        self.meta.set_visible(false);
         self.copy_path.set_sensitive(false);
         self.copy_text.set_sensitive(false);
         self.copy_line.set_sensitive(false);
@@ -1517,7 +1867,7 @@ impl PreviewPanel {
         });
     }
 
-    fn finish(&self, result: std::io::Result<LoadedPreview>) {
+    fn finish(self: &Rc<Self>, result: std::io::Result<LoadedPreview>) {
         self.loading.set(false);
         self.reload.set_sensitive(true);
         let preview = match result {
@@ -1610,6 +1960,17 @@ impl PreviewPanel {
                 let byte_size = format_byte_size(source.len());
                 if changed {
                     self.cancel_scroll();
+                    *self.cached_source.borrow_mut() = source.clone();
+                    let outline = extract_outline(&source, lang);
+                    let has_outline = !outline.is_empty();
+                    *self.cached_outline.borrow_mut() = outline;
+                    self.outline_toggle.set_visible(has_outline);
+                    if !has_outline {
+                        self.outline_toggle.set_active(false);
+                        self.outline_scroll.set_visible(false);
+                    } else if self.outline_toggle.is_active() {
+                        self.rebuild_outline_view();
+                    }
                     buffer.set_text(&source);
                     self.apply_syntax_highlighting(&source, lang);
                     self.update_gutter_numbers(buffer.line_count());
@@ -1644,6 +2005,11 @@ impl PreviewPanel {
                 self.is_markdown.set(false);
                 self.markdown_toggle.set_active(false);
                 self.markdown_toggle.set_visible(false);
+                self.outline_toggle.set_active(false);
+                self.outline_toggle.set_visible(false);
+                self.outline_scroll.set_visible(false);
+                self.cached_source.borrow_mut().clear();
+                self.cached_outline.borrow_mut().clear();
                 self.wrap_toggle.set_visible(false);
                 self.body.set_visible_child_name("image");
                 self.cancel_scroll();
@@ -1792,7 +2158,12 @@ impl PreviewPanel {
         // The snapshot draws the same texture into a paintable whose intrinsic
         // size is the zoomed size. This also lets GtkPicture shrink below 100%.
         let snapshot = gtk4::Snapshot::new();
-        snapshot.append_texture(texture, &gtk4::graphene::Rect::new(0.0, 0.0, width, height));
+        let rect = gtk4::graphene::Rect::new(0.0, 0.0, width, height);
+        if zoom.is_pixelated() {
+            snapshot.append_scaled_texture(texture, gtk4::gsk::ScalingFilter::Nearest, &rect);
+        } else {
+            snapshot.append_texture(texture, &rect);
+        }
         let paintable = snapshot.to_paintable(Some(&gtk4::graphene::Size::new(width, height)));
         self.picture.set_paintable(paintable.as_ref());
         if reset_scroll {

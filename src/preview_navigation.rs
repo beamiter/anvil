@@ -17,8 +17,32 @@ pub(crate) struct SourceMatches {
     truncated: bool,
 }
 
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn has_word_boundaries(line: &str, start: usize, end: usize) -> bool {
+    let before_ok = line[..start]
+        .chars()
+        .next_back()
+        .is_none_or(|c| !is_word_char(c));
+    let after_ok = line[end..].chars().next().is_none_or(|c| !is_word_char(c));
+    before_ok && after_ok
+}
+
 impl SourceMatches {
+    #[allow(dead_code)]
     pub fn update(&mut self, source: &str, query: &str, match_case: bool) {
+        self.update_with_options(source, query, match_case, false);
+    }
+
+    pub fn update_with_options(
+        &mut self,
+        source: &str,
+        query: &str,
+        match_case: bool,
+        whole_word: bool,
+    ) {
         let previous = self.active();
         self.hits.clear();
         self.clear_active();
@@ -32,8 +56,26 @@ impl SourceMatches {
         else {
             return;
         };
+        let check_left = whole_word && query.chars().next().is_some_and(is_word_char);
+        let check_right = whole_word && query.chars().next_back().is_some_and(is_word_char);
         'source: for (row, line) in source.lines().enumerate() {
             for hit in pattern.find_iter(line) {
+                if whole_word {
+                    let left_ok = !check_left
+                        || line[..hit.start()]
+                            .chars()
+                            .next_back()
+                            .is_none_or(|c| !is_word_char(c));
+                    let right_ok = !check_right
+                        || line[hit.end()..]
+                            .chars()
+                            .next()
+                            .is_none_or(|c| !is_word_char(c));
+                    if !(left_ok && right_ok) {
+                        continue;
+                    }
+                    let _ = has_word_boundaries;
+                }
                 if self.hits.len() == MATCH_LIMIT {
                     self.truncated = true;
                     break 'source;
@@ -103,11 +145,18 @@ impl SourceMatches {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn match_background(active: bool) -> [u8; 3] {
-    if active {
-        [248, 169, 47]
-    } else {
-        [246, 216, 126]
+    match_background_themed(active, false)
+}
+
+#[allow(dead_code)]
+pub(crate) fn match_background_themed(active: bool, light: bool) -> [u8; 3] {
+    match (active, light) {
+        (true, false) => [248, 169, 47],
+        (false, false) => [246, 216, 126],
+        (true, true) => [245, 158, 11],
+        (false, true) => [253, 224, 130],
     }
 }
 
@@ -138,6 +187,7 @@ impl ImageZoom {
         }
     }
 
+    #[allow(dead_code)]
     pub fn index(self) -> usize {
         Self::OPTIONS
             .iter()
@@ -166,6 +216,19 @@ impl ImageZoom {
                 .find(|opt| matches!(opt, Self::Percent(p) if *p < current))
                 .unwrap_or(Self::Fit),
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn toggle_fit_actual(self) -> Self {
+        match self {
+            Self::Fit => Self::Percent(100),
+            Self::Percent(_) => Self::Fit,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn is_pixelated(self) -> bool {
+        matches!(self, Self::Percent(p) if p >= 200)
     }
 }
 
@@ -222,6 +285,18 @@ mod tests {
     }
 
     #[test]
+    fn whole_word_search_respects_identifier_boundaries() {
+        let mut matches = SourceMatches::default();
+        let source = "cat catalog _cat cat-1";
+        matches.update_with_options(source, "cat", true, false);
+        assert_eq!(matches.hits(None).len(), 4);
+        matches.update_with_options(source, "cat", true, true);
+        assert_eq!(matches.hits(None).len(), 2);
+        assert_eq!(matches.hits(None)[0].start, 0);
+        assert_eq!(matches.hits(None)[1].start, 17);
+    }
+
+    #[test]
     fn broad_search_reports_the_retained_match_limit() {
         let mut matches = SourceMatches::default();
         matches.update(&"a".repeat(MATCH_LIMIT + 1), "a", true);
@@ -231,5 +306,17 @@ mod tests {
         matches.update("a", "", true);
         assert!(matches.is_empty());
         assert_eq!(matches.step(None, false), None);
+    }
+
+    #[test]
+    fn image_zoom_steps_and_toggles_cleanly() {
+        assert_eq!(ImageZoom::Fit.zoom_in(), ImageZoom::Percent(100));
+        assert_eq!(ImageZoom::Fit.zoom_out(), ImageZoom::Percent(75));
+        assert_eq!(ImageZoom::Percent(25).zoom_out(), ImageZoom::Fit);
+        assert_eq!(ImageZoom::Percent(400).zoom_in(), ImageZoom::Percent(400));
+        assert_eq!(ImageZoom::Fit.toggle_fit_actual(), ImageZoom::Percent(100));
+        assert_eq!(ImageZoom::Percent(150).toggle_fit_actual(), ImageZoom::Fit);
+        assert!(!ImageZoom::Percent(150).is_pixelated());
+        assert!(ImageZoom::Percent(200).is_pixelated());
     }
 }
