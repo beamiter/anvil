@@ -7,7 +7,7 @@
     "src/gtk_latency_trace.rs": "86df94b78f5930bae3a42587522d57112d64cda166a0b5d04c6560bafcefdfd0",
     "src/gtk_presentation.rs": "d58962417104dce350fa43fe2b66b267c71e42a3419da2fc1b575cca889f750f",
     "src/gtk_work_controls.rs": "4d7a3e023b66c0b19a1c27489b246053850d7bea6eaca5aa9c6889fee5109360",
-    "src/gtk_work_dock.rs": "a93324c23288b62bcc2955d621e8942d81cea7c39edc9999731366b694a717dd",
+    "src/gtk_work_dock.rs": "a4ccb64dcd4a3da5c7ba5379826440bf9ab02f648d2427b0977bcfe43e7e0d24",
     "src/gtk_work_wake.rs": "9007faaa1511d3f433e8460e2b1e46030a78cfa2ace47d7b04a6fcc6d84e27d5",
     "tools/check-host-bundle.py": "8f6c9c89e9e5f8b285516e51d52d4ae0c4c07d6fdc7ce1a2eed5ee5dc612c686",
     "vendor/companion-client/Cargo.toml": "60e2090413672f4f3330db8a7bbd1d53afc6c47819974676d517756ae1ceebc6",
@@ -72,7 +72,7 @@
     "revision": "dd9e2a7759b2a706985ea56eca549e20eea4297a"
   },
   "public_companion_base": "240fe5ac33f34d86906e40ad5baa64fc2a9d90d9",
-  "public_core_base": "66080996d42cf3ef9ea005e9aa93e4ba47185434",
+  "public_core_base": "91ce608389d699d0e922c08f05ccce138a4c40d6",
   "retained_report_procedure_source": {
     "repository": "https://github.com/beamiter/jcompanion.git",
     "revision": "215245e8d9e3326cd6728cf4df60715a5859dc98"
