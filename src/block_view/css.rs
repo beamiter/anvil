@@ -1588,8 +1588,32 @@ fn block_css(config: &Config) -> String {
         .codex-surface .codex-details {{
             padding: 8px 14px;
             background-color: {block_bg_hex};
+            border-radius: 8px;
         }}
-        .codex-surface button:not(.suggested-action) {{
+        .codex-surface .codex-plan {{
+            padding: 8px 12px;
+            background-color: {block_bg_hex};
+            border: 1px solid rgba({acc_r},{acc_g},{acc_b},0.28);
+            border-radius: 8px;
+        }}
+        .codex-surface .codex-approval {{
+            padding: 10px 14px;
+            border: 1px solid rgba(203,155,66,0.75);
+            border-radius: 10px;
+            background-color: {block_bg_hex};
+        }}
+        .codex-surface .codex-chip {{
+            padding: 2px 8px;
+            min-height: 24px;
+            font-size: 12px;
+        }}
+        .codex-surface .codex-badge {{
+            padding: 2px 8px;
+            border-radius: 999px;
+            background-color: rgba({acc_r},{acc_g},{acc_b},0.16);
+            font-size: 12px;
+        }}
+        .codex-surface button:not(.suggested-action):not(.destructive-action) {{
             background: rgba({acc_r},{acc_g},{acc_b},0.10);
             color: {fg_hex};
             border-radius: 8px;

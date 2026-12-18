@@ -19,6 +19,9 @@ pub(crate) fn bounded_lines(text: &str) -> Vec<String> {
 /// Do not discard an assistant response if the first prompt already scrolled
 /// beyond the bounded capture. The source document is untouched.
 pub(crate) fn split_input(mut lines: Vec<String>) -> (Vec<String>, String) {
+    while lines.last().is_some_and(|line| line.trim().is_empty()) {
+        lines.pop();
+    }
     let tail = lines.pop().unwrap_or_default();
     if let Some(first) = lines.iter().position(|row| {
         let line = row.trim_start();

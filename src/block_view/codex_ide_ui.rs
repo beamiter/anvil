@@ -2,11 +2,11 @@
 use crate::codex_presentation::can_send;
 use gtk::glib;
 use gtk::prelude::*;
-use jterm_core::codex_ide::{Client, Entry};
+use jterm_core::codex_ide::{Approval, Client, Entry};
 use relm4::gtk;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -22,7 +22,7 @@ pub(super) fn install(root: &gtk::Box, initial_directory: Option<&str>) {
     launch.connect_clicked(move |launch| choose_project(launch.upcast_ref(), initial.as_deref()));
 }
 
-fn choose_project(origin: &gtk::Widget, initial: Option<&std::path::Path>) {
+fn choose_project(origin: &gtk::Widget, initial: Option<&Path>) {
     let dialog = gtk::Window::builder()
         .title("Codex IDE · 选择项目")
         .modal(true)
@@ -39,13 +39,13 @@ fn choose_project(origin: &gtk::Widget, initial: Option<&std::path::Path>) {
     content.set_margin_end(16);
     content.set_margin_top(16);
     content.set_margin_bottom(16);
-    content.append(&label("选择本机项目目录，或粘贴绝对路径。"));
+    content.append(&chrome_label("选择本机项目目录，或粘贴绝对路径。"));
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let entry = gtk::Entry::new();
     entry.set_hexpand(true);
     entry.set_text(
         &initial
-            .map(std::path::Path::to_path_buf)
+            .map(Path::to_path_buf)
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_default()
             .display()
@@ -55,7 +55,7 @@ fn choose_project(origin: &gtk::Widget, initial: Option<&std::path::Path>) {
     row.append(&entry);
     row.append(&browse);
     content.append(&row);
-    let message = label("");
+    let message = chrome_label("");
     message.add_css_class("error");
     content.append(&message);
     {
@@ -114,9 +114,17 @@ fn choose_project(origin: &gtk::Widget, initial: Option<&std::path::Path>) {
     let origin = origin.downgrade();
     let weak = dialog.downgrade();
     accept.connect_clicked(move |_| {
-        let path = PathBuf::from(entry.text().as_str());
-        if !path.is_absolute() || !path.is_dir() {
+        let raw = PathBuf::from(entry.text().as_str().trim());
+        if !raw.is_absolute() || !raw.is_dir() {
             message.set_text("请输入存在的本机绝对目录路径。");
+            return;
+        }
+        let Ok(path) = raw.canonicalize() else {
+            message.set_text("无法解析该项目目录路径。");
+            return;
+        };
+        if path.parent().is_none() {
+            message.set_text("不能直接以文件系统根目录作为项目目录。");
             return;
         }
         if let Some(origin) = origin.upgrade() {
@@ -134,17 +142,17 @@ fn confirm_project(path: PathBuf, origin: &gtk::Widget) {
         .message("在所选项目内启动 Codex IDE？")
         .detail(format!("项目：{}\n\nCodex 可以读取并修改此项目内的文件（workspace-write）。需要授权的操作会逐次请求批准（on-request）。关闭 IDE 窗口结束独立服务。", path.display()))
         .buttons(["取消", "启动 Codex"])
-        .cancel_button(0).default_button(0).modal(true).build();
+        .cancel_button(0)
+        .default_button(0)
+        .modal(true)
+        .build();
     let parent = origin.root().and_downcast::<gtk::Window>();
-    let origin = origin.downgrade();
     confirmation.choose(
         parent.as_ref(),
         None::<&gtk::gio::Cancellable>,
         move |answer| {
             if matches!(answer, Ok(1)) {
-                if let Some(origin) = origin.upgrade() {
-                    open(path, &origin);
-                }
+                open(path);
             }
         },
     );
@@ -161,66 +169,184 @@ fn label(text: &str) -> gtk::Label {
     label
 }
 
+fn chrome_label(text: &str) -> gtk::Label {
+    let label = label(text);
+    label.set_selectable(false);
+    label
+}
+
+fn diff_markup(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 64);
+    for (idx, line) in text.lines().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let escaped = glib::markup_escape_text(line);
+        if line.starts_with("+++ ") || line.starts_with("--- ") {
+            out.push_str("<b>");
+            out.push_str(&escaped);
+            out.push_str("</b>");
+        } else if line.starts_with("@@") {
+            out.push_str("<span foreground=\"#60a5fa\">");
+            out.push_str(&escaped);
+            out.push_str("</span>");
+        } else if line.starts_with('+') && !line.starts_with("+++") {
+            out.push_str("<span foreground=\"#4ade80\">");
+            out.push_str(&escaped);
+            out.push_str("</span>");
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            out.push_str("<span foreground=\"#f87171\">");
+            out.push_str(&escaped);
+            out.push_str("</span>");
+        } else {
+            out.push_str(&escaped);
+        }
+    }
+    out
+}
+
+fn set_activity_text(target: &gtk::Label, text: &str) {
+    let looks_diff = text.lines().any(|l| {
+        l.starts_with("--- ")
+            || l.starts_with("@@")
+            || (l.starts_with('+') && !l.starts_with("+++"))
+    });
+    if looks_diff {
+        target.set_markup(&diff_markup(text));
+    } else {
+        target.set_text(text);
+    }
+}
+
+fn format_approval(approval: &Approval) -> String {
+    let mut parts = Vec::new();
+    if !approval.summary.is_empty() {
+        parts.push(approval.summary.clone());
+    }
+    if !approval.cwd.is_empty() {
+        parts.push(format!("目录：{}", approval.cwd));
+    }
+    if !approval.command.is_empty() {
+        parts.push(format!("$ {}", approval.command));
+    }
+    if !approval.diff.is_empty() {
+        parts.push(approval.diff.clone());
+    }
+    if parts.is_empty() {
+        format!("{}\n{}", approval.kind, approval.text)
+    } else {
+        parts.join("\n\n")
+    }
+}
+
 type NativePreview = Rc<dyn Fn(&gtk::Widget, &str)>;
 
-fn append_entry(
-    document: &gtk::Box,
-    entry: &Entry,
-    expanded: &Rc<RefCell<HashSet<u64>>>,
-    preview: &NativePreview,
-    project: &std::path::Path,
-) {
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    if entry.kind == "user" {
-        content.add_css_class("codex-user");
-        content.set_halign(gtk::Align::End);
-    }
-    if entry.kind != "activity" {
-        let role = label(match entry.kind.as_str() {
-            "user" => "你",
-            "assistant" => "Codex",
-            _ => "状态",
-        });
-        role.add_css_class("heading");
-        content.append(&role);
-    }
-    content.append(&label(if entry.kind == "activity" {
-        &entry.details
-    } else {
-        &entry.text
-    }));
+struct RenderedEntry {
+    id: u64,
+    kind: String,
+    item_type: String,
+    text: String,
+    details: String,
+    paths: Vec<String>,
+    body: gtk::Label,
+    caption: Option<gtk::Label>,
+}
+
+fn collect_paths(entry: &Entry) -> Vec<String> {
     let mut paths = entry.paths.clone();
     for link in crate::codex_conversation::links(&format!("{}\n{}", entry.text, entry.details)) {
         if !paths.contains(&link.target) {
             paths.push(link.target);
         }
     }
-    for path in paths.into_iter().take(16) {
-        let path = if std::path::Path::new(&path).is_absolute() {
-            path
-        } else {
-            project.join(path).to_string_lossy().into_owned()
-        };
-        let title = jterm_core::review_input::safe_inline_display(
-            path.rsplit('/').next().unwrap_or(&path),
-            90,
-        );
-        let preview_button = gtk::Button::with_label(&format!("预览 · {title}"));
-        preview_button.set_halign(gtk::Align::Start);
-        preview_button.set_tooltip_text(Some(&jterm_core::review_input::safe_inline_display(
-            &path, 512,
-        )));
-        let open_preview = preview.clone();
-        preview_button.connect_clicked(move |button| open_preview(button.upcast_ref(), &path));
-        content.append(&preview_button);
+    paths.truncate(16);
+    paths
+}
+
+fn append_entry(
+    document: &gtk::Box,
+    entry: &Entry,
+    expanded: &Rc<RefCell<HashSet<u64>>>,
+    preview: &NativePreview,
+    project: &Path,
+) -> RenderedEntry {
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    if entry.kind == "user" {
+        content.add_css_class("codex-user");
+        content.set_halign(gtk::Align::End);
+    } else if entry.kind == "activity" {
+        content.add_css_class("codex-details");
     }
-    if entry.kind == "activity" {
+    let body = label("");
+    if entry.kind != "activity" {
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let role_text = match entry.kind.as_str() {
+            "user" => "你",
+            "assistant" if entry.item_type == "plan" => "Codex · 计划",
+            "assistant" => "Codex",
+            _ => "状态",
+        };
+        let role = chrome_label(role_text);
+        role.add_css_class("heading");
+        header.append(&role);
+        if entry.kind == "assistant" {
+            let copy = gtk::Button::with_label("复制");
+            copy.add_css_class("codex-chip");
+            copy.set_tooltip_text(Some("复制本条回复内容"));
+            let body_ref = body.downgrade();
+            copy.connect_clicked(move |button| {
+                if let Some(body) = body_ref.upgrade() {
+                    button.clipboard().set_text(body.text().as_str());
+                }
+            });
+            header.append(&copy);
+        }
+        content.append(&header);
+        body.set_text(&entry.text);
+    } else {
+        body.add_css_class("monospace");
+        set_activity_text(&body, &entry.details);
+    }
+    content.append(&body);
+
+    let paths = collect_paths(entry);
+    if !paths.is_empty() {
+        let chips = gtk::FlowBox::new();
+        chips.set_selection_mode(gtk::SelectionMode::None);
+        chips.set_homogeneous(false);
+        chips.set_row_spacing(4);
+        chips.set_column_spacing(6);
+        chips.set_max_children_per_line(6);
+        for raw_path in &paths {
+            let resolved = if Path::new(raw_path).is_absolute() {
+                raw_path.clone()
+            } else {
+                project.join(raw_path).to_string_lossy().into_owned()
+            };
+            let title = jterm_core::review_input::safe_inline_display(
+                resolved.rsplit('/').next().unwrap_or(&resolved),
+                64,
+            );
+            let preview_button = gtk::Button::with_label(&format!("↗ {title}"));
+            preview_button.add_css_class("codex-chip");
+            preview_button.set_halign(gtk::Align::Start);
+            preview_button.set_tooltip_text(Some(&jterm_core::review_input::safe_inline_display(
+                &resolved, 512,
+            )));
+            let open_preview = preview.clone();
+            preview_button
+                .connect_clicked(move |button| open_preview(button.upcast_ref(), &resolved));
+            chips.insert(&preview_button, -1);
+        }
+        content.append(&chips);
+    }
+
+    let caption = if entry.kind == "activity" {
         let fold = gtk::Expander::new(None);
-        let caption = label(&entry.text);
-        caption.set_selectable(false);
-        caption.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        caption.set_wrap(false);
-        fold.set_label_widget(Some(&caption));
+        let caption_label = chrome_label(&entry.text);
+        caption_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        caption_label.set_wrap(false);
+        fold.set_label_widget(Some(&caption_label));
         fold.set_tooltip_text(Some(&entry.text));
         fold.set_child(Some(&content));
         fold.set_expanded(expanded.borrow().contains(&entry.id));
@@ -234,44 +360,103 @@ fn append_entry(
             }
         });
         document.append(&fold);
+        Some(caption_label)
     } else {
         document.append(&content);
+        None
+    };
+
+    RenderedEntry {
+        id: entry.id,
+        kind: entry.kind.clone(),
+        item_type: entry.item_type.clone(),
+        text: entry.text.clone(),
+        details: entry.details.clone(),
+        paths,
+        body,
+        caption,
     }
 }
 
-fn open(project: PathBuf, origin: &gtk::Widget) {
+fn spawn_client(project: PathBuf) -> mpsc::Receiver<Result<Client, String>> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = tx.send(Client::launch(&project));
+    });
+    rx
+}
+
+fn open(project: PathBuf) {
     let window = gtk::Window::builder()
-        .title("Codex IDE")
-        .default_width(920)
-        .default_height(760)
+        .title(format!(
+            "Codex IDE · {}",
+            project
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("项目")
+        ))
+        .default_width(1040)
+        .default_height(780)
         .build();
     window.add_css_class("codex-surface");
-    if let Some(parent) = origin.root().and_downcast::<gtk::Window>() {
-        window.set_transient_for(Some(&parent));
-    }
+
     let outer = gtk::Box::new(gtk::Orientation::Vertical, 10);
     outer.set_margin_start(16);
     outer.set_margin_end(16);
     outer.set_margin_top(12);
     outer.set_margin_bottom(12);
-    let heading = label(&format!("项目 · {}", project.display()));
-    outer.append(&heading);
+    outer.set_hexpand(true);
+
+    let header_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let heading = chrome_label(&format!("项目 · {}", project.display()));
+    heading.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    heading.set_wrap(false);
+    let token_badge = chrome_label("");
+    token_badge.add_css_class("codex-badge");
+    token_badge.set_hexpand(false);
+    token_badge.set_visible(false);
+    header_row.append(&heading);
+    header_row.append(&token_badge);
+    outer.append(&header_row);
+
     let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    toolbar.add_css_class("codex-toolbar");
     let threads = gtk::DropDown::from_strings(&["新对话"]);
     threads.set_hexpand(true);
+    let refresh_threads = gtk::Button::with_label("刷新");
+    refresh_threads.set_tooltip_text(Some("刷新当前项目的历史会话列表"));
     let new_thread = gtk::Button::with_label("新对话");
+    new_thread.set_tooltip_text(Some("开启新的对话（Ctrl+N）"));
     let interrupt = gtk::Button::with_label("中断");
+    interrupt.set_tooltip_text(Some("中断当前正在执行的回合（Esc）"));
+    let reconnect = gtk::Button::with_label("重连");
+    reconnect.set_visible(false);
     toolbar.append(&threads);
+    toolbar.append(&refresh_threads);
     toolbar.append(&new_thread);
     toolbar.append(&interrupt);
+    toolbar.append(&reconnect);
     outer.append(&toolbar);
-    let status = label("正在启动 Codex…");
+
+    let status = chrome_label("正在启动 Codex…");
     status.set_accessible_role(gtk::AccessibleRole::Status);
     outer.append(&status);
-    let error = label("");
+    let error = chrome_label("");
     error.add_css_class("error");
     error.set_visible(false);
     outer.append(&error);
+
+    let plan_banner = label("");
+    plan_banner.add_css_class("codex-plan");
+    plan_banner.set_visible(false);
+    outer.append(&plan_banner);
+
+    let load_older = gtk::Button::with_label("加载更早的对话记录");
+    load_older.add_css_class("codex-chip");
+    load_older.set_halign(gtk::Align::Center);
+    load_older.set_visible(false);
+    outer.append(&load_older);
+
     let document = gtk::Box::new(gtk::Orientation::Vertical, 14);
     let scroll = gtk::ScrolledWindow::new();
     scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
@@ -279,54 +464,131 @@ fn open(project: PathBuf, origin: &gtk::Widget) {
     scroll.set_hexpand(true);
     scroll.set_child(Some(&document));
     outer.append(&scroll);
+
     let approval_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    approval_box.add_css_class("card");
+    approval_box.add_css_class("codex-approval");
+    let approval_title = chrome_label("需要批准");
+    approval_title.add_css_class("heading");
+    approval_box.append(&approval_title);
     let approval_text = label("");
+    approval_text.add_css_class("monospace");
     let approval_scroll = gtk::ScrolledWindow::new();
     approval_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
     approval_scroll.set_min_content_height(60);
-    approval_scroll.set_max_content_height(200);
+    approval_scroll.set_max_content_height(220);
     approval_scroll.set_propagate_natural_height(true);
     approval_scroll.set_child(Some(&approval_text));
     approval_box.append(&approval_scroll);
     let decisions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let allow = gtk::Button::with_label("仅允许本次");
+    decisions.set_halign(gtk::Align::End);
     let deny = gtk::Button::with_label("拒绝");
-    decisions.append(&allow);
+    deny.add_css_class("destructive-action");
+    let allow = gtk::Button::with_label("仅允许本次");
+    allow.add_css_class("suggested-action");
     decisions.append(&deny);
+    decisions.append(&allow);
     approval_box.append(&decisions);
     approval_box.set_visible(false);
     outer.append(&approval_box);
+
+    let composer = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    composer.add_css_class("codex-prompt");
     let editor = gtk::TextView::new();
     editor.set_wrap_mode(gtk::WrapMode::WordChar);
     editor.set_accessible_role(gtk::AccessibleRole::TextBox);
     editor.update_property(&[gtk::accessible::Property::Label("Codex 消息")]);
     let input_scroll = gtk::ScrolledWindow::new();
-    input_scroll.set_min_content_height(88);
+    input_scroll.set_min_content_height(78);
     input_scroll.set_max_content_height(180);
+    input_scroll.set_propagate_natural_height(true);
     input_scroll.set_child(Some(&editor));
-    outer.append(&input_scroll);
+    composer.append(&input_scroll);
+
+    let send_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let hint = chrome_label("Ctrl+Enter 发送 · Esc 关闭预览或中断 · 审批逐次确认");
+    hint.add_css_class("dim-label");
     let send = gtk::Button::with_label("发送");
     send.add_css_class("suggested-action");
-    send.set_halign(gtk::Align::End);
-    outer.append(&send);
-    let hint = label("消息只发送到此项目的 Codex 会话。审批需要明确选择；关闭窗口结束独立服务。");
-    hint.add_css_class("dim-label");
-    outer.append(&hint);
-    let pages = gtk::Stack::new();
-    pages.add_named(&outer, Some("conversation"));
-    window.set_child(Some(&pages));
-    let preview = crate::local_preview::native_conversation_preview(&pages);
-    for button in [&send, &interrupt, &new_thread, &allow, &deny] {
+    send_row.append(&hint);
+    send_row.append(&send);
+    composer.append(&send_row);
+    outer.append(&composer);
+
+    // Side-by-side split pane: conversation stays visible while previewing files/images.
+    let preview_stack = gtk::Stack::new();
+    let preview_idle = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    preview_stack.add_named(&preview_idle, Some("idle"));
+    preview_stack.set_visible_child_name("idle");
+    preview_stack.set_visible(false);
+    preview_stack.set_hexpand(true);
+    preview_stack.set_vexpand(true);
+
+    let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
+    paned.set_start_child(Some(&outer));
+    paned.set_end_child(Some(&preview_stack));
+    paned.set_resize_start_child(true);
+    paned.set_resize_end_child(true);
+    paned.set_shrink_start_child(false);
+    paned.set_shrink_end_child(false);
+    window.set_child(Some(&paned));
+
+    let preview = crate::local_preview::native_conversation_preview(&preview_stack);
+    {
+        let paned = paned.downgrade();
+        preview_stack.connect_visible_child_name_notify(move |stack| {
+            let showing_preview = stack.visible_child_name().as_deref() != Some("idle");
+            stack.set_visible(showing_preview);
+            if showing_preview {
+                if let Some(paned) = paned.upgrade() {
+                    let width = paned.width();
+                    if width > 320 {
+                        paned.set_position((width * 56) / 100);
+                    }
+                }
+            }
+        });
+    }
+
+    for button in [
+        &send,
+        &interrupt,
+        &new_thread,
+        &refresh_threads,
+        &load_older,
+        &allow,
+        &deny,
+    ] {
         button.set_sensitive(false);
     }
     threads.set_sensitive(false);
+
     let client: Rc<RefCell<Option<Client>>> = Rc::new(RefCell::new(None));
+    let launcher: Rc<RefCell<Option<mpsc::Receiver<Result<Client, String>>>>> =
+        Rc::new(RefCell::new(Some(spawn_client(project.clone()))));
     let closed = Rc::new(Cell::new(false));
+    let can_submit = Rc::new(Cell::new(false));
     let token = Rc::new(Cell::new(None));
     let decided = Rc::new(Cell::new(None));
-    let thread_ids: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let thread_items: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
+    let active_thread_id: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let updating = Rc::new(Cell::new(false));
+    let revision: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
+
+    let sync_send_button = {
+        let send = send.clone();
+        let editor = editor.clone();
+        let can_submit = can_submit.clone();
+        Rc::new(move || {
+            let buffer = editor.buffer();
+            let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
+            send.set_sensitive(can_submit.get() && !text.trim().is_empty());
+        })
+    };
+    {
+        let sync = sync_send_button.clone();
+        editor.buffer().connect_changed(move |_| sync());
+    }
+
     for (button, allow_request) in [(&allow, true), (&deny, false)] {
         let client = client.clone();
         let token = token.clone();
@@ -345,11 +607,16 @@ fn open(project: PathBuf, origin: &gtk::Widget) {
             }
         });
     }
-    {
+
+    let do_send: Rc<dyn Fn()> = {
         let client = client.clone();
         let error = error.clone();
         let editor = editor.clone();
-        send.connect_clicked(move |_| {
+        let can_submit = can_submit.clone();
+        Rc::new(move || {
+            if !can_submit.get() {
+                return;
+            }
             let buffer = editor.buffer();
             let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
             if text.trim().is_empty() {
@@ -364,8 +631,65 @@ fn open(project: PathBuf, origin: &gtk::Widget) {
                     }
                 }
             }
-        });
+        })
+    };
+    {
+        let do_send = do_send.clone();
+        send.connect_clicked(move |_| do_send());
     }
+    {
+        let do_send = do_send.clone();
+        let key_ctrl = gtk::EventControllerKey::new();
+        key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+            let primary = mods.intersects(
+                gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::META_MASK,
+            );
+            if primary && matches!(key, gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter) {
+                do_send();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        editor.add_controller(key_ctrl);
+    }
+    {
+        let client = client.clone();
+        let error = error.clone();
+        let preview_stack = preview_stack.clone();
+        let can_submit = can_submit.clone();
+        let key_ctrl = gtk::EventControllerKey::new();
+        key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+            if key == gtk::gdk::Key::Escape {
+                if preview_stack.visible_child_name().as_deref() != Some("idle") {
+                    preview_stack.set_visible_child_name("idle");
+                    return glib::Propagation::Stop;
+                }
+                if let Some(client) = client.borrow().as_ref() {
+                    if client.snapshot().running {
+                        if let Err(message) = client.interrupt() {
+                            error.set_text(&message);
+                            error.set_visible(true);
+                        }
+                        return glib::Propagation::Stop;
+                    }
+                }
+            } else if mods.contains(gtk::gdk::ModifierType::CONTROL_MASK)
+                && matches!(key, gtk::gdk::Key::n | gtk::gdk::Key::N)
+                && can_submit.get()
+            {
+                if let Some(client) = client.borrow().as_ref() {
+                    if let Err(message) = client.new_thread() {
+                        error.set_text(&message);
+                        error.set_visible(true);
+                    }
+                }
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(key_ctrl);
+    }
+
     {
         let client = client.clone();
         let error = error.clone();
@@ -393,20 +717,80 @@ fn open(project: PathBuf, origin: &gtk::Widget) {
     {
         let client = client.clone();
         let error = error.clone();
-        let thread_ids = thread_ids.clone();
+        refresh_threads.connect_clicked(move |_| {
+            if let Some(client) = client.borrow().as_ref() {
+                if let Err(message) = client.refresh_threads() {
+                    error.set_text(&message);
+                    error.set_visible(true);
+                }
+            }
+        });
+    }
+    {
+        let client = client.clone();
+        let error = error.clone();
+        load_older.connect_clicked(move |_| {
+            if let Some(client) = client.borrow().as_ref() {
+                if let Err(message) = client.load_older_turns() {
+                    error.set_text(&message);
+                    error.set_visible(true);
+                }
+            }
+        });
+    }
+    {
+        let client = client.clone();
+        let launcher = launcher.clone();
+        let revision = revision.clone();
+        let error = error.clone();
+        let status = status.clone();
+        let reconnect_btn = reconnect.clone();
+        let project = project.clone();
+        reconnect.connect_clicked(move |_| {
+            client.borrow_mut().take();
+            revision.set(None);
+            error.set_visible(false);
+            reconnect_btn.set_visible(false);
+            status.set_text("正在重新连接 Codex…");
+            *launcher.borrow_mut() = Some(spawn_client(project.clone()));
+        });
+    }
+    {
+        let client = client.clone();
+        let error = error.clone();
+        let thread_items = thread_items.clone();
+        let active_thread_id = active_thread_id.clone();
         let updating = updating.clone();
         threads.connect_selected_notify(move |threads| {
             if updating.get() {
                 return;
             }
-            if let (Some(client), Some(id)) = (
-                client.borrow().as_ref(),
-                thread_ids.borrow().get(threads.selected() as usize),
-            ) {
-                if let Err(message) = client.resume(id) {
-                    error.set_text(&message);
-                    error.set_visible(true);
-                }
+            let selected = threads.selected() as usize;
+            let result = if selected == 0 {
+                client.borrow().as_ref().map(|c| c.new_thread())
+            } else {
+                let items = thread_items.borrow();
+                items
+                    .get(selected - 1)
+                    .and_then(|(id, _)| client.borrow().as_ref().map(|c| c.resume(id)))
+            };
+            if let Some(Err(message)) = result {
+                error.set_text(&message);
+                error.set_visible(true);
+                updating.set(true);
+                let restore_idx = active_thread_id
+                    .borrow()
+                    .as_ref()
+                    .and_then(|id| {
+                        thread_items
+                            .borrow()
+                            .iter()
+                            .position(|(candidate, _)| candidate == id)
+                            .map(|idx| (idx + 1) as u32)
+                    })
+                    .unwrap_or(0);
+                threads.set_selected(restore_idx);
+                updating.set(false);
             }
         });
     }
@@ -419,7 +803,7 @@ fn open(project: PathBuf, origin: &gtk::Widget) {
             glib::Propagation::Proceed
         });
     }
-    let preview_project = project.clone();
+    let preview_project = project;
     {
         let client = client.clone();
         let closed = closed.clone();
@@ -428,13 +812,9 @@ fn open(project: PathBuf, origin: &gtk::Widget) {
             client.borrow_mut().take();
         });
     }
-    let (tx, rx) = mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        let _ = tx.send(Client::launch(&project));
-    });
+
     let weak = window.downgrade();
-    let revision = Cell::new(None);
-    let rendered = RefCell::new(Vec::<(u64, String, String, String, Vec<String>)>::new());
+    let rendered: RefCell<Vec<RenderedEntry>> = RefCell::new(Vec::new());
     let expanded = Rc::new(RefCell::new(HashSet::new()));
     glib::timeout_add_local(Duration::from_millis(100), move || {
         let Some(_window) = weak.upgrade() else {
@@ -443,22 +823,42 @@ fn open(project: PathBuf, origin: &gtk::Widget) {
         if closed.get() {
             return glib::ControlFlow::Break;
         }
-        match rx.try_recv() {
-            Ok(Ok(ready)) => {
-                *client.borrow_mut() = Some(ready);
+        let launch_result = {
+            let mut slot = launcher.borrow_mut();
+            match slot.as_ref().map(mpsc::Receiver::try_recv) {
+                Some(Ok(result)) => {
+                    slot.take();
+                    Some(result)
+                }
+                Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                    slot.take();
+                    Some(Err("Codex 启动通道已关闭".into()))
+                }
+                _ => None,
             }
-            Ok(Err(message)) => {
-                error.set_text(&message);
-                error.set_visible(true);
-                status.set_text("Codex 启动失败");
+        };
+        if let Some(result) = launch_result {
+            match result {
+                Ok(ready) => {
+                    *client.borrow_mut() = Some(ready);
+                    reconnect.set_visible(false);
+                }
+                Err(message) => {
+                    error.set_text(&message);
+                    error.set_visible(true);
+                    status.set_text("Codex 启动失败");
+                    reconnect.set_visible(true);
+                }
             }
-            Err(_) => {}
         }
         let state = client.borrow();
         let Some(client) = state.as_ref() else {
-            send.set_sensitive(false);
+            can_submit.set(false);
+            sync_send_button();
             interrupt.set_sensitive(false);
             new_thread.set_sensitive(false);
+            refresh_threads.set_sensitive(false);
+            load_older.set_sensitive(false);
             threads.set_sensitive(false);
             return glib::ControlFlow::Continue;
         };
@@ -468,52 +868,79 @@ fn open(project: PathBuf, origin: &gtk::Widget) {
         }
         revision.set(Some(snapshot.revision));
         status.set_text(&snapshot.status);
+        let disconnected = !snapshot.ready && !snapshot.running && snapshot.error.is_some();
+        reconnect.set_visible(disconnected);
         error.set_visible(snapshot.error.is_some());
         if let Some(message) = &snapshot.error {
             error.set_text(message);
+        }
+        if let Some(summary) = &snapshot.token_summary {
+            token_badge.set_text(summary);
+            token_badge.set_visible(true);
+        } else {
+            token_badge.set_visible(false);
+        }
+        if let Some(plan) = &snapshot.active_plan {
+            plan_banner.set_text(plan);
+            plan_banner.set_visible(true);
+        } else {
+            plan_banner.set_visible(false);
         }
         let idle = can_send(
             snapshot.ready,
             snapshot.running,
             snapshot.approval.is_some(),
         );
-        send.set_sensitive(idle);
+        can_submit.set(idle);
+        sync_send_button();
         new_thread.set_sensitive(idle);
+        refresh_threads.set_sensitive(idle);
         threads.set_sensitive(idle);
+        load_older.set_visible(snapshot.has_more_turns);
+        load_older.set_sensitive(idle && snapshot.has_more_turns);
         interrupt.set_sensitive(snapshot.running);
-        let ids: Vec<_> = snapshot
+
+        let pairs: Vec<(String, String)> = snapshot
             .threads
             .iter()
-            .map(|thread| thread.id.clone())
+            .map(|thread| (thread.id.clone(), thread.title.clone()))
             .collect();
-        if *thread_ids.borrow() != ids {
+        if *thread_items.borrow() != pairs {
             updating.set(true);
-            let names: Vec<_> = snapshot
-                .threads
-                .iter()
-                .map(|thread| thread.title.as_str())
-                .collect();
+            let mut names = Vec::with_capacity(pairs.len() + 1);
+            names.push("新对话");
+            for (_, title) in &pairs {
+                names.push(title.as_str());
+            }
             threads.set_model(Some(&gtk::StringList::new(&names)));
-            *thread_ids.borrow_mut() = ids;
+            *thread_items.borrow_mut() = pairs;
             updating.set(false);
         }
+        *active_thread_id.borrow_mut() = snapshot.thread_id.clone();
         updating.set(true);
-        threads.set_selected(
-            snapshot
-                .thread_id
-                .as_ref()
-                .and_then(|id| {
-                    thread_ids
-                        .borrow()
-                        .iter()
-                        .position(|candidate| candidate == id)
-                })
-                .map_or(gtk::INVALID_LIST_POSITION, |index| index as u32),
-        );
+        let selected_idx = snapshot
+            .thread_id
+            .as_ref()
+            .and_then(|id| {
+                thread_items
+                    .borrow()
+                    .iter()
+                    .position(|(candidate, _)| candidate == id)
+                    .map(|index| (index + 1) as u32)
+            })
+            .unwrap_or(0);
+        threads.set_selected(selected_idx);
         updating.set(false);
+
         if let Some(approval) = &snapshot.approval {
             approval_box.set_visible(true);
-            approval_text.set_text(&format!("{}\n{}", approval.kind, approval.text));
+            let pending = snapshot.approvals_pending.max(1);
+            approval_title.set_text(&if pending > 1 {
+                format!("需要批准 · 1 / {pending}")
+            } else {
+                "需要批准".into()
+            });
+            set_activity_text(&approval_text, &format_approval(approval));
             let actionable = decided.get() != Some(approval.token);
             token.set(actionable.then_some(approval.token));
             allow.set_sensitive(actionable);
@@ -522,39 +949,65 @@ fn open(project: PathBuf, origin: &gtk::Widget) {
             approval_box.set_visible(false);
             token.set(None);
         }
-        let entries: Vec<_> = snapshot
-            .entries
-            .iter()
-            .map(|entry| {
-                (
-                    entry.id,
-                    entry.kind.clone(),
-                    entry.text.clone(),
-                    entry.details.clone(),
-                    entry.paths.clone(),
-                )
-            })
-            .collect();
-        if *rendered.borrow() != entries {
-            let adjustment = scroll.vadjustment();
-            let follow = adjustment.value() + adjustment.page_size() >= adjustment.upper() - 24.0;
+
+        // Incremental reconciliation: update streaming entries in place to preserve text selection.
+        let adjustment = scroll.vadjustment();
+        let follow = adjustment.value() + adjustment.page_size() >= adjustment.upper() - 24.0;
+        let mut current = rendered.borrow_mut();
+        let mut changed_layout = false;
+        let same_shape = current.len() == snapshot.entries.len()
+            && current.iter().zip(&snapshot.entries).all(|(old, new)| {
+                old.id == new.id
+                    && old.kind == new.kind
+                    && old.item_type == new.item_type
+                    && old.paths == collect_paths(new)
+            });
+        if same_shape {
+            for (old, new) in current.iter_mut().zip(&snapshot.entries) {
+                if old.kind == "activity" {
+                    if old.text != new.text {
+                        if let Some(cap) = &old.caption {
+                            cap.set_text(&new.text);
+                        }
+                        old.text.clone_from(&new.text);
+                        changed_layout = true;
+                    }
+                    if old.details != new.details {
+                        set_activity_text(&old.body, &new.details);
+                        old.details.clone_from(&new.details);
+                        changed_layout = true;
+                    }
+                } else if old.text != new.text {
+                    old.body.set_text(&new.text);
+                    old.text.clone_from(&new.text);
+                    changed_layout = true;
+                }
+            }
+        } else {
             while let Some(child) = document.first_child() {
                 document.remove(&child);
             }
+            current.clear();
             for entry in &snapshot.entries {
-                append_entry(&document, entry, &expanded, &preview, &preview_project);
+                current.push(append_entry(
+                    &document,
+                    entry,
+                    &expanded,
+                    &preview,
+                    &preview_project,
+                ));
             }
-            rendered.replace(entries);
-            if follow {
-                let scroll = scroll.downgrade();
-                glib::idle_add_local_once(move || {
-                    if let Some(scroll) = scroll.upgrade() {
-                        let adjustment = scroll.vadjustment();
-                        adjustment
-                            .set_value((adjustment.upper() - adjustment.page_size()).max(0.0));
-                    }
-                });
-            }
+            changed_layout = true;
+        }
+        drop(current);
+        if changed_layout && follow {
+            let scroll = scroll.downgrade();
+            glib::idle_add_local_once(move || {
+                if let Some(scroll) = scroll.upgrade() {
+                    let adjustment = scroll.vadjustment();
+                    adjustment.set_value((adjustment.upper() - adjustment.page_size()).max(0.0));
+                }
+            });
         }
         glib::ControlFlow::Continue
     });

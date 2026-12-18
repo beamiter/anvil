@@ -22,18 +22,29 @@ fn text_widget(text: &str) -> gtk::Box {
     label.set_width_chars(1);
     label.set_max_width_chars(76);
     body.append(&label);
-    for link in codex_conversation::links(text).into_iter().take(16) {
-        let button = gtk::Button::with_label(&format!(
-            "{} {}",
-            if link.image { "▧" } else { "↗" },
-            link.label
-        ));
-        button.set_halign(gtk::Align::Start);
-        button.set_tooltip_text(Some("Preview local file · confirmation required"));
-        button.connect_clicked(move |button| {
-            preview_reference(button.upcast_ref(), &link.target);
-        });
-        body.append(&button);
+    let links = codex_conversation::links(text);
+    if !links.is_empty() {
+        let chips = gtk::FlowBox::new();
+        chips.set_selection_mode(gtk::SelectionMode::None);
+        chips.set_homogeneous(false);
+        chips.set_row_spacing(4);
+        chips.set_column_spacing(6);
+        chips.set_max_children_per_line(6);
+        for link in links.into_iter().take(16) {
+            let button = gtk::Button::with_label(&format!(
+                "{} {}",
+                if link.image { "▧" } else { "↗" },
+                link.label
+            ));
+            button.add_css_class("codex-chip");
+            button.set_halign(gtk::Align::Start);
+            button.set_tooltip_text(Some("预览本机文件（需要确认）"));
+            button.connect_clicked(move |button| {
+                preview_reference(button.upcast_ref(), &link.target);
+            });
+            chips.insert(&button, -1);
+        }
+        body.append(&chips);
     }
     body
 }
@@ -167,8 +178,8 @@ pub(super) fn install(
         } else {
             gtk::Align::Start
         });
-        raw.set_sensitive(!conversation.blocked);
-        title.set_text(if conversation.blocked {
+        raw.set_sensitive(!blocked);
+        title.set_text(if blocked {
             "Codex · 请在原始终端完成交互"
         } else {
             "Codex · 活动摘要"
