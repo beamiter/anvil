@@ -1498,21 +1498,21 @@ pub(crate) fn tokenize_line_stateful(
                 Language::JavaScript | Language::TypeScript | Language::Go | Language::Shell
             ) && b == b'`')
         {
-            if matches!(lang, Language::Rust) && b == b'\'' {
-                if bytes.get(i + 1).is_some_and(|c| is_ident_start(*c))
-                    && bytes.get(i + 2) != Some(&b'\'')
-                {
-                    let mut end = i + 2;
-                    while end < n && is_ident_part(bytes[end]) {
-                        end += 1;
-                    }
-                    out.push(TokenSpan {
-                        range: i..end,
-                        kind: TokenKind::Type,
-                    });
-                    i = end;
-                    continue;
+            if matches!(lang, Language::Rust)
+                && b == b'\''
+                && bytes.get(i + 1).is_some_and(|c| is_ident_start(*c))
+                && bytes.get(i + 2) != Some(&b'\'')
+            {
+                let mut end = i + 2;
+                while end < n && is_ident_part(bytes[end]) {
+                    end += 1;
                 }
+                out.push(TokenSpan {
+                    range: i..end,
+                    kind: TokenKind::Type,
+                });
+                i = end;
+                continue;
             }
             let quote = b;
             let mut end = i + 1;
@@ -1586,9 +1586,9 @@ pub(crate) fn tokenize_line_stateful(
             let mut end = i + 1;
             while end < n {
                 let c = bytes[end];
-                if c.is_ascii_alphanumeric() || c == b'.' || c == b'_' {
-                    end += 1;
-                } else if (c == b'+' || c == b'-') && matches!(bytes[end - 1], b'e' | b'E') {
+                let exponent_sign =
+                    matches!(c, b'+' | b'-') && matches!(bytes[end - 1], b'e' | b'E');
+                if c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_') || exponent_sign {
                     end += 1;
                 } else {
                     break;
@@ -2550,6 +2550,27 @@ mod tests {
         let spans2 = tokenize_line(line2, Language::Rust, &mut in_block);
         assert!(!in_block);
         assert!(spans2.iter().any(|t| t.kind == TokenKind::Number));
+    }
+
+    #[test]
+    fn rust_preview_distinguishes_lifetimes_chars_and_exponent_signs() {
+        let line = "'pane 'a' 1.5e-3+2E+4-7_000";
+        let mut in_comment = false;
+        let spans = tokenize_line(line, Language::Rust, &mut in_comment);
+        let tokens: Vec<_> = spans
+            .iter()
+            .map(|span| (&line[span.range.clone()], span.kind))
+            .collect();
+        assert_eq!(
+            tokens,
+            [
+                ("'pane", TokenKind::Type),
+                ("'a'", TokenKind::String),
+                ("1.5e-3", TokenKind::Number),
+                ("2E+4", TokenKind::Number),
+                ("7_000", TokenKind::Number),
+            ]
+        );
     }
 
     #[test]

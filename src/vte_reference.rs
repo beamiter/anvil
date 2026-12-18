@@ -590,7 +590,7 @@ mod tests {
 #[cfg(test)]
 mod ctrl_hover_tests {
     use super::{ctrl_only_modifiers, ctrl_state_after_key};
-    use gtk4::gdk::{Key, ModifierType as M};
+    use relm4::gtk::gdk::{Key, ModifierType as M};
 
     #[test]
     fn preview_requires_ctrl_only_modifiers() {
