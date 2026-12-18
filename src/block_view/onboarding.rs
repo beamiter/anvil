@@ -55,19 +55,43 @@ fn paint_gemini_aura(cr: &gtk::cairo::Context, width: f64, height: f64, phase: f
     let orb1_x = cx + (-106.0 * (phase * 0.62).cos() - 28.0) * scale;
     let orb1_y = cy + (-56.0 * (phase * 0.48).sin() - 22.0) * scale;
     let orb1_r = (210.0 + 36.0 * (phase * 0.72).sin()) * scale;
-    draw_orb(orb1_x, orb1_y, orb1_r, 0.259, 0.522, 0.957, 0.22 + 0.09 * breath);
+    draw_orb(
+        orb1_x,
+        orb1_y,
+        orb1_r,
+        0.259,
+        0.522,
+        0.957,
+        0.22 + 0.09 * breath,
+    );
 
     // 2. Nebula Violet / Amethyst orb
     let orb2_x = cx + (112.0 * (phase * 0.53 + 1.8).cos() + 24.0) * scale;
     let orb2_y = cy + (-40.0 * (phase * 0.67 + 0.9).sin() - 10.0) * scale;
     let orb2_r = (205.0 + 34.0 * (phase * 0.64 + 1.5).sin()) * scale;
-    draw_orb(orb2_x, orb2_y, orb2_r, 0.608, 0.447, 0.796, 0.21 + 0.08 * (1.0 - breath));
+    draw_orb(
+        orb2_x,
+        orb2_y,
+        orb2_r,
+        0.608,
+        0.447,
+        0.796,
+        0.21 + 0.08 * (1.0 - breath),
+    );
 
     // 3. Warm Gemini Rose / Coral orb
     let orb3_x = cx + (74.0 * (phase * 0.46 + 3.4).sin()) * scale;
     let orb3_y = cy + (68.0 + 26.0 * (phase * 0.74 + 2.2).cos()) * scale;
     let orb3_r = (176.0 + 28.0 * (phase * 0.81 + 2.6).sin()) * scale;
-    draw_orb(orb3_x, orb3_y, orb3_r, 0.851, 0.396, 0.439, 0.14 + 0.07 * breath);
+    draw_orb(
+        orb3_x,
+        orb3_y,
+        orb3_r,
+        0.851,
+        0.396,
+        0.439,
+        0.14 + 0.07 * breath,
+    );
 
     // 4. Electric Cyan core bloom behind the central emblem
     let core_r = (158.0 + 30.0 * breath) * scale;

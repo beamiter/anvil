@@ -155,9 +155,8 @@ pub(crate) fn copy_selection(terminal: &Terminal) {
 pub(crate) fn ctrl_only_modifiers(state: gtk4::gdk::ModifierType) -> bool {
     use gtk4::gdk::ModifierType as M;
     state.contains(M::CONTROL_MASK)
-        && !state.intersects(
-            M::SHIFT_MASK | M::ALT_MASK | M::SUPER_MASK | M::HYPER_MASK | M::META_MASK,
-        )
+        && !state
+            .intersects(M::SHIFT_MASK | M::ALT_MASK | M::SUPER_MASK | M::HYPER_MASK | M::META_MASK)
 }
 
 fn ctrl_state_after_key(
@@ -255,7 +254,10 @@ pub(crate) fn install_ctrl_hover(
     let hit = Rc::new(hit);
     observer.connect_event(move |_, event| {
         let update = |ctrl_only: bool, pt: Option<(f64, f64)>| {
-            let matched = ctrl_only.then_some(pt).flatten().and_then(|(x, y)| hit(x, y));
+            let matched = ctrl_only
+                .then_some(pt)
+                .flatten()
+                .and_then(|(x, y)| hit(x, y));
             match matched {
                 Some((target, label)) => {
                     let same = active.borrow().as_ref().is_some_and(|state| {
