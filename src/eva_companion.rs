@@ -432,6 +432,7 @@ struct State {
     listed_scope: Option<host::MemoryScope>,
     skin: atlas::Skin,
     motion: atlas::Motion,
+    mouse_follow: host::mouse_follow::MouseFollow,
     started: Instant,
     last_poll: Instant,
     last_resident_pose: Option<(atlas::Pose, Option<host::TaskStatus>)>,
@@ -745,6 +746,7 @@ fn install_bound(
             .ok()
             .and_then(|s| atlas::Skin::from_key(&s))
             .unwrap_or(atlas::Skin::Cat),
+        mouse_follow: Default::default(),
         motion: if app == "anvil" {
             atlas::Motion::Static
         } else {
@@ -806,6 +808,42 @@ fn install_bound(
     status.set_wrap(true);
     status.set_max_width_chars(42);
     controls.append(&status);
+    let follow = gtk::CheckButton::with_label("Follow mouse");
+    follow.set_tooltip_text(Some("Walk beside the pointer in this terminal window"));
+    controls.append(&follow);
+    {
+        let state = state.clone();
+        follow.connect_toggled(move |button| {
+            let mut s = state.borrow_mut();
+            s.mouse_follow.set_enabled(button.is_active());
+            s.input_until = Instant::now();
+            s.wake.notify();
+        });
+    }
+    let pointer = gtk::EventControllerMotion::new();
+    pointer.set_propagation_phase(gtk::PropagationPhase::Capture);
+    {
+        let state = state.clone();
+        pointer.connect_motion(move |_, x, y| {
+            let Ok(mut s) = state.try_borrow_mut() else {
+                return;
+            };
+            if s.mouse_follow.observe(Some((x, y))) && s.mouse_follow.deadline().is_none() {
+                s.wake.notify();
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        pointer.connect_leave(move |_| {
+            if let Ok(mut s) = state.try_borrow_mut() {
+                if s.mouse_follow.observe(None) {
+                    s.wake.notify();
+                }
+            }
+        });
+    }
+    overlay.add_controller(pointer);
     let expression_stage =
         expression_stage::Stage::attach(&controls, window, overlay, &clip, &dock, &state);
     let owner_diagnostics =
@@ -1620,7 +1658,14 @@ fn install_bound(
         clicks.connect_released(move |_, _, _, _| {
             let mut s = state.borrow_mut();
             s.selecting = false;
-            s.input_until = Instant::now() + Duration::from_secs(3);
+            // A click must not strand Eva at home after closing the card.
+            // Live selections and key bursts retain their own suppression.
+            let cooldown = if s.mouse_follow.enabled() {
+                Duration::from_millis(160)
+            } else {
+                Duration::from_secs(3)
+            };
+            s.input_until = s.input_until.max(Instant::now() + cooldown);
             s.wake.notify();
         });
     }
@@ -1632,6 +1677,7 @@ fn install_bound(
             if !w.is_active() {
                 s.cancel_key.focus_lost();
                 s.pressed_keys.clear();
+                s.mouse_follow.observe(None);
             }
             s.client.send(Request::Focus {
                 focused: w.is_active(),
@@ -1659,6 +1705,7 @@ fn install_bound(
     let mut measurements = resident_layout::Measurements::new(&body);
     let mut resident = host::expressions::LiveBody::default();
     let mut held_position = false;
+    let mut was_walking = false;
     let mut menu_tooltip = "Open Eva companion".to_owned();
     let window = window.downgrade();
     let overlay = overlay.downgrade();
@@ -2727,7 +2774,13 @@ fn install_bound(
         let editable = focus
             .as_ref()
             .is_some_and(|widget| focused_widget_blocks_body(widget, idle_composer));
-        let (protected, mut exclusions) = protections(overlay.upcast_ref(), &overlay);
+        let pane = s
+            .mouse_follow
+            .pointer()
+            .filter(|_| window.is_active() && !expression_updates.is_active())
+            .and_then(|(x, y)| mouse_pane(&overlay, x, y));
+        let (protected, mut exclusions) =
+            protections(overlay.upcast_ref(), &overlay, pane.as_ref());
         let dock_region_full = dock_bounds.is_some() && exclusions.len() >= host::MAX_REGIONS;
         if let Some(bounds) = dock_bounds.as_ref().filter(|_| !dock_region_full) {
             exclusions.push(Rect {
@@ -2769,13 +2822,36 @@ fn install_bound(
                 selecting,
             });
         }
-        let placement = if !blocked && window.is_mapped() && overlay.is_mapped() {
+        let can_place = !blocked && window.is_mapped() && overlay.is_mapped();
+        let walking = pane.as_ref().filter(|_| can_place).and_then(|pane| {
+            let viewport = Rect {
+                x: 0.,
+                y: 0.,
+                width: size.0 as f64,
+                height: size.1 as f64,
+            };
+            let bounds = widget_bounds(pane, &overlay, Some(viewport))?;
+            let area = mouse_area(bounds, &exclusions, s.mouse_follow.pointer()?)?;
+            let (w, h) = sizes[Tier::Compact as usize];
+            let actor = s
+                .mouse_follow
+                .step(now, area, (w as f64, h as f64), motion_limit)?;
+            Some((area, actor))
+        });
+        if walking.is_none() {
+            s.mouse_follow.park();
+        }
+        // The offered region stays still while the non-targetable clip moves.
+        // Never reuse that region as a task anchor after leaving the pane.
+        let placement = if let Some((area, _)) = walking {
+            Some((area, Tier::Compact))
+        } else if can_place && pane.is_none() {
             let preferred =
                 resident_layout::preferred(size, &exclusions, sizes, work_pose.is_some());
             let previous = task_cue_continues(
                 previous_position,
                 current_position,
-                s.resident_visible && body.is_visible() && body.is_mapped(),
+                !was_walking && s.resident_visible && body.is_visible() && body.is_mapped(),
                 owner_changed,
                 s.pending_recall,
             )
@@ -2798,6 +2874,7 @@ fn install_bound(
             log::debug!(target: "eva_native_geometry", "viewport={size:?} grids={sizes:?} blocked={blocked} regions={} placement={placement:?} exclusions={exclusions:?}", exclusions.len());
         }
         let safe = placement.is_some();
+        was_walking = walking.is_some();
         let (candidate, tier) = placement.unwrap_or((
             Rect {
                 x: 0.,
@@ -2807,7 +2884,8 @@ fn install_bound(
             },
             Tier::Full,
         ));
-        let on_light = safe && light_surface(overlay.upcast_ref(), &overlay, candidate);
+        let painted = walking.map_or(candidate, |(_, actor)| actor);
+        let on_light = safe && light_surface(overlay.upcast_ref(), &overlay, painted);
         let surface_changed = on_light != s.on_light;
         s.on_light = on_light;
         let layout = (
@@ -2821,13 +2899,10 @@ fn install_bound(
         );
         let mode_changed = s.tier != tier;
         s.tier = tier;
-        clip.set_margin_start(candidate.x.max(0.) as i32);
-        clip.set_margin_top(candidate.y.max(0.) as i32);
+        clip.set_margin_start(painted.x.max(0.) as i32);
+        clip.set_margin_top(painted.y.max(0.) as i32);
         clip.set_inset(tier.inset());
-        clip.set_bounds(
-            candidate.width.ceil() as i32,
-            candidate.height.ceil() as i32,
-        );
+        clip.set_bounds(painted.width.ceil() as i32, painted.height.ceil() as i32);
         if layout != s.geometry || exclusions != s.last_exclusions {
             s.last_exclusions = exclusions.clone();
             s.geometry = layout;
@@ -2856,6 +2931,7 @@ fn install_bound(
         }
         let visible = safe && s.client.gate.token().is_some() && !expression_updates.is_active();
         if !visible {
+            s.mouse_follow.park();
             resident.clear();
             hide_resident_body(&mut s, &body, notice_menu.upgrade().as_ref(), &menu_tooltip);
             s.queue_presentation_probe(&overlay, false, now);
@@ -2956,6 +3032,10 @@ fn install_bound(
         let mut deadline = now + Duration::from_millis(450);
         for near in [
             state.next.filter(|_| !expression_deadline.is_active()),
+            state
+                .mouse_follow
+                .deadline()
+                .filter(|_| state.resident_visible && !expression_deadline.is_active()),
             #[cfg(target_os = "linux")]
             state.wayland_owner.retry_at(),
             (state.input_until > now).then_some(state.input_until),
@@ -3664,8 +3744,63 @@ fn widget_bounds(widget: &gtk::Widget, overlay: &gtk::Overlay, clip: Option<Rect
     }
 }
 
+/// Restrict play to the local pane under the pointer, never the Eva dock or chrome.
+fn mouse_pane(overlay: &gtk::Overlay, x: f64, y: f64) -> Option<gtk::Widget> {
+    let mut widget = overlay.pick(x, y, gtk::PickFlags::DEFAULT)?;
+    loop {
+        if widget
+            .css_classes()
+            .iter()
+            .any(|class| class.starts_with("eva-pane-id-"))
+        {
+            return native_pane_id(&widget).map(|_| widget);
+        }
+        widget = widget.parent()?;
+    }
+}
+
+/// Trim controls from the pane, keeping a rectangle containing the pointer.
+/// The edges depend only on widget bounds, never on individual mouse pixels.
+fn mouse_area(mut area: Rect, exclusions: &[Rect], (x, y): (f64, f64)) -> Option<Rect> {
+    for &r in exclusions {
+        if !area.overlaps(r) {
+            continue;
+        }
+        let right = r.x + r.width;
+        let bottom = r.y + r.height;
+        area = [
+            Rect {
+                width: r.x - area.x,
+                ..area
+            },
+            Rect {
+                x: right,
+                width: area.x + area.width - right,
+                ..area
+            },
+            Rect {
+                height: r.y - area.y,
+                ..area
+            },
+            Rect {
+                y: bottom,
+                height: area.y + area.height - bottom,
+                ..area
+            },
+        ]
+        .into_iter()
+        .filter(|a| a.valid() && x >= a.x && x < a.x + a.width && y >= a.y && y < a.y + a.height)
+        .max_by(|a, b| (a.width * a.height).total_cmp(&(b.width * b.height)))?;
+    }
+    Some(area)
+}
+
 /// Conservative metadata-only native exclusion scan. Never reads label/text contents.
-fn protections(root: &gtk::Widget, overlay: &gtk::Overlay) -> (bool, Vec<Rect>) {
+fn protections(
+    root: &gtk::Widget,
+    overlay: &gtk::Overlay,
+    play: Option<&gtk::Widget>,
+) -> (bool, Vec<Rect>) {
     #[cfg(anvil_legacy_renderer)]
     use vte4::prelude::TerminalExt;
     let root_clip = (overlay.width() > 0 && overlay.height() > 0).then_some(Rect {
@@ -3756,13 +3891,14 @@ fn protections(root: &gtk::Widget, overlay: &gtk::Overlay) -> (bool, Vec<Rect>) 
         .iter()
         .any(|class| w.has_css_class(class));
         let card = w.has_css_class("block-finished") || w.has_css_class("developer-command-card");
+        // An explicit walk may float over output, but never over editing
+        // controls. Selection and alternate-screen checks above still apply.
+        let in_play = play.is_some_and(|pane| w == *pane || w.is_ancestor(pane));
         if !excluded
             && (chrome
-                || card
-                || terminal_surface
-                || w.is::<gtk::Label>()
+                || (!in_play && (card || terminal_surface || w.is::<gtk::Label>()))
                 || w.is::<gtk::Entry>()
-                || w.is::<gtk::TextView>()
+                || (w.is::<gtk::TextView>() && !(in_play && terminal_surface))
                 || w.is::<gtk::Button>()
                 || w.is::<gtk::Scrollbar>()
                 || w.is::<gtk::Separator>()
@@ -3786,7 +3922,7 @@ fn protections(root: &gtk::Widget, overlay: &gtk::Overlay) -> (bool, Vec<Rect>) 
         if chrome || terminal_surface || w.is::<gtk::Button>() {
             continue;
         }
-        let child_excluded = excluded || card;
+        let child_excluded = excluded || (card && !in_play);
         let mut child = w.first_child();
         while let Some(c) = child {
             child = c.next_sibling();
@@ -5760,6 +5896,32 @@ mod tests {
     }
 
     #[test]
+    fn mouse_play_area_avoids_controls_and_does_not_track_each_pixel() {
+        let pane = Rect {
+            x: 30.,
+            y: 10.,
+            width: 600.,
+            height: 400.,
+        };
+        let editor = Rect {
+            y: 350.,
+            height: 60.,
+            ..pane
+        };
+        let button = Rect {
+            x: 570.,
+            y: 10.,
+            width: 60.,
+            height: 50.,
+        };
+        let protected = [editor, button];
+        let a = mouse_area(pane, &protected, (90., 140.)).unwrap();
+        assert_eq!(Some(a), mouse_area(pane, &protected, (300., 170.)));
+        assert!(pane.contains(a) && !a.overlaps(editor) && !a.overlaps(button));
+        assert!(mouse_area(pane, &protected, (200., 360.)).is_none());
+    }
+
+    #[test]
     fn task_anchor_continuity_requires_the_same_visible_owner_and_real_cues() {
         assert!(task_cue_continues(true, true, true, false, false));
         assert!(!task_cue_continues(false, true, true, false, false));
@@ -6523,7 +6685,7 @@ mod tests {
                 "workspace-navigation-footer"
             };
             footer.add_css_class(footer_class);
-            let (blocked, exclusions) = protections(overlay.upcast_ref(), &overlay);
+            let (blocked, exclusions) = protections(overlay.upcast_ref(), &overlay, None);
             assert!(!blocked);
             let (body, _) = safe_edge(
                 (overlay.width(), overlay.height()),
