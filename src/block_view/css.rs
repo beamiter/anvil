@@ -1562,6 +1562,41 @@ fn block_css(config: &Config) -> String {
             outline: 2px solid rgba({acc_r},{acc_g},{acc_b},0.55);
             outline-offset: -2px;
         }}
+
+        /* A Codex reader sits above a live, changing terminal. Keep every
+           exposed area opaque, including gaps and the activity header. */
+        .codex-surface, .codex-surface .view, .codex-surface viewport,
+        .codex-surface textview, .codex-surface textview text,
+        .codex-surface entry, .codex-surface .card {{
+            color: {fg_hex};
+            background-color: {bg_hex};
+        }}
+        .codex-surface label {{ color: {fg_hex}; }}
+        .codex-surface .heading {{ color: {accent}; font-weight: 600; }}
+        .codex-surface .codex-toolbar, .codex-surface .codex-prompt {{
+            padding: 9px 16px;
+            background-color: {block_bg_hex};
+        }}
+        .codex-surface .codex-prompt {{
+            border-top: 1px solid rgba({acc_r},{acc_g},{acc_b},0.28);
+        }}
+        .codex-surface .codex-user {{
+            background-color: rgba({acc_r},{acc_g},{acc_b},0.16);
+            border-radius: 14px;
+            padding: 10px 14px;
+        }}
+        .codex-surface .codex-details {{
+            padding: 8px 14px;
+            background-color: {block_bg_hex};
+        }}
+        .codex-surface button:not(.suggested-action) {{
+            background: rgba({acc_r},{acc_g},{acc_b},0.10);
+            color: {fg_hex};
+            border-radius: 8px;
+        }}
+        .codex-surface button:hover {{
+            background-color: rgba({acc_r},{acc_g},{acc_b},0.23);
+        }}
         "#,
     );
 

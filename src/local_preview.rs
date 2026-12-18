@@ -88,6 +88,46 @@ fn host_owns_click(terminal: &vte4::Terminal) -> bool {
             })
     })
 }
+type ConversationPreview = Rc<dyn Fn(&gtk4::Widget, &str)>;
+thread_local! {
+    static CONVERSATION_PREVIEWS: RefCell<Vec<(gtk4::glib::WeakRef<gtk4::Widget>, ConversationPreview)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Embed the same confirmation-first reader inside a native conversation stack.
+pub(crate) fn native_conversation_preview(stack: &gtk4::Stack) -> ConversationPreview {
+    let state = Rc::new(PreviewState::default());
+    state.observe_stack(stack);
+    let stack = stack.downgrade();
+    Rc::new(move |origin, raw| {
+        let (Some(stack), Some(path)) = (stack.upgrade(), candidate(raw, true)) else {
+            return;
+        };
+        let ui = Rc::new(PreviewUi {
+            side_stack: stack,
+            show: Box::new(|| {}),
+            capture: Box::new(|| Box::new(|| {})),
+        });
+        show_candidate(&ui, &state, origin, ReadTarget::terminal(path, None));
+    })
+}
+
+/// Reuse the terminal-reference confirmation path; never read from the activity renderer.
+pub(crate) fn preview_conversation_reference(origin: &gtk4::Widget, raw: &str) {
+    CONVERSATION_PREVIEWS.with(|owners| {
+        let callbacks: Vec<_> = owners
+            .borrow()
+            .iter()
+            .filter_map(|(window, callback)| {
+                let window = window.upgrade()?;
+                (window.root() == origin.root()).then(|| callback.clone())
+            })
+            .collect();
+        if let Some(callback) = callbacks.first() {
+            callback(origin, raw);
+        }
+    });
+}
+
 struct PreviewUi {
     side_stack: gtk4::Stack,
     show: Box<dyn Fn()>,
@@ -2276,6 +2316,25 @@ pub(crate) fn install(
     });
     let state = Rc::new(PreviewState::default());
     state.observe_stack(stack);
+    let preview_ui = Rc::downgrade(&ui);
+    let preview_state = Rc::downgrade(&state);
+    CONVERSATION_PREVIEWS.with(|owners| {
+        let mut owners = owners.borrow_mut();
+        owners.retain(|(window, _)| window.upgrade().is_some());
+        owners.push((
+            window.downgrade(),
+            Rc::new(move |origin, raw| {
+                let Some(path) = candidate(raw, true) else {
+                    return;
+                };
+                let (Some(ui), Some(state)) = (preview_ui.upgrade(), preview_state.upgrade())
+                else {
+                    return;
+                };
+                show_candidate(&ui, &state, origin, ReadTarget::terminal(path, None));
+            }),
+        ));
+    });
     let weak_window = window.downgrade();
     let click_ui = ui.clone();
     let click_state = state.clone();
@@ -2307,6 +2366,20 @@ pub(crate) fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn conversation_links_keep_terminal_confirmation_and_path_guards() {
+        let path = candidate("/tmp/report.png", true).expect("explicit local reference");
+        assert!(ReadTarget::terminal(path, None).is_terminal_reference());
+        for raw in [
+            "../secret.png",
+            "$HOME/key.txt",
+            "https://example.test/a.png",
+            "a\nb.png",
+        ] {
+            assert!(candidate(raw, true).is_none(), "{raw:?}");
+        }
+    }
+
     #[test]
     fn candidates_are_not_remote_uris_or_relative_cwd_guesses() {
         let candidate = |raw| super::candidate(raw, false);

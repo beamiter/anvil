@@ -34,8 +34,8 @@
               # then run `nix flake check --no-write-lock-file` and copy `got:`.
               # Full revisions beside the hashes make a stale repin conspicuous.
               outputHashes = {
-                # git+https://github.com/beamiter/jterm_core.git?rev=f8fb9be9b472da7a385d6d57cc4064a512f63fb6#f8fb9be9b472da7a385d6d57cc4064a512f63fb6
-                "jterm_core-0.2.0" = "sha256-9Ai8Y0BZbJSUm9qbzF6fSXVZU2+DriJaOYD8Q44dx6Y=";
+                # git+https://github.com/beamiter/jterm_core.git?rev=38409216d9deb12fffcc985361fd8f810c624121#38409216d9deb12fffcc985361fd8f810c624121
+                "jterm_core-0.2.0" = "sha256-HxD4jkYqadmbkSj19HwLgJoIJt+VZVLUqnNrSJHZpTU=";
                 # git+https://github.com/beamiter/jagent.git?rev=b6ecae39a901f4836543541b0147a15a76ecbc4e#b6ecae39a901f4836543541b0147a15a76ecbc4e
                 "jagent-0.7.0" = "sha256-f+WxFhzuaeQHADgqNX4EAgaijuUPh1JUAosE5PxZuNw=";
                 # git+https://github.com/beamiter/jcompanion.git?rev=240fe5ac33f34d86906e40ad5baa64fc2a9d90d9#240fe5ac33f34d86906e40ad5baa64fc2a9d90d9
@@ -161,7 +161,7 @@
             ];
 
             shellHook = ''
-              export GSETTINGS_SCHEMA_DIR="${pkgs.gtk4}/share/gsettings-schemas/:${pkgs.glib}/share/gsettings-schemas/"
+              export GSETTINGS_SCHEMA_DIR="${pkgs.gtk4}/share/gsettings-schemas/${pkgs.gtk4.name}/glib-2.0/schemas"
               export RUST_BACKTRACE=1
               export GTK_IM_MODULE="''${GTK_IM_MODULE:-fcitx}"
               export XMODIFIERS="''${XMODIFIERS:-@im=fcitx}"

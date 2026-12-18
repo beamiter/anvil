@@ -49,6 +49,9 @@ mod bookmarks;
 mod chat;
 #[cfg(all(test, anvil_vte_oracle))]
 mod chat_layout_tests;
+#[cfg(anvil_shared_terminal)]
+mod codex_compact;
+mod codex_ide_ui;
 mod command_row;
 mod cross_block_matches;
 mod cross_selection;
@@ -13583,6 +13586,9 @@ impl TermView {
         root.set_vexpand(true);
         root.set_focusable(true);
         root.add_css_class("term-view-root");
+        if docked_input {
+            codex_ide_ui::install(&root, cwd);
+        }
         if *mode == crate::config::TerminalMode::Block {
             root.add_css_class("block-command-canvas");
         }
@@ -14757,6 +14763,43 @@ impl TermView {
         } else {
             block_layout_active_surface
         };
+
+        // Present activity over the transcript while the native dock retains input.
+        #[cfg(anvil_shared_terminal)]
+        if docked_input {
+            if let Some(terminal) = shared_active.as_ref() {
+                let terminal = Rc::downgrade(terminal);
+                let focus = active.borrow().focus_widget().downgrade();
+                let pty = Rc::downgrade(&pty);
+                let state = bstate.clone();
+                codex_compact::install(
+                    &scroll_overlay,
+                    move || {
+                        let pty = pty.upgrade()?;
+                        if !pty.foreground_is_codex() || state.get() == BlockState::AltScreen {
+                            return None;
+                        }
+                        let terminal = terminal.upgrade()?;
+                        let (_, row) = terminal.cursor()?;
+                        let columns = i64::from(terminal.grid_size().0.min(2048));
+                        if row <= 0 || columns == 0 {
+                            return None;
+                        }
+                        let text = terminal.capture(
+                            (0, crate::codex_presentation::capture_start(row)),
+                            (columns, row),
+                        )?;
+                        let lines = codex_compact::bounded_lines(&text);
+                        Some(crate::codex_presentation::split_input(lines))
+                    },
+                    move || {
+                        if let Some(focus) = focus.upgrade() {
+                            focus.grab_focus();
+                        }
+                    },
+                );
+            }
+        }
 
         let contents_generation: Rc<Cell<u64>> = Rc::new(Cell::new(0));
         #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
