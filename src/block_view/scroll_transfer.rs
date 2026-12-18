@@ -82,3 +82,26 @@ mod tests {
         }
     }
 }
+
+/// Translate a command's viewport coordinate into the document coordinate.
+/// Clamp against the actual adjustment extent, including short documents.
+pub(super) fn command_start(value: f64, viewport_y: f64, lower: f64, upper: f64, page: f64) -> f64 {
+    (value + viewport_y).clamp(lower, (upper - page).max(lower))
+}
+
+#[cfg(test)]
+mod command_navigation_tests {
+    use super::command_start;
+
+    #[test]
+    fn clicking_pinned_command_reveals_original_header_without_losing_fraction() {
+        assert_eq!(command_start(720.375, -400.125, 0.0, 4000.0, 600.0), 320.25);
+    }
+
+    #[test]
+    fn trimmed_history_and_short_documents_keep_navigation_in_bounds() {
+        assert_eq!(command_start(200.0, -500.0, 12.0, 4000.0, 600.0), 12.0);
+        assert_eq!(command_start(200.0, 900.0, 0.0, 1000.0, 600.0), 400.0);
+        assert_eq!(command_start(0.0, 50.0, 0.0, 200.0, 600.0), 0.0);
+    }
+}

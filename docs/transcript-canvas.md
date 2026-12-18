@@ -96,3 +96,14 @@ A discrete wheel destination at the bottom does not release reading ownership
 until the displayed position arrives there. Output arriving during that motion
 cannot replace the user’s destination with a newer live edge. Precision input
 and reduced-motion input still arrive directly and release ownership at the edge.
+
+## Shared terminal pane
+
+Clicking the pinned running command now reveals its start in the outer
+history. Finished command headers retain the existing block navigation.
+Inside a running primary-screen CLI, discrete wheel steps animate on the GTK
+frame clock. A touchpad, thumb movement or pointer press interrupts pending
+travel. The text view and its image layer translate together, and an extra
+paint row fills the lower edge without resizing the PTY. For local multi-repo
+builds use the Core family Cargo runner so the app sees the matching GTK
+adapter. The five-host probe is documented in Core's transcript-canvas guide.

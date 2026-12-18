@@ -13748,6 +13748,8 @@ impl TermView {
         sticky_label.set_halign(gtk::Align::Start);
         sticky_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
         sticky_label.set_hexpand(true);
+        sticky_label.set_cursor_from_name(Some("pointer"));
+        sticky_label.set_tooltip_text(Some("Jump to command start"));
         sticky_label.add_css_class("sticky-running-label");
 
         let sticky_jump_bottom_btn =
@@ -14947,6 +14949,8 @@ impl TermView {
             let target = sticky_target_id.clone();
             let finished = finished_blocks_rc.clone();
             let scroll = block_scroll.clone();
+            let active_for_jump = Rc::downgrade(&active);
+            let state_for_jump = bstate.clone();
             let click = gtk::GestureClick::new();
             click.set_button(1);
             click.connect_released(move |_, n_press, _, _| {
@@ -14954,6 +14958,31 @@ impl TermView {
                     return;
                 }
                 let Some(id) = target.get() else {
+                    // The running command shares the same navigation affordance
+                    // as a retained block. Bounds are relative to the viewport.
+                    if state_for_jump.get() != BlockState::CollectingOutput {
+                        return;
+                    }
+                    let Some(active) = active_for_jump.upgrade() else {
+                        return;
+                    };
+                    let bounds = active.borrow().widget().compute_bounds(&scroll);
+                    if let Some(bounds) = bounds {
+                        // A long command has two independent ranges. Reveal
+                        // the first retained output as well as the outer header.
+                        let inner = active.borrow().surface_adjustment();
+                        if let Some(inner) = inner {
+                            inner.set_value(inner.lower());
+                        }
+                        let adjustment = scroll.vadjustment();
+                        adjustment.set_value(scroll_transfer::command_start(
+                            adjustment.value(),
+                            f64::from(bounds.y()),
+                            adjustment.lower(),
+                            adjustment.upper(),
+                            adjustment.page_size(),
+                        ));
+                    }
                     return;
                 };
                 let finished = finished.borrow();
