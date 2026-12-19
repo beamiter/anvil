@@ -1,8 +1,12 @@
 //! A project-scoped native Codex app-server conversation, independent of terminal input.
 use crate::codex_presentation::can_send;
+use crate::preview_syntax::{
+    parse_markdown_blocks, parse_markdown_inlines, tokenize_line_stateful, Language, LineLexState,
+    MdBlock, MdInline,
+};
 use gtk::glib;
 use gtk::prelude::*;
-use jterm_core::codex_ide::{Approval, Client, Entry};
+use jterm_core::codex_ide::{Approval, Client, Entry, ModelOption};
 use relm4::gtk;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -175,6 +179,171 @@ fn chrome_label(text: &str) -> gtk::Label {
     label
 }
 
+fn inline_pango(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 32);
+    for span in parse_markdown_inlines(text) {
+        match span {
+            MdInline::Plain(s) => out.push_str(&glib::markup_escape_text(&s)),
+            MdInline::Bold(s) => {
+                out.push_str("<b>");
+                out.push_str(&glib::markup_escape_text(&s));
+                out.push_str("</b>");
+            }
+            MdInline::Italic(s) => {
+                out.push_str("<i>");
+                out.push_str(&glib::markup_escape_text(&s));
+                out.push_str("</i>");
+            }
+            MdInline::Code(s) => {
+                out.push_str("<tt>");
+                out.push_str(&glib::markup_escape_text(&s));
+                out.push_str("</tt>");
+            }
+            MdInline::Strike(s) => {
+                out.push_str("<s>");
+                out.push_str(&glib::markup_escape_text(&s));
+                out.push_str("</s>");
+            }
+        }
+    }
+    out
+}
+
+fn highlight_code_pango(code: &str, lang: Language) -> String {
+    if lang == Language::Plain || code.len() > 64 * 1024 {
+        return glib::markup_escape_text(code).to_string();
+    }
+    let mut out = String::with_capacity(code.len() + 128);
+    let mut state = LineLexState::default();
+    for (idx, line) in code.lines().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let spans = tokenize_line_stateful(line, lang, &mut state);
+        let mut cursor = 0usize;
+        for span in spans {
+            if span.range.start > cursor {
+                out.push_str(&glib::markup_escape_text(&line[cursor..span.range.start]));
+            }
+            let [r, g, b] = span.kind.rgb_for_theme(false);
+            out.push_str(&format!("<span foreground=\"#{r:02x}{g:02x}{b:02x}\">"));
+            out.push_str(&glib::markup_escape_text(&line[span.range.clone()]));
+            out.push_str("</span>");
+            cursor = span.range.end;
+        }
+        if cursor < line.len() {
+            out.push_str(&glib::markup_escape_text(&line[cursor..]));
+        }
+    }
+    out
+}
+
+fn render_markdown_into(container: &gtk::Box, source: &str) {
+    while let Some(child) = container.first_child() {
+        container.remove(&child);
+    }
+    let blocks = parse_markdown_blocks(source);
+    if blocks.is_empty() {
+        container.append(&label(source));
+        return;
+    }
+    for block in blocks {
+        match block {
+            MdBlock::Heading { level, text } => {
+                let lbl = label("");
+                let size = match level {
+                    1 => "x-large",
+                    2 => "large",
+                    _ => "medium",
+                };
+                lbl.set_markup(&format!(
+                    "<span size=\"{size}\"><b>{}</b></span>",
+                    inline_pango(&text)
+                ));
+                container.append(&lbl);
+            }
+            MdBlock::Paragraph(text) => {
+                let lbl = label("");
+                lbl.set_markup(&inline_pango(&text));
+                container.append(&lbl);
+            }
+            MdBlock::Bullet(text) => {
+                let lbl = label("");
+                lbl.set_markup(&format!("• {}", inline_pango(&text)));
+                lbl.set_margin_start(8);
+                container.append(&lbl);
+            }
+            MdBlock::Task { checked, text } => {
+                let lbl = label("");
+                let mark = if checked { "☑" } else { "☐" };
+                lbl.set_markup(&format!("{mark} {}", inline_pango(&text)));
+                lbl.set_margin_start(8);
+                container.append(&lbl);
+            }
+            MdBlock::Ordered { marker, text } => {
+                let lbl = label("");
+                lbl.set_markup(&format!(
+                    "{} {}",
+                    glib::markup_escape_text(&marker),
+                    inline_pango(&text)
+                ));
+                lbl.set_margin_start(8);
+                container.append(&lbl);
+            }
+            MdBlock::Quote(text) => {
+                let quote = gtk::Box::new(gtk::Orientation::Vertical, 2);
+                quote.add_css_class("codex-quote");
+                let lbl = label("");
+                lbl.set_markup(&inline_pango(&text));
+                quote.append(&lbl);
+                container.append(&quote);
+            }
+            MdBlock::Code { lang, code } => {
+                let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
+                card.add_css_class("codex-code-block");
+                let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                let badge = chrome_label(if lang.is_empty() { "code" } else { &lang });
+                badge.add_css_class("dim-label");
+                let copy = gtk::Button::with_label("复制代码");
+                copy.add_css_class("codex-chip");
+                let code_copy = code.clone();
+                copy.connect_clicked(move |button| {
+                    button.clipboard().set_text(&code_copy);
+                });
+                header.append(&badge);
+                header.append(&copy);
+                card.append(&header);
+                let code_lbl = label("");
+                code_lbl.add_css_class("monospace");
+                let detected = Language::from_fence_tag(&lang).unwrap_or(Language::Plain);
+                code_lbl.set_markup(&highlight_code_pango(&code, detected));
+                card.append(&code_lbl);
+                container.append(&card);
+            }
+            MdBlock::Table { headers, rows } => {
+                let mut lines = Vec::with_capacity(rows.len() + 2);
+                lines.push(headers.join(" | "));
+                lines.push(
+                    headers
+                        .iter()
+                        .map(|_| "---")
+                        .collect::<Vec<_>>()
+                        .join(" | "),
+                );
+                for row in rows {
+                    lines.push(row.join(" | "));
+                }
+                let tbl = label(&lines.join("\n"));
+                tbl.add_css_class("monospace");
+                container.append(&tbl);
+            }
+            MdBlock::Rule => {
+                container.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+            }
+        }
+    }
+}
+
 fn diff_markup(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 64);
     for (idx, line) in text.lines().enumerate() {
@@ -248,7 +417,9 @@ struct RenderedEntry {
     text: String,
     details: String,
     paths: Vec<String>,
-    body: gtk::Label,
+    raw_text: Rc<RefCell<String>>,
+    body_label: Option<gtk::Label>,
+    body_box: Option<gtk::Box>,
     caption: Option<gtk::Label>,
 }
 
@@ -277,7 +448,10 @@ fn append_entry(
     } else if entry.kind == "activity" {
         content.add_css_class("codex-details");
     }
-    let body = label("");
+    let raw_text = Rc::new(RefCell::new(entry.text.clone()));
+    let mut body_label = None;
+    let mut body_box = None;
+
     if entry.kind != "activity" {
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let role_text = match entry.kind.as_str() {
@@ -292,22 +466,31 @@ fn append_entry(
         if entry.kind == "assistant" {
             let copy = gtk::Button::with_label("复制");
             copy.add_css_class("codex-chip");
-            copy.set_tooltip_text(Some("复制本条回复内容"));
-            let body_ref = body.downgrade();
+            copy.set_tooltip_text(Some("复制本条完整回复"));
+            let copy_src = raw_text.clone();
             copy.connect_clicked(move |button| {
-                if let Some(body) = body_ref.upgrade() {
-                    button.clipboard().set_text(body.text().as_str());
-                }
+                button.clipboard().set_text(&copy_src.borrow());
             });
             header.append(&copy);
         }
         content.append(&header);
-        body.set_text(&entry.text);
+        if entry.kind == "assistant" {
+            let md_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+            render_markdown_into(&md_box, &entry.text);
+            content.append(&md_box);
+            body_box = Some(md_box);
+        } else {
+            let lbl = label(&entry.text);
+            content.append(&lbl);
+            body_label = Some(lbl);
+        }
     } else {
-        body.add_css_class("monospace");
-        set_activity_text(&body, &entry.details);
+        let lbl = label("");
+        lbl.add_css_class("monospace");
+        set_activity_text(&lbl, &entry.details);
+        content.append(&lbl);
+        body_label = Some(lbl);
     }
-    content.append(&body);
 
     let paths = collect_paths(entry);
     if !paths.is_empty() {
@@ -373,7 +556,9 @@ fn append_entry(
         text: entry.text.clone(),
         details: entry.details.clone(),
         paths,
-        body,
+        raw_text,
+        body_label,
+        body_box,
         caption,
     }
 }
@@ -386,6 +571,30 @@ fn spawn_client(project: PathBuf) -> mpsc::Receiver<Result<Client, String>> {
     rx
 }
 
+fn rebuild_attachment_chips(bar: &gtk::FlowBox, attached: &Rc<RefCell<Vec<String>>>) {
+    while let Some(child) = bar.first_child() {
+        bar.remove(&child);
+    }
+    let items = attached.borrow().clone();
+    bar.set_visible(!items.is_empty());
+    for path in items {
+        let name = path.rsplit('/').next().unwrap_or(&path);
+        let chip = gtk::Button::with_label(&format!("▧ {name} ×"));
+        chip.add_css_class("codex-chip");
+        chip.set_tooltip_text(Some(&format!("移除附图：{path}")));
+        let bar_weak = bar.downgrade();
+        let attached_ref = attached.clone();
+        let remove_path = path.clone();
+        chip.connect_clicked(move |_| {
+            attached_ref.borrow_mut().retain(|p| p != &remove_path);
+            if let Some(bar) = bar_weak.upgrade() {
+                rebuild_attachment_chips(&bar, &attached_ref);
+            }
+        });
+        bar.insert(&chip, -1);
+    }
+}
+
 fn open(project: PathBuf) {
     let window = gtk::Window::builder()
         .title(format!(
@@ -395,8 +604,8 @@ fn open(project: PathBuf) {
                 .and_then(|n| n.to_str())
                 .unwrap_or("项目")
         ))
-        .default_width(1040)
-        .default_height(780)
+        .default_width(1080)
+        .default_height(800)
         .build();
     window.add_css_class("codex-surface");
 
@@ -419,21 +628,34 @@ fn open(project: PathBuf) {
     header_row.append(&token_badge);
     outer.append(&header_row);
 
-    let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     toolbar.add_css_class("codex-toolbar");
+    let thread_filter = gtk::SearchEntry::new();
+    thread_filter.set_placeholder_text(Some("筛选历史…"));
+    thread_filter.set_width_chars(14);
     let threads = gtk::DropDown::from_strings(&["新对话"]);
     threads.set_hexpand(true);
     let refresh_threads = gtk::Button::with_label("刷新");
     refresh_threads.set_tooltip_text(Some("刷新当前项目的历史会话列表"));
     let new_thread = gtk::Button::with_label("新对话");
     new_thread.set_tooltip_text(Some("开启新的对话（Ctrl+N）"));
+    let archive_thread = gtk::Button::with_label("归档");
+    archive_thread.set_tooltip_text(Some("归档当前历史会话"));
+    let model_drop = gtk::DropDown::from_strings(&[]);
+    model_drop.set_visible(false);
+    let effort_drop = gtk::DropDown::from_strings(&[]);
+    effort_drop.set_visible(false);
     let interrupt = gtk::Button::with_label("中断");
     interrupt.set_tooltip_text(Some("中断当前正在执行的回合（Esc）"));
     let reconnect = gtk::Button::with_label("重连");
     reconnect.set_visible(false);
+    toolbar.append(&thread_filter);
     toolbar.append(&threads);
     toolbar.append(&refresh_threads);
     toolbar.append(&new_thread);
+    toolbar.append(&archive_thread);
+    toolbar.append(&model_drop);
+    toolbar.append(&effort_drop);
     toolbar.append(&interrupt);
     toolbar.append(&reconnect);
     outer.append(&toolbar);
@@ -441,6 +663,10 @@ fn open(project: PathBuf) {
     let status = chrome_label("正在启动 Codex…");
     status.set_accessible_role(gtk::AccessibleRole::Status);
     outer.append(&status);
+    let reasoning_label = chrome_label("");
+    reasoning_label.add_css_class("codex-reasoning");
+    reasoning_label.set_visible(false);
+    outer.append(&reasoning_label);
     let error = chrome_label("");
     error.add_css_class("error");
     error.set_visible(false);
@@ -493,6 +719,13 @@ fn open(project: PathBuf) {
 
     let composer = gtk::Box::new(gtk::Orientation::Vertical, 6);
     composer.add_css_class("codex-prompt");
+    let attached_bar = gtk::FlowBox::new();
+    attached_bar.set_selection_mode(gtk::SelectionMode::None);
+    attached_bar.set_row_spacing(4);
+    attached_bar.set_column_spacing(6);
+    attached_bar.set_visible(false);
+    composer.append(&attached_bar);
+
     let editor = gtk::TextView::new();
     editor.set_wrap_mode(gtk::WrapMode::WordChar);
     editor.set_accessible_role(gtk::AccessibleRole::TextBox);
@@ -505,16 +738,18 @@ fn open(project: PathBuf) {
     composer.append(&input_scroll);
 
     let send_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let attach_image = gtk::Button::with_label("附图…");
+    attach_image.set_tooltip_text(Some("选择当前项目内的 PNG/JPEG/WebP/GIF 图片随消息发送"));
     let hint = chrome_label("Ctrl+Enter 发送 · Esc 关闭预览或中断 · 审批逐次确认");
     hint.add_css_class("dim-label");
     let send = gtk::Button::with_label("发送");
     send.add_css_class("suggested-action");
+    send_row.append(&attach_image);
     send_row.append(&hint);
     send_row.append(&send);
     composer.append(&send_row);
     outer.append(&composer);
 
-    // Side-by-side split pane: conversation stays visible while previewing files/images.
     let preview_stack = gtk::Stack::new();
     let preview_idle = gtk::Box::new(gtk::Orientation::Vertical, 0);
     preview_stack.add_named(&preview_idle, Some("idle"));
@@ -554,6 +789,8 @@ fn open(project: PathBuf) {
         &interrupt,
         &new_thread,
         &refresh_threads,
+        &archive_thread,
+        &attach_image,
         &load_older,
         &allow,
         &deny,
@@ -561,6 +798,9 @@ fn open(project: PathBuf) {
         button.set_sensitive(false);
     }
     threads.set_sensitive(false);
+    thread_filter.set_sensitive(false);
+    model_drop.set_sensitive(false);
+    effort_drop.set_sensitive(false);
 
     let client: Rc<RefCell<Option<Client>>> = Rc::new(RefCell::new(None));
     let launcher: Rc<RefCell<Option<mpsc::Receiver<Result<Client, String>>>>> =
@@ -569,8 +809,12 @@ fn open(project: PathBuf) {
     let can_submit = Rc::new(Cell::new(false));
     let token = Rc::new(Cell::new(None));
     let decided = Rc::new(Cell::new(None));
-    let thread_items: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
+    let all_threads: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
+    let visible_threads: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
     let active_thread_id: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let model_options: Rc<RefCell<Vec<ModelOption>>> = Rc::new(RefCell::new(Vec::new()));
+    let effort_options: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let attached_images: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
     let updating = Rc::new(Cell::new(false));
     let revision: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
 
@@ -587,6 +831,119 @@ fn open(project: PathBuf) {
     {
         let sync = sync_send_button.clone();
         editor.buffer().connect_changed(move |_| sync());
+    }
+
+    let sync_threads_dropdown: Rc<dyn Fn()> = {
+        let threads = threads.clone();
+        let thread_filter = thread_filter.clone();
+        let all_threads = all_threads.clone();
+        let visible_threads = visible_threads.clone();
+        let active_thread_id = active_thread_id.clone();
+        let updating = updating.clone();
+        Rc::new(move || {
+            let query = thread_filter.text().trim().to_ascii_lowercase();
+            let filtered: Vec<(String, String)> = all_threads
+                .borrow()
+                .iter()
+                .filter(|(id, title)| {
+                    query.is_empty()
+                        || title.to_ascii_lowercase().contains(&query)
+                        || id.to_ascii_lowercase().contains(&query)
+                })
+                .cloned()
+                .collect();
+            if *visible_threads.borrow() != filtered {
+                updating.set(true);
+                let mut names = Vec::with_capacity(filtered.len() + 1);
+                names.push("新对话");
+                for (_, title) in &filtered {
+                    names.push(title.as_str());
+                }
+                threads.set_model(Some(&gtk::StringList::new(&names)));
+                *visible_threads.borrow_mut() = filtered;
+                updating.set(false);
+            }
+            updating.set(true);
+            let selected_idx = active_thread_id
+                .borrow()
+                .as_ref()
+                .and_then(|id| {
+                    visible_threads
+                        .borrow()
+                        .iter()
+                        .position(|(candidate, _)| candidate == id)
+                        .map(|index| (index + 1) as u32)
+                })
+                .unwrap_or(0);
+            threads.set_selected(selected_idx);
+            updating.set(false);
+        })
+    };
+    {
+        let sync = sync_threads_dropdown.clone();
+        thread_filter.connect_search_changed(move |_| sync());
+    }
+
+    {
+        let window_weak = window.downgrade();
+        let project_dir = project.clone();
+        let attached_ref = attached_images.clone();
+        let attached_bar_ref = attached_bar.clone();
+        let error_ref = error.clone();
+        attach_image.connect_clicked(move |_| {
+            let Some(window) = window_weak.upgrade() else {
+                return;
+            };
+            let filter = gtk::FileFilter::new();
+            filter.set_name(Some("工作区图片 (PNG/JPEG/WebP/GIF)"));
+            for pat in ["*.png", "*.jpg", "*.jpeg", "*.webp", "*.gif"] {
+                filter.add_pattern(pat);
+            }
+            let filters = gtk::gio::ListStore::new::<gtk::FileFilter>();
+            filters.append(&filter);
+            let chooser = gtk::FileDialog::builder()
+                .title("选择当前项目内的图片")
+                .accept_label("附加图片")
+                .modal(true)
+                .filters(&filters)
+                .build();
+            chooser.set_initial_folder(Some(&gtk::gio::File::for_path(&project_dir)));
+            let project_dir = project_dir.clone();
+            let attached_ref = attached_ref.clone();
+            let attached_bar_ref = attached_bar_ref.clone();
+            let error_ref = error_ref.clone();
+            chooser.open(
+                Some(&window),
+                None::<&gtk::gio::Cancellable>,
+                move |result| match result {
+                    Ok(file) => {
+                        if let Some(path) = file.path() {
+                            if let Ok(canon) = path.canonicalize() {
+                                if canon.starts_with(&project_dir) {
+                                    let s = canon.to_string_lossy().into_owned();
+                                    let mut list = attached_ref.borrow_mut();
+                                    if list.len() < 8 && !list.contains(&s) {
+                                        list.push(s);
+                                    }
+                                    drop(list);
+                                    rebuild_attachment_chips(&attached_bar_ref, &attached_ref);
+                                } else {
+                                    error_ref.set_text("只能附加当前项目目录内的本地图片。");
+                                    error_ref.set_visible(true);
+                                }
+                            }
+                        }
+                    }
+                    Err(err)
+                        if err.matches(gtk::DialogError::Dismissed)
+                            || err.matches(gtk::DialogError::Cancelled) => {}
+                    Err(err) => {
+                        error_ref.set_text(&format!("无法打开图片选择器：{err}"));
+                        error_ref.set_visible(true);
+                    }
+                },
+            );
+        });
     }
 
     for (button, allow_request) in [(&allow, true), (&deny, false)] {
@@ -613,6 +970,8 @@ fn open(project: PathBuf) {
         let error = error.clone();
         let editor = editor.clone();
         let can_submit = can_submit.clone();
+        let attached = attached_images.clone();
+        let attached_bar = attached_bar.clone();
         Rc::new(move || {
             if !can_submit.get() {
                 return;
@@ -622,9 +981,14 @@ fn open(project: PathBuf) {
             if text.trim().is_empty() {
                 return;
             }
+            let images = attached.borrow().clone();
             if let Some(client) = client.borrow().as_ref() {
-                match client.send(&text) {
-                    Ok(()) => buffer.set_text(""),
+                match client.send_with_images(&text, images) {
+                    Ok(()) => {
+                        buffer.set_text("");
+                        attached.borrow_mut().clear();
+                        rebuild_attachment_chips(&attached_bar, &attached);
+                    }
                     Err(message) => {
                         error.set_text(&message);
                         error.set_visible(true);
@@ -729,6 +1093,77 @@ fn open(project: PathBuf) {
     {
         let client = client.clone();
         let error = error.clone();
+        let active_thread_id = active_thread_id.clone();
+        archive_thread.connect_clicked(move |_| {
+            if let (Some(client), Some(id)) =
+                (client.borrow().as_ref(), active_thread_id.borrow().clone())
+            {
+                if let Err(message) = client.archive_thread(&id) {
+                    error.set_text(&message);
+                    error.set_visible(true);
+                }
+            }
+        });
+    }
+    {
+        let client = client.clone();
+        let error = error.clone();
+        let model_options = model_options.clone();
+        let effort_options = effort_options.clone();
+        let effort_drop_ref = effort_drop.clone();
+        let updating = updating.clone();
+        model_drop.connect_selected_notify(move |drop| {
+            if updating.get() {
+                return;
+            }
+            let models = model_options.borrow();
+            let Some(chosen) = models.get(drop.selected() as usize) else {
+                return;
+            };
+            let effort = chosen.default_effort.clone().or_else(|| {
+                effort_options
+                    .borrow()
+                    .get(effort_drop_ref.selected() as usize)
+                    .cloned()
+            });
+            if let Some(client) = client.borrow().as_ref() {
+                if let Err(message) = client.set_model(Some(chosen.id.clone()), effort) {
+                    error.set_text(&message);
+                    error.set_visible(true);
+                }
+            }
+        });
+    }
+    {
+        let client = client.clone();
+        let error = error.clone();
+        let model_options = model_options.clone();
+        let effort_options = effort_options.clone();
+        let model_drop_ref = model_drop.clone();
+        let updating = updating.clone();
+        effort_drop.connect_selected_notify(move |drop| {
+            if updating.get() {
+                return;
+            }
+            let effort = effort_options
+                .borrow()
+                .get(drop.selected() as usize)
+                .cloned();
+            let model = model_options
+                .borrow()
+                .get(model_drop_ref.selected() as usize)
+                .map(|m| m.id.clone());
+            if let Some(client) = client.borrow().as_ref() {
+                if let Err(message) = client.set_model(model, effort) {
+                    error.set_text(&message);
+                    error.set_visible(true);
+                }
+            }
+        });
+    }
+    {
+        let client = client.clone();
+        let error = error.clone();
         load_older.connect_clicked(move |_| {
             if let Some(client) = client.borrow().as_ref() {
                 if let Err(message) = client.load_older_turns() {
@@ -758,7 +1193,7 @@ fn open(project: PathBuf) {
     {
         let client = client.clone();
         let error = error.clone();
-        let thread_items = thread_items.clone();
+        let visible_threads = visible_threads.clone();
         let active_thread_id = active_thread_id.clone();
         let updating = updating.clone();
         threads.connect_selected_notify(move |threads| {
@@ -769,7 +1204,7 @@ fn open(project: PathBuf) {
             let result = if selected == 0 {
                 client.borrow().as_ref().map(|c| c.new_thread())
             } else {
-                let items = thread_items.borrow();
+                let items = visible_threads.borrow();
                 items
                     .get(selected - 1)
                     .and_then(|(id, _)| client.borrow().as_ref().map(|c| c.resume(id)))
@@ -782,7 +1217,7 @@ fn open(project: PathBuf) {
                     .borrow()
                     .as_ref()
                     .and_then(|id| {
-                        thread_items
+                        visible_threads
                             .borrow()
                             .iter()
                             .position(|(candidate, _)| candidate == id)
@@ -858,8 +1293,13 @@ fn open(project: PathBuf) {
             interrupt.set_sensitive(false);
             new_thread.set_sensitive(false);
             refresh_threads.set_sensitive(false);
+            archive_thread.set_sensitive(false);
+            attach_image.set_sensitive(false);
             load_older.set_sensitive(false);
             threads.set_sensitive(false);
+            thread_filter.set_sensitive(false);
+            model_drop.set_sensitive(false);
+            effort_drop.set_sensitive(false);
             return glib::ControlFlow::Continue;
         };
         let snapshot = client.snapshot();
@@ -873,6 +1313,12 @@ fn open(project: PathBuf) {
         error.set_visible(snapshot.error.is_some());
         if let Some(message) = &snapshot.error {
             error.set_text(message);
+        }
+        if let Some(summary) = &snapshot.reasoning_summary {
+            reasoning_label.set_text(&format!("思考中 · {summary}"));
+            reasoning_label.set_visible(true);
+        } else {
+            reasoning_label.set_visible(false);
         }
         if let Some(summary) = &snapshot.token_summary {
             token_badge.set_text(summary);
@@ -895,42 +1341,69 @@ fn open(project: PathBuf) {
         sync_send_button();
         new_thread.set_sensitive(idle);
         refresh_threads.set_sensitive(idle);
+        archive_thread.set_sensitive(idle && snapshot.thread_id.is_some());
+        attach_image.set_sensitive(idle);
         threads.set_sensitive(idle);
+        thread_filter.set_sensitive(idle);
         load_older.set_visible(snapshot.has_more_turns);
         load_older.set_sensitive(idle && snapshot.has_more_turns);
         interrupt.set_sensitive(snapshot.running);
+
+        // Update model & effort selectors.
+        let has_models = !snapshot.models.is_empty();
+        model_drop.set_visible(has_models);
+        model_drop.set_sensitive(idle && has_models);
+        if *model_options.borrow() != snapshot.models {
+            updating.set(true);
+            let names: Vec<&str> = snapshot.models.iter().map(|m| m.label.as_str()).collect();
+            model_drop.set_model(Some(&gtk::StringList::new(&names)));
+            *model_options.borrow_mut() = snapshot.models.clone();
+            updating.set(false);
+        }
+        if has_models {
+            updating.set(true);
+            let active_model_idx = snapshot
+                .selected_model
+                .as_ref()
+                .and_then(|id| snapshot.models.iter().position(|m| &m.id == id))
+                .unwrap_or(0);
+            model_drop.set_selected(active_model_idx as u32);
+            let efforts = snapshot
+                .models
+                .get(active_model_idx)
+                .map(|m| m.efforts.clone())
+                .unwrap_or_default();
+            let has_efforts = !efforts.is_empty();
+            effort_drop.set_visible(has_efforts);
+            effort_drop.set_sensitive(idle && has_efforts);
+            if *effort_options.borrow() != efforts {
+                let labels: Vec<String> = efforts.iter().map(|e| format!("推理：{e}")).collect();
+                let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+                effort_drop.set_model(Some(&gtk::StringList::new(&refs)));
+                *effort_options.borrow_mut() = efforts.clone();
+            }
+            if has_efforts {
+                let eff_idx = snapshot
+                    .selected_effort
+                    .as_ref()
+                    .and_then(|e| efforts.iter().position(|c| c == e))
+                    .unwrap_or(0);
+                effort_drop.set_selected(eff_idx as u32);
+            }
+            updating.set(false);
+        } else {
+            effort_drop.set_visible(false);
+            effort_drop.set_sensitive(false);
+        }
 
         let pairs: Vec<(String, String)> = snapshot
             .threads
             .iter()
             .map(|thread| (thread.id.clone(), thread.title.clone()))
             .collect();
-        if *thread_items.borrow() != pairs {
-            updating.set(true);
-            let mut names = Vec::with_capacity(pairs.len() + 1);
-            names.push("新对话");
-            for (_, title) in &pairs {
-                names.push(title.as_str());
-            }
-            threads.set_model(Some(&gtk::StringList::new(&names)));
-            *thread_items.borrow_mut() = pairs;
-            updating.set(false);
-        }
+        *all_threads.borrow_mut() = pairs;
         *active_thread_id.borrow_mut() = snapshot.thread_id.clone();
-        updating.set(true);
-        let selected_idx = snapshot
-            .thread_id
-            .as_ref()
-            .and_then(|id| {
-                thread_items
-                    .borrow()
-                    .iter()
-                    .position(|(candidate, _)| candidate == id)
-                    .map(|index| (index + 1) as u32)
-            })
-            .unwrap_or(0);
-        threads.set_selected(selected_idx);
-        updating.set(false);
+        sync_threads_dropdown();
 
         if let Some(approval) = &snapshot.approval {
             approval_box.set_visible(true);
@@ -973,12 +1446,19 @@ fn open(project: PathBuf) {
                         changed_layout = true;
                     }
                     if old.details != new.details {
-                        set_activity_text(&old.body, &new.details);
+                        if let Some(lbl) = &old.body_label {
+                            set_activity_text(lbl, &new.details);
+                        }
                         old.details.clone_from(&new.details);
                         changed_layout = true;
                     }
                 } else if old.text != new.text {
-                    old.body.set_text(&new.text);
+                    *old.raw_text.borrow_mut() = new.text.clone();
+                    if let Some(md_box) = &old.body_box {
+                        render_markdown_into(md_box, &new.text);
+                    } else if let Some(lbl) = &old.body_label {
+                        lbl.set_text(&new.text);
+                    }
                     old.text.clone_from(&new.text);
                     changed_layout = true;
                 }

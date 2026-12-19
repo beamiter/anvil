@@ -1596,6 +1596,23 @@ fn block_css(config: &Config) -> String {
             border: 1px solid rgba({acc_r},{acc_g},{acc_b},0.28);
             border-radius: 8px;
         }}
+        .codex-surface .codex-reasoning {{
+            padding: 4px 10px;
+            border-left: 2px solid rgba({acc_r},{acc_g},{acc_b},0.65);
+            font-style: italic;
+            opacity: 0.82;
+        }}
+        .codex-surface .codex-code-block {{
+            padding: 8px 12px;
+            background-color: {block_bg_hex};
+            border: 1px solid rgba({acc_r},{acc_g},{acc_b},0.22);
+            border-radius: 8px;
+        }}
+        .codex-surface .codex-quote {{
+            padding: 4px 10px;
+            border-left: 3px solid rgba({acc_r},{acc_g},{acc_b},0.45);
+            opacity: 0.88;
+        }}
         .codex-surface .codex-approval {{
             padding: 10px 14px;
             border: 1px solid rgba(203,155,66,0.75);
