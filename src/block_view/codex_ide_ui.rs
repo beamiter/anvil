@@ -417,11 +417,14 @@ type NativePreview = Rc<dyn Fn(&gtk::Widget, &str)>;
 
 struct RenderedEntry {
     id: u64,
+    root: gtk::Widget,
+    question: Option<gtk::Label>,
     kind: String,
     item_type: String,
     text: String,
     details: String,
     paths: Vec<String>,
+    source_paths: Vec<String>,
     raw_text: Rc<RefCell<String>>,
     body_label: Option<gtk::Label>,
     body_box: Option<gtk::Box>,
@@ -458,6 +461,7 @@ fn append_entry(
     let raw_text = Rc::new(RefCell::new(entry.text.clone()));
     let mut body_label = None;
     let mut body_box = None;
+    let mut question = None;
 
     if entry.kind != "activity" {
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -470,6 +474,9 @@ fn append_entry(
         let role = chrome_label(role_text);
         role.add_css_class("heading");
         header.append(&role);
+        if entry.kind == "user" && entry.id != 0 {
+            question = Some(role);
+        }
         if entry.kind == "assistant" {
             let copy = gtk::Button::with_label("复制");
             copy.add_css_class("codex-chip");
@@ -558,6 +565,12 @@ fn append_entry(
 
     RenderedEntry {
         id: entry.id,
+        root: fold
+            .as_ref()
+            .map(|(fold, _)| fold.clone().upcast())
+            .unwrap_or_else(|| content.upcast()),
+        question,
+        source_paths: entry.paths.clone(),
         kind: entry.kind.clone(),
         item_type: entry.item_type.clone(),
         text: entry.text.clone(),
@@ -671,6 +684,98 @@ fn sync_decisions(
             }
         });
         controls.append(&button);
+    }
+}
+
+// Update streaming entries in place to preserve text selection.
+fn update_entries(
+    find: &Rc<find::MessageFind>,
+    document: &gtk::Box,
+    entries: &[Entry],
+    switched: bool,
+    expanded: &Rc<RefCell<HashSet<u64>>>,
+    preview: &NativePreview,
+    preview_project: &Path,
+) {
+    let mut current = find.rows.borrow_mut();
+    let mut changed_layout = false;
+    let incoming = !switched
+        && entries.last().is_some_and(|new| {
+            current.last().is_none_or(|old| {
+                old.id != new.id
+                    || old.text != new.text
+                    || old.details != new.details
+                    || old.source_paths != new.paths
+            })
+        });
+    // Avoid scanning the full Markdown history for links on each new token.
+    let same_prefix = !switched
+        && current.len() <= entries.len()
+        && current.iter().zip(entries).all(|(old, new)| {
+            old.id == new.id
+                && old.kind == new.kind
+                && old.item_type == new.item_type
+                && old.source_paths == new.paths
+                && ((old.text == new.text && old.details == new.details)
+                    || old.paths == collect_paths(new))
+        });
+    let anchor = if switched || same_prefix {
+        None
+    } else {
+        find.anchor(&current)
+    };
+    if same_prefix {
+        for (old, new) in current.iter_mut().zip(entries) {
+            if old.text == new.text && old.details == new.details {
+                continue;
+            }
+            if old.kind == "activity" {
+                if old.text != new.text {
+                    if let Some(cap) = &old.caption {
+                        cap.set_text(&new.text);
+                    }
+                    if let Some((fold, _)) = &old.fold {
+                        fold.set_tooltip_text(Some(&new.text));
+                    }
+                    old.text.clone_from(&new.text);
+                }
+                if old.details != new.details {
+                    if let Some(lbl) = &old.body_label {
+                        set_activity_text(lbl, &new.details);
+                    }
+                }
+            } else if old.text != new.text {
+                *old.raw_text.borrow_mut() = new.text.clone();
+                if let Some(md_box) = &old.body_box {
+                    render_markdown_into(md_box, &new.text);
+                } else if let Some(lbl) = &old.body_label {
+                    lbl.set_text(&new.text);
+                }
+                old.text.clone_from(&new.text);
+            }
+            if old.details != new.details {
+                old.details.clone_from(&new.details);
+            }
+            find.index(old);
+            changed_layout = true;
+        }
+    } else {
+        while let Some(child) = document.first_child() {
+            document.remove(&child);
+        }
+        current.clear();
+        changed_layout = true;
+    }
+    // Appended messages keep the existing selection, folds and hit widgets.
+    for entry in &entries[current.len()..] {
+        let mut row = append_entry(document, entry, expanded, preview, preview_project);
+        find.index(&mut row);
+        current.push(row);
+        changed_layout = true;
+    }
+    drop(current);
+    if changed_layout {
+        find.reconcile(incoming, anchor);
     }
 }
 
@@ -1684,71 +1789,15 @@ fn open(project: PathBuf) {
             approval_box.set_visible(false);
         }
 
-        // Incremental reconciliation: update streaming entries in place to preserve text selection.
-        let adjustment = scroll.vadjustment();
-        let follow =
-            switched || adjustment.value() + adjustment.page_size() >= adjustment.upper() - 24.0;
-        let mut current = find.rows.borrow_mut();
-        let mut changed_layout = false;
-        let same_prefix = !switched
-            && current.len() <= snapshot.entries.len()
-            && current.iter().zip(&snapshot.entries).all(|(old, new)| {
-                old.id == new.id
-                    && old.kind == new.kind
-                    && old.item_type == new.item_type
-                    && old.paths == collect_paths(new)
-            });
-        if same_prefix {
-            for (old, new) in current.iter_mut().zip(&snapshot.entries) {
-                if old.text == new.text && (old.kind != "activity" || old.details == new.details) {
-                    continue;
-                }
-                if old.kind == "activity" {
-                    if old.text != new.text {
-                        if let Some(cap) = &old.caption {
-                            cap.set_text(&new.text);
-                        }
-                        if let Some((fold, _)) = &old.fold {
-                            fold.set_tooltip_text(Some(&new.text));
-                        }
-                        old.text.clone_from(&new.text);
-                    }
-                    if old.details != new.details {
-                        if let Some(lbl) = &old.body_label {
-                            set_activity_text(lbl, &new.details);
-                        }
-                        old.details.clone_from(&new.details);
-                    }
-                } else if old.text != new.text {
-                    *old.raw_text.borrow_mut() = new.text.clone();
-                    if let Some(md_box) = &old.body_box {
-                        render_markdown_into(md_box, &new.text);
-                    } else if let Some(lbl) = &old.body_label {
-                        lbl.set_text(&new.text);
-                    }
-                    old.text.clone_from(&new.text);
-                }
-                find.index(old);
-                changed_layout = true;
-            }
-        } else {
-            while let Some(child) = document.first_child() {
-                document.remove(&child);
-            }
-            current.clear();
-            changed_layout = true;
-        }
-        // Appended messages keep the existing selection, folds and hit widgets.
-        for entry in &snapshot.entries[current.len()..] {
-            let mut row = append_entry(&document, entry, &expanded, &preview, &preview_project);
-            find.index(&mut row);
-            current.push(row);
-            changed_layout = true;
-        }
-        drop(current);
-        if changed_layout {
-            find.reconcile(follow);
-        }
+        update_entries(
+            &find,
+            &document,
+            &snapshot.entries,
+            switched,
+            &expanded,
+            &preview,
+            &preview_project,
+        );
         glib::ControlFlow::Continue
     });
     window.present();

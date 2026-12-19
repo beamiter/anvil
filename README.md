@@ -1806,7 +1806,11 @@ Node installations managed by NVM when a desktop launcher supplies a minimal
 `PATH`. The resolved runtime search path applies only to the new CLI process.
 
 
-### Codex IDE 的消息查找与草稿
+### Codex IDE 的对话导航、查找与草稿
+
+在项目标题栏用 **上一问** 和 **下一问** 定位已加载、已确认的提问。上滚阅读或定位到提问后，
+流式回复不会把你拉回底部。出现 **有新消息 ↓** 时点击该按钮，或随时用 **回到最新** 恢复跟随。
+加载更早记录会保留当前阅读位置。查找期间，清空查询即可继续按提问定位。
 
 在 **Codex IDE…** 对话窗口点击 **查找消息** 或按 `Ctrl+F`，按文字查找已加载的消息、代码和操作详情。
 每条消息计一次，匹配不区分大小写。用 `Enter` / `Shift+Enter` 或 `F3` / `Shift+F3`

@@ -9,6 +9,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
 
+#[path = "codex_navigation.rs"]
+mod navigation;
+
 #[derive(Clone, PartialEq)]
 pub(super) struct Hit {
     label: gtk::Label,
@@ -98,9 +101,9 @@ fn cursor(ids: &[u64], selected: Option<u64>, step: i32) -> Option<usize> {
     Some((index as i32 + step).rem_euclid(ids.len() as i32) as usize)
 }
 
-enum Destination {
+pub(super) enum Destination {
     Bottom,
-    Position(f64),
+    Position { id: u64, offset: f64, fallback: f64 },
     Match(Hit),
 }
 
@@ -116,7 +119,7 @@ pub(super) struct MessageFind {
     query: RefCell<Option<Regex>>,
     active: RefCell<Option<(u64, Hit)>>,
     restore: Cell<Option<Destination>>,
-    generation: Rc<Cell<u64>>,
+    navigation: navigation::Navigation,
 }
 
 impl MessageFind {
@@ -131,6 +134,7 @@ impl MessageFind {
     ) -> Rc<Self> {
         let toggle = gtk::ToggleButton::with_label("查找消息");
         toggle.set_tooltip_text(Some("在当前对话中查找消息（Ctrl+F）"));
+        let navigation = navigation::Navigation::new(header);
         header.append(&toggle);
         let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let entry = gtk::SearchEntry::new();
@@ -169,8 +173,9 @@ impl MessageFind {
             query: RefCell::new(None),
             active: RefCell::new(None),
             restore: Cell::new(None),
-            generation: Rc::new(Cell::new(0)),
+            navigation,
         });
+        find.connect_navigation(&toggle);
         find.select(0, false);
         for (button, step) in [(&find.previous, -1), (&find.next, 1)] {
             let weak = Rc::downgrade(&find);
@@ -288,7 +293,7 @@ impl MessageFind {
         });
     }
 
-    fn search(&self, text: &str) {
+    fn search(self: &Rc<Self>, text: &str) {
         let query = literal(text);
         let invalid = query.is_err();
         self.query.replace(query.ok().flatten());
@@ -296,12 +301,17 @@ impl MessageFind {
             self.index(row);
         }
         self.select(0, true);
+        self.reconcile_navigation(false, None);
         if invalid {
             self.count.set_text("查找内容过长");
         }
     }
 
-    fn select(&self, step: i32, navigate: bool) {
+    fn select(self: &Rc<Self>, step: i32, navigate: bool) {
+        if navigate {
+            self.navigation.reading_search.set(false);
+        }
+        let reveal = !self.navigation.reading_search.get();
         let rows = self.rows.borrow();
         let ids: Vec<_> = rows
             .iter()
@@ -335,74 +345,39 @@ impl MessageFind {
             }
         }
         if let (Some(row), Some((_, hit))) = (chosen, &next) {
-            if old_id.is_none() {
-                let adj = self.scroll.vadjustment();
-                self.restore.set(Some(
-                    if adj.value() + adj.page_size() >= adj.upper() - 24.0 {
-                        Destination::Bottom
-                    } else {
-                        Destination::Position(adj.value())
-                    },
-                ));
+            if old_id.is_none() && reveal {
+                self.restore
+                    .set(Some(self.anchor(&rows).unwrap_or(Destination::Bottom)));
             }
             row.reveal(true, &self.expanded);
             hit.highlight();
-            self.queue_scroll(Destination::Match(hit.clone()));
-        } else if let Some(restore) = self.restore.take() {
-            self.queue_scroll(restore);
+            if reveal {
+                self.queue_scroll(Destination::Match(hit.clone()));
+            }
+        } else if reveal {
+            if let Some(restore) = self.restore.take() {
+                self.queue_scroll(restore);
+            }
         }
         *active = next;
     }
 
     pub(super) fn reset(&self) {
         self.restore.take();
-        self.generation.set(self.generation.get().wrapping_add(1));
+        self.reset_navigation();
         self.entry.set_text("");
         self.expanded.borrow_mut().clear();
     }
 
-    pub(super) fn reconcile(&self, follow: bool) {
-        if self.query.borrow().is_some() {
-            self.select(0, false);
-        } else if follow {
-            self.queue_scroll(Destination::Bottom);
-        }
+    pub(super) fn anchor(&self, rows: &[RenderedEntry]) -> Option<Destination> {
+        self.reading_position(rows)
     }
 
-    fn queue_scroll(&self, destination: Destination) {
-        // The first tick precedes allocation. A later query or thread switch
-        // supersedes this jump even if the old label is still alive.
-        let generation = self.generation.clone();
-        let request = generation.get().wrapping_add(1);
-        generation.set(request);
-        let document = self.document.downgrade();
-        let allocated = Cell::new(false);
-        self.scroll.add_tick_callback(move |scroll, _| {
-            if generation.get() != request {
-                return glib::ControlFlow::Break;
-            }
-            if !allocated.replace(true) {
-                return glib::ControlFlow::Continue;
-            }
-            let adj = scroll.vadjustment();
-            match &destination {
-                Destination::Bottom => adj.set_value(adj.upper() - adj.page_size()),
-                Destination::Position(value) => adj.set_value(*value),
-                Destination::Match(hit) => {
-                    if let Some(bounds) = document
-                        .upgrade()
-                        .and_then(|doc| hit.label.compute_bounds(&doc))
-                    {
-                        let line = hit.label.layout().index_to_pos(hit.range.start as i32);
-                        let y = bounds.y() as f64
-                            + hit.label.layout_offsets().1 as f64
-                            + line.y() as f64 / pango::SCALE as f64;
-                        adj.set_value(y - adj.page_size() / 3.0);
-                    }
-                }
-            }
-            glib::ControlFlow::Break
-        });
+    pub(super) fn reconcile(self: &Rc<Self>, incoming: bool, anchor: Option<Destination>) {
+        if self.query.borrow().is_some() {
+            self.select(0, false);
+        }
+        self.reconcile_navigation(incoming, anchor);
     }
 }
 
@@ -522,14 +497,14 @@ mod tests {
         assert_eq!(find.count.text(), "2 / 2 条");
         assert_eq!(*expanded.borrow(), HashSet::from([3]));
         append(4, "user", "hello 界", "");
-        find.reconcile(true);
+        find.reconcile(true, None);
         assert_eq!(find.count.text(), "2 / 3 条");
         {
             let mut rows = find.rows.borrow_mut();
             rows[1].body_label.as_ref().unwrap().set_text("completed");
             find.index(&mut rows[1]);
         }
-        find.reconcile(true);
+        find.reconcile(true, None);
         assert!(!open(1) && open(2));
         assert_eq!(find.count.text(), "1 / 2 条");
         find.entry.set_text("unsent draft");

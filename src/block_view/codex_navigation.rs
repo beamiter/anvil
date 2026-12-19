@@ -1,0 +1,536 @@
+//! The search bar, history loader and question controls share a single
+//! scroll destination. User scrolling always wins over a queued jump.
+use super::{gtk, Destination, MessageFind, RenderedEntry};
+use gtk::prelude::*;
+use gtk::{glib, pango};
+use std::cell::Cell;
+use std::rc::Rc;
+
+pub(super) struct Navigation {
+    previous: gtk::Button,
+    next: gtk::Button,
+    latest: gtk::Button,
+    selected: Cell<Option<u64>>,
+    following: Cell<bool>,
+    pub(super) reading_search: Cell<bool>,
+    applying: Cell<bool>,
+    generation: Cell<u64>,
+}
+
+impl Navigation {
+    pub(super) fn new(header: &gtk::Box) -> Self {
+        let button = |label: &str, hint: &str| {
+            let button = gtk::Button::with_label(label);
+            button.set_tooltip_text(Some(hint));
+            button.update_property(&[gtk::accessible::Property::Label(hint)]);
+            button.set_focus_on_click(false);
+            button.set_sensitive(false);
+            button
+        };
+        let previous = button("上一问", "定位到上一条已加载的提问");
+        let next = button("下一问", "定位到下一条已加载的提问");
+        let latest = button("回到最新", "回到最新消息并跟随回复");
+        let group = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        group.add_css_class("linked");
+        group.append(&previous);
+        group.append(&next);
+        header.append(&group);
+        header.append(&latest);
+        Self {
+            previous,
+            next,
+            latest,
+            selected: Cell::new(None),
+            following: Cell::new(true),
+            reading_search: Cell::new(false),
+            applying: Cell::new(false),
+            generation: Cell::new(0),
+        }
+    }
+
+    fn unread(&self, unread: bool) {
+        if self.latest.has_css_class("suggested-action") == unread {
+            return;
+        }
+        let hint = if unread {
+            self.latest.add_css_class("suggested-action");
+            self.latest.set_label("有新消息 ↓");
+            "有新消息，回到最新并跟随回复"
+        } else {
+            self.latest.remove_css_class("suggested-action");
+            self.latest.set_label("回到最新");
+            "回到最新消息并跟随回复"
+        };
+        self.latest.set_tooltip_text(Some(hint));
+        self.latest
+            .update_property(&[gtk::accessible::Property::Label(hint)]);
+    }
+
+    fn invalidate(&self) -> u64 {
+        let generation = self.generation.get().wrapping_add(1);
+        self.generation.set(generation);
+        generation
+    }
+}
+
+impl MessageFind {
+    pub(super) fn connect_navigation(self: &Rc<Self>, toggle: &gtk::ToggleButton) {
+        let nav = &self.navigation;
+        for (button, previous) in [(&nav.previous, true), (&nav.next, false)] {
+            let weak = Rc::downgrade(self);
+            button.connect_clicked(move |_| {
+                if let Some(find) = weak.upgrade() {
+                    find.jump_question(previous);
+                }
+            });
+        }
+        let weak = Rc::downgrade(self);
+        let toggle = toggle.downgrade();
+        nav.latest.connect_clicked(move |_| {
+            if let Some(find) = weak.upgrade() {
+                if let Some(toggle) = toggle.upgrade() {
+                    toggle.set_active(false);
+                }
+                find.reset_navigation();
+                find.queue_scroll(Destination::Bottom);
+                find.refresh_navigation();
+            }
+        });
+        let adjustment = self.scroll.vadjustment();
+        let last_value = Cell::new(adjustment.value());
+        let weak = Rc::downgrade(self);
+        adjustment.connect_value_changed(move |adj| {
+            let Some(find) = weak.upgrade() else { return };
+            let nav = &find.navigation;
+            let previous = last_value.replace(adj.value());
+            let end = adj.upper() - adj.page_size();
+            // Trimming a long history prefix can put the old value outside
+            // the new range. GTK clamps it before the next frame can restore
+            // the retained row. This is not a request to resume following.
+            if nav.applying.get() || (previous > end && adj.value() >= end - 1.0) {
+                return;
+            }
+            nav.invalidate();
+            if find.query.borrow().is_some() {
+                // A streaming Markdown hit may replace its label on every
+                // token. Keep highlighting it without stealing the viewport.
+                nav.reading_search.set(true);
+            } else {
+                find.set_question(None);
+                nav.following
+                    .set(adj.value() + adj.page_size() >= adj.upper() - 1.0);
+                if nav.following.get() {
+                    nav.unread(false);
+                }
+            }
+            find.refresh_navigation();
+        });
+        let weak = Rc::downgrade(self);
+        adjustment.connect_changed(move |adj| {
+            let Some(find) = weak.upgrade() else { return };
+            // The editor and status bars can change the viewport again
+            // after the first frame (especially while mapping the window).
+            let nav = &find.navigation;
+            if nav.following.get() && !nav.applying.get() && find.query.borrow().is_none() {
+                nav.applying.set(true);
+                adj.set_value(adj.upper() - adj.page_size());
+                nav.applying.set(false);
+            }
+            find.refresh_navigation();
+        });
+    }
+
+    pub(super) fn reset_navigation(&self) {
+        self.navigation.invalidate();
+        self.navigation.following.set(true);
+        self.navigation.reading_search.set(false);
+        self.set_question(None);
+        self.navigation.unread(false);
+    }
+
+    fn top(&self, row: &RenderedEntry) -> Option<f64> {
+        row.root
+            .compute_bounds(&self.document)
+            .map(|bounds| f64::from(bounds.y()))
+    }
+
+    // IDs survive prepending older turns, but their numeric order does not
+    // describe document order. Preserve even a partially visible long row.
+    pub(super) fn reading_position(&self, rows: &[RenderedEntry]) -> Option<Destination> {
+        if self.navigation.following.get() && !self.navigation.reading_search.get() {
+            return None;
+        }
+        let fallback = self.scroll.vadjustment().value();
+        let index = rows.partition_point(|row| self.top(row).is_some_and(|top| top <= fallback));
+        let row = rows.get(index.saturating_sub(1))?;
+        Some(Destination::Position {
+            id: row.id,
+            offset: fallback - self.top(row)?,
+            fallback,
+        })
+    }
+
+    // Keep an explicit cursor when the last few questions are all visible
+    // together and GTK clamps their different destinations to the same value.
+    fn neighbours(&self, rows: &[RenderedEntry]) -> (Option<u64>, Option<u64>) {
+        let nav = &self.navigation;
+        let selected = nav
+            .selected
+            .get()
+            .and_then(|id| rows.iter().position(|r| r.id == id));
+        let index = selected.unwrap_or_else(|| {
+            if nav.following.get() {
+                return rows.len();
+            }
+            let y = self.scroll.vadjustment().value();
+            rows.partition_point(|row| self.top(row).is_some_and(|top| top < y - 1.0))
+        });
+        let question = |row: &RenderedEntry| row.question.as_ref().map(|_| row.id);
+        (
+            rows[..index].iter().rev().find_map(question),
+            rows[index + usize::from(selected.is_some())..]
+                .iter()
+                .find_map(question),
+        )
+    }
+
+    fn jump_question(self: &Rc<Self>, previous: bool) {
+        if self.query.borrow().is_some() {
+            return;
+        }
+        let (before, after) = self.neighbours(&self.rows.borrow());
+        if let Some(id) = if previous { before } else { after } {
+            self.set_question(Some(id));
+            self.navigation.following.set(false);
+            self.refresh_navigation();
+            self.queue_scroll(Destination::Position {
+                id,
+                offset: 0.0,
+                fallback: self.scroll.vadjustment().value(),
+            });
+        }
+    }
+
+    pub(super) fn refresh_navigation(&self) {
+        let Ok(rows) = self.rows.try_borrow() else {
+            return;
+        };
+        let nav = &self.navigation;
+        let searching = self.query.borrow().is_some();
+        let (before, after) = self.neighbours(&rows);
+        nav.previous.set_sensitive(!searching && before.is_some());
+        nav.next.set_sensitive(!searching && after.is_some());
+        nav.latest
+            .set_sensitive(!rows.is_empty() && (searching || !nav.following.get()));
+    }
+
+    fn set_question(&self, id: Option<u64>) {
+        let old = self.navigation.selected.replace(id);
+        if old.is_none() && id.is_none() {
+            return;
+        }
+        let Ok(rows) = self.rows.try_borrow() else {
+            return;
+        };
+        if let Some(role) = rows
+            .iter()
+            .find(|r| Some(r.id) == old)
+            .and_then(|r| r.question.as_ref())
+        {
+            role.set_text("你");
+        }
+        if let Some(role) = rows
+            .iter()
+            .find(|r| Some(r.id) == id)
+            .and_then(|r| r.question.as_ref())
+        {
+            role.set_text("你 · 当前提问");
+        } else {
+            self.navigation.selected.set(None);
+        }
+    }
+
+    pub(super) fn reconcile_navigation(
+        self: &Rc<Self>,
+        incoming: bool,
+        anchor: Option<Destination>,
+    ) {
+        let nav = &self.navigation;
+        if anchor.is_some() {
+            self.set_question(nav.selected.get());
+        }
+        if self.query.borrow().is_none() && nav.following.get() {
+            self.queue_scroll(Destination::Bottom);
+        } else {
+            if incoming {
+                nav.unread(true);
+            }
+            if self.active.borrow().is_none() || nav.reading_search.get() {
+                if let Some(anchor) = anchor {
+                    self.queue_scroll(anchor);
+                }
+            }
+        }
+        self.refresh_navigation();
+    }
+
+    pub(super) fn queue_scroll(self: &Rc<Self>, destination: Destination) {
+        // The first tick precedes allocation. A later query, user scroll or
+        // thread switch supersedes this jump even if the old label is alive.
+        let request = self.navigation.invalidate();
+        let weak = Rc::downgrade(self);
+        let allocated = Cell::new(false);
+        self.scroll.add_tick_callback(move |scroll, _| {
+            let Some(find) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let nav = &find.navigation;
+            if nav.generation.get() != request {
+                return glib::ControlFlow::Break;
+            }
+            if !allocated.replace(true) {
+                return glib::ControlFlow::Continue;
+            }
+            let adj = scroll.vadjustment();
+            nav.applying.set(true);
+            match &destination {
+                Destination::Bottom => {
+                    adj.set_value(adj.upper() - adj.page_size());
+                    nav.unread(false);
+                }
+                Destination::Position {
+                    id,
+                    offset,
+                    fallback,
+                } => {
+                    let y = find
+                        .rows
+                        .borrow()
+                        .iter()
+                        .find(|row| row.id == *id)
+                        .and_then(|row| find.top(row));
+                    adj.set_value(y.map_or(*fallback, |top| top + offset));
+                }
+                Destination::Match(hit) => {
+                    if let Some(bounds) = hit.label.compute_bounds(&find.document) {
+                        let line = hit.label.layout().index_to_pos(hit.range.start as i32);
+                        let y = bounds.y() as f64
+                            + hit.label.layout_offsets().1 as f64
+                            + line.y() as f64 / pango::SCALE as f64;
+                        adj.set_value(y - adj.page_size() / 3.0);
+                    }
+                }
+            }
+            nav.applying.set(false);
+            find.refresh_navigation();
+            glib::ControlFlow::Break
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::{update_entries, Entry, NativePreview};
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::HashSet;
+    use std::time::{Duration, Instant};
+
+    fn settle(scroll: &gtk::ScrolledWindow) {
+        let frames = Rc::new(Cell::new(0));
+        let seen = frames.clone();
+        scroll.add_tick_callback(move |_, _| {
+            seen.set(seen.get() + 1);
+            if seen.get() < 4 {
+                glib::ControlFlow::Continue
+            } else {
+                glib::ControlFlow::Break
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while frames.get() < 4 {
+            assert!(
+                Instant::now() < deadline,
+                "GTK failed to allocate conversation"
+            );
+            if !glib::MainContext::default().iteration(false) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn question_navigation_preserves_the_reader_across_streams_and_history() {
+        gtk::init().unwrap();
+        let window = gtk::Window::new();
+        window.set_default_size(700, 320);
+        let outer = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        let scroll = gtk::ScrolledWindow::new();
+        scroll.set_vexpand(true);
+        let document = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        scroll.set_child(Some(&document));
+        let editor = gtk::TextView::new();
+        outer.append(&header);
+        outer.append(&scroll);
+        outer.append(&editor);
+        window.set_child(Some(&outer));
+        let expanded = Rc::new(RefCell::new(HashSet::new()));
+        let preview: NativePreview = Rc::new(|_, _| panic!("navigation cannot open files"));
+        let find = MessageFind::install(
+            &header,
+            &outer,
+            &scroll,
+            &document,
+            &editor,
+            &gtk::Stack::new(),
+            expanded.clone(),
+        );
+        let nav = &find.navigation;
+        let apply = |entries: &[Entry], switched| {
+            if switched {
+                find.reset();
+            }
+            update_entries(
+                &find,
+                &document,
+                entries,
+                switched,
+                &expanded,
+                &preview,
+                std::path::Path::new("/tmp"),
+            );
+        };
+        let row = |id, kind: &str, text: &str| Entry {
+            id,
+            kind: kind.into(),
+            text: text.into(),
+            details: String::new(),
+            status: String::new(),
+            item_type: String::new(),
+            paths: vec![],
+        };
+        let mut entries = vec![
+            row(1, "user", "首问"),
+            row(2, "assistant", &"回复\n\n".repeat(16)),
+            row(3, "user", "第二问"),
+            row(4, "activity", "检查"),
+            row(5, "user", "第三问"),
+            row(6, "assistant", "流式回复"),
+            row(0, "user", "尚未确认"),
+        ];
+        let adj = scroll.vadjustment();
+        let bottom = || (adj.value() + adj.page_size() - adj.upper()).abs() <= 1.0;
+        let top = |id| {
+            find.top(find.rows.borrow().iter().find(|row| row.id == id).unwrap())
+                .unwrap()
+        };
+        window.present();
+        editor.grab_focus();
+        apply(&entries, true);
+        settle(&scroll);
+        assert!(
+            adj.upper() > adj.page_size() && bottom(),
+            "value {} page {} upper {}, follow {} generation {}",
+            adj.value(),
+            adj.page_size(),
+            adj.upper(),
+            nav.following.get(),
+            nav.generation.get()
+        );
+        assert!(!nav.next.is_sensitive() && !nav.latest.is_sensitive());
+        nav.previous.emit_clicked();
+        settle(&scroll);
+        assert_eq!(nav.selected.get(), Some(5));
+        nav.previous.emit_clicked();
+        assert_eq!(nav.selected.get(), Some(3));
+        nav.next.emit_clicked();
+        assert_eq!(nav.selected.get(), Some(5));
+        nav.previous.emit_clicked();
+        nav.previous.emit_clicked();
+        settle(&scroll);
+        assert_eq!(nav.selected.get(), Some(1));
+        assert!(!nav.previous.is_sensitive() && nav.next.is_sensitive());
+        assert!((adj.value() - top(1)).abs() <= 1.0);
+
+        adj.set_value(top(2) + 35.0);
+        let offset = || adj.value() - top(2);
+        entries.insert(0, row(20, "user", "更早的提问"));
+        apply(&entries, false);
+        settle(&scroll);
+        assert!((offset() - 35.0).abs() <= 1.0);
+        assert_eq!(nav.latest.label().as_deref(), Some("回到最新"));
+        assert_eq!(nav.selected.get(), None);
+
+        entries.pop();
+        entries
+            .last_mut()
+            .unwrap()
+            .text
+            .push_str(&"新回复\n\n".repeat(16));
+        apply(&entries, false);
+        settle(&scroll);
+        assert!((offset() - 35.0).abs() <= 1.0);
+        assert!(nav.latest.is_sensitive() && nav.latest.has_css_class("suggested-action"));
+        find.entry.set_text("第三问");
+        settle(&scroll);
+        assert!(!nav.previous.is_sensitive() && !nav.next.is_sensitive());
+        assert!(adj.value() > top(2) + 35.0);
+        entries.insert(0, row(21, "user", "又一条更早的提问"));
+        apply(&entries, false);
+        settle(&scroll);
+        find.entry.set_text("");
+        settle(&scroll);
+        assert!((offset() - 35.0).abs() <= 1.0);
+        nav.latest.emit_clicked();
+        settle(&scroll);
+        assert!(bottom() && !nav.latest.has_css_class("suggested-action"));
+
+        entries.last_mut().unwrap().text.push_str("正在回复\n");
+        apply(&entries, false);
+        adj.set_value(top(2) + 65.0); // user scroll before GTK's queued follow
+        settle(&scroll);
+        assert!((offset() - 65.0).abs() <= 1.0);
+        entries.last_mut().unwrap().text.push_str("继续回复\n");
+        apply(&entries, false);
+        settle(&scroll);
+        assert!((offset() - 65.0).abs() <= 1.0 && nav.latest.has_css_class("suggested-action"));
+
+        // Simulate the history budget evicting a tall row above the reader.
+        entries.insert(0, row(22, "assistant", &"很长的旧回复\n\n".repeat(72)));
+        apply(&entries, false);
+        settle(&scroll);
+        assert!((offset() - 65.0).abs() <= 1.0);
+        let before_trim = adj.value();
+        entries.remove(0);
+        entries
+            .last_mut()
+            .unwrap()
+            .text
+            .push_str("裁剪后继续回复\n");
+        apply(&entries, false);
+        settle(&scroll);
+        assert!(before_trim > adj.upper() - adj.page_size());
+        assert!((offset() - 65.0).abs() <= 1.0 && !nav.following.get());
+
+        find.entry.set_text("流式回复");
+        settle(&scroll);
+        adj.set_value(top(2) + 84.0);
+        entries.last_mut().unwrap().text.push_str("更新命中消息\n");
+        apply(&entries, false);
+        settle(&scroll);
+        assert!((offset() - 84.0).abs() <= 1.0);
+        find.entry.set_text("");
+        settle(&scroll);
+        assert!((offset() - 65.0).abs() <= 1.0);
+
+        nav.previous.emit_clicked();
+        apply(&entries, true);
+        settle(&scroll);
+        assert!(bottom() && !nav.latest.is_sensitive());
+        assert_eq!(nav.selected.get(), None);
+        assert!(editor.has_focus());
+        window.close();
+    }
+}
