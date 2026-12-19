@@ -185,6 +185,8 @@ tests=(
     block_view::blocks::tests::block_context_wraps_separately_and_empty_output_actions_are_disabled
     block_view::blocks::tests::unmapped_refit_skips_output_row_scan
     block_view::blocks::tests::a_finished_codex_card_keeps_the_history_inserted_above_its_viewport
+    block_view::codex_ide_ui::find::tests::loaded_messages_track_streams_without_changing_manual_folds_or_drafts
+    block_view::codex_ide_ui::composer_tests::approval_buttons_cannot_act_on_a_replacement_request
     block_view::blocks::tests::earlier_output_notice_follows_the_flag_and_the_fold
     block_view::blocks::tests::only_an_untrusted_record_wears_a_lifecycle_chip
     block_view::blocks::tests::the_selection_hint_sits_on_the_spacers_left

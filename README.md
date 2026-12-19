@@ -1806,6 +1806,17 @@ Node installations managed by NVM when a desktop launcher supplies a minimal
 `PATH`. The resolved runtime search path applies only to the new CLI process.
 
 
+### Codex IDE 的消息查找与草稿
+
+在 **Codex IDE…** 对话窗口点击 **查找消息** 或按 `Ctrl+F`，按文字查找已加载的消息、代码和操作详情。
+每条消息计一次，匹配不区分大小写。用 `Enter` / `Shift+Enter` 或 `F3` / `Shift+F3`
+前后定位。加载更早记录后仍会选中原来的命中消息。清空查询或按 `Esc` 关闭查找会还原滚动位置和临时展开的操作。
+查找不会发送草稿、处理审批或中断回合。工具栏的 **筛选历史** 用来筛选会话标题和 ID。
+
+未发送的文字和项目内图片附件会按会话保存在当前项目窗口的内存中，切回即可继续编辑。
+新对话有独立草稿。服务端确认发送后才会清空已发送的内容，失败时保留草稿。
+归档前需先处理当前会话的草稿。关闭窗口时如有未发送的草稿，会提示确认。草稿不写入磁盘。
+
 ### Claude / Codex CLI 会话滚动
 
 本地终端默认让 Claude 使用 classic renderer。Codex 按自己的 `[tui]` 设置选择渲染模式，

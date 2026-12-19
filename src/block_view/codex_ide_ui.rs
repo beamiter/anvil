@@ -15,6 +15,11 @@ use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::Duration;
 
+#[path = "codex_drafts.rs"]
+mod drafts;
+#[path = "codex_find.rs"]
+mod find;
+
 pub(super) fn install(root: &gtk::Box, initial_directory: Option<&str>) {
     let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     bar.set_halign(gtk::Align::End);
@@ -421,6 +426,8 @@ struct RenderedEntry {
     body_label: Option<gtk::Label>,
     body_box: Option<gtk::Box>,
     caption: Option<gtk::Label>,
+    fold: Option<(gtk::Expander, glib::SignalHandlerId)>,
+    hit: Option<find::Hit>,
 }
 
 fn collect_paths(entry: &Entry) -> Vec<String> {
@@ -524,7 +531,7 @@ fn append_entry(
         content.append(&chips);
     }
 
-    let caption = if entry.kind == "activity" {
+    let (caption, fold) = if entry.kind == "activity" {
         let fold = gtk::Expander::new(None);
         let caption_label = chrome_label(&entry.text);
         caption_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -535,7 +542,7 @@ fn append_entry(
         fold.set_expanded(expanded.borrow().contains(&entry.id));
         let expanded = expanded.clone();
         let id = entry.id;
-        fold.connect_expanded_notify(move |fold| {
+        let handler = fold.connect_expanded_notify(move |fold| {
             if fold.is_expanded() {
                 expanded.borrow_mut().insert(id);
             } else {
@@ -543,10 +550,10 @@ fn append_entry(
             }
         });
         document.append(&fold);
-        Some(caption_label)
+        (Some(caption_label), Some((fold, handler)))
     } else {
         document.append(&content);
-        None
+        (None, None)
     };
 
     RenderedEntry {
@@ -560,10 +567,14 @@ fn append_entry(
         body_label,
         body_box,
         caption,
+        fold,
+        hit: None,
     }
 }
 
-fn spawn_client(project: PathBuf) -> mpsc::Receiver<Result<Client, String>> {
+type ClientLaunch = mpsc::Receiver<Result<Client, String>>;
+
+fn spawn_client(project: PathBuf) -> ClientLaunch {
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let _ = tx.send(Client::launch(&project));
@@ -571,11 +582,40 @@ fn spawn_client(project: PathBuf) -> mpsc::Receiver<Result<Client, String>> {
     rx
 }
 
-fn rebuild_attachment_chips(bar: &gtk::FlowBox, attached: &Rc<RefCell<Vec<String>>>) {
+type ComposerDrafts = Rc<RefCell<drafts::Drafts<gtk::TextBuffer>>>;
+
+fn shortcut_modifiers(mods: gtk::gdk::ModifierType) -> gtk::gdk::ModifierType {
+    use gtk::gdk::ModifierType as Mods;
+    mods & (Mods::CONTROL_MASK
+        | Mods::META_MASK
+        | Mods::SHIFT_MASK
+        | Mods::ALT_MASK
+        | Mods::SUPER_MASK
+        | Mods::HYPER_MASK)
+}
+
+fn send_shortcut(key: gtk::gdk::Key, mods: gtk::gdk::ModifierType) -> bool {
+    use gtk::gdk::{Key, ModifierType as Mods};
+    let held = shortcut_modifiers(mods);
+    matches!(key, Key::Return | Key::KP_Enter)
+        && (held == Mods::CONTROL_MASK || held == Mods::META_MASK)
+}
+
+fn latest_user_id(entries: &[Entry]) -> u64 {
+    entries
+        .iter()
+        .filter(|e| e.kind == "user")
+        .map(|e| e.id)
+        .max()
+        .unwrap_or(0)
+}
+
+fn rebuild_attachment_chips(bar: &gtk::FlowBox, drafts: &ComposerDrafts) {
     while let Some(child) = bar.first_child() {
         bar.remove(&child);
     }
-    let items = attached.borrow().clone();
+    let generation = drafts.borrow().generation();
+    let items = drafts.borrow().active.images.clone();
     bar.set_visible(!items.is_empty());
     for path in items {
         let name = path.rsplit('/').next().unwrap_or(&path);
@@ -583,15 +623,54 @@ fn rebuild_attachment_chips(bar: &gtk::FlowBox, attached: &Rc<RefCell<Vec<String
         chip.add_css_class("codex-chip");
         chip.set_tooltip_text(Some(&format!("移除附图：{path}")));
         let bar_weak = bar.downgrade();
-        let attached_ref = attached.clone();
-        let remove_path = path.clone();
+        let drafts = drafts.clone();
         chip.connect_clicked(move |_| {
-            attached_ref.borrow_mut().retain(|p| p != &remove_path);
+            if drafts.borrow().generation() != generation || drafts.borrow().sending() {
+                return;
+            }
+            drafts.borrow_mut().active.images.retain(|p| p != &path);
             if let Some(bar) = bar_weak.upgrade() {
-                rebuild_attachment_chips(&bar, &attached_ref);
+                rebuild_attachment_chips(&bar, &drafts);
             }
         });
         bar.insert(&chip, -1);
+    }
+}
+
+type Decide = Rc<dyn Fn(u64, bool) -> bool>;
+
+fn sync_decisions(
+    controls: &gtk::Box,
+    displayed: &Cell<Option<u64>>,
+    token: Option<u64>,
+    decide: &Decide,
+) {
+    if displayed.replace(token) == token {
+        return;
+    }
+    // A keyboard activation may emit clicked after the next request arrives.
+    // Retire both old buttons instead of retargeting an in-flight activation.
+    while let Some(child) = controls.first_child() {
+        controls.remove(&child);
+    }
+    let Some(token) = token else { return };
+    controls.set_sensitive(true);
+    for (label, class, allow) in [
+        ("拒绝", "destructive-action", false),
+        ("仅允许本次", "suggested-action", true),
+    ] {
+        let button = gtk::Button::with_label(label);
+        button.add_css_class(class);
+        let decide = decide.clone();
+        button.connect_clicked(move |button| {
+            let Some(parent) = button.parent() else {
+                return;
+            };
+            if parent.is_sensitive() && decide(token, allow) {
+                parent.set_sensitive(false);
+            }
+        });
+        controls.append(&button);
     }
 }
 
@@ -707,12 +786,6 @@ fn open(project: PathBuf) {
     approval_box.append(&approval_scroll);
     let decisions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     decisions.set_halign(gtk::Align::End);
-    let deny = gtk::Button::with_label("拒绝");
-    deny.add_css_class("destructive-action");
-    let allow = gtk::Button::with_label("仅允许本次");
-    allow.add_css_class("suggested-action");
-    decisions.append(&deny);
-    decisions.append(&allow);
     approval_box.append(&decisions);
     approval_box.set_visible(false);
     outer.append(&approval_box);
@@ -792,8 +865,6 @@ fn open(project: PathBuf) {
         &archive_thread,
         &attach_image,
         &load_older,
-        &allow,
-        &deny,
     ] {
         button.set_sensitive(false);
     }
@@ -803,44 +874,59 @@ fn open(project: PathBuf) {
     effort_drop.set_sensitive(false);
 
     let client: Rc<RefCell<Option<Client>>> = Rc::new(RefCell::new(None));
-    let launcher: Rc<RefCell<Option<mpsc::Receiver<Result<Client, String>>>>> =
+    let launcher: Rc<RefCell<Option<ClientLaunch>>> =
         Rc::new(RefCell::new(Some(spawn_client(project.clone()))));
     let closed = Rc::new(Cell::new(false));
     let can_submit = Rc::new(Cell::new(false));
-    let token = Rc::new(Cell::new(None));
-    let decided = Rc::new(Cell::new(None));
+    let displayed_approval = Cell::new(None);
     let all_threads: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
     let visible_threads: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
     let active_thread_id: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let model_options: Rc<RefCell<Vec<ModelOption>>> = Rc::new(RefCell::new(Vec::new()));
     let effort_options: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
-    let attached_images: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
     let updating = Rc::new(Cell::new(false));
     let revision: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
 
     let sync_send_button = {
-        let send = send.clone();
-        let editor = editor.clone();
+        let send = send.downgrade();
+        let editor = editor.downgrade();
         let can_submit = can_submit.clone();
         Rc::new(move || {
+            let (Some(send), Some(editor)) = (send.upgrade(), editor.upgrade()) else {
+                return;
+            };
             let buffer = editor.buffer();
             let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
             send.set_sensitive(can_submit.get() && !text.trim().is_empty());
         })
     };
-    {
+    let new_buffer = {
         let sync = sync_send_button.clone();
-        editor.buffer().connect_changed(move |_| sync());
-    }
+        move || {
+            let buffer = gtk::TextBuffer::new(None::<&gtk::TextTagTable>);
+            let sync = sync.clone();
+            buffer.connect_changed(move |_| sync());
+            buffer
+        }
+    };
+    let drafts = Rc::new(RefCell::new(drafts::Drafts::new(
+        project.clone(),
+        new_buffer(),
+    )));
+    editor.set_buffer(Some(&drafts.borrow().active.buffer));
 
     let sync_threads_dropdown: Rc<dyn Fn()> = {
-        let threads = threads.clone();
-        let thread_filter = thread_filter.clone();
+        let threads = threads.downgrade();
+        let thread_filter = thread_filter.downgrade();
         let all_threads = all_threads.clone();
         let visible_threads = visible_threads.clone();
         let active_thread_id = active_thread_id.clone();
         let updating = updating.clone();
         Rc::new(move || {
+            let (Some(threads), Some(thread_filter)) = (threads.upgrade(), thread_filter.upgrade())
+            else {
+                return;
+            };
             let query = thread_filter.text().trim().to_ascii_lowercase();
             let filtered: Vec<(String, String)> = all_threads
                 .borrow()
@@ -864,17 +950,14 @@ fn open(project: PathBuf) {
                 updating.set(false);
             }
             updating.set(true);
-            let selected_idx = active_thread_id
-                .borrow()
-                .as_ref()
-                .and_then(|id| {
-                    visible_threads
-                        .borrow()
-                        .iter()
-                        .position(|(candidate, _)| candidate == id)
-                        .map(|index| (index + 1) as u32)
-                })
-                .unwrap_or(0);
+            // A filtered-out thread is still the owner of the editor.
+            let selected_idx = active_thread_id.borrow().as_ref().map_or(0, |id| {
+                visible_threads
+                    .borrow()
+                    .iter()
+                    .position(|(candidate, _)| candidate == id)
+                    .map_or(gtk::INVALID_LIST_POSITION, |index| (index + 1) as u32)
+            });
             threads.set_selected(selected_idx);
             updating.set(false);
         })
@@ -887,17 +970,22 @@ fn open(project: PathBuf) {
     {
         let window_weak = window.downgrade();
         let project_dir = project.clone();
-        let attached_ref = attached_images.clone();
+        let drafts = drafts.clone();
+        let closed = closed.clone();
         let attached_bar_ref = attached_bar.clone();
         let error_ref = error.clone();
+        let can_submit = can_submit.clone();
         attach_image.connect_clicked(move |_| {
+            if !can_submit.get() {
+                return;
+            }
             let Some(window) = window_weak.upgrade() else {
                 return;
             };
             let filter = gtk::FileFilter::new();
             filter.set_name(Some("工作区图片 (PNG/JPEG/WebP/GIF)"));
-            for pat in ["*.png", "*.jpg", "*.jpeg", "*.webp", "*.gif"] {
-                filter.add_pattern(pat);
+            for suffix in ["png", "jpg", "jpeg", "webp", "gif"] {
+                filter.add_suffix(suffix);
             }
             let filters = gtk::gio::ListStore::new::<gtk::FileFilter>();
             filters.append(&filter);
@@ -908,72 +996,77 @@ fn open(project: PathBuf) {
                 .filters(&filters)
                 .build();
             chooser.set_initial_folder(Some(&gtk::gio::File::for_path(&project_dir)));
-            let project_dir = project_dir.clone();
-            let attached_ref = attached_ref.clone();
+            let drafts = drafts.clone();
+            let generation = drafts.borrow().generation();
+            let closed = closed.clone();
             let attached_bar_ref = attached_bar_ref.clone();
             let error_ref = error_ref.clone();
             chooser.open(
                 Some(&window),
                 None::<&gtk::gio::Cancellable>,
-                move |result| match result {
-                    Ok(file) => {
-                        if let Some(path) = file.path() {
-                            if let Ok(canon) = path.canonicalize() {
-                                if canon.starts_with(&project_dir) {
-                                    let s = canon.to_string_lossy().into_owned();
-                                    let mut list = attached_ref.borrow_mut();
-                                    if list.len() < 8 && !list.contains(&s) {
-                                        list.push(s);
-                                    }
-                                    drop(list);
-                                    rebuild_attachment_chips(&attached_bar_ref, &attached_ref);
-                                } else {
-                                    error_ref.set_text("只能附加当前项目目录内的本地图片。");
-                                    error_ref.set_visible(true);
+                move |result| {
+                    if closed.get() || generation != drafts.borrow().generation() {
+                        return;
+                    }
+                    let message = match result {
+                        Ok(file) => {
+                            let result = file
+                                .path()
+                                .ok_or("请选择本地图片。")
+                                .and_then(|path| drafts.borrow_mut().attach(generation, &path));
+                            match result {
+                                Ok(()) => {
+                                    rebuild_attachment_chips(&attached_bar_ref, &drafts);
+                                    return;
                                 }
+                                Err(message) => message.to_owned(),
                             }
                         }
-                    }
-                    Err(err)
-                        if err.matches(gtk::DialogError::Dismissed)
-                            || err.matches(gtk::DialogError::Cancelled) => {}
-                    Err(err) => {
-                        error_ref.set_text(&format!("无法打开图片选择器：{err}"));
-                        error_ref.set_visible(true);
-                    }
+                        Err(err)
+                            if err.matches(gtk::DialogError::Dismissed)
+                                || err.matches(gtk::DialogError::Cancelled) =>
+                        {
+                            return
+                        }
+                        Err(err) => format!("无法打开图片选择器：{err}"),
+                    };
+                    error_ref.set_text(&message);
+                    error_ref.set_visible(true);
                 },
             );
         });
     }
 
-    for (button, allow_request) in [(&allow, true), (&deny, false)] {
+    let decide: Decide = {
         let client = client.clone();
-        let token = token.clone();
-        let decided = decided.clone();
         let error = error.clone();
-        button.connect_clicked(move |_| {
-            if let (Some(client), Some(current)) = (client.borrow().as_ref(), token.take()) {
-                match client.decide(current, allow_request) {
-                    Ok(()) => decided.set(Some(current)),
-                    Err(message) => {
-                        error.set_text(&message);
-                        error.set_visible(true);
-                        token.set(Some(current));
-                    }
-                }
+        Rc::new(move |token, allow| {
+            let state = client.borrow();
+            let Some(client) = state.as_ref() else {
+                return false;
+            };
+            if let Err(message) = client.decide(token, allow) {
+                error.set_text(&message);
+                error.set_visible(true);
+                return false;
             }
-        });
-    }
+            true
+        })
+    };
 
     let do_send: Rc<dyn Fn()> = {
         let client = client.clone();
         let error = error.clone();
-        let editor = editor.clone();
+        let editor = editor.downgrade();
         let can_submit = can_submit.clone();
-        let attached = attached_images.clone();
+        let drafts = drafts.clone();
+        let sync = sync_send_button.clone();
         let attached_bar = attached_bar.clone();
         Rc::new(move || {
-            if !can_submit.get() {
+            let Some(editor) = editor.upgrade() else {
+                return;
+            };
+            if !can_submit.get() || drafts.borrow().sending() {
                 return;
             }
             let buffer = editor.buffer();
@@ -981,18 +1074,41 @@ fn open(project: PathBuf) {
             if text.trim().is_empty() {
                 return;
             }
-            let images = attached.borrow().clone();
-            if let Some(client) = client.borrow().as_ref() {
-                match client.send_with_images(&text, images) {
-                    Ok(()) => {
-                        buffer.set_text("");
-                        attached.borrow_mut().clear();
-                        rebuild_attachment_chips(&attached_bar, &attached);
-                    }
-                    Err(message) => {
-                        error.set_text(&message);
-                        error.set_visible(true);
-                    }
+            let state = client.borrow();
+            let Some(client) = state.as_ref() else { return };
+            let snapshot = client.snapshot();
+            if !drafts
+                .borrow()
+                .owns(&snapshot.root, snapshot.thread_id.as_deref())
+                || !can_send(
+                    snapshot.ready,
+                    snapshot.running,
+                    snapshot.approval.is_some(),
+                )
+            {
+                return;
+            }
+            let result = drafts
+                .borrow()
+                .images_for_send()
+                .map_err(str::to_owned)
+                .and_then(|images| client.send_with_images(&text, images));
+            match result {
+                Ok(()) => {
+                    // Queueing is not delivery. Retain the original buffer and
+                    // attachments until a server-authored user item arrives.
+                    drafts
+                        .borrow_mut()
+                        .submitted(snapshot.revision, latest_user_id(&snapshot.entries));
+                    buffer.set_modified(false);
+                    editor.set_editable(false);
+                    attached_bar.set_sensitive(false);
+                    can_submit.set(false);
+                    sync();
+                }
+                Err(message) => {
+                    error.set_text(&message);
+                    error.set_visible(true);
                 }
             }
         })
@@ -1001,29 +1117,91 @@ fn open(project: PathBuf) {
         let do_send = do_send.clone();
         send.connect_clicked(move |_| do_send());
     }
+    let composing = Rc::new(Cell::new(false));
     {
-        let do_send = do_send.clone();
+        let input = editor.downgrade();
+        let composing = composing.clone();
+        let composing_ref = composing.clone();
+        editor.connect_preedit_changed(move |_, text| composing_ref.set(!text.is_empty()));
         let key_ctrl = gtk::EventControllerKey::new();
-        key_ctrl.connect_key_pressed(move |_, key, _, mods| {
-            let primary = mods.intersects(
-                gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::META_MASK,
-            );
-            if primary && matches!(key, gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter) {
-                do_send();
+        key_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
+        // A held shortcut must not retry a failed turn, or send a draft
+        // automatically when a pending approval finishes.
+        let pressed = Rc::new(Cell::new(None));
+        let released = pressed.clone();
+        key_ctrl.connect_key_released(move |_, _, code, _| {
+            if released.get() == Some(code) {
+                released.set(None);
+            }
+        });
+        let reset = pressed.clone();
+        editor.connect_has_focus_notify(move |_| reset.set(None));
+        key_ctrl.connect_key_pressed(move |controller, key, code, mods| {
+            if pressed.get() == Some(code) {
                 return glib::Propagation::Stop;
             }
-            glib::Propagation::Proceed
+            if !send_shortcut(key, mods) {
+                return glib::Propagation::Proceed;
+            }
+            pressed.set(Some(code));
+            if let (Some(editor), Some(event)) = (input.upgrade(), controller.current_event()) {
+                let preedit = composing.get();
+                if editor.im_context_filter_keypress(&event) || preedit || composing.get() {
+                    return glib::Propagation::Stop;
+                }
+            }
+            do_send();
+            glib::Propagation::Stop
         });
         editor.add_controller(key_ctrl);
     }
+
+    let switch_thread = {
+        let client = client.clone();
+        let error = error.clone();
+        let can_submit = can_submit.clone();
+        let sync_send = sync_send_button.clone();
+        let sync_threads = sync_threads_dropdown.clone();
+        let editor = editor.downgrade();
+        Rc::new(move |id: Option<&str>| {
+            if !can_submit.get() {
+                sync_threads();
+                return;
+            }
+            let state = client.borrow();
+            let Some(client) = state.as_ref() else { return };
+            match id.map_or_else(|| client.new_thread(), |id| client.resume(id)) {
+                Ok(()) => {
+                    // A failed resume keeps the old owner. Wait for the server
+                    // before making any provisional selection editable.
+                    can_submit.set(false);
+                    if let Some(editor) = editor.upgrade() {
+                        editor.reset_im_context();
+                        editor.set_editable(false);
+                    }
+                    sync_send();
+                }
+                Err(message) => {
+                    error.set_text(&message);
+                    error.set_visible(true);
+                    sync_threads();
+                }
+            }
+        })
+    };
     {
         let client = client.clone();
         let error = error.clone();
         let preview_stack = preview_stack.clone();
+        let switch_thread = switch_thread.clone();
         let can_submit = can_submit.clone();
         let key_ctrl = gtk::EventControllerKey::new();
         key_ctrl.connect_key_pressed(move |_, key, _, mods| {
-            if key == gtk::gdk::Key::Escape {
+            if composing.get() {
+                return glib::Propagation::Proceed;
+            }
+            let held = shortcut_modifiers(mods);
+            if key == gtk::gdk::Key::Escape && held.is_empty() {
                 if preview_stack.visible_child_name().as_deref() != Some("idle") {
                     preview_stack.set_visible_child_name("idle");
                     return glib::Propagation::Stop;
@@ -1037,16 +1215,11 @@ fn open(project: PathBuf) {
                         return glib::Propagation::Stop;
                     }
                 }
-            } else if mods.contains(gtk::gdk::ModifierType::CONTROL_MASK)
+            } else if held == gtk::gdk::ModifierType::CONTROL_MASK
                 && matches!(key, gtk::gdk::Key::n | gtk::gdk::Key::N)
                 && can_submit.get()
             {
-                if let Some(client) = client.borrow().as_ref() {
-                    if let Err(message) = client.new_thread() {
-                        error.set_text(&message);
-                        error.set_visible(true);
-                    }
-                }
+                switch_thread(None);
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
@@ -1067,16 +1240,8 @@ fn open(project: PathBuf) {
         });
     }
     {
-        let client = client.clone();
-        let error = error.clone();
-        new_thread.connect_clicked(move |_| {
-            if let Some(client) = client.borrow().as_ref() {
-                if let Err(message) = client.new_thread() {
-                    error.set_text(&message);
-                    error.set_visible(true);
-                }
-            }
-        });
+        let switch_thread = switch_thread.clone();
+        new_thread.connect_clicked(move |_| switch_thread(None));
     }
     {
         let client = client.clone();
@@ -1094,13 +1259,38 @@ fn open(project: PathBuf) {
         let client = client.clone();
         let error = error.clone();
         let active_thread_id = active_thread_id.clone();
+        let drafts = drafts.clone();
+        let can_submit = can_submit.clone();
+        let editor = editor.downgrade();
+        let sync = sync_send_button.clone();
         archive_thread.connect_clicked(move |_| {
+            if !can_submit.get() {
+                return;
+            }
+            let Some(editor) = editor.upgrade() else {
+                return;
+            };
+            editor.reset_im_context();
+            if drafts.borrow().active.buffer.char_count() != 0
+                || !drafts.borrow().active.images.is_empty()
+            {
+                error.set_text("当前会话仍有草稿，请先发送或清空文字和附图，再归档。");
+                error.set_visible(true);
+                return;
+            }
             if let (Some(client), Some(id)) =
                 (client.borrow().as_ref(), active_thread_id.borrow().clone())
             {
-                if let Err(message) = client.archive_thread(&id) {
-                    error.set_text(&message);
-                    error.set_visible(true);
+                match client.archive_thread(&id) {
+                    Ok(()) => {
+                        can_submit.set(false);
+                        editor.set_editable(false);
+                        sync();
+                    }
+                    Err(message) => {
+                        error.set_text(&message);
+                        error.set_visible(true);
+                    }
                 }
             }
         });
@@ -1181,7 +1371,11 @@ fn open(project: PathBuf) {
         let status = status.clone();
         let reconnect_btn = reconnect.clone();
         let project = project.clone();
+        let drafts = drafts.clone();
+        let attached_bar = attached_bar.clone();
         reconnect.connect_clicked(move |_| {
+            drafts.borrow_mut().disconnect();
+            rebuild_attachment_chips(&attached_bar, &drafts);
             client.borrow_mut().take();
             revision.set(None);
             error.set_visible(false);
@@ -1191,48 +1385,58 @@ fn open(project: PathBuf) {
         });
     }
     {
-        let client = client.clone();
-        let error = error.clone();
         let visible_threads = visible_threads.clone();
-        let active_thread_id = active_thread_id.clone();
         let updating = updating.clone();
         threads.connect_selected_notify(move |threads| {
             if updating.get() {
                 return;
             }
-            let selected = threads.selected() as usize;
-            let result = if selected == 0 {
-                client.borrow().as_ref().map(|c| c.new_thread())
+            let selected = threads.selected();
+            if selected == 0 {
+                switch_thread(None);
             } else {
-                let items = visible_threads.borrow();
-                items
-                    .get(selected - 1)
-                    .and_then(|(id, _)| client.borrow().as_ref().map(|c| c.resume(id)))
-            };
-            if let Some(Err(message)) = result {
-                error.set_text(&message);
-                error.set_visible(true);
-                updating.set(true);
-                let restore_idx = active_thread_id
+                let id = visible_threads
                     .borrow()
-                    .as_ref()
-                    .and_then(|id| {
-                        visible_threads
-                            .borrow()
-                            .iter()
-                            .position(|(candidate, _)| candidate == id)
-                            .map(|idx| (idx + 1) as u32)
-                    })
-                    .unwrap_or(0);
-                threads.set_selected(restore_idx);
-                updating.set(false);
+                    .get(selected as usize - 1)
+                    .map(|(id, _)| id.clone());
+                if let Some(id) = id {
+                    switch_thread(Some(&id));
+                }
             }
         });
     }
     {
         let client = client.clone();
         let closed = closed.clone();
-        window.connect_close_request(move |_| {
+        let drafts = drafts.clone();
+        let confirming = Rc::new(Cell::new(false));
+        window.connect_close_request(move |window| {
+            let unsent = {
+                let book = drafts.borrow();
+                book.has_drafts(book.active.buffer.char_count() != 0)
+            };
+            if !closed.get() && unsent {
+                if !confirming.replace(true) {
+                    let dialog = gtk::AlertDialog::builder()
+                        .message("关闭并丢弃未发送的草稿？")
+                        .detail("此项目窗口还有未发送或未确认送达的消息。关闭后将清除所有会话的草稿和附图选择。")
+                        .buttons(["继续编辑", "丢弃并关闭"])
+                        .cancel_button(0).default_button(0).modal(true).build();
+                    let weak = window.downgrade();
+                    let closed = closed.clone();
+                    let confirming = confirming.clone();
+                    dialog.choose(Some(window), None::<&gtk::gio::Cancellable>, move |answer| {
+                        confirming.set(false);
+                        if matches!(answer, Ok(1)) {
+                            if let Some(window) = weak.upgrade() {
+                                closed.set(true);
+                                window.close();
+                            }
+                        }
+                    });
+                }
+                return glib::Propagation::Stop;
+            }
             closed.set(true);
             client.borrow_mut().take();
             glib::Propagation::Proceed
@@ -1249,9 +1453,20 @@ fn open(project: PathBuf) {
     }
 
     let weak = window.downgrade();
-    let rendered: RefCell<Vec<RenderedEntry>> = RefCell::new(Vec::new());
     let expanded = Rc::new(RefCell::new(HashSet::new()));
+    let find = find::MessageFind::install(
+        &header_row,
+        &outer,
+        &scroll,
+        &document,
+        &editor,
+        &preview_stack,
+        expanded.clone(),
+    );
+    let editor_for_updates = editor.clone();
+    let chip_generation = Cell::new(0);
     glib::timeout_add_local(Duration::from_millis(100), move || {
+        let editor = &editor_for_updates;
         let Some(_window) = weak.upgrade() else {
             return glib::ControlFlow::Break;
         };
@@ -1274,6 +1489,12 @@ fn open(project: PathBuf) {
         };
         if let Some(result) = launch_result {
             match result {
+                Ok(ready) if Path::new(&ready.snapshot().root) != preview_project => {
+                    error.set_text("项目路径已变更。请重新选择项目目录。");
+                    error.set_visible(true);
+                    status.set_text("Codex 启动失败");
+                    reconnect.set_visible(true);
+                }
                 Ok(ready) => {
                     *client.borrow_mut() = Some(ready);
                     reconnect.set_visible(false);
@@ -1332,11 +1553,46 @@ fn open(project: PathBuf) {
         } else {
             plan_banner.set_visible(false);
         }
-        let idle = can_send(
-            snapshot.ready,
-            snapshot.running,
-            snapshot.approval.is_some(),
+        if *active_thread_id.borrow() != snapshot.thread_id {
+            editor.reset_im_context();
+        }
+        let buffer = editor.buffer();
+        let frame = drafts::Frame {
+            thread: snapshot.thread_id.as_deref(),
+            revision: snapshot.revision,
+            last_user_id: if drafts.borrow().sending() {
+                latest_user_id(&snapshot.entries)
+            } else {
+                0
+            },
+            finished: !snapshot.running && (snapshot.ready || disconnected),
+        };
+        let change = drafts.borrow_mut().reconcile(
+            frame,
+            buffer.char_count() != 0,
+            buffer.is_modified(),
+            &new_buffer,
         );
+        if change == drafts::Change::ReplaceBuffer {
+            editor.set_buffer(Some(&drafts.borrow().active.buffer));
+        } else if change == drafts::Change::Unconfirmed && snapshot.error.is_none() {
+            error.set_text("尚未确认送达，已保留草稿。请核对会话记录后再发送。");
+            error.set_visible(true);
+        }
+        let sending = drafts.borrow().sending();
+        let generation = drafts.borrow().generation();
+        if chip_generation.replace(generation) != generation || change != drafts::Change::Unchanged
+        {
+            rebuild_attachment_chips(&attached_bar, &drafts);
+        }
+        editor.set_editable(!sending && (snapshot.ready || snapshot.running || disconnected));
+        attached_bar.set_sensitive(!sending);
+        let idle = !sending
+            && can_send(
+                snapshot.ready,
+                snapshot.running,
+                snapshot.approval.is_some(),
+            );
         can_submit.set(idle);
         sync_send_button();
         new_thread.set_sensitive(idle);
@@ -1402,9 +1658,19 @@ fn open(project: PathBuf) {
             .map(|thread| (thread.id.clone(), thread.title.clone()))
             .collect();
         *all_threads.borrow_mut() = pairs;
+        let switched = *active_thread_id.borrow() != snapshot.thread_id;
+        if switched {
+            find.reset();
+        }
         *active_thread_id.borrow_mut() = snapshot.thread_id.clone();
         sync_threads_dropdown();
 
+        sync_decisions(
+            &decisions,
+            &displayed_approval,
+            snapshot.approval.as_ref().map(|approval| approval.token),
+            &decide,
+        );
         if let Some(approval) = &snapshot.approval {
             approval_box.set_visible(true);
             let pending = snapshot.approvals_pending.max(1);
@@ -1414,43 +1680,44 @@ fn open(project: PathBuf) {
                 "需要批准".into()
             });
             set_activity_text(&approval_text, &format_approval(approval));
-            let actionable = decided.get() != Some(approval.token);
-            token.set(actionable.then_some(approval.token));
-            allow.set_sensitive(actionable);
-            deny.set_sensitive(actionable);
         } else {
             approval_box.set_visible(false);
-            token.set(None);
         }
 
         // Incremental reconciliation: update streaming entries in place to preserve text selection.
         let adjustment = scroll.vadjustment();
-        let follow = adjustment.value() + adjustment.page_size() >= adjustment.upper() - 24.0;
-        let mut current = rendered.borrow_mut();
+        let follow =
+            switched || adjustment.value() + adjustment.page_size() >= adjustment.upper() - 24.0;
+        let mut current = find.rows.borrow_mut();
         let mut changed_layout = false;
-        let same_shape = current.len() == snapshot.entries.len()
+        let same_prefix = !switched
+            && current.len() <= snapshot.entries.len()
             && current.iter().zip(&snapshot.entries).all(|(old, new)| {
                 old.id == new.id
                     && old.kind == new.kind
                     && old.item_type == new.item_type
                     && old.paths == collect_paths(new)
             });
-        if same_shape {
+        if same_prefix {
             for (old, new) in current.iter_mut().zip(&snapshot.entries) {
+                if old.text == new.text && (old.kind != "activity" || old.details == new.details) {
+                    continue;
+                }
                 if old.kind == "activity" {
                     if old.text != new.text {
                         if let Some(cap) = &old.caption {
                             cap.set_text(&new.text);
                         }
+                        if let Some((fold, _)) = &old.fold {
+                            fold.set_tooltip_text(Some(&new.text));
+                        }
                         old.text.clone_from(&new.text);
-                        changed_layout = true;
                     }
                     if old.details != new.details {
                         if let Some(lbl) = &old.body_label {
                             set_activity_text(lbl, &new.details);
                         }
                         old.details.clone_from(&new.details);
-                        changed_layout = true;
                     }
                 } else if old.text != new.text {
                     *old.raw_text.borrow_mut() = new.text.clone();
@@ -1460,37 +1727,83 @@ fn open(project: PathBuf) {
                         lbl.set_text(&new.text);
                     }
                     old.text.clone_from(&new.text);
-                    changed_layout = true;
                 }
+                find.index(old);
+                changed_layout = true;
             }
         } else {
             while let Some(child) = document.first_child() {
                 document.remove(&child);
             }
             current.clear();
-            for entry in &snapshot.entries {
-                current.push(append_entry(
-                    &document,
-                    entry,
-                    &expanded,
-                    &preview,
-                    &preview_project,
-                ));
-            }
+            changed_layout = true;
+        }
+        // Appended messages keep the existing selection, folds and hit widgets.
+        for entry in &snapshot.entries[current.len()..] {
+            let mut row = append_entry(&document, entry, &expanded, &preview, &preview_project);
+            find.index(&mut row);
+            current.push(row);
             changed_layout = true;
         }
         drop(current);
-        if changed_layout && follow {
-            let scroll = scroll.downgrade();
-            glib::idle_add_local_once(move || {
-                if let Some(scroll) = scroll.upgrade() {
-                    let adjustment = scroll.vadjustment();
-                    adjustment.set_value((adjustment.upper() - adjustment.page_size()).max(0.0));
-                }
-            });
+        if changed_layout {
+            find.reconcile(follow);
         }
         glib::ControlFlow::Continue
     });
     window.present();
     editor.grab_focus();
+}
+
+#[cfg(test)]
+mod composer_tests {
+    use super::{gtk, send_shortcut, sync_decisions, Cell, Decide, Rc, RefCell};
+    use gtk::gdk::{Key, ModifierType as Mods};
+    use gtk::prelude::*;
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn approval_buttons_cannot_act_on_a_replacement_request() {
+        gtk::init().unwrap();
+        let controls = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        let displayed = Cell::new(None);
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let log = calls.clone();
+        let decide: Decide = Rc::new(move |token, allow| {
+            log.borrow_mut().push((token, allow));
+            true
+        });
+        let allow = || controls.last_child().and_downcast::<gtk::Button>().unwrap();
+        sync_decisions(&controls, &displayed, Some(1), &decide);
+        let stale = allow();
+        sync_decisions(&controls, &displayed, Some(2), &decide);
+        stale.emit_clicked();
+        assert!(calls.borrow().is_empty());
+        allow().emit_clicked();
+        sync_decisions(&controls, &displayed, Some(2), &decide);
+        allow().emit_clicked();
+        assert_eq!(*calls.borrow(), [(2, true)]);
+        sync_decisions(&controls, &displayed, None, &decide);
+        assert!(controls.first_child().is_none());
+    }
+
+    #[test]
+    fn only_exact_send_shortcuts_take_enter_from_the_editor() {
+        for key in [Key::Return, Key::KP_Enter] {
+            assert!(send_shortcut(key, Mods::CONTROL_MASK));
+            assert!(send_shortcut(key, Mods::META_MASK | Mods::LOCK_MASK));
+            assert!(!send_shortcut(key, Mods::empty()));
+            assert!(!send_shortcut(key, Mods::SHIFT_MASK));
+            for extra in [
+                Mods::SHIFT_MASK,
+                Mods::ALT_MASK,
+                Mods::SUPER_MASK,
+                Mods::HYPER_MASK,
+                Mods::META_MASK,
+            ] {
+                assert!(!send_shortcut(key, Mods::CONTROL_MASK | extra));
+            }
+        }
+        assert!(!send_shortcut(Key::n, Mods::CONTROL_MASK));
+    }
 }
