@@ -1,6 +1,6 @@
 //! One in-memory draft book per project window. Keeping the actual GTK
 //! buffer with its thread also isolates undo, selection and delayed paste.
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
 
 const MAX_IMAGES: usize = 8;
@@ -19,9 +19,10 @@ impl<B> Draft<B> {
     }
 }
 
-struct Pending {
+struct Pending<B> {
     revision: u64,
     last_user_id: u64,
+    draft: Draft<B>,
 }
 
 pub(crate) struct Drafts<B> {
@@ -29,7 +30,9 @@ pub(crate) struct Drafts<B> {
     thread: Option<String>,
     parked: HashMap<Option<String>, Draft<B>>,
     pub active: Draft<B>,
-    pending: Option<Pending>,
+    pending: Option<Pending<B>>,
+    // Local review only. No path from this collection to the app server.
+    saved: HashMap<Option<String>, VecDeque<Draft<B>>>,
     generation: u64,
 }
 
@@ -38,6 +41,7 @@ pub(crate) enum Change {
     Unchanged,
     ReplaceBuffer,
     Unconfirmed,
+    LateEdit,
 }
 
 pub(crate) struct Frame<'a> {
@@ -55,6 +59,7 @@ impl<B> Drafts<B> {
             parked: HashMap::new(),
             active: Draft::new(buffer),
             pending: None,
+            saved: HashMap::new(),
             generation: 0,
         }
     }
@@ -68,29 +73,92 @@ impl<B> Drafts<B> {
             || !self.active.images.is_empty()
             || !self.parked.is_empty()
             || self.pending.is_some()
+            || !self.saved.is_empty()
+    }
+
+    pub fn parked_for(&self, thread: Option<&str>) -> bool {
+        if self.thread.as_deref() == thread {
+            return false;
+        }
+        let key = thread.map(str::to_owned);
+        self.parked.contains_key(&key) || self.saved.contains_key(&key)
     }
 
     pub fn generation(&self) -> u64 {
         self.generation
     }
 
+    pub fn thread_id(&self) -> Option<&str> {
+        self.thread.as_deref()
+    }
+
     pub fn sending(&self) -> bool {
         self.pending.is_some()
     }
 
-    pub fn submitted(&mut self, revision: u64, last_user_id: u64) {
+    pub fn pending_buffer(&self) -> Option<&B> {
+        self.pending.as_ref().map(|pending| &pending.draft.buffer)
+    }
+
+    pub fn submitted(&mut self, revision: u64, last_user_id: u64, next_buffer: B) {
+        debug_assert!(!self.sending());
         self.generation += 1;
         self.pending = Some(Pending {
             revision,
             last_user_id,
+            draft: std::mem::replace(&mut self.active, Draft::new(next_buffer)),
         });
+    }
+
+    pub fn saved_count(&self) -> usize {
+        self.saved.get(&self.thread).map_or(0, VecDeque::len)
+    }
+
+    pub fn cycle_saved(&mut self, has_text: bool) -> bool {
+        let Some(saved) = self.saved.get_mut(&self.thread) else {
+            return false;
+        };
+        let Some(next) = saved.pop_front() else {
+            return false;
+        };
+        let old = std::mem::replace(&mut self.active, next);
+        if has_text || !old.images.is_empty() {
+            saved.push_back(old);
+        }
+        if saved.is_empty() {
+            self.saved.remove(&self.thread);
+        }
+        self.generation += 1;
+        true
+    }
+
+    pub fn assigning_thread(&self, next: &Option<String>) -> bool {
+        self.thread.is_none()
+            && next.is_some()
+            && self.sending()
+            && !self.parked.contains_key(next)
+            && !self.saved.contains_key(next)
+    }
+
+    fn retain_pending(&mut self, has_text: bool) {
+        if let Some(pending) = self.pending.take() {
+            if has_text || !self.active.images.is_empty() {
+                self.saved
+                    .entry(self.thread.clone())
+                    .or_default()
+                    .push_back(pending.draft);
+            } else {
+                self.active = pending.draft;
+                self.generation += 1;
+            }
+        }
     }
 
     /// A new client starts its own revision sequence. Never let it acknowledge
     /// a prompt queued by a previous process.
-    pub fn disconnect(&mut self) {
+    pub fn disconnect(&mut self, has_text: bool) {
+        self.retain_pending(has_text);
         self.generation += 1;
-        self.pending = None;
     }
 
     /// A successful queue operation is provisional. The core publishes the
@@ -103,21 +171,25 @@ impl<B> Drafts<B> {
         new_buffer: impl FnOnce() -> B,
     ) -> Change {
         if self.thread.as_deref() != frame.thread {
-            self.generation += 1;
             let next = frame.thread.map(str::to_owned);
-            let previous = std::mem::replace(&mut self.thread, next);
-            // The first send creates the thread before turn/start succeeds.
-            // Keep this buffer attached to that thread, including on failure.
-            let assigned =
-                previous.is_none() && self.sending() && !self.parked.contains_key(&self.thread);
-            if !assigned {
-                self.pending = None;
+            if self.assigning_thread(&next) {
+                // First send: assigning the thread keeps the same next draft,
+                // including IME, open chooser and any earlier unsent drafts.
+                if let Some(saved) = self.saved.remove(&None) {
+                    self.saved.insert(next.clone(), saved);
+                }
+                self.thread = next;
+            } else {
+                self.generation += 1;
+                let pending = self.sending();
+                self.retain_pending(has_text);
+                let previous = std::mem::replace(&mut self.thread, next);
                 let next = self
                     .parked
                     .remove(&self.thread)
                     .unwrap_or_else(|| Draft::new(new_buffer()));
                 let previous_draft = std::mem::replace(&mut self.active, next);
-                if has_text || !previous_draft.images.is_empty() {
+                if has_text || pending || !previous_draft.images.is_empty() {
                     self.parked.insert(previous, previous_draft);
                 }
                 return Change::ReplaceBuffer;
@@ -126,13 +198,13 @@ impl<B> Drafts<B> {
         if let Some(pending) = &self.pending {
             if frame.revision > pending.revision {
                 if self.thread.is_some() && frame.last_user_id > pending.last_user_id {
-                    self.pending = None;
-                    if !edited_since_submit {
-                        self.active = Draft::new(new_buffer());
-                        return Change::ReplaceBuffer;
+                    if edited_since_submit {
+                        self.retain_pending(has_text);
+                        return Change::LateEdit;
                     }
-                } else if frame.finished {
                     self.pending = None;
+                } else if frame.finished {
+                    self.retain_pending(has_text);
                     return Change::Unconfirmed;
                 }
             }
@@ -141,7 +213,7 @@ impl<B> Drafts<B> {
     }
 
     pub fn attach(&mut self, generation: u64, path: &Path) -> Result<(), &'static str> {
-        if self.generation != generation || self.sending() {
+        if self.generation != generation {
             return Err("会话已变化，请重新选择图片。");
         }
         let path = image_path(&self.project, path)?;
@@ -246,11 +318,14 @@ mod tests {
         );
         assert!(book.active.buffer.is_empty() && book.active.images.is_empty());
         assert!(book.has_drafts(false));
+        assert!(book.parked_for(None));
+        assert!(!book.parked_for(Some("a")));
         assert!(book.owns("/project", Some("a")));
         assert!(!book.owns("/other", Some("a")));
         assert!(!book.owns("/project", None));
         book.active.images.push("/project/a.gif".into());
         observe(&mut book, Some("b"), 2, 7, true);
+        assert!(book.parked_for(Some("a")));
         assert!(book.active.images.is_empty());
         book.active.buffer = "B".into();
         observe(&mut book, None, 3, 0, true);
@@ -281,7 +356,7 @@ mod tests {
         let mut book = book();
         book.active.buffer = "first turn".into();
         book.active.images.push("/project/first.png".into());
-        book.submitted(3, 0);
+        book.submitted(3, 0, String::new());
         assert_eq!(observe(&mut book, None, 3, 0, true), Change::Unchanged);
         assert_eq!(
             observe(&mut book, Some("a"), 4, 0, false),
@@ -295,10 +370,10 @@ mod tests {
         assert_eq!(book.active.buffer, "first turn");
         assert_eq!(book.active.images, ["/project/first.png"]);
         assert!(!book.sending());
-        book.submitted(5, 0);
+        book.submitted(5, 0, String::new());
         assert_eq!(
             observe(&mut book, Some("a"), 6, 23, false),
-            Change::ReplaceBuffer
+            Change::Unchanged
         );
         assert!(!book.has_drafts(false));
         assert!(book.active.buffer.is_empty());
@@ -310,13 +385,19 @@ mod tests {
         let mut book = book();
         observe(&mut book, Some("a"), 3, 12, true);
         book.active.buffer = "same message".into();
-        book.submitted(3, 12);
+        book.submitted(3, 12, String::new());
         assert_eq!(
             observe(&mut book, Some("a"), 4, 12, false),
             Change::Unchanged
         );
         assert!(book.sending());
-        book.active.buffer.push_str(" + delayed paste");
+        book.pending
+            .as_mut()
+            .unwrap()
+            .draft
+            .buffer
+            .push_str(" + delayed paste");
+        book.active.buffer.push_str("next draft");
         assert_eq!(
             book.reconcile(
                 Frame {
@@ -329,10 +410,72 @@ mod tests {
                 true,
                 String::new
             ),
-            Change::Unchanged
+            Change::LateEdit
         );
         assert!(!book.sending());
+        assert_eq!(book.active.buffer, "next draft");
+        assert!(book.cycle_saved(true));
         assert_eq!(book.active.buffer, "same message + delayed paste");
+    }
+
+    #[test]
+    fn next_draft_survives_assignment_ack_and_turn_completion() {
+        let mut book = book();
+        book.active.buffer = "first".into();
+        book.active.images.push("first.png".into());
+        book.submitted(1, 0, String::new());
+        let generation = book.generation();
+        assert!(book.active.buffer.is_empty() && book.active.images.is_empty());
+        assert_eq!(book.pending_buffer().unwrap(), "first");
+        book.active.buffer = "second".into();
+        book.active.images.push("second.png".into());
+        observe(&mut book, Some("a"), 2, 0, false);
+        assert!(book.sending());
+        observe(&mut book, Some("a"), 3, 10, false);
+        assert!(!book.sending());
+        observe(&mut book, Some("a"), 4, 10, true);
+        assert_eq!(book.generation(), generation);
+        assert_eq!(book.active.buffer, "second");
+        assert_eq!(book.active.images, ["second.png"]);
+        assert!(!book.cycle_saved(true));
+    }
+
+    #[test]
+    fn repeated_failures_keep_all_drafts_local_to_their_thread() {
+        let mut book = book();
+        book.active.buffer = "first".into();
+        book.active.images.push("first.png".into());
+        book.submitted(1, 0, String::new());
+        book.active.buffer = "second".into();
+        observe(&mut book, None, 2, 0, true);
+        book.submitted(2, 0, String::new());
+        book.active.images.push("next-only.png".into());
+        observe(&mut book, Some("a"), 3, 0, false);
+        observe(&mut book, Some("a"), 4, 0, true);
+        assert_eq!(book.saved_count(), 2);
+        observe(&mut book, Some("b"), 5, 0, true);
+        assert_eq!(book.saved_count(), 0);
+        assert!(book.has_drafts(false));
+        observe(&mut book, Some("a"), 6, 0, true);
+        assert_eq!(book.active.images, ["next-only.png"]);
+        assert!(book.cycle_saved(false));
+        assert_eq!(book.active.buffer, "first");
+        assert_eq!(book.active.images, ["first.png"]);
+        assert!(book.cycle_saved(true));
+        assert_eq!(book.active.buffer, "second");
+        book.active.buffer.clear();
+        assert!(book.cycle_saved(false));
+        assert_eq!(book.active.images, ["next-only.png"]);
+        assert_eq!(book.saved_count(), 1);
+        book.active.images.clear();
+        observe(&mut book, Some("b"), 7, 0, true);
+        assert!(book.parked_for(Some("a")));
+        assert!(!book.parked_for(None));
+        observe(&mut book, Some("a"), 8, 0, true);
+        assert!(!book.parked_for(Some("a")));
+        assert!(book.cycle_saved(false));
+        assert_eq!(book.active.buffer, "first");
+        assert_eq!(book.saved_count(), 0);
     }
 
     #[test]
@@ -340,13 +483,13 @@ mod tests {
         let mut book = book();
         observe(&mut book, Some("a"), 1, 2, true);
         book.active.buffer = "draft".into();
-        book.submitted(1, 2);
+        book.submitted(1, 2, String::new());
         observe(&mut book, Some("b"), 2, 20, true);
         assert!(book.active.buffer.is_empty());
         observe(&mut book, Some("a"), 3, 21, true);
         assert_eq!(book.active.buffer, "draft");
-        book.submitted(3, 21);
-        book.disconnect();
+        book.submitted(3, 21, String::new());
+        book.disconnect(false);
         observe(&mut book, None, 1, 0, true);
         observe(&mut book, Some("a"), 7, 23, true);
         assert_eq!(book.active.buffer, "draft");

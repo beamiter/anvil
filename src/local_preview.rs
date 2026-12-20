@@ -1448,6 +1448,11 @@ impl PreviewPanel {
     fn update_gutter_numbers(&self, line_count: i32) {
         let count = line_count.max(1) as usize;
         let width = count.to_string().len().max(2);
+        // A non-scrolling text view's minimum width alone can clip multi-digit lines.
+        let digits = self.gutter.create_pango_layout(Some(&"9".repeat(width)));
+        self.gutter.set_width_request(
+            self.gutter.left_margin() + digits.pixel_size().0 + self.gutter.right_margin(),
+        );
         let mut buf = String::with_capacity(count * (width + 1));
         for n in 1..=count {
             if n > 1 {
@@ -2491,6 +2496,9 @@ mod tests {
         };
         wait("source navigation", &target_visible);
         assert_eq!(panel.line.text(), "1400");
+        let digits = panel.gutter.buffer().iter_at_line_offset(1399, 3).unwrap();
+        let last_digit = panel.gutter.iter_location(&digits);
+        assert!(last_digit.x() + last_digit.width() <= panel.gutter.visible_rect().width());
         assert_eq!(panel.selected_source_line().unwrap().as_str(), "row 1400");
         let buffer = panel.text.buffer();
         let (start, end) = buffer.bounds();

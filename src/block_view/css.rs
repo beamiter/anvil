@@ -1573,6 +1573,27 @@ fn block_css(config: &Config) -> String {
         }}
         .codex-surface label {{ color: {fg_hex}; }}
         .codex-surface .heading {{ color: {accent}; font-weight: 600; }}
+        .codex-surface popover.codex-directory > contents,
+        .codex-surface popover.codex-directory > arrow,
+        .codex-surface .codex-scope popover > contents,
+        .codex-surface .codex-scope popover > arrow,
+        .codex-surface .codex-scope listview,
+        .codex-surface .codex-directory list {{
+            background: {block_bg_hex};
+            color: {fg_hex};
+            border-color: rgba({acc_r},{acc_g},{acc_b},0.32);
+        }}
+        .codex-surface .codex-directory row:hover, .codex-surface .codex-scope row:hover {{
+            background: rgba({acc_r},{acc_g},{acc_b},0.14);
+        }}
+        .codex-surface .codex-directory row:selected, .codex-surface .codex-scope row:selected {{
+            background: rgba({acc_r},{acc_g},{acc_b},0.22);
+            box-shadow: inset 3px 0 {accent};
+        }}
+        .codex-surface .codex-directory row:focus-visible, .codex-surface .codex-scope row:focus-visible {{
+            outline: 1px solid {accent};
+            outline-offset: -1px;
+        }}
         .codex-surface .codex-toolbar, .codex-surface .codex-prompt {{
             padding: 9px 16px;
             background-color: {block_bg_hex};

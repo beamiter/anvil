@@ -186,8 +186,12 @@ tests=(
     block_view::blocks::tests::unmapped_refit_skips_output_row_scan
     block_view::blocks::tests::a_finished_codex_card_keeps_the_history_inserted_above_its_viewport
     block_view::codex_ide_ui::find::navigation::tests::question_navigation_preserves_the_reader_across_streams_and_history
+    block_view::codex_ide_ui::find::tests::streaming_paths_preserve_history_widgets_selection_and_search
     block_view::codex_ide_ui::find::tests::loaded_messages_track_streams_without_changing_manual_folds_or_drafts
+    block_view::codex_ide_ui::files::tests::file_menu_filters_revalidates_and_acts_only_on_current_references
+    block_view::codex_ide_ui::composer_tests::draft_buttons_retire_before_delayed_keyboard_activation
     block_view::codex_ide_ui::composer_tests::approval_buttons_cannot_act_on_a_replacement_request
+    block_view::codex_ide_ui::composer_tests::composer_appends_only_current_text_and_respects_the_editor_lock
     block_view::blocks::tests::earlier_output_notice_follows_the_flag_and_the_fold
     block_view::blocks::tests::only_an_untrusted_record_wears_a_lifecycle_chip
     block_view::blocks::tests::the_selection_hint_sits_on_the_spacers_left

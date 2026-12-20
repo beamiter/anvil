@@ -17,6 +17,8 @@ use std::time::Duration;
 
 #[path = "codex_drafts.rs"]
 mod drafts;
+#[path = "codex_files.rs"]
+mod files;
 #[path = "codex_find.rs"]
 mod find;
 
@@ -184,6 +186,52 @@ fn chrome_label(text: &str) -> gtk::Label {
     label
 }
 
+// GTK normally returns focus to the menu button. If a pointer opened a
+// transient reader from an input, restore that input on dismissal only
+// when no explicit action has already moved focus elsewhere.
+fn restore_input_after_popup(button: &gtk::MenuButton, popup: &gtk::Popover) {
+    let press = gtk::GestureClick::new();
+    press.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let prior = Rc::new(glib::WeakRef::<gtk::Widget>::new());
+    let remember = prior.clone();
+    press.connect_pressed(move |gesture, _, _, _| {
+        if gesture
+            .widget()
+            .and_downcast::<gtk::MenuButton>()
+            .is_some_and(|button| button.is_active())
+        {
+            return;
+        }
+        let input = gesture
+            .widget()
+            .and_then(|w| w.root())
+            .and_then(|root| root.focus())
+            .filter(|w| w.is::<gtk::TextView>() || w.is::<gtk::Text>());
+        remember.set(input.as_ref());
+        gesture.set_state(gtk::EventSequenceState::Denied);
+    });
+    button.add_controller(press);
+    let button = button.downgrade();
+    popup.connect_closed(move |_| {
+        let Some(input) = prior.upgrade() else { return };
+        prior.set(None);
+        let button = button.clone();
+        glib::idle_add_local_once(move || {
+            let Some(button) = button.upgrade() else {
+                return;
+            };
+            if !button.is_active()
+                && (button.has_focus() || button.focus_child().is_some())
+                && input.is_mapped()
+                && input.is_sensitive()
+                && input.root() == button.root()
+            {
+                input.grab_focus();
+            }
+        });
+    });
+}
+
 fn inline_pango(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 32);
     for span in parse_markdown_inlines(text) {
@@ -243,7 +291,24 @@ fn highlight_code_pango(code: &str, lang: Language) -> String {
     out
 }
 
-fn render_markdown_into(container: &gtk::Box, source: &str) {
+fn fenced_code(lang: &str, code: &str) -> String {
+    let lang = if lang.len() <= 24
+        && lang.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && lang
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"+#_.-".contains(&c))
+    {
+        lang
+    } else {
+        ""
+    };
+    let code = code.replace("\r\n", "\n").replace('\r', "\n");
+    let longest = code.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(3.max(longest + 1));
+    format!("{fence}{lang}\n{code}\n{fence}\n\n")
+}
+
+fn render_markdown_into(container: &gtk::Box, source: &str, id: u64) {
     while let Some(child) = container.first_child() {
         container.remove(&child);
     }
@@ -252,7 +317,7 @@ fn render_markdown_into(container: &gtk::Box, source: &str) {
         container.append(&label(source));
         return;
     }
-    for block in blocks {
+    for (index, block) in blocks.into_iter().enumerate() {
         match block {
             MdBlock::Heading { level, text } => {
                 let lbl = label("");
@@ -316,6 +381,14 @@ fn render_markdown_into(container: &gtk::Box, source: &str) {
                     button.clipboard().set_text(&code_copy);
                 });
                 header.append(&badge);
+                if id != 0 && !code.trim().is_empty() {
+                    let quote = gtk::Button::with_label("引用代码");
+                    quote.add_css_class("codex-chip");
+                    quote.set_tooltip_text(Some("仅将此代码块追加到草稿，不运行或发送"));
+                    quote.set_action_target_value(Some(&(id, index as u32 + 1).to_variant()));
+                    quote.set_action_name(Some("codex.compose"));
+                    header.append(&quote);
+                }
                 header.append(&copy);
                 card.append(&header);
                 let code_lbl = label("");
@@ -392,24 +465,122 @@ fn set_activity_text(target: &gtk::Label, text: &str) {
     }
 }
 
-fn format_approval(approval: &Approval) -> String {
-    let mut parts = Vec::new();
-    if !approval.summary.is_empty() {
-        parts.push(approval.summary.clone());
-    }
-    if !approval.cwd.is_empty() {
-        parts.push(format!("目录：{}", approval.cwd));
-    }
-    if !approval.command.is_empty() {
-        parts.push(format!("$ {}", approval.command));
-    }
+fn approval_body(approval: &Approval) -> String {
+    // The projected command, cwd and diff are bounded previews. Preserve
+    // the complete frozen evidence as plain text, including escaped controls.
+    let mut body = String::new();
     if !approval.diff.is_empty() {
-        parts.push(approval.diff.clone());
+        if !approval.cwd.is_empty() {
+            body.push_str("项目目录 · ");
+            body.push_str(&jterm_core::review_input::safe_inline_display(
+                &approval.cwd,
+                4096,
+            ));
+            body.push('\n');
+        }
+        body.push_str("差异预览\n");
+        body.push_str(&approval.diff);
+        body.push_str("\n\n");
     }
-    if parts.is_empty() {
-        format!("{}\n{}", approval.kind, approval.text)
+    body.push_str("完整请求（JSON）\n");
+    body.push_str(&approval.text);
+    body
+}
+
+fn plan_caption(plan: &str) -> String {
+    let mut done = 0;
+    let mut total = 0;
+    let mut current = None;
+    for line in plan.lines() {
+        if line.starts_with("✓ ") {
+            done += 1;
+        }
+        if let Some(step) = line.strip_prefix("▸ ") {
+            current.get_or_insert(step);
+        }
+        if line.starts_with("✓ ") || line.starts_with("▸ ") || line.starts_with("○ ") {
+            total += 1;
+        }
+    }
+    if total == 0 {
+        format!("计划 · {}", plan.lines().next().unwrap_or_default())
+    } else if let Some(step) = current {
+        format!("计划 {done}/{total} · {step}")
     } else {
-        parts.join("\n\n")
+        format!("计划 {done}/{total}")
+    }
+}
+
+// Keep progress in one row. Opening its details does not resize the
+// transcript, move the reader's anchor or crowd out a pending decision.
+struct ProgressMenu {
+    button: gtk::MenuButton,
+    caption: gtk::Label,
+    body: gtk::Label,
+}
+
+impl ProgressMenu {
+    fn new(parent: &gtk::Box, plan: bool) -> Self {
+        let button = gtk::MenuButton::new();
+        let caption = chrome_label("");
+        caption.set_wrap(false);
+        caption.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        caption.set_width_chars(7);
+        button.set_child(Some(&caption));
+        button.set_always_show_arrow(true);
+        button.set_hexpand(true);
+        button.set_visible(false);
+        button.set_tooltip_text(Some(if plan {
+            "查看当前计划"
+        } else {
+            "查看思考摘要"
+        }));
+        let body = label("");
+        body.add_css_class(if plan {
+            "codex-plan"
+        } else {
+            "codex-reasoning"
+        });
+        let scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .max_content_height(260)
+            .propagate_natural_height(true)
+            .width_request(392)
+            .child(&body)
+            .build();
+        let popup = gtk::Popover::new();
+        popup.add_css_class("codex-directory");
+        popup.set_child(Some(&scroll));
+        // Keyboard scrolling should start in the viewport without selecting
+        // the entire plan and replacing the user's primary selection.
+        scroll.set_focusable(true);
+        popup.connect_show(move |_| {
+            scroll.grab_focus();
+        });
+        button.set_popover(Some(&popup));
+        restore_input_after_popup(&button, &popup);
+        parent.append(&button);
+        Self {
+            button,
+            caption,
+            body,
+        }
+    }
+
+    fn update(&self, text: Option<&str>, caption: impl FnOnce(&str) -> String) {
+        let Some(text) = text.filter(|s| !s.trim().is_empty()) else {
+            if self.button.is_visible() {
+                self.button.popdown();
+                self.button.set_visible(false);
+                self.body.set_text("");
+            }
+            return;
+        };
+        if self.body.text() != text {
+            self.body.set_text(text);
+            self.caption.set_text(&caption(text));
+        }
+        self.button.set_visible(true);
     }
 }
 
@@ -419,6 +590,7 @@ struct RenderedEntry {
     id: u64,
     root: gtk::Widget,
     question: Option<gtk::Label>,
+    compose: Option<gtk::Button>,
     kind: String,
     item_type: String,
     text: String,
@@ -462,10 +634,12 @@ fn append_entry(
     let mut body_label = None;
     let mut body_box = None;
     let mut question = None;
+    let mut compose = None;
 
     if entry.kind != "activity" {
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let role_text = match entry.kind.as_str() {
+            "user" if entry.id == 0 => "你 · 待确认",
             "user" => "你",
             "assistant" if entry.item_type == "plan" => "Codex · 计划",
             "assistant" => "Codex",
@@ -476,6 +650,21 @@ fn append_entry(
         header.append(&role);
         if entry.kind == "user" && entry.id != 0 {
             question = Some(role);
+        }
+        if entry.id != 0 && matches!(entry.kind.as_str(), "user" | "assistant") {
+            let (title, hint) = if entry.kind == "user" {
+                ("复用", "把提问文字追加到草稿，不带入附图，不发送")
+            } else {
+                ("引用", "以 Markdown 引用格式把当前回复追加到草稿，不发送")
+            };
+            let button = gtk::Button::with_label(title);
+            button.add_css_class("codex-chip");
+            button.set_tooltip_text(Some(hint));
+            button.set_action_target_value(Some(&(entry.id, 0u32).to_variant()));
+            button.set_action_name(Some("codex.compose"));
+            button.set_visible(!entry.text.trim().is_empty());
+            header.append(&button);
+            compose = Some(button);
         }
         if entry.kind == "assistant" {
             let copy = gtk::Button::with_label("复制");
@@ -490,7 +679,7 @@ fn append_entry(
         content.append(&header);
         if entry.kind == "assistant" {
             let md_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
-            render_markdown_into(&md_box, &entry.text);
+            render_markdown_into(&md_box, &entry.text, entry.id);
             content.append(&md_box);
             body_box = Some(md_box);
         } else {
@@ -515,6 +704,9 @@ fn append_entry(
         chips.set_column_spacing(6);
         chips.set_max_children_per_line(6);
         for raw_path in &paths {
+            if files::relative(project, raw_path).is_none() {
+                continue;
+            }
             let resolved = if Path::new(raw_path).is_absolute() {
                 raw_path.clone()
             } else {
@@ -535,7 +727,9 @@ fn append_entry(
                 .connect_clicked(move |button| open_preview(button.upcast_ref(), &resolved));
             chips.insert(&preview_button, -1);
         }
-        content.append(&chips);
+        if chips.first_child().is_some() {
+            content.append(&chips);
+        }
     }
 
     let (caption, fold) = if entry.kind == "activity" {
@@ -570,6 +764,7 @@ fn append_entry(
             .map(|(fold, _)| fold.clone().upcast())
             .unwrap_or_else(|| content.upcast()),
         question,
+        compose,
         source_paths: entry.paths.clone(),
         kind: entry.kind.clone(),
         item_type: entry.item_type.clone(),
@@ -596,6 +791,109 @@ fn spawn_client(project: PathBuf) -> ClientLaunch {
 }
 
 type ComposerDrafts = Rc<RefCell<drafts::Drafts<gtk::TextBuffer>>>;
+
+// Match the app-server client's UTF-8 limit, including Markdown prefixes.
+const MAX_PROMPT_BYTES: usize = 128 * 1024;
+const DRAFT_TOO_LONG: &str = "追加后将超过 128 KiB，草稿未更改。请手动复制所需片段。";
+
+fn draft_addition(draft: &str, source: &str, quote: bool) -> Option<String> {
+    let mut addition = String::new();
+    // Code and reply quotes already leave a blank line for the next edit.
+    // Top up the separator without trimming the user's text or pasted CRLF.
+    if let Some(prefix) = draft
+        .strip_suffix("\r\n")
+        .or_else(|| draft.strip_suffix('\n'))
+    {
+        if !prefix.ends_with('\n') {
+            addition.push('\n');
+        }
+    } else if !draft.is_empty() {
+        addition.push_str("\n\n");
+    }
+    if quote {
+        for line in source.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
+            addition.push_str("> ");
+            addition.push_str(line);
+            addition.push('\n');
+        }
+        addition.push('\n');
+    } else {
+        addition.push_str(source);
+    }
+    (draft.len() + addition.len() <= MAX_PROMPT_BYTES).then_some(addition)
+}
+
+fn append_draft_text(editor: &gtk::TextView, overflow: &gtk::Label, source: &str, quote: bool) {
+    if !editor.is_editable() || !editor.is_sensitive() || source.trim().is_empty() {
+        return;
+    }
+    let buffer = editor.buffer();
+    let draft = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+    let Some(addition) = draft_addition(&draft, source, quote) else {
+        overflow.set_visible(true);
+        return;
+    };
+    // Append as a single undoable edit, even with selected draft text.
+    buffer.begin_user_action();
+    buffer.insert(&mut buffer.end_iter(), &addition);
+    buffer.place_cursor(&buffer.end_iter());
+    buffer.end_user_action();
+    editor.grab_focus();
+    editor.scroll_mark_onscreen(&buffer.get_insert());
+}
+
+fn install_draft_action(
+    document: &gtk::Box,
+    find: &Rc<find::MessageFind>,
+    editor: &gtk::TextView,
+    overflow: &gtk::Label,
+) {
+    // Resolve the current text on activation. A retired row loses the action
+    // group with its document parent, even if a new thread reuses the ID.
+    let group = gtk::gio::SimpleActionGroup::new();
+    // Block zero means the entire row, positive ordinals address one
+    // rendered block. Keep code out of the action payload during streaming.
+    let action = gtk::gio::SimpleAction::new(
+        "compose",
+        Some(<(u64, u32)>::static_variant_type().as_ref()),
+    );
+    editor
+        .bind_property("editable", &action, "enabled")
+        .sync_create()
+        .build();
+    let editor = editor.downgrade();
+    let find = Rc::downgrade(find);
+    let overflow = overflow.downgrade();
+    action.connect_activate(move |_, target| {
+        let (Some(editor), Some(find), Some(overflow), Some((id, block))) = (
+            editor.upgrade(),
+            find.upgrade(),
+            overflow.upgrade(),
+            target.and_then(|v| v.get::<(u64, u32)>()),
+        ) else {
+            return;
+        };
+        if id == 0 {
+            return;
+        }
+        let rows = find.rows.borrow();
+        let Some(row) = rows.iter().find(|r| r.id == id && r.compose.is_some()) else {
+            return;
+        };
+        if block == 0 {
+            append_draft_text(&editor, &overflow, &row.text, row.kind == "assistant");
+        } else if row.kind == "assistant" {
+            let blocks = parse_markdown_blocks(&row.text);
+            if let Some(MdBlock::Code { lang, code }) = blocks.get(block as usize - 1) {
+                if !code.trim().is_empty() {
+                    append_draft_text(&editor, &overflow, &fenced_code(lang, code), false);
+                }
+            }
+        }
+    });
+    group.add_action(&action);
+    document.insert_action_group("codex", Some(&group));
+}
 
 fn shortcut_modifiers(mods: gtk::gdk::ModifierType) -> gtk::gdk::ModifierType {
     use gtk::gdk::ModifierType as Mods;
@@ -637,8 +935,8 @@ fn rebuild_attachment_chips(bar: &gtk::FlowBox, drafts: &ComposerDrafts) {
         chip.set_tooltip_text(Some(&format!("移除附图：{path}")));
         let bar_weak = bar.downgrade();
         let drafts = drafts.clone();
-        chip.connect_clicked(move |_| {
-            if drafts.borrow().generation() != generation || drafts.borrow().sending() {
+        chip.connect_clicked(move |button| {
+            if drafts.borrow().generation() != generation || !button.is_sensitive() {
                 return;
             }
             drafts.borrow_mut().active.images.retain(|p| p != &path);
@@ -651,6 +949,48 @@ fn rebuild_attachment_chips(bar: &gtk::FlowBox, drafts: &ComposerDrafts) {
 }
 
 type Decide = Rc<dyn Fn(u64, bool) -> bool>;
+
+// GTK can emit clicked long after keyboard activation, even if the widget
+// was briefly insensitive. Retire the actual button on every buffer switch.
+// The first server thread assignment can change the ID without a new buffer.
+fn bind_draft_button(
+    slot: &gtk::Box,
+    editor: &gtk::TextView,
+    drafts: &ComposerDrafts,
+    make: fn() -> gtk::Button,
+    action: impl Fn(Option<&str>) + 'static,
+) -> Rc<dyn Fn()> {
+    let slot = slot.downgrade();
+    let drafts = drafts.clone();
+    let action = Rc::new(action);
+    let refresh = Rc::new(move || {
+        let Some(slot) = slot.upgrade() else { return };
+        if let Some(retired) = slot.first_child() {
+            slot.remove(&retired);
+        }
+        let generation = drafts.borrow().generation();
+        let thread = drafts.borrow().thread_id().map(str::to_owned);
+        let drafts = drafts.clone();
+        let action = action.clone();
+        let button = make();
+        button.connect_clicked(move |button| {
+            if !button.is_mapped()
+                || button.parent().is_none()
+                || !button.is_sensitive()
+                || drafts.borrow().generation() != generation
+                || drafts.borrow().thread_id() != thread.as_deref()
+            {
+                return;
+            }
+            action(thread.as_deref());
+        });
+        slot.append(&button);
+    });
+    refresh();
+    let update = refresh.clone();
+    editor.connect_buffer_notify(move |_| update());
+    refresh
+}
 
 fn sync_decisions(
     controls: &gtk::Box,
@@ -696,7 +1036,7 @@ fn update_entries(
     expanded: &Rc<RefCell<HashSet<u64>>>,
     preview: &NativePreview,
     preview_project: &Path,
-) {
+) -> bool {
     let mut current = find.rows.borrow_mut();
     let mut changed_layout = false;
     let incoming = !switched
@@ -708,67 +1048,87 @@ fn update_entries(
                     || old.source_paths != new.paths
             })
         });
-    // Avoid scanning the full Markdown history for links on each new token.
-    let same_prefix = !switched
-        && current.len() <= entries.len()
-        && current.iter().zip(entries).all(|(old, new)| {
-            old.id == new.id
-                && old.kind == new.kind
-                && old.item_type == new.item_type
-                && old.source_paths == new.paths
-                && ((old.text == new.text && old.details == new.details)
-                    || old.paths == collect_paths(new))
-        });
+    // A streamed link changes the last row's chips. Replacing the whole
+    // document here would also drop selections and re-index every old hit.
+    let retained = if switched {
+        0
+    } else {
+        current
+            .iter()
+            .zip(entries)
+            .take_while(|(old, new)| {
+                old.id == new.id
+                    && old.kind == new.kind
+                    && old.item_type == new.item_type
+                    && old.source_paths == new.paths
+                    && ((old.text == new.text && old.details == new.details)
+                        || old.paths == collect_paths(new))
+            })
+            .count()
+    };
+    let same_prefix = !switched && retained == current.len();
+    let paths_changed = !same_prefix || current.len() != entries.len();
+    let mut questions_changed = switched
+        || (!same_prefix
+            && current
+                .iter()
+                .filter(|r| r.question.is_some())
+                .map(|r| (r.id, &r.text))
+                .ne(entries
+                    .iter()
+                    .filter(|e| e.kind == "user" && e.id != 0)
+                    .map(|e| (e.id, &e.text))));
     let anchor = if switched || same_prefix {
         None
     } else {
         find.anchor(&current)
     };
-    if same_prefix {
-        for (old, new) in current.iter_mut().zip(entries) {
-            if old.text == new.text && old.details == new.details {
-                continue;
-            }
-            if old.kind == "activity" {
-                if old.text != new.text {
-                    if let Some(cap) = &old.caption {
-                        cap.set_text(&new.text);
-                    }
-                    if let Some((fold, _)) = &old.fold {
-                        fold.set_tooltip_text(Some(&new.text));
-                    }
-                    old.text.clone_from(&new.text);
+    for row in current.drain(retained..) {
+        document.remove(&row.root);
+        changed_layout = true;
+    }
+    for (old, new) in current.iter_mut().zip(entries) {
+        if old.text == new.text && old.details == new.details {
+            continue;
+        }
+        if old.kind == "activity" {
+            if old.text != new.text {
+                if let Some(cap) = &old.caption {
+                    cap.set_text(&new.text);
                 }
-                if old.details != new.details {
-                    if let Some(lbl) = &old.body_label {
-                        set_activity_text(lbl, &new.details);
-                    }
-                }
-            } else if old.text != new.text {
-                *old.raw_text.borrow_mut() = new.text.clone();
-                if let Some(md_box) = &old.body_box {
-                    render_markdown_into(md_box, &new.text);
-                } else if let Some(lbl) = &old.body_label {
-                    lbl.set_text(&new.text);
+                if let Some((fold, _)) = &old.fold {
+                    fold.set_tooltip_text(Some(&new.text));
                 }
                 old.text.clone_from(&new.text);
             }
             if old.details != new.details {
-                old.details.clone_from(&new.details);
+                if let Some(lbl) = &old.body_label {
+                    set_activity_text(lbl, &new.details);
+                }
             }
-            find.index(old);
-            changed_layout = true;
+        } else if old.text != new.text {
+            questions_changed |= old.question.is_some();
+            if let Some(button) = &old.compose {
+                button.set_visible(!new.text.trim().is_empty());
+            }
+            *old.raw_text.borrow_mut() = new.text.clone();
+            if let Some(md_box) = &old.body_box {
+                render_markdown_into(md_box, &new.text, new.id);
+            } else if let Some(lbl) = &old.body_label {
+                lbl.set_text(&new.text);
+            }
+            old.text.clone_from(&new.text);
         }
-    } else {
-        while let Some(child) = document.first_child() {
-            document.remove(&child);
+        if old.details != new.details {
+            old.details.clone_from(&new.details);
         }
-        current.clear();
+        find.index(old);
         changed_layout = true;
     }
     // Appended messages keep the existing selection, folds and hit widgets.
     for entry in &entries[current.len()..] {
         let mut row = append_entry(document, entry, expanded, preview, preview_project);
+        questions_changed |= same_prefix && row.question.is_some();
         find.index(&mut row);
         current.push(row);
         changed_layout = true;
@@ -777,6 +1137,10 @@ fn update_entries(
     if changed_layout {
         find.reconcile(incoming, anchor);
     }
+    if questions_changed {
+        find.refresh_directory();
+    }
+    paths_changed
 }
 
 fn open(project: PathBuf) {
@@ -806,6 +1170,9 @@ fn open(project: PathBuf) {
     heading.set_wrap(false);
     let token_badge = chrome_label("");
     token_badge.add_css_class("codex-badge");
+    token_badge.set_wrap(false);
+    token_badge.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    token_badge.set_width_chars(8);
     token_badge.set_hexpand(false);
     token_badge.set_visible(false);
     header_row.append(&heading);
@@ -816,15 +1183,14 @@ fn open(project: PathBuf) {
     toolbar.add_css_class("codex-toolbar");
     let thread_filter = gtk::SearchEntry::new();
     thread_filter.set_placeholder_text(Some("筛选历史…"));
-    thread_filter.set_width_chars(14);
+    thread_filter.set_width_chars(10);
     let threads = gtk::DropDown::from_strings(&["新对话"]);
     threads.set_hexpand(true);
     let refresh_threads = gtk::Button::with_label("刷新");
     refresh_threads.set_tooltip_text(Some("刷新当前项目的历史会话列表"));
     let new_thread = gtk::Button::with_label("新对话");
     new_thread.set_tooltip_text(Some("开启新的对话（Ctrl+N）"));
-    let archive_thread = gtk::Button::with_label("归档");
-    archive_thread.set_tooltip_text(Some("归档当前历史会话"));
+    let archive_thread = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     let model_drop = gtk::DropDown::from_strings(&[]);
     model_drop.set_visible(false);
     let effort_drop = gtk::DropDown::from_strings(&[]);
@@ -838,28 +1204,26 @@ fn open(project: PathBuf) {
     toolbar.append(&refresh_threads);
     toolbar.append(&new_thread);
     toolbar.append(&archive_thread);
-    toolbar.append(&model_drop);
-    toolbar.append(&effort_drop);
     toolbar.append(&interrupt);
     toolbar.append(&reconnect);
     outer.append(&toolbar);
 
+    let progress = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let status = chrome_label("正在启动 Codex…");
     status.set_accessible_role(gtk::AccessibleRole::Status);
-    outer.append(&status);
-    let reasoning_label = chrome_label("");
-    reasoning_label.add_css_class("codex-reasoning");
-    reasoning_label.set_visible(false);
-    outer.append(&reasoning_label);
+    status.set_wrap(false);
+    status.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    status.set_width_chars(7);
+    progress.append(&status);
+    let plan = ProgressMenu::new(&progress, true);
+    let reasoning = ProgressMenu::new(&progress, false);
+    progress.append(&model_drop);
+    progress.append(&effort_drop);
+    outer.append(&progress);
     let error = chrome_label("");
     error.add_css_class("error");
     error.set_visible(false);
     outer.append(&error);
-
-    let plan_banner = label("");
-    plan_banner.add_css_class("codex-plan");
-    plan_banner.set_visible(false);
-    outer.append(&plan_banner);
 
     let load_older = gtk::Button::with_label("加载更早的对话记录");
     load_older.add_css_class("codex-chip");
@@ -877,21 +1241,27 @@ fn open(project: PathBuf) {
 
     let approval_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
     approval_box.add_css_class("codex-approval");
+    let approval_header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let approval_title = chrome_label("需要批准");
     approval_title.add_css_class("heading");
-    approval_box.append(&approval_title);
-    let approval_text = label("");
-    approval_text.add_css_class("monospace");
+    approval_title.set_wrap(false);
+    approval_title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    approval_header.append(&approval_title);
+    let decisions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    approval_header.append(&decisions);
+    approval_box.append(&approval_header);
+    let approval_text = gtk::TextView::builder()
+        .editable(false)
+        .monospace(true)
+        .wrap_mode(gtk::WrapMode::WordChar)
+        .build();
+    approval_text.update_property(&[gtk::accessible::Property::Label("审批请求原文")]);
     let approval_scroll = gtk::ScrolledWindow::new();
     approval_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-    approval_scroll.set_min_content_height(60);
-    approval_scroll.set_max_content_height(220);
-    approval_scroll.set_propagate_natural_height(true);
+    approval_scroll.set_min_content_height(96);
+    approval_scroll.set_vexpand(true);
     approval_scroll.set_child(Some(&approval_text));
     approval_box.append(&approval_scroll);
-    let decisions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    decisions.set_halign(gtk::Align::End);
-    approval_box.append(&decisions);
     approval_box.set_visible(false);
     outer.append(&approval_box);
 
@@ -914,15 +1284,30 @@ fn open(project: PathBuf) {
     input_scroll.set_propagate_natural_height(true);
     input_scroll.set_child(Some(&editor));
     composer.append(&input_scroll);
+    // Keep local feedback visible across app-server status updates.
+    let overflow = chrome_label(DRAFT_TOO_LONG);
+    overflow.add_css_class("error");
+    overflow.set_visible(false);
+    composer.append(&overflow);
 
     let send_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let attach_image = gtk::Button::with_label("附图…");
     attach_image.set_tooltip_text(Some("选择当前项目内的 PNG/JPEG/WebP/GIF 图片随消息发送"));
-    let hint = chrome_label("Ctrl+Enter 发送 · Esc 关闭预览或中断 · 审批逐次确认");
+    const IDLE_HINT: &str = "Ctrl+Enter 发送 · Esc 关闭预览或中断 · 审批逐次确认";
+    const PENDING_HINT: &str = "送达待确认 · 可写下一条，不会自动发送";
+    let recover = gtk::Button::new();
+    recover.set_visible(false);
+    recover.set_tooltip_text(Some(
+        "循环切换此会话的暂存草稿，保留文字和附图。未确认的消息可能已送达，重发前请核对记录。",
+    ));
+    let hint = chrome_label(IDLE_HINT);
+    hint.set_wrap(false);
+    hint.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    hint.set_tooltip_text(Some(IDLE_HINT));
     hint.add_css_class("dim-label");
-    let send = gtk::Button::with_label("发送");
-    send.add_css_class("suggested-action");
+    let send = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     send_row.append(&attach_image);
+    send_row.append(&recover);
     send_row.append(&hint);
     send_row.append(&send);
     composer.append(&send_row);
@@ -962,12 +1347,12 @@ fn open(project: PathBuf) {
         });
     }
 
+    send.set_sensitive(false);
+    archive_thread.set_sensitive(false);
     for button in [
-        &send,
         &interrupt,
         &new_thread,
         &refresh_threads,
-        &archive_thread,
         &attach_image,
         &load_older,
     ] {
@@ -1007,10 +1392,15 @@ fn open(project: PathBuf) {
     };
     let new_buffer = {
         let sync = sync_send_button.clone();
+        let overflow = overflow.clone();
         move || {
             let buffer = gtk::TextBuffer::new(None::<&gtk::TextTagTable>);
             let sync = sync.clone();
-            buffer.connect_changed(move |_| sync());
+            let overflow = overflow.clone();
+            buffer.connect_changed(move |_| {
+                overflow.set_visible(false);
+                sync();
+            });
             buffer
         }
     };
@@ -1020,6 +1410,52 @@ fn open(project: PathBuf) {
     )));
     editor.set_buffer(Some(&drafts.borrow().active.buffer));
 
+    let show_draft = {
+        let drafts = drafts.clone();
+        let editor = editor.downgrade();
+        let recover = recover.downgrade();
+        let overflow = overflow.clone();
+        let bar = attached_bar.clone();
+        let sync = sync_send_button.clone();
+        Rc::new(move || {
+            let (Some(editor), Some(recover)) = (editor.upgrade(), recover.upgrade()) else {
+                return;
+            };
+            let buffer = drafts.borrow().active.buffer.clone();
+            if editor.buffer() != buffer {
+                overflow.set_visible(false);
+                editor.set_buffer(Some(&buffer));
+                editor.scroll_mark_onscreen(&buffer.get_insert());
+            }
+            let count = drafts.borrow().saved_count();
+            recover.set_visible(count > 0);
+            if count > 0 {
+                recover.set_label(&format!("切换暂存草稿 ({count})"));
+            }
+            rebuild_attachment_chips(&bar, &drafts);
+            sync();
+        })
+    };
+    {
+        let drafts = drafts.clone();
+        let editor = editor.downgrade();
+        let show = show_draft.clone();
+        recover.connect_clicked(move |button| {
+            let Some(editor) = editor.upgrade() else {
+                return;
+            };
+            if !button.is_visible() || !button.is_sensitive() || !editor.is_editable() {
+                return;
+            }
+            editor.reset_im_context();
+            let has_text = editor.buffer().char_count() != 0;
+            if drafts.borrow_mut().cycle_saved(has_text) {
+                show();
+                editor.grab_focus();
+            }
+        });
+    }
+
     let sync_threads_dropdown: Rc<dyn Fn()> = {
         let threads = threads.downgrade();
         let thread_filter = thread_filter.downgrade();
@@ -1027,12 +1463,16 @@ fn open(project: PathBuf) {
         let visible_threads = visible_threads.clone();
         let active_thread_id = active_thread_id.clone();
         let updating = updating.clone();
+        let drafts = drafts.clone();
+        let new_draft = Cell::new(false);
         Rc::new(move || {
             let (Some(threads), Some(thread_filter)) = (threads.upgrade(), thread_filter.upgrade())
             else {
                 return;
             };
             let query = thread_filter.text().trim().to_ascii_lowercase();
+            let drafts = drafts.borrow();
+            let marked = drafts.parked_for(None);
             let filtered: Vec<(String, String)> = all_threads
                 .borrow()
                 .iter()
@@ -1041,12 +1481,25 @@ fn open(project: PathBuf) {
                         || title.to_ascii_lowercase().contains(&query)
                         || id.to_ascii_lowercase().contains(&query)
                 })
-                .cloned()
+                .map(|(id, title)| {
+                    // Decorate only the displayed title, after filtering on server fields.
+                    let name = if drafts.parked_for(Some(id)) {
+                        format!("【草稿】{title}")
+                    } else {
+                        title.clone()
+                    };
+                    (id.clone(), name)
+                })
                 .collect();
-            if *visible_threads.borrow() != filtered {
+            drop(drafts);
+            if new_draft.replace(marked) != marked || *visible_threads.borrow() != filtered {
                 updating.set(true);
                 let mut names = Vec::with_capacity(filtered.len() + 1);
-                names.push("新对话");
+                names.push(if marked {
+                    "【草稿】新对话"
+                } else {
+                    "新对话"
+                });
                 for (_, title) in &filtered {
                     names.push(title.as_str());
                 }
@@ -1079,9 +1532,11 @@ fn open(project: PathBuf) {
         let closed = closed.clone();
         let attached_bar_ref = attached_bar.clone();
         let error_ref = error.clone();
-        let can_submit = can_submit.clone();
-        attach_image.connect_clicked(move |_| {
-            if !can_submit.get() {
+        let editor = editor.downgrade();
+        attach_image.connect_clicked(move |button| {
+            if !button.is_sensitive()
+                || !editor.upgrade().is_some_and(|editor| editor.is_editable())
+            {
                 return;
             }
             let Some(window) = window_weak.upgrade() else {
@@ -1145,6 +1600,8 @@ fn open(project: PathBuf) {
     let decide: Decide = {
         let client = client.clone();
         let error = error.clone();
+        let controls = decisions.downgrade();
+        let evidence = approval_text.downgrade();
         Rc::new(move |token, allow| {
             let state = client.borrow();
             let Some(client) = state.as_ref() else {
@@ -1154,6 +1611,15 @@ fn open(project: PathBuf) {
                 error.set_text(&message);
                 error.set_visible(true);
                 return false;
+            }
+            // A held activation key must not transfer to the next request.
+            if controls
+                .upgrade()
+                .is_some_and(|c| c.focus_child().is_some())
+            {
+                if let Some(evidence) = evidence.upgrade() {
+                    evidence.grab_focus();
+                }
             }
             true
         })
@@ -1165,8 +1631,9 @@ fn open(project: PathBuf) {
         let editor = editor.downgrade();
         let can_submit = can_submit.clone();
         let drafts = drafts.clone();
-        let sync = sync_send_button.clone();
-        let attached_bar = attached_bar.clone();
+        let show = show_draft.clone();
+        let new_buffer = new_buffer.clone();
+        let hint = hint.clone();
         Rc::new(move || {
             let Some(editor) = editor.upgrade() else {
                 return;
@@ -1202,14 +1669,17 @@ fn open(project: PathBuf) {
                 Ok(()) => {
                     // Queueing is not delivery. Retain the original buffer and
                     // attachments until a server-authored user item arrives.
-                    drafts
-                        .borrow_mut()
-                        .submitted(snapshot.revision, latest_user_id(&snapshot.entries));
-                    buffer.set_modified(false);
-                    editor.set_editable(false);
-                    attached_bar.set_sensitive(false);
                     can_submit.set(false);
-                    sync();
+                    buffer.set_modified(false);
+                    drafts.borrow_mut().submitted(
+                        snapshot.revision,
+                        latest_user_id(&snapshot.entries),
+                        new_buffer(),
+                    );
+                    hint.set_text(PENDING_HINT);
+                    hint.set_tooltip_text(Some(PENDING_HINT));
+                    show();
+                    editor.grab_focus();
                 }
                 Err(message) => {
                     error.set_text(&message);
@@ -1218,10 +1688,21 @@ fn open(project: PathBuf) {
             }
         })
     };
-    {
+    let bind_send = {
         let do_send = do_send.clone();
-        send.connect_clicked(move |_| do_send());
-    }
+        bind_draft_button(
+            &send,
+            &editor,
+            &drafts,
+            || {
+                let button = gtk::Button::with_label("发送");
+                button.set_focus_on_click(false);
+                button.add_css_class("suggested-action");
+                button
+            },
+            move |_| do_send(),
+        )
+    };
     let composing = Rc::new(Cell::new(false));
     {
         let input = editor.downgrade();
@@ -1240,7 +1721,11 @@ fn open(project: PathBuf) {
             }
         });
         let reset = pressed.clone();
-        editor.connect_has_focus_notify(move |_| reset.set(None));
+        window.connect_is_active_notify(move |window| {
+            if !window.is_active() {
+                reset.set(None);
+            }
+        });
         key_ctrl.connect_key_pressed(move |controller, key, code, mods| {
             if pressed.get() == Some(code) {
                 return glib::Propagation::Stop;
@@ -1249,6 +1734,9 @@ fn open(project: PathBuf) {
                 return glib::Propagation::Proceed;
             }
             pressed.set(Some(code));
+            if !input.upgrade().is_some_and(|editor| editor.has_focus()) {
+                return glib::Propagation::Proceed;
+            }
             if let (Some(editor), Some(event)) = (input.upgrade(), controller.current_event()) {
                 let preedit = composing.get();
                 if editor.im_context_filter_keypress(&event) || preedit || composing.get() {
@@ -1258,7 +1746,7 @@ fn open(project: PathBuf) {
             do_send();
             glib::Propagation::Stop
         });
-        editor.add_controller(key_ctrl);
+        window.add_controller(key_ctrl);
     }
 
     let switch_thread = {
@@ -1299,6 +1787,7 @@ fn open(project: PathBuf) {
         let error = error.clone();
         let preview_stack = preview_stack.clone();
         let switch_thread = switch_thread.clone();
+        let composing = composing.clone();
         let can_submit = can_submit.clone();
         let key_ctrl = gtk::EventControllerKey::new();
         key_ctrl.connect_key_pressed(move |_, key, _, mods| {
@@ -1360,46 +1849,57 @@ fn open(project: PathBuf) {
             }
         });
     }
-    {
+    let bind_archive = {
         let client = client.clone();
         let error = error.clone();
-        let active_thread_id = active_thread_id.clone();
-        let drafts = drafts.clone();
+        let owner = drafts.clone();
         let can_submit = can_submit.clone();
-        let editor = editor.downgrade();
+        let input = editor.downgrade();
         let sync = sync_send_button.clone();
-        archive_thread.connect_clicked(move |_| {
-            if !can_submit.get() {
-                return;
-            }
-            let Some(editor) = editor.upgrade() else {
-                return;
-            };
-            editor.reset_im_context();
-            if drafts.borrow().active.buffer.char_count() != 0
-                || !drafts.borrow().active.images.is_empty()
-            {
-                error.set_text("当前会话仍有草稿，请先发送或清空文字和附图，再归档。");
-                error.set_visible(true);
-                return;
-            }
-            if let (Some(client), Some(id)) =
-                (client.borrow().as_ref(), active_thread_id.borrow().clone())
-            {
-                match client.archive_thread(&id) {
-                    Ok(()) => {
-                        can_submit.set(false);
-                        editor.set_editable(false);
-                        sync();
+        bind_draft_button(
+            &archive_thread,
+            &editor,
+            &drafts,
+            || {
+                let button = gtk::Button::with_label("归档");
+                button.set_tooltip_text(Some("归档当前历史会话"));
+                button
+            },
+            move |id| {
+                if !can_submit.get() {
+                    return;
+                }
+                let Some(editor) = input.upgrade() else {
+                    return;
+                };
+                editor.reset_im_context();
+                if owner.borrow().active.buffer.char_count() != 0
+                    || !owner.borrow().active.images.is_empty()
+                    || owner.borrow().saved_count() != 0
+                {
+                    error.set_text("请先处理当前会话的草稿、暂存消息和附图，再归档。");
+                    error.set_visible(true);
+                    return;
+                }
+                if let (Some(client), Some(id)) = (client.borrow().as_ref(), id) {
+                    if client.snapshot().thread_id.as_deref() != Some(id) {
+                        return;
                     }
-                    Err(message) => {
-                        error.set_text(&message);
-                        error.set_visible(true);
+                    match client.archive_thread(id) {
+                        Ok(()) => {
+                            can_submit.set(false);
+                            editor.set_editable(false);
+                            sync();
+                        }
+                        Err(message) => {
+                            error.set_text(&message);
+                            error.set_visible(true);
+                        }
                     }
                 }
-            }
-        });
-    }
+            },
+        )
+    };
     {
         let client = client.clone();
         let error = error.clone();
@@ -1477,10 +1977,15 @@ fn open(project: PathBuf) {
         let reconnect_btn = reconnect.clone();
         let project = project.clone();
         let drafts = drafts.clone();
-        let attached_bar = attached_bar.clone();
+        let show = show_draft.clone();
+        let send = bind_send.clone();
+        let archive = bind_archive.clone();
         reconnect.connect_clicked(move |_| {
-            drafts.borrow_mut().disconnect();
-            rebuild_attachment_chips(&attached_bar, &drafts);
+            let has_text = drafts.borrow().active.buffer.char_count() != 0;
+            drafts.borrow_mut().disconnect(has_text);
+            show();
+            send();
+            archive();
             client.borrow_mut().take();
             revision.set(None);
             error.set_visible(false);
@@ -1568,6 +2073,15 @@ fn open(project: PathBuf) {
         &preview_stack,
         expanded.clone(),
     );
+    install_draft_action(&document, &find, &editor, &overflow);
+    let files = files::FileMenu::install(
+        &header_row,
+        &find,
+        &editor,
+        &overflow,
+        &preview,
+        &preview_project,
+    );
     let editor_for_updates = editor.clone();
     let chip_generation = Cell::new(0);
     glib::timeout_add_local(Duration::from_millis(100), move || {
@@ -1640,25 +2154,23 @@ fn open(project: PathBuf) {
         if let Some(message) = &snapshot.error {
             error.set_text(message);
         }
-        if let Some(summary) = &snapshot.reasoning_summary {
-            reasoning_label.set_text(&format!("思考中 · {summary}"));
-            reasoning_label.set_visible(true);
-        } else {
-            reasoning_label.set_visible(false);
-        }
+        reasoning.update(snapshot.reasoning_summary.as_deref(), |text| {
+            format!(
+                "思考 · {}",
+                text.trim_start().lines().next().unwrap_or_default()
+            )
+        });
         if let Some(summary) = &snapshot.token_summary {
             token_badge.set_text(summary);
+            token_badge.set_tooltip_text(Some(summary));
             token_badge.set_visible(true);
         } else {
             token_badge.set_visible(false);
         }
-        if let Some(plan) = &snapshot.active_plan {
-            plan_banner.set_text(plan);
-            plan_banner.set_visible(true);
-        } else {
-            plan_banner.set_visible(false);
-        }
-        if *active_thread_id.borrow() != snapshot.thread_id {
+        plan.update(snapshot.active_plan.as_deref(), plan_caption);
+        if *active_thread_id.borrow() != snapshot.thread_id
+            && !drafts.borrow().assigning_thread(&snapshot.thread_id)
+        {
             editor.reset_im_context();
         }
         let buffer = editor.buffer();
@@ -1672,26 +2184,50 @@ fn open(project: PathBuf) {
             },
             finished: !snapshot.running && (snapshot.ready || disconnected),
         };
+        let late_edit = drafts
+            .borrow()
+            .pending_buffer()
+            .is_some_and(|b| b.is_modified());
         let change = drafts.borrow_mut().reconcile(
             frame,
-            buffer.char_count() != 0,
-            buffer.is_modified(),
+            buffer.char_count() != 0 || composing.get(),
+            late_edit,
             &new_buffer,
         );
-        if change == drafts::Change::ReplaceBuffer {
-            editor.set_buffer(Some(&drafts.borrow().active.buffer));
-        } else if change == drafts::Change::Unconfirmed && snapshot.error.is_none() {
-            error.set_text("尚未确认送达，已保留草稿。请核对会话记录后再发送。");
+        if change == drafts::Change::Unconfirmed {
+            let warning = "尚未确认送达，已保留草稿。重发前请核对会话记录。";
+            if let Some(message) = &snapshot.error {
+                error.set_text(&format!("{message}\n{warning}"));
+            } else {
+                error.set_text(warning);
+            }
             error.set_visible(true);
         }
         let sending = drafts.borrow().sending();
         let generation = drafts.borrow().generation();
         if chip_generation.replace(generation) != generation || change != drafts::Change::Unchanged
         {
-            rebuild_attachment_chips(&attached_bar, &drafts);
+            show_draft();
         }
-        editor.set_editable(!sending && (snapshot.ready || snapshot.running || disconnected));
-        attached_bar.set_sensitive(!sending);
+        let editable = snapshot.ready || snapshot.running || disconnected;
+        editor.set_editable(editable);
+        recover.set_sensitive(editable);
+        attached_bar.set_sensitive(editable);
+        let message = if snapshot.approval.is_some() {
+            "等待审批 · 可写下一条，不会自动发送"
+        } else if sending {
+            PENDING_HINT
+        } else if snapshot.running {
+            "回复中 · 可写下一条，不会自动发送"
+        } else if disconnected {
+            "连接已断开 · 草稿保留在本窗口"
+        } else {
+            IDLE_HINT
+        };
+        if hint.text() != message {
+            hint.set_text(message);
+            hint.set_tooltip_text(Some(message));
+        }
         let idle = !sending
             && can_send(
                 snapshot.ready,
@@ -1703,7 +2239,7 @@ fn open(project: PathBuf) {
         new_thread.set_sensitive(idle);
         refresh_threads.set_sensitive(idle);
         archive_thread.set_sensitive(idle && snapshot.thread_id.is_some());
-        attach_image.set_sensitive(idle);
+        attach_image.set_sensitive(editable && !disconnected);
         threads.set_sensitive(idle);
         thread_filter.set_sensitive(idle);
         load_older.set_visible(snapshot.has_more_turns);
@@ -1765,11 +2301,19 @@ fn open(project: PathBuf) {
         *all_threads.borrow_mut() = pairs;
         let switched = *active_thread_id.borrow() != snapshot.thread_id;
         if switched {
+            bind_send();
+            bind_archive();
+            files.reset();
             find.reset();
         }
         *active_thread_id.borrow_mut() = snapshot.thread_id.clone();
         sync_threads_dropdown();
 
+        let approval_changed =
+            displayed_approval.get() != snapshot.approval.as_ref().map(|a| a.token);
+        if approval_changed && decisions.focus_child().is_some() {
+            approval_text.grab_focus();
+        }
         sync_decisions(
             &decisions,
             &displayed_approval,
@@ -1779,17 +2323,26 @@ fn open(project: PathBuf) {
         if let Some(approval) = &snapshot.approval {
             approval_box.set_visible(true);
             let pending = snapshot.approvals_pending.max(1);
-            approval_title.set_text(&if pending > 1 {
-                format!("需要批准 · 1 / {pending}")
-            } else {
-                "需要批准".into()
-            });
-            set_activity_text(&approval_text, &format_approval(approval));
+            let summary = jterm_core::review_input::safe_inline_display(&approval.summary, 256);
+            approval_title.set_text(&format!("需要批准 · 1 / {pending} · {summary}"));
+            if approval_changed {
+                input_scroll.set_min_content_height(64);
+                input_scroll.set_max_content_height(86);
+                let buffer = approval_text.buffer();
+                buffer.set_text(&approval_body(approval));
+                buffer.place_cursor(&buffer.start_iter());
+                approval_scroll.vadjustment().set_value(0.0);
+            }
         } else {
+            if approval_changed {
+                input_scroll.set_max_content_height(180);
+                input_scroll.set_min_content_height(78);
+                approval_text.buffer().set_text("");
+            }
             approval_box.set_visible(false);
         }
 
-        update_entries(
+        if update_entries(
             &find,
             &document,
             &snapshot.entries,
@@ -1797,7 +2350,9 @@ fn open(project: PathBuf) {
             &expanded,
             &preview,
             &preview_project,
-        );
+        ) {
+            files.refresh();
+        }
         glib::ControlFlow::Continue
     });
     window.present();
@@ -1806,9 +2361,281 @@ fn open(project: PathBuf) {
 
 #[cfg(test)]
 mod composer_tests {
-    use super::{gtk, send_shortcut, sync_decisions, Cell, Decide, Rc, RefCell};
+    use super::*;
     use gtk::gdk::{Key, ModifierType as Mods};
     use gtk::prelude::*;
+
+    #[test]
+    fn additions_preserve_text_and_charge_utf8_and_quote_overhead() {
+        assert_eq!(draft_addition("", " 缩进\n", false).unwrap(), " 缩进\n");
+        assert_eq!(draft_addition("x", "问", false).unwrap(), "\n\n问");
+        assert_eq!(
+            draft_addition("x", "甲\r\n\r乙\n", true).unwrap(),
+            "\n\n> 甲\n> \n> 乙\n> \n\n"
+        );
+        for (ending, missing) in [
+            ("", 2),
+            ("\n", 1),
+            ("\r\n", 1),
+            ("\n\n", 0),
+            ("\r\n\r\n", 0),
+            ("\n\n\n", 0),
+        ] {
+            let draft = "x".repeat(MAX_PROMPT_BYTES - "问".len() - missing - ending.len()) + ending;
+            assert_eq!(
+                draft_addition(&draft, "问", false).unwrap(),
+                "\n".repeat(missing) + "问"
+            );
+            assert!(draft_addition(&("x".to_owned() + &draft), "问", false).is_none());
+        }
+        assert!(draft_addition(&"x".repeat(MAX_PROMPT_BYTES - 8), "问", true).is_none());
+    }
+
+    #[test]
+    fn fenced_quotes_outgrow_backticks_preserve_whitespace_and_check_language() {
+        assert_eq!(
+            fenced_code("c++", " \r\n````\r"),
+            "`````c++\n \n````\n\n`````\n\n"
+        );
+        for unsafe_tag in ["lang foo", "bad`", "{.x}", "x\ny", "<i>", &"a".repeat(25)] {
+            assert_eq!(fenced_code(unsafe_tag, "x"), "```\nx\n```\n\n");
+        }
+        let code = fenced_code("rust", "文");
+        let draft = "x".repeat(MAX_PROMPT_BYTES - code.len() - 2);
+        assert!(draft_addition(&draft, &code, false).is_some());
+        assert!(draft_addition(&(draft + "x"), &code, false).is_none());
+    }
+
+    #[test]
+    fn summary_and_preview_never_replace_the_frozen_approval_evidence() {
+        assert_eq!(
+            plan_caption("summary\n✓ start\n▸ 中间\n○ end"),
+            "计划 1/3 · 中间"
+        );
+        assert_eq!(plan_caption("summary\nmore"), "计划 · summary");
+        let mut approval = Approval {
+            token: 9,
+            kind: "command".into(),
+            command: "short…".into(),
+            cwd: "/tmp".into(),
+            summary: "command".into(),
+            diff: String::new(),
+            paths: Vec::new(),
+            text: serde_json::json!({"command":format!("{} end", "x".repeat(6000))}).to_string(),
+        };
+        assert!(approval_body(&approval).ends_with(&approval.text));
+        approval.kind = "file".into();
+        approval.diff = "+ abbreviated".into();
+        approval.text = serde_json::json!({"changes":[{"diff": "+ <i>tail</i>"}]}).to_string();
+        assert!(approval_body(&approval).ends_with(&approval.text));
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn composer_appends_only_current_text_and_respects_the_editor_lock() {
+        gtk::init().unwrap();
+        let window = gtk::Window::new();
+        let outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        window.set_child(Some(&outer));
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        let scroll = gtk::ScrolledWindow::new();
+        let document = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        scroll.set_child(Some(&document));
+        let editor = gtk::TextView::new();
+        let overflow = chrome_label(DRAFT_TOO_LONG);
+        overflow.set_visible(false);
+        outer.append(&header);
+        outer.append(&scroll);
+        outer.append(&editor);
+        let expanded = Rc::new(RefCell::new(HashSet::new()));
+        let find = find::MessageFind::install(
+            &header,
+            &outer,
+            &scroll,
+            &document,
+            &editor,
+            &gtk::Stack::new(),
+            expanded.clone(),
+        );
+        install_draft_action(&document, &find, &editor, &overflow);
+        let preview: NativePreview = Rc::new(|_, _| panic!("cannot open attachments"));
+        let apply = |entries: &[Entry], switched| {
+            update_entries(
+                &find,
+                &document,
+                entries,
+                switched,
+                &expanded,
+                &preview,
+                Path::new("/tmp"),
+            );
+        };
+        let row = |id, kind: &str, text: &str| Entry {
+            id,
+            kind: kind.into(),
+            text: text.into(),
+            details: String::new(),
+            status: String::new(),
+            item_type: String::new(),
+            paths: vec!["old.png".into()],
+        };
+        let mut entries = vec![
+            row(9, "user", "  提问"),
+            row(2, "assistant", ""),
+            row(3, "activity", "命令"),
+            row(0, "user", "待确认"),
+        ];
+        apply(&entries, true);
+        window.present();
+        let button = |i: usize| find.rows.borrow()[i].compose.clone();
+        let reuse = button(0).unwrap();
+        let quote = button(1).unwrap();
+        assert!(!quote.is_visible());
+        assert!(button(2).is_none() && button(3).is_none());
+        let buffer = editor.buffer();
+        let text = || buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+        buffer.set_text("原草稿 ");
+        buffer.select_range(&buffer.start_iter(), &buffer.end_iter());
+        editor.set_editable(false);
+        assert!(!reuse.is_sensitive());
+        reuse.emit_clicked();
+        assert_eq!(text(), "原草稿 ");
+        editor.set_editable(true);
+        reuse.emit_clicked();
+        assert_eq!(text(), "原草稿 \n\n  提问");
+        entries[1].text.push_str("**回复**\n\n正文");
+        apply(&entries, false);
+        assert!(quote.is_visible());
+        quote.emit_clicked();
+        assert_eq!(text(), "原草稿 \n\n  提问\n\n> **回复**\n> \n> 正文\n\n");
+        assert_eq!(buffer.cursor_position(), buffer.char_count());
+        assert!(editor.is_focus());
+        buffer.undo();
+        assert_eq!(text(), "原草稿 \n\n  提问");
+        // A retired streamed card must not address its replacement by ordinal.
+        entries[1]
+            .text
+            .push_str("\n\n~~~rust\nfirst\n~~~\n\n~~~js\nsecond");
+        apply(&entries, false);
+        let quote_last_block = || {
+            let rows = find.rows.borrow();
+            let body = rows[1].body_box.as_ref().unwrap();
+            let header = body.last_child().unwrap().first_child().unwrap();
+            header
+                .last_child()
+                .unwrap()
+                .prev_sibling()
+                .and_downcast::<gtk::Button>()
+                .unwrap()
+        };
+        let old_code = quote_last_block();
+        entries[1].text.push_str(" tail\n~~~");
+        apply(&entries, false);
+        old_code.emit_clicked();
+        assert_eq!(text(), "原草稿 \n\n  提问");
+        let code = quote_last_block();
+        editor.set_editable(false);
+        assert!(!code.is_sensitive());
+        editor.set_editable(true);
+        code.emit_clicked();
+        assert_eq!(text(), "原草稿 \n\n  提问\n\n```js\nsecond tail\n```\n\n");
+        assert_eq!(buffer.cursor_position(), buffer.char_count());
+        append_draft_text(&editor, &overflow, "src/demo.rs", false);
+        assert!(text().ends_with("second tail\n```\n\nsrc/demo.rs"));
+        buffer.undo();
+        assert!(text().ends_with("second tail\n```\n\n"));
+        reuse.emit_clicked();
+        assert!(text().ends_with("second tail\n```\n\n  提问"));
+        buffer.set_text(&"x".repeat(MAX_PROMPT_BYTES - 1));
+        code.emit_clicked();
+        assert!(overflow.is_visible());
+        overflow.set_visible(false);
+        quote.emit_clicked();
+        assert_eq!(text().len(), MAX_PROMPT_BYTES - 1);
+        assert!(overflow.is_visible());
+        apply(&[row(9, "user", "同一 ID 的其他提问")], true);
+        buffer.set_text("新会话");
+        reuse.emit_clicked();
+        code.emit_clicked();
+        assert_eq!(text(), "新会话");
+        window.close();
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn draft_buttons_retire_before_delayed_keyboard_activation() {
+        gtk::init().unwrap();
+        let window = gtk::Window::new();
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        window.set_child(Some(&root));
+        let editor = gtk::TextView::new();
+        let slot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        root.append(&editor);
+        root.append(&slot);
+        let drafts = Rc::new(RefCell::new(drafts::Drafts::new(
+            "/project".into(),
+            editor.buffer(),
+        )));
+        let history = Rc::new(RefCell::new(Vec::new()));
+        let log = history.clone();
+        let refresh = bind_draft_button(
+            &slot,
+            &editor,
+            &drafts,
+            || gtk::Button::with_label("发送"),
+            move |thread| log.borrow_mut().push(thread.map(str::to_owned)),
+        );
+        let button = || slot.first_child().and_downcast::<gtk::Button>().unwrap();
+        let new_buffer = || gtk::TextBuffer::new(None::<&gtk::TextTagTable>);
+        let observe = |thread, revision, finished| {
+            drafts.borrow_mut().reconcile(
+                drafts::Frame {
+                    thread,
+                    revision,
+                    last_user_id: 0,
+                    finished,
+                },
+                true,
+                false,
+                new_buffer,
+            );
+            let active = drafts.borrow().active.buffer.clone();
+            if active != editor.buffer() {
+                editor.set_buffer(Some(&active));
+            }
+        };
+        window.present();
+        editor.buffer().set_text("first draft");
+        let a = button();
+        a.emit_activate();
+        slot.set_sensitive(false);
+        observe(Some("b"), 1, true);
+        slot.set_sensitive(true);
+        editor.buffer().set_text("second draft");
+        a.emit_clicked();
+        assert!(history.borrow().is_empty());
+        let b = button();
+        b.emit_clicked();
+        assert_eq!(*history.borrow(), [Some("b".into())]);
+        drafts.borrow_mut().submitted(1, 0, new_buffer());
+        observe(Some("b"), 2, false);
+        editor.buffer().set_text("third draft");
+        observe(Some("b"), 3, true);
+        let c = button();
+        c.emit_activate();
+        assert!(drafts.borrow_mut().cycle_saved(true));
+        editor.set_buffer(Some(&drafts.borrow().active.buffer));
+        b.emit_clicked();
+        c.emit_clicked();
+        let before_reconnect = button();
+        drafts.borrow_mut().disconnect(true);
+        before_reconnect.emit_clicked();
+        refresh();
+        before_reconnect.emit_clicked();
+        assert_eq!(history.borrow().len(), 1);
+        assert_eq!(editor.buffer().char_count(), 12);
+        window.close();
+    }
 
     #[test]
     #[ignore = "requires a GTK display"]

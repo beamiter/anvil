@@ -1,12 +1,31 @@
 //! The search bar, history loader and question controls share a single
 //! scroll destination. User scrolling always wins over a queued jump.
-use super::{gtk, Destination, MessageFind, RenderedEntry};
+use super::{gtk, Destination, Hit, MessageFind, RenderedEntry};
 use gtk::prelude::*;
 use gtk::{glib, pango};
 use std::cell::Cell;
 use std::rc::Rc;
 
+fn question_preview(text: &str) -> String {
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(&word[..word.floor_char_boundary(128)]);
+        if line.len() > 120 {
+            break;
+        }
+    }
+    if line.is_empty() {
+        return "（无文字）".into();
+    }
+    jterm_core::review_input::safe_inline_display(&line, 120)
+}
+
 pub(super) struct Navigation {
+    directory: gtk::MenuButton,
+    questions: gtk::ListBox,
     previous: gtk::Button,
     next: gtk::Button,
     latest: gtk::Button,
@@ -19,6 +38,26 @@ pub(super) struct Navigation {
 
 impl Navigation {
     pub(super) fn new(header: &gtk::Box) -> Self {
+        let directory = gtk::MenuButton::builder()
+            .label("提问目录 0")
+            .tooltip_text("还没有已确认的提问")
+            .sensitive(false)
+            .build();
+        let questions = gtk::ListBox::new();
+        // PolicyType::Never makes GTK use the child's minimum width. A
+        // single-line ellipsized label alone can shrink to just one glyph.
+        questions.set_width_request(352);
+        questions.update_property(&[gtk::accessible::Property::Label("已加载的提问")]);
+        let scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .max_content_height(320)
+            .propagate_natural_height(true)
+            .child(&questions)
+            .build();
+        let popup = gtk::Popover::new();
+        popup.add_css_class("codex-directory");
+        popup.set_child(Some(&scroll));
+        directory.set_popover(Some(&popup));
         let button = |label: &str, hint: &str| {
             let button = gtk::Button::with_label(label);
             button.set_tooltip_text(Some(hint));
@@ -32,11 +71,14 @@ impl Navigation {
         let latest = button("回到最新", "回到最新消息并跟随回复");
         let group = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         group.add_css_class("linked");
+        group.append(&directory);
         group.append(&previous);
         group.append(&next);
         header.append(&group);
         header.append(&latest);
         Self {
+            directory,
+            questions,
             previous,
             next,
             latest,
@@ -76,6 +118,38 @@ impl Navigation {
 impl MessageFind {
     pub(super) fn connect_navigation(self: &Rc<Self>, toggle: &gtk::ToggleButton) {
         let nav = &self.navigation;
+        let weak = Rc::downgrade(self);
+        nav.directory.popover().unwrap().connect_show(move |_| {
+            if let Some(find) = weak.upgrade() {
+                find.populate_directory();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        let search = toggle.downgrade();
+        nav.questions.connect_row_activated(move |list, row| {
+            let Some(find) = weak.upgrade() else { return };
+            // A delayed keyboard activation must not select the same ordinal
+            // in a newly opened conversation or a prepended page.
+            if !find.navigation.directory.is_active()
+                || row.parent().as_ref() != Some(list.upcast_ref())
+            {
+                return;
+            }
+            let id = find
+                .rows
+                .borrow()
+                .iter()
+                .filter(|r| r.question.is_some())
+                .nth(row.index() as usize)
+                .map(|r| r.id);
+            if let Some(id) = id {
+                find.navigation.directory.popdown();
+                if let Some(toggle) = search.upgrade() {
+                    toggle.set_active(false);
+                }
+                find.go_to_question(id);
+            }
+        });
         for (button, previous) in [(&nav.previous, true), (&nav.next, false)] {
             let weak = Rc::downgrade(self);
             button.connect_clicked(move |_| {
@@ -126,21 +200,39 @@ impl MessageFind {
             find.refresh_navigation();
         });
         let weak = Rc::downgrade(self);
+        let last_page = Cell::new(adjustment.page_size());
         adjustment.connect_changed(move |adj| {
             let Some(find) = weak.upgrade() else { return };
-            // The editor and status bars can change the viewport again
-            // after the first frame (especially while mapping the window).
+            // GtkViewport emits changed during allocation. Mutating the
+            // adjustment here can move the thumb but leave the document
+            // painted at the previous offset. Follow after allocation, only
+            // when the new geometry actually leaves a gap below the reader.
             let nav = &find.navigation;
-            if nav.following.get() && !nav.applying.get() && find.query.borrow().is_none() {
-                nav.applying.set(true);
-                adj.set_value(adj.upper() - adj.page_size());
-                nav.applying.set(false);
+            let shrank = last_page.replace(adj.page_size()) > adj.page_size();
+            if nav.following.get()
+                && !nav.applying.get()
+                && find.query.borrow().is_none()
+                && adj.value() + adj.page_size() < adj.upper()
+            {
+                find.queue_scroll(Destination::Bottom);
+            } else if shrank && !nav.applying.get() && !nav.reading_search.get() {
+                // An approval card can shrink the viewport past the current
+                // hit. Keep it visible unless the reader has scrolled away.
+                if let (Some((id, _)), Some(query)) =
+                    (find.active.borrow().as_ref(), find.query.borrow().as_ref())
+                {
+                    find.queue_scroll(Destination::Match {
+                        id: *id,
+                        query: query.clone(),
+                    });
+                }
             }
             find.refresh_navigation();
         });
     }
 
     pub(super) fn reset_navigation(&self) {
+        self.navigation.directory.popdown();
         self.navigation.invalidate();
         self.navigation.following.set(true);
         self.navigation.reading_search.set(false);
@@ -200,13 +292,87 @@ impl MessageFind {
         }
         let (before, after) = self.neighbours(&self.rows.borrow());
         if let Some(id) = if previous { before } else { after } {
-            self.set_question(Some(id));
-            self.navigation.following.set(false);
-            self.refresh_navigation();
-            self.queue_scroll(Destination::Position {
-                id,
-                offset: 0.0,
-                fallback: self.scroll.vadjustment().value(),
+            self.go_to_question(id);
+        }
+    }
+
+    pub(super) fn pause_reading(&self, question: Option<u64>) {
+        self.set_question(question);
+        self.navigation.following.set(false);
+        self.navigation.reading_search.set(false);
+        self.refresh_navigation();
+    }
+
+    fn go_to_question(self: &Rc<Self>, id: u64) {
+        self.pause_reading(Some(id));
+        self.queue_scroll(Destination::Position {
+            id,
+            offset: 0.0,
+            fallback: self.scroll.vadjustment().value(),
+        });
+    }
+
+    // Allocate preview widgets only while reading the directory. Tokens in a
+    // streamed answer must leave both keyboard focus and list scroll intact.
+    pub(in super::super) fn refresh_directory(&self) {
+        let nav = &self.navigation;
+        let count = self
+            .rows
+            .borrow()
+            .iter()
+            .filter(|r| r.question.is_some())
+            .count();
+        nav.directory.set_label(&format!("提问目录 {count}"));
+        nav.directory.set_tooltip_text(Some(if count == 0 {
+            "还没有已确认的提问"
+        } else {
+            "查看已加载的提问，选择一条即可定位"
+        }));
+        nav.directory.set_sensitive(count != 0);
+        if nav.directory.is_active() && count != 0 {
+            self.populate_directory();
+        } else {
+            nav.directory.popdown();
+            nav.questions.remove_all();
+        }
+    }
+
+    fn populate_directory(&self) {
+        let nav = &self.navigation;
+        nav.questions.remove_all();
+        for (index, row) in self
+            .rows
+            .borrow()
+            .iter()
+            .filter(|r| r.question.is_some())
+            .enumerate()
+        {
+            let title = format!("{}.  {}", index + 1, question_preview(&row.text));
+            let label = gtk::Label::builder()
+                .label(&title)
+                .xalign(0.0)
+                .single_line_mode(true)
+                .ellipsize(pango::EllipsizeMode::End)
+                .margin_start(8)
+                .margin_end(8)
+                .margin_top(6)
+                .margin_bottom(6)
+                .build();
+            nav.questions.append(&label);
+            if nav.selected.get() == Some(row.id) {
+                label.add_css_class("heading");
+                nav.questions
+                    .select_row(nav.questions.row_at_index(index as i32).as_ref());
+            }
+        }
+        if let Some(selected) = nav.questions.selected_row() {
+            // The popover has not allocated its new rows at show time.
+            selected.add_tick_callback(|row, _| {
+                if row.height() == 0 {
+                    return glib::ControlFlow::Continue;
+                }
+                row.grab_focus();
+                glib::ControlFlow::Break
             });
         }
     }
@@ -311,8 +477,20 @@ impl MessageFind {
                         .and_then(|row| find.top(row));
                     adj.set_value(y.map_or(*fallback, |top| top + offset));
                 }
-                Destination::Match(hit) => {
-                    if let Some(bounds) = hit.label.compute_bounds(&find.document) {
+                Destination::Match { id, query } => {
+                    // Closing find removes highlights. A streamed reply may
+                    // also replace its labels before this frame is allocated.
+                    let hit = find
+                        .rows
+                        .borrow()
+                        .iter()
+                        .find(|row| row.id == *id)
+                        .and_then(|row| row.hit.clone().or_else(|| Hit::in_row(row, query)));
+                    if let Some((hit, bounds)) = hit.and_then(|hit| {
+                        hit.label
+                            .compute_bounds(&find.document)
+                            .map(|bounds| (hit, bounds))
+                    }) {
                         let line = hit.label.layout().index_to_pos(hit.range.start as i32);
                         let y = bounds.y() as f64
                             + hit.label.layout_offsets().1 as f64
@@ -335,6 +513,15 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::HashSet;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn previews_are_single_line_bounded_and_plain() {
+        assert_eq!(question_preview("  一\n\t  二\r\n <i>  "), "一 二 <i>");
+        assert_eq!(question_preview(" \r\n "), "（无文字）");
+        assert_eq!(question_preview("a\u{202e}b"), "a�b");
+        let long = question_preview(&"界".repeat(500));
+        assert!(long.len() <= 120 && long.ends_with('…'));
+    }
 
     fn settle(scroll: &gtk::ScrolledWindow) {
         let frames = Rc::new(Cell::new(0));
@@ -363,7 +550,9 @@ mod tests {
     #[ignore = "requires a GTK display"]
     fn question_navigation_preserves_the_reader_across_streams_and_history() {
         gtk::init().unwrap();
+        crate::block_view::install_block_css(&crate::config::Config::safe_defaults());
         let window = gtk::Window::new();
+        window.add_css_class("codex-surface");
         window.set_default_size(700, 320);
         let outer = gtk::Box::new(gtk::Orientation::Vertical, 4);
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 4);
@@ -422,6 +611,16 @@ mod tests {
         ];
         let adj = scroll.vadjustment();
         let bottom = || (adj.value() + adj.page_size() - adj.upper()).abs() <= 1.0;
+        let assert_painted_bottom = || {
+            let viewport = scroll.child().unwrap();
+            let content = document.compute_bounds(&viewport).unwrap();
+            let gap = content.y() + content.height() - viewport.height() as f32;
+            assert!(
+                bottom() && gap.abs() <= 1.0,
+                "thumb at {}, painted gap {gap}",
+                adj.value()
+            );
+        };
         let top = |id| {
             find.top(find.rows.borrow().iter().find(|row| row.id == id).unwrap())
                 .unwrap()
@@ -440,6 +639,13 @@ mod tests {
             nav.generation.get()
         );
         assert!(!nav.next.is_sensitive() && !nav.latest.is_sensitive());
+        assert_painted_bottom();
+        editor.set_height_request(108);
+        settle(&scroll);
+        assert_painted_bottom();
+        editor.set_height_request(-1);
+        settle(&scroll);
+        assert_painted_bottom();
         nav.previous.emit_clicked();
         settle(&scroll);
         assert_eq!(nav.selected.get(), Some(5));
@@ -477,12 +683,84 @@ mod tests {
         settle(&scroll);
         assert!(!nav.previous.is_sensitive() && !nav.next.is_sensitive());
         assert!(adj.value() > top(2) + 35.0);
+        editor.set_height_request(196);
+        settle(&scroll);
+        let viewport = scroll.child().unwrap();
+        let hit = find.active.borrow().as_ref().unwrap().1.label.clone();
+        let bounds = hit.compute_bounds(&viewport).unwrap();
+        assert!(
+            bounds.y() >= 0.0 && bounds.y() + bounds.height() <= viewport.height() as f32 + 1.0,
+            "hit {bounds:?} clipped by viewport {}",
+            viewport.height()
+        );
+        editor.set_height_request(-1);
+        settle(&scroll);
+        adj.set_value(top(2) + 35.0);
+        editor.set_height_request(196);
+        settle(&scroll);
+        assert!(
+            (offset() - 35.0).abs() <= 1.0,
+            "resizing stole manual reading position"
+        );
+        editor.set_height_request(-1);
+        settle(&scroll);
         entries.insert(0, row(21, "user", "又一条更早的提问"));
         apply(&entries, false);
+        settle(&scroll);
+        find.scope.set_selected(3);
+        assert!(find.active.borrow().is_none());
+        find.scope.set_selected(1);
         settle(&scroll);
         find.entry.set_text("");
         settle(&scroll);
         assert!((offset() - 35.0).abs() <= 1.0);
+        let toggle = header
+            .last_child()
+            .and_downcast::<gtk::ToggleButton>()
+            .unwrap();
+        toggle.set_active(true);
+        settle(&scroll);
+        assert!(find.scope.grab_focus());
+        find.scope.set_selected(3);
+        settle(&scroll);
+        assert!(find.entry.focus_child().is_some() && find.entry.text().is_empty());
+        assert!(find.scope.grab_focus());
+        find.scope.set_selected(1);
+        find.reset();
+        settle(&scroll);
+        assert!(
+            find.entry.focus_child().is_none(),
+            "reset stole dropdown focus"
+        );
+        find.entry.set_text("第三问");
+        settle(&scroll);
+        assert!(find.entry.width() >= 100 && find.locate.width() > 0);
+        assert!(find.scope.grab_focus());
+        find.scope.set_selected(3);
+        settle(&scroll);
+        assert!(find.entry.focus_child().is_some());
+        assert!(find.scope.grab_focus());
+        find.scope.set_selected(1);
+        settle(&scroll);
+        assert!(find.entry.focus_child().is_some() && find.locate.is_sensitive());
+        find.locate.emit_clicked();
+        settle(&scroll);
+        assert!(!toggle.is_active() && !nav.following.get());
+        assert!(editor.has_focus());
+        assert_eq!(nav.selected.get(), Some(5));
+        assert_eq!(find.scope.selected(), 0);
+        assert!((adj.value()..adj.value() + adj.page_size()).contains(&top(5)));
+        // A streamed Markdown replacement between the click and GTK's next
+        // allocation must keep the original message as the reading target.
+        toggle.set_active(true);
+        find.scope.set_selected(2);
+        find.entry.set_text("流式回复");
+        find.locate.emit_clicked();
+        entries.last_mut().unwrap().text.push_str("继续回复");
+        apply(&entries, false);
+        settle(&scroll);
+        assert!(nav.selected.get().is_none() && !nav.following.get());
+        assert!((adj.value()..adj.value() + adj.page_size()).contains(&top(6)));
         nav.latest.emit_clicked();
         settle(&scroll);
         assert!(bottom() && !nav.latest.has_css_class("suggested-action"));
@@ -531,6 +809,70 @@ mod tests {
         assert!(bottom() && !nav.latest.is_sensitive());
         assert_eq!(nav.selected.get(), None);
         assert!(editor.has_focus());
+
+        // A directory choice takes precedence over the pending search
+        // restoration. Numeric IDs differ from the loaded question order.
+        toggle.set_active(true);
+        find.entry.set_text("第三问");
+        entries.push(row(0, "user", "尚未确认"));
+        apply(&entries, false);
+        assert_eq!(nav.directory.label().as_deref(), Some("提问目录 5"));
+        nav.directory.popup();
+        settle(&scroll);
+        let first = nav.questions.row_at_index(0).unwrap();
+        let title = first.child().and_downcast::<gtk::Label>().unwrap();
+        assert_eq!(title.text(), "1.  又一条更早的提问");
+        assert!(
+            title.width() >= 280 && !title.layout().is_ellipsized(),
+            "preview width {}",
+            title.width()
+        );
+        assert!(nav.questions.row_at_index(5).is_none());
+        entries.pop();
+        entries.last_mut().unwrap().text.push_str("继续回复");
+        apply(&entries, false);
+        settle(&scroll);
+        assert_eq!(nav.questions.row_at_index(0).as_ref(), Some(&first));
+        nav.questions.emit_by_name::<()>("row-activated", &[&first]);
+        settle(&scroll);
+        assert!(find.query.borrow().is_none());
+        assert_eq!(nav.selected.get(), Some(21));
+        assert!((adj.value() - top(21)).abs() <= 1.0);
+        nav.directory.popup();
+        settle(&scroll);
+        assert_eq!(nav.questions.selected_row().unwrap().index(), 0);
+        let stale = nav.questions.row_at_index(1).unwrap();
+        entries.insert(0, row(90, "user", "新一页"));
+        apply(&entries, false);
+        settle(&scroll);
+        assert_eq!(nav.questions.selected_row().unwrap().index(), 1);
+        nav.questions.emit_by_name::<()>("row-activated", &[&stale]);
+        assert_eq!(nav.selected.get(), Some(21));
+        apply(&[], true);
+        assert!(!nav.directory.is_active() && !nav.directory.is_sensitive());
+        assert!(nav.questions.first_child().is_none());
+        let many: Vec<_> = (1..=25).map(|id| row(id, "user", "重复提问")).collect();
+        apply(&many, true);
+        settle(&scroll);
+        assert_painted_bottom();
+        nav.previous.emit_clicked();
+        settle(&scroll);
+        nav.directory.popup();
+        settle(&scroll);
+        let current = nav.questions.selected_row().unwrap();
+        assert_eq!(current.index(), 24);
+        let popup = nav.directory.popover().unwrap();
+        // The native viewport can animate the transition to the active row.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while current.compute_bounds(&popup).unwrap().y() + current.height() as f32
+            > popup.height() as f32
+        {
+            assert!(
+                Instant::now() < deadline,
+                "selected question still off-screen"
+            );
+            settle(&scroll);
+        }
         window.close();
     }
 }
