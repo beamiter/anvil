@@ -1858,7 +1858,8 @@ Node installations managed by NVM when a desktop launcher supplies a minimal
 
 使用底部输入栏时，主屏 Codex CLI 的 **活动摘要** 可展开查看最近的命令和输出。
 多行草稿显示在 **CLI 输入** 区域，点击可继续在原会话输入。选择 **原始终端** 可查看终端保留的历史。
-输入 `/` 选择命令、按 `Ctrl+R` 搜索历史，或遇到审批和编号选项时，摘要会暂时隐藏，方便直接操作 CLI。
+打开 `/` 命令菜单、`@` 补全或 `Ctrl+R` 历史搜索时，摘要会暂时隐藏，按 `Esc` 关闭菜单后可继续编辑草稿。
+审批和编号选项直接在原始终端中处理。
 
 用 `JTERM_AGENT_SCROLLBACK=1` 启动终端可为 Codex 添加 `--no-alt-screen`，
 将输出保留在主屏历史中。用户也可以直接传入此参数。

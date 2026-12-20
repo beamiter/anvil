@@ -2,8 +2,12 @@
 const MAX_ROWS: usize = 256;
 const MAX_COLUMNS: usize = 2048;
 
+// jterm_engine::terminal::primary_text_range counts both endpoints against
+// its private MAX_ROWS limit. Keep one capture so soft wraps stay intact.
+const CAPTURE_ROWS: usize = 128;
+
 pub(crate) fn capture_start(cursor_row: i64) -> i64 {
-    cursor_row.saturating_sub(MAX_ROWS as i64).max(0)
+    cursor_row.saturating_sub((CAPTURE_ROWS - 1) as i64).max(0)
 }
 
 pub(crate) fn bounded_lines(text: &str) -> Vec<String> {
@@ -29,7 +33,7 @@ fn is_response(line: &str) -> bool {
 /// A cursor can sit on tool output, a reply, or an indented continuation.
 /// Only move rows into the draft when we can trace them back to a prompt.
 pub(crate) fn split_input(mut lines: Vec<String>) -> (Vec<String>, String) {
-    let clipped = lines.len() == MAX_ROWS;
+    let clipped = lines.len() >= CAPTURE_ROWS;
     while lines.last().is_some_and(|line| line.trim().is_empty()) {
         lines.pop();
     }
@@ -62,30 +66,61 @@ pub(crate) fn split_input(mut lines: Vec<String>) -> (Vec<String>, String) {
     (lines, input)
 }
 
-/// A menu can leave the cursor above the confirmation footer. Slash commands
-/// also draw their completions above the input and need the live terminal.
+/// A numbered menu can leave the cursor above the confirmation footer.
 pub(crate) fn interactive_prompt(input: &str) -> bool {
     let Some(body) = prompt_body(input) else {
         return false;
     };
-    if let Some(command) = body.strip_prefix('/') {
-        return command
-            .split_whitespace()
-            .next()
-            .is_none_or(|word| !word.contains('/'));
-    }
     let rest = body.trim_start_matches(|c: char| c.is_ascii_digit());
     rest.len() < body.len() && (rest.starts_with(". ") || rest.starts_with('、'))
+}
+
+/// Esc dismisses the popup but leaves the draft intact. Check the adjacent
+/// menu above the cursor, including wrapped descriptions and clipped footers.
+fn completion_open(live: &[String]) -> bool {
+    let Some((cursor, above)) = live.split_last() else {
+        return false;
+    };
+    let slash = prompt_body(cursor).is_some_and(|body| body.starts_with('/'));
+    let mention = cursor.contains('@');
+    if !slash && !mention {
+        return false;
+    }
+    above
+        .iter()
+        .rev()
+        .map(|row| row.trim())
+        .skip_while(|row| row.is_empty())
+        .take_while(|row| !row.is_empty())
+        .any(|row| {
+            if mention
+                && (row.starts_with("enter/tab insert")
+                    || row.strip_suffix('…').is_some_and(|prefix| {
+                        prefix.len() >= 5 && "enter/tab insert · esc close".starts_with(prefix)
+                    }))
+            {
+                return true;
+            }
+            // Short panes can omit the footer. A single filtered command
+            // still has a selected row even when its description wraps.
+            prompt_body(row).is_some_and(|option| {
+                (slash && option.starts_with('/') && option.contains(' '))
+                    || (mention && option.contains("  "))
+            })
+        })
 }
 
 /// The shared projection checks the latest 18 rows. A long command can put
 /// its question higher on screen. Check only the live rows up to the cursor,
 /// before trimming the shell banner or separating a multi-line draft.
 pub(crate) fn visible_dialog(rows: &[String], visible_rows: usize) -> bool {
-    let mut tail = rows
+    let live = &rows[rows.len().saturating_sub(visible_rows)..];
+    if completion_open(live) {
+        return true;
+    }
+    let mut tail = live
         .iter()
         .rev()
-        .take(visible_rows)
         .map(|row| row.trim())
         .filter(|row| !row.is_empty())
         .peekable();
@@ -208,11 +243,40 @@ mod tests {
             let text = format!(
                 "• Answer\n{history}─ Worked for 1s ─\n› /model    choose model\n  /vim    toggle Vim mode\n\n{command}"
             );
-            let (_, input) = split_input(bounded_lines(&text));
-            assert!(interactive_prompt(&input), "{command}");
+            assert!(visible_dialog(&bounded_lines(&text), 36), "{command}");
+            let closed = bounded_lines(&format!("• Ran ls\n\n{command}"));
+            assert!(!visible_dialog(&closed, 36));
+            assert!(!interactive_prompt(command));
+        }
+        for menu in [
+            "› /model  choose model",
+            "› /permis… choose\n           mode",
+        ] {
+            let rows = bounded_lines(&format!("• Ran ls\n{menu}\n\n› /mo"));
+            assert!(visible_dialog(&rows, 10));
+            assert!(!visible_dialog(&rows, 2));
         }
         for draft in ["› /tmp/src/lib.rs", "› 查看 /model", "› explain /help"] {
             assert!(!interactive_prompt(draft), "{draft}");
+        }
+    }
+
+    #[test]
+    fn mentions_yield_only_while_the_popup_is_present() {
+        for popup in [
+            "  enter/tab insert · esc close · ↑/↓ select · ←/→ filter",
+            "  enter/tab insert · esc clos…",
+            "  enter/tab in…",
+            "› OpenAI Docs  Codex and ChatG…  Skill",
+        ] {
+            for draft in ["› @", "› check @", "› @Docs"] {
+                let open = bounded_lines(&format!("• Ran ls\n{popup}\n\n{draft}"));
+                assert!(visible_dialog(&open, 8), "{popup}");
+                assert!(!visible_dialog(&open, 2));
+                let closed = bounded_lines(&format!("• Ran ls\n\n{draft}"));
+                assert!(!visible_dialog(&closed, 8));
+                assert!(!interactive_prompt(draft));
+            }
         }
     }
 
@@ -270,8 +334,9 @@ mod tests {
     #[test]
     fn short_sessions_start_at_retained_row_zero() {
         assert_eq!(capture_start(7), 0);
-        assert_eq!(capture_start(256), 0);
-        assert_eq!(capture_start(300), 44);
+        assert_eq!(capture_start(127), 0);
+        assert_eq!(capture_start(128), 1);
+        assert_eq!(capture_start(300), 173);
     }
 
     #[test]
