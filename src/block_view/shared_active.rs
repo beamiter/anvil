@@ -417,6 +417,34 @@ impl SharedActiveTerminal {
         self.terminal.admit_inline_image(pending)
     }
 
+    /// Return the recent primary-screen capture and the number of live rows
+    /// through the cursor. The grid height may include blank rows below it.
+    pub(super) fn codex_snapshot(&self) -> Option<(String, usize)> {
+        let columns = self.grid_size().0.min(2048);
+        self.terminal.inspect(|terminal| {
+            let cursor = terminal.primary_cursor_anchor()?;
+            if cursor.row == 0 || columns == 0 {
+                return None;
+            }
+            let history = terminal.history_extent();
+            let visible_rows = usize::try_from(cursor.row.checked_sub(history.end)?).ok()? + 1;
+            let start = crate::codex_presentation::capture_start(cursor.row.try_into().ok()?);
+            let text = terminal
+                .primary_text_range(
+                    HistoryAnchor {
+                        row: history.start.max(start as u64),
+                        column: 0,
+                    },
+                    HistoryAnchor {
+                        row: cursor.row,
+                        column: columns,
+                    },
+                )
+                .ok()?;
+            Some((text, visible_rows))
+        })
+    }
+
     pub(super) fn cursor(&self) -> Option<(i64, i64)> {
         self.terminal.inspect(|terminal| {
             let anchor = terminal.primary_cursor_anchor()?;

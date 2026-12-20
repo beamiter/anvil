@@ -8,8 +8,9 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 
-pub(super) use crate::codex_presentation::bounded_lines;
-use crate::codex_presentation::show_summary;
+use crate::codex_presentation::{
+    bounded_lines, interactive_prompt, show_summary, split_input, visible_dialog,
+};
 
 fn text_widget(text: &str) -> gtk::Box {
     let body = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -53,7 +54,7 @@ fn text_widget(text: &str) -> gtk::Box {
 /// read unbounded scrollback or raw escape sequences.
 pub(super) fn install(
     overlay: &gtk::Overlay,
-    snapshot: impl Fn() -> Option<(Vec<String>, String)> + 'static,
+    snapshot: impl Fn() -> Option<(String, usize)> + 'static,
     focus_terminal: impl Fn() + 'static,
 ) {
     let presentation = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -97,11 +98,20 @@ pub(super) fn install(
     let prompt = gtk::Label::new(None);
     prompt.set_xalign(0.0);
     prompt.set_wrap(true);
+    prompt.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     prompt.set_width_chars(1);
     prompt.set_hexpand(true);
     prompt.add_css_class("monospace");
+    let draft = gtk::ScrolledWindow::new();
+    draft.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    draft.set_propagate_natural_height(true);
+    draft.set_max_content_height(96);
+    draft.set_child(Some(&prompt));
+    draft.vadjustment().connect_changed(|adjustment| {
+        adjustment.set_value((adjustment.upper() - adjustment.page_size()).max(0.0));
+    });
     input.append(&input_heading);
-    input.append(&prompt);
+    input.append(&draft);
     input.set_tooltip_text(Some(
         "点击后由原始终端接收键盘输入；此处显示原会话的输入区域",
     ));
@@ -121,14 +131,19 @@ pub(super) fn install(
         let presentation = presentation.downgrade();
         let eligible = eligible.clone();
         let input = input.downgrade();
+        let prompt = prompt.downgrade();
         let last = last.clone();
+        let focus_terminal = focus_terminal.clone();
         raw.connect_toggled(move |raw| {
             last.borrow_mut().take();
             if let (Some(scroll), Some(presentation)) = (scroll.upgrade(), presentation.upgrade()) {
+                if presentation.is_visible() && raw.has_focus() {
+                    focus_terminal();
+                }
                 let summary = eligible.get() && !raw.is_active();
                 scroll.set_visible(summary);
-                if let Some(input) = input.upgrade() {
-                    input.set_visible(summary);
+                if let (Some(input), Some(prompt)) = (input.upgrade(), prompt.upgrade()) {
+                    input.set_visible(summary && !prompt.text().is_empty());
                 }
                 presentation.set_vexpand(summary);
                 presentation.set_valign(if summary {
@@ -150,17 +165,27 @@ pub(super) fn install(
         {
             return glib::ControlFlow::Continue;
         }
-        let Some((lines, input_text)) = snapshot() else {
+        let Some((text, visible_rows)) = snapshot() else {
             presentation.set_visible(false);
             last.borrow_mut().take();
             expanded.borrow_mut().clear();
             raw.set_active(false);
             return glib::ControlFlow::Continue;
         };
-        prompt.set_text(&input_text);
+        let rows = bounded_lines(&text);
+        let dialog = visible_dialog(&rows, visible_rows);
+        let (lines, input_text) = split_input(rows);
+        // The capture extends through the right edge of the cursor row.
+        let draft_text = input_text.trim_end();
+        if prompt.text().as_str() != draft_text {
+            prompt.set_text(draft_text);
+        }
         let conversation = codex_conversation::project(&lines);
-        let blocked = conversation.blocked
-            || codex_conversation::project(std::slice::from_ref(&input_text)).blocked;
+        let blocked = dialog
+            || conversation.blocked
+            || interactive_prompt(&input_text)
+            || (!input_text.is_empty()
+                && codex_conversation::project(std::slice::from_ref(&input_text)).blocked);
         let attachment = conversation.items.iter().any(|item| match item {
             Item::User(t) | Item::Assistant(t) => !codex_conversation::links(t).is_empty(),
             _ => false,
@@ -168,10 +193,19 @@ pub(super) fn install(
         let groups = conversation.groups + usize::from(attachment);
         eligible.set(show_summary(groups, blocked, false));
         // A native confirmation must not be covered even by the header.
+        if !eligible.get()
+            && presentation.is_visible()
+            && presentation
+                .root()
+                .and_then(|root| root.focus())
+                .is_some_and(|focus| focus.is_ancestor(&presentation))
+        {
+            focus_terminal();
+        }
         presentation.set_visible(eligible.get());
         let summary = show_summary(groups, blocked, raw.is_active());
         scroll.set_visible(summary);
-        input.set_visible(summary);
+        input.set_visible(summary && !input_text.is_empty());
         presentation.set_vexpand(summary);
         presentation.set_valign(if summary {
             gtk::Align::Fill
@@ -184,11 +218,9 @@ pub(super) fn install(
         } else {
             "Codex · 活动摘要"
         });
-        if last.borrow().as_ref() == Some(&conversation) {
-            return glib::ControlFlow::Continue;
-        }
-        if !summary {
-            last.replace(Some(conversation));
+        // Only cache what was actually rendered. A menu can disappear while
+        // the transcript stays identical, with only the cursor row changing.
+        if !summary || last.borrow().as_ref() == Some(&conversation) {
             return glib::ControlFlow::Continue;
         }
         let adjustment = scroll.vadjustment();
@@ -196,6 +228,8 @@ pub(super) fn install(
         while let Some(child) = document.first_child() {
             document.remove(&child);
         }
+        // Forget disclosures that have rolled out of the bounded snapshot.
+        let previously_expanded = expanded.take();
         for item in &conversation.items {
             match item {
                 Item::User(text) | Item::Assistant(text) => {
@@ -228,7 +262,10 @@ pub(super) fn install(
                     caption.set_xalign(0.0);
                     fold.set_label_widget(Some(&caption));
                     fold.set_tooltip_text(Some(summary));
-                    fold.set_expanded(expanded.borrow().contains(id));
+                    if previously_expanded.contains(id) {
+                        expanded.borrow_mut().insert(*id);
+                        fold.set_expanded(true);
+                    }
                     let details_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
                     details_box.add_css_class("codex-details");
                     for detail in details {
@@ -248,17 +285,28 @@ pub(super) fn install(
                 }
             }
         }
-        if last.borrow().is_none() {
+        if last.borrow().is_none()
+            && presentation
+                .root()
+                .is_some_and(|root| root.focus().is_none())
+        {
             focus_terminal();
         }
         last.replace(Some(conversation));
         if follow {
-            let scroll = scroll.downgrade();
-            glib::idle_add_local_once(move || {
-                if let Some(scroll) = scroll.upgrade() {
-                    let adjustment = scroll.vadjustment();
+            // Idle can run before allocation, while upper still describes
+            // the previous document. Respect user scrolling between frames.
+            let before = adjustment.value();
+            let allocated = Cell::new(false);
+            scroll.add_tick_callback(move |scroll, _| {
+                if !allocated.replace(true) {
+                    return glib::ControlFlow::Continue;
+                }
+                let adjustment = scroll.vadjustment();
+                if (adjustment.value() - before).abs() < 1.0 {
                     adjustment.set_value((adjustment.upper() - adjustment.page_size()).max(0.0));
                 }
+                glib::ControlFlow::Break
             });
         }
         glib::ControlFlow::Continue

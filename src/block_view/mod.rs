@@ -14779,18 +14779,7 @@ impl TermView {
                         if !pty.foreground_is_codex() || state.get() == BlockState::AltScreen {
                             return None;
                         }
-                        let terminal = terminal.upgrade()?;
-                        let (_, row) = terminal.cursor()?;
-                        let columns = i64::from(terminal.grid_size().0.min(2048));
-                        if row <= 0 || columns == 0 {
-                            return None;
-                        }
-                        let text = terminal.capture(
-                            (0, crate::codex_presentation::capture_start(row)),
-                            (columns, row),
-                        )?;
-                        let lines = codex_compact::bounded_lines(&text);
-                        Some(crate::codex_presentation::split_input(lines))
+                        terminal.upgrade()?.codex_snapshot()
                     },
                     move || {
                         if let Some(focus) = focus.upgrade() {

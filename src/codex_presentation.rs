@@ -15,25 +15,109 @@ pub(crate) fn bounded_lines(text: &str) -> Vec<String> {
         .collect();
     lines.into_iter().rev().collect()
 }
-/// Exclude the pre-launch shell greeting from the projected conversation.
-/// Do not discard an assistant response if the first prompt already scrolled
-/// beyond the bounded capture. The source document is untouched.
+
+fn prompt_body(line: &str) -> Option<&str> {
+    let body = line.trim_start().strip_prefix(['›', '❯'])?;
+    (body.is_empty() || body.starts_with(' ')).then(|| body.trim_start())
+}
+
+fn is_response(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with("• ") || line.starts_with("◦ ") || line.starts_with("● ")
+}
+
+/// A cursor can sit on tool output, a reply, or an indented continuation.
+/// Only move rows into the draft when we can trace them back to a prompt.
 pub(crate) fn split_input(mut lines: Vec<String>) -> (Vec<String>, String) {
+    let clipped = lines.len() == MAX_ROWS;
     while lines.last().is_some_and(|line| line.trim().is_empty()) {
         lines.pop();
     }
-    let tail = lines.pop().unwrap_or_default();
-    if let Some(first) = lines.iter().position(|row| {
-        let line = row.trim_start();
-        line.starts_with("› ")
-            || line.starts_with("❯ ")
-            || line.starts_with("• ")
-            || line.starts_with("◦ ")
-            || line.starts_with("● ")
-    }) {
-        lines.drain(..first);
+    let mut input = String::new();
+    for index in (0..lines.len()).rev() {
+        let line = &lines[index];
+        if prompt_body(line).is_some() {
+            input = lines[index..].join("\n");
+            lines.truncate(index);
+            break;
+        }
+        if is_response(line) || (!line.starts_with("  ") && !line.trim().is_empty()) {
+            break;
+        }
     }
-    (lines, tail)
+    // A full window can start in an indented answer whose heading scrolled
+    // away. Still discard shell greetings and launch banners in long sessions.
+    if let Some(first) = lines
+        .iter()
+        .position(|line| prompt_body(line).is_some() || is_response(line))
+    {
+        let continuation = clipped
+            && lines[..first]
+                .iter()
+                .all(|line| line.starts_with("  ") || line.trim().is_empty());
+        if !continuation {
+            lines.drain(..first);
+        }
+    }
+    (lines, input)
+}
+
+/// A menu can leave the cursor above the confirmation footer. Slash commands
+/// also draw their completions above the input and need the live terminal.
+pub(crate) fn interactive_prompt(input: &str) -> bool {
+    let Some(body) = prompt_body(input) else {
+        return false;
+    };
+    if let Some(command) = body.strip_prefix('/') {
+        return command
+            .split_whitespace()
+            .next()
+            .is_none_or(|word| !word.contains('/'));
+    }
+    let rest = body.trim_start_matches(|c: char| c.is_ascii_digit());
+    rest.len() < body.len() && (rest.starts_with(". ") || rest.starts_with('、'))
+}
+
+/// The shared projection checks the latest 18 rows. A long command can put
+/// its question higher on screen. Check only the live rows up to the cursor,
+/// before trimming the shell banner or separating a multi-line draft.
+pub(crate) fn visible_dialog(rows: &[String], visible_rows: usize) -> bool {
+    let mut tail = rows
+        .iter()
+        .rev()
+        .take(visible_rows)
+        .map(|row| row.trim())
+        .filter(|row| !row.is_empty())
+        .peekable();
+    if let Some(row) = tail.peek() {
+        let footer = row.to_ascii_lowercase();
+        if footer.starts_with("reverse-i-search:")
+            || footer.starts_with("failing reverse-i-search:")
+            || (footer.starts_with("enter select") && footer.contains("esc "))
+        {
+            return true;
+        }
+    }
+    tail.any(|line| {
+        let question = line.trim_start_matches(['│', '┃']).trim_start();
+        if question.starts_with("是否允许")
+            || question.starts_with("是否要运行")
+            || question.starts_with("需要批准")
+            || question.starts_with("确认执行")
+        {
+            return true;
+        }
+        let lower = question.to_ascii_lowercase();
+        ["would you like to ", "do you want to "]
+            .iter()
+            .any(|prefix| {
+                lower.strip_prefix(prefix).is_some_and(|action| {
+                    ["run ", "allow ", "apply ", "proceed", "edit "]
+                        .iter()
+                        .any(|verb| action.starts_with(verb))
+                })
+            })
+    })
 }
 
 pub(crate) fn show_summary(groups: usize, blocked: bool, raw: bool) -> bool {
@@ -62,6 +146,125 @@ mod tests {
         assert_eq!(tail, "› next");
         let (rows, _) = split_input(bounded_lines("• Earlier answer\n› more\n› next"));
         assert_eq!(rows, ["• Earlier answer", "› more"]);
+    }
+
+    #[test]
+    fn commands_details_and_final_answers_stay_in_the_transcript() {
+        for output in [
+            "• Ran cargo test",
+            "◦ 正在运行 cargo test",
+            "● 已运行 ls\n  └ 完成",
+            "• Ran ls\n• All done\n  测试通过",
+            "• 已运行 ls\n• 完成",
+        ] {
+            let text = format!("› 检查\n{output}");
+            let (rows, input) = split_input(bounded_lines(&text));
+            assert_eq!(rows.join("\n"), text);
+            assert!(input.is_empty());
+        }
+    }
+
+    #[test]
+    fn indented_drafts_are_not_sent_questions_or_activity() {
+        for prompt in ["›", "❯"] {
+            let draft = format!("{prompt} 检查界面\n  include English\n\n  保留空行");
+            let text = format!("welcome\n› first\n• 已运行 ls\n{draft}\n  ");
+            let (rows, input) = split_input(bounded_lines(&text));
+            assert_eq!(rows, ["› first", "• 已运行 ls"]);
+            assert_eq!(input, draft);
+            let (rows, input) = split_input(bounded_lines(&format!("• Ran ls\n{prompt}")));
+            assert_eq!(rows, ["• Ran ls"]);
+            assert_eq!(input, prompt);
+        }
+    }
+
+    #[test]
+    fn numbered_menu_yields_without_a_visible_confirmation_footer() {
+        for menu in [
+            "› 1. Reset usage",
+            "› 1. Reset usage\n  2. Add Credits\n  3. Continue with Luna Reserve",
+            "❯ 2. 允许本次操作",
+            "› 3、拒绝",
+        ] {
+            let (rows, input) = split_input(bounded_lines(&format!("• Ran ls\n{menu}")));
+            assert_eq!(rows, ["• Ran ls"]);
+            assert!(interactive_prompt(&input), "{menu}");
+        }
+        for draft in ["› 1.25", "› 继续", "❯ . cargo", "• 1. 前一项"] {
+            assert!(!interactive_prompt(draft), "{draft}");
+        }
+    }
+
+    #[test]
+    fn slash_completion_stays_in_the_terminal_after_long_output() {
+        let history = "  previous output\n".repeat(48);
+        for command in [
+            "› /",
+            "› /mod",
+            "❯ /model",
+            "› /review choose a commit",
+            "› /prompts:review",
+        ] {
+            let text = format!(
+                "• Answer\n{history}─ Worked for 1s ─\n› /model    choose model\n  /vim    toggle Vim mode\n\n{command}"
+            );
+            let (_, input) = split_input(bounded_lines(&text));
+            assert!(interactive_prompt(&input), "{command}");
+        }
+        for draft in ["› /tmp/src/lib.rs", "› 查看 /model", "› explain /help"] {
+            assert!(!interactive_prompt(draft), "{draft}");
+        }
+    }
+
+    #[test]
+    fn long_approvals_yield_until_the_question_leaves_the_live_screen() {
+        for question in [
+            "是否允许以下命令？",
+            "│ Would you like to run the following command?",
+        ] {
+            let text = format!(
+                "• Ran ls\n{question}\n{}› next",
+                "  command details\n".repeat(34)
+            );
+            let lines = bounded_lines(&text);
+            assert!(visible_dialog(&lines, 40));
+            assert!(!visible_dialog(&lines, 35));
+        }
+        assert!(!visible_dialog(
+            &bounded_lines("• Would you like to run the example?\n› next"),
+            40
+        ));
+    }
+
+    #[test]
+    fn model_picker_and_reverse_history_keep_their_live_footer() {
+        for footer in [
+            "  enter select · esc back  ",
+            "  reverse-i-search: old question",
+        ] {
+            let lines = bounded_lines(&format!("• Ran ls\n› 1. First\n  2. Second\n↓\n{footer}"));
+            assert!(visible_dialog(&lines, 36));
+            let mut closed = lines;
+            closed.push("› next".into());
+            assert!(!visible_dialog(&closed, 36));
+        }
+    }
+
+    #[test]
+    fn full_window_keeps_leading_answer_continuations() {
+        let text = format!("{}• Ran ls\n› next", "  prior answer\n".repeat(MAX_ROWS));
+        let (rows, input) = split_input(bounded_lines(&text));
+        assert_eq!(rows.len(), MAX_ROWS - 1);
+        assert_eq!(rows[0], "  prior answer");
+        assert_eq!(rows.last().unwrap(), "• Ran ls");
+        assert_eq!(input, "› next");
+
+        let text = format!(
+            "{}$ codex\n› inspect\n• Ran ls\n› next",
+            "old shell output\n".repeat(MAX_ROWS)
+        );
+        let (rows, _) = split_input(bounded_lines(&text));
+        assert_eq!(rows, ["› inspect", "• Ran ls"]);
     }
 
     #[test]

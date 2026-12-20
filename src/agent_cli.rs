@@ -29,8 +29,17 @@ if [ "${JTERM_AGENT_SCROLLBACK-}" != 1 ]; then
     exec "$program" "$@"
 fi
 for arg do
+    # Anything after -- is positional, even a literal --no-alt-screen prompt.
+    [ "$arg" != -- ] || break
     [ "$arg" != --no-alt-screen ] || exec "$program" "$@"
 done
+# Retain the resume ID prefix used for live-session discovery.
+if [ "${1-}" = resume ] && [ "$#" -ge 2 ]; then
+    case $2 in
+        -*) ;;
+        *) id=$2; shift 2; exec "$program" resume "$id" --no-alt-screen "$@" ;;
+    esac
+fi
 exec "$program" --no-alt-screen "$@"
 "#,
     };
@@ -98,23 +107,33 @@ pub(crate) fn is_inline_session(command: &str) -> bool {
 }
 
 pub(crate) fn is_inline_launch(argv: &[String]) -> bool {
-    jterm_core::process::shell_quote_argv(argv)
-        .as_deref()
-        .is_some_and(is_inline_session)
+    std::env::var_os("JTERM_AGENT_SCROLLBACK").as_deref() != Some(OsStr::new("0"))
+        && crate::immersive_command::reading_agent_argv(argv)
 }
 
 /// Keep direct launches aligned with the shell shim's scrollback opt-in.
 /// Codex otherwise decides whether to use the alternate screen for its sidebar.
 pub(crate) fn inline_argv(argv: &[String]) -> Vec<String> {
+    inline_argv_with_setting(argv, std::env::var_os("JTERM_AGENT_SCROLLBACK").as_deref())
+}
+
+fn inline_argv_with_setting(argv: &[String], setting: Option<&OsStr>) -> Vec<String> {
     let mut argv = argv.to_vec();
-    if std::env::var_os("JTERM_AGENT_SCROLLBACK").as_deref() == Some(OsStr::new("1"))
+    if setting == Some(OsStr::new("1"))
         && argv
             .first()
             .and_then(|program| Path::new(program).file_name())
             .is_some_and(|name| name == "codex" || name == "codex.js")
-        && !argv.iter().any(|arg| arg == "--no-alt-screen")
+        && !argv
+            .iter()
+            .skip(1)
+            .take_while(|arg| arg.as_str() != "--")
+            .any(|arg| arg == "--no-alt-screen")
     {
-        argv.insert(1, "--no-alt-screen".into());
+        // agent_sessions identifies active sessions by the resume ID prefix.
+        let resume = argv.get(1).is_some_and(|op| op == "resume")
+            && argv.get(2).is_some_and(|id| !id.starts_with('-'));
+        argv.insert(if resume { 3 } else { 1 }, "--no-alt-screen".into());
     }
     argv
 }
@@ -182,6 +201,20 @@ mod tests {
     }
 
     #[test]
+    fn direct_argv_preserves_literal_flag_after_option_terminator() {
+        for program in ["codex", "/opt/my tools/codex.js"] {
+            let args = [program, "--", "--no-alt-screen"].map(String::from);
+            let expected = [program, "--no-alt-screen", "--", "--no-alt-screen"].map(String::from);
+            let enabled = Some(OsStr::new("1"));
+            assert_eq!(inline_argv_with_setting(&args, enabled), expected);
+            assert_eq!(inline_argv_with_setting(&expected, enabled), expected);
+            for setting in [None, Some(OsStr::new("0"))] {
+                assert_eq!(inline_argv_with_setting(&args, setting), args);
+            }
+        }
+    }
+
+    #[test]
     fn codex_new_resume_and_exec_keep_exact_arguments_and_exit_status() {
         let root = std::env::temp_dir().join(format!("agent-cli-{}", uuid::Uuid::new_v4()));
         let bin = root.join("real bin");
@@ -198,11 +231,19 @@ mod tests {
             Some(&shim),
         );
         assert_eq!(prepare(block.clone(), Some(&shim)), block);
-        for args in [
-            vec!["中文 prompt; $(false)"],
-            vec!["resume", "session-id"],
-            vec!["exec", "a b"],
-            vec!["--no-alt-screen", "resume", "session-id"],
+        for (args, flag_at) in [
+            (vec!["中文 prompt; $(false)"], Some(0)),
+            (vec!["resume", "session-id"], Some(2)),
+            (
+                vec!["resume", "name with spaces", "--", "--no-alt-screen"],
+                Some(2),
+            ),
+            (vec!["resume", "--last"], Some(0)),
+            (vec!["exec", "a b"], Some(0)),
+            (vec!["--no-alt-screen", "resume", "session-id"], None),
+            (vec!["resume", "session-id", "--no-alt-screen"], None),
+            (vec!["--", "--no-alt-screen"], Some(0)),
+            (vec!["--no-alt-screen", "--", "--no-alt-screen"], None),
         ] {
             for setting in [None, Some("0"), Some("1")] {
                 let mut command = std::process::Command::new(shim.join("codex"));
@@ -214,15 +255,22 @@ mod tests {
                     command.env("JTERM_AGENT_SCROLLBACK", setting);
                 }
                 let output = command.output().unwrap();
-                let prefix = if setting == Some("1") && !args.contains(&"--no-alt-screen") {
-                    "--no-alt-screen\n"
-                } else {
-                    ""
-                };
+                let mut expected = args.clone();
+                if let (Some("1"), Some(index)) = (setting, flag_at) {
+                    expected.insert(index, "--no-alt-screen");
+                }
                 assert_eq!(output.status.code(), Some(23));
                 assert_eq!(
-                    String::from_utf8(output.stdout).unwrap(),
-                    format!("{prefix}{}\n", args.join("\n"))
+                    output.stdout,
+                    format!("{}\n", expected.join("\n")).as_bytes()
+                );
+                let direct: Vec<_> = std::iter::once("codex")
+                    .chain(args.iter().copied())
+                    .map(String::from)
+                    .collect();
+                assert_eq!(
+                    &inline_argv_with_setting(&direct, setting.map(OsStr::new))[1..],
+                    expected
                 );
             }
         }
