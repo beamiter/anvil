@@ -546,6 +546,8 @@ impl SharedTerminal {
         terminal: &gtk::Widget,
         pane: &Rc<TerminalPane<OwnedPty>>,
     ) {
+        #[cfg(anvil_shared_terminal)]
+        crate::codex_preview_gtk::runtime(terminal, pane);
         // SAFETY: the matching reader below uses this key with the same
         // weak types. The mount never retains the runtime itself.
         unsafe {

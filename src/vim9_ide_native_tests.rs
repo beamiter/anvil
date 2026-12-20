@@ -1462,7 +1462,9 @@ fn exercise_embedded_vim9_capture(font_only: bool) {
         Some(EmbeddedLaunch {
             container: pane.clone(),
             source: source.clone().upcast(),
-            completion: invocation.completion,
+            completion: Some(invocation.completion),
+            #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+            start: None,
         }),
     );
     let widget: &gtk::Widget = window.upcast_ref();

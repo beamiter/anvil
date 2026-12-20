@@ -13586,6 +13586,10 @@ impl TermView {
         root.set_vexpand(true);
         root.set_focusable(true);
         root.add_css_class("term-view-root");
+        #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+        if let Some(terminal) = &shared_active {
+            crate::codex_preview_gtk::embedded(&root, terminal.embedded(), pty.pid_i32());
+        }
         if docked_input {
             codex_ide_ui::install(&root, cwd);
         }

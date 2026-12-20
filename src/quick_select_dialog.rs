@@ -71,7 +71,7 @@ impl From<QuickSelect> for Snapshot {
 }
 
 #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
-struct Alternate {
+pub(crate) struct Alternate {
     observer: jterm_gtk_view::RuntimeObserver,
     painted: gtk::glib::GString,
 }
@@ -81,7 +81,7 @@ impl Alternate {
     /// A read-only observer supplies wrap metadata that a TextView lacks.
     /// Never mix newer PTY content, primary history or a different geometry
     /// into the snapshot. The painted buffer includes right padding.
-    fn matches(frame: &jterm_engine::frame::CellFrame, mut painted: &str) -> bool {
+    pub(crate) fn matches(frame: &jterm_engine::frame::CellFrame, mut painted: &str) -> bool {
         if frame.stamp().screen != jterm_engine::frame::Screen::Alternate {
             return false;
         }

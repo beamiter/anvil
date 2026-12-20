@@ -419,7 +419,9 @@ pub(crate) fn shell_environment(argv: &[String], enabled: bool) -> Vec<(String, 
 struct EmbeddedLaunch {
     container: gtk::Box,
     source: gtk::Widget,
-    completion: jterm_core::vim9::Vim9ShellCompletion,
+    completion: Option<jterm_core::vim9::Vim9ShellCompletion>,
+    #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+    start: Option<crate::codex_preview::VimStart>,
 }
 
 struct EmbeddedHost {
@@ -458,7 +460,7 @@ impl EmbeddedHost {
             children,
             controllers,
             content: RefCell::new(None),
-            completion: RefCell::new(Some(launch.completion)),
+            completion: RefCell::new(launch.completion),
             finished: Cell::new(false),
         })
     }
@@ -697,6 +699,39 @@ fn editor_config() -> (Vim9UiConfig, KeybindingMap) {
     (config.vim9, bindings)
 }
 
+#[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+pub(crate) fn open_codex_file(
+    container: &gtk::Box,
+    source: &gtk::TextView,
+    path: PathBuf,
+    start: Option<crate::codex_preview::VimStart>,
+) {
+    let Some(window) = container.root().and_downcast::<adw::ApplicationWindow>() else {
+        return;
+    };
+    let Some(application) = window.application() else {
+        return;
+    };
+    if !source.has_focus() || !source.is_ancestor(container) || has_embedded_editor(container) {
+        return;
+    }
+    // The preview has no waiting shell command. Suspend this pane's keys and
+    // restore its original terminal and focus through the normal editor host.
+    open_with_config_and_exit(
+        &application,
+        Some(&window),
+        Vim9EntryRequest::user_action(path),
+        editor_config(),
+        None,
+        Some(EmbeddedLaunch {
+            container: container.clone(),
+            source: source.clone().upcast(),
+            completion: None,
+            start,
+        }),
+    );
+}
+
 fn open_pending_shell_vim(application: &gtk::Application) {
     for invocation in jterm_core::vim9::take_shell_vim_requests() {
         let destination = application.windows().into_iter().find_map(|window| {
@@ -719,7 +754,9 @@ fn open_pending_shell_vim(application: &gtk::Application) {
             Some(EmbeddedLaunch {
                 container,
                 source,
-                completion: invocation.completion,
+                completion: Some(invocation.completion),
+                #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+                start: None,
             }),
         );
     }
@@ -785,6 +822,8 @@ fn open_with_config_and_exit(
     shell_exit: Option<Rc<Cell<Option<i32>>>>,
     embedded: Option<EmbeddedLaunch>,
 ) {
+    #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+    let start = embedded.as_ref().and_then(|host| host.start);
     let embedded = embedded.map(EmbeddedHost::new);
     let session = match Vim9Session::start(request) {
         Ok(session) => session,
@@ -804,7 +843,18 @@ fn open_with_config_and_exit(
             return;
         }
     };
-    let editor = match EditorTerminal::start(session.launch()) {
+    let launch = session.launch();
+    #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+    let mut positioned;
+    #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+    let launch = if start.is_some() {
+        positioned = launch.clone();
+        crate::codex_preview::position_vim(&mut positioned.args, start);
+        &positioned
+    } else {
+        launch
+    };
+    let editor = match EditorTerminal::start(launch) {
         Ok(editor) => editor,
         Err(error) => {
             session.revoke();
