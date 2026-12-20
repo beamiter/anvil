@@ -387,9 +387,9 @@ impl FileMenu {
             name.set_tooltip_text(Some(&format!("{}{}", file.path, file.current().location)));
             title.append(&name);
             if file.change {
-                let badge = gtk::Label::new(Some("fileChange"));
+                let badge = gtk::Label::new(Some("变更记录"));
                 badge.add_css_class("codex-badge");
-                badge.set_tooltip_text(Some("来自 fileChange 操作，未核实磁盘状态"));
+                badge.set_tooltip_text(Some("Codex 报告了文件变更，未核实磁盘状态"));
                 title.append(&badge);
             }
             info.append(&title);
