@@ -14,11 +14,40 @@ const MAX_FILES: usize = 256;
 const PAGE: usize = 48;
 
 #[derive(Debug, PartialEq, Eq)]
+struct Mention {
+    message: u64,
+    location: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 struct File {
     path: String,
-    location: String,
-    message: u64,
+    mentions: Vec<Mention>,
+    // None follows the newest reference. Explicit choices survive new rows.
+    selected: Option<u64>,
     change: bool,
+}
+
+impl File {
+    fn cursor(&self) -> usize {
+        self.selected
+            .and_then(|id| self.mentions.iter().position(|m| m.message == id))
+            .unwrap_or(self.mentions.len() - 1)
+    }
+
+    fn current(&self) -> &Mention {
+        &self.mentions[self.cursor()]
+    }
+
+    fn step(&mut self, delta: isize) {
+        if let Some(mention) = self
+            .cursor()
+            .checked_add_signed(delta)
+            .and_then(|index| self.mentions.get(index))
+        {
+            self.selected = Some(mention.message);
+        }
+    }
 }
 
 pub(super) fn relative(project: &Path, raw: &str) -> Option<(String, String)> {
@@ -104,29 +133,66 @@ impl Index {
     ) -> Self {
         let mut positions = HashMap::<String, usize>::new();
         let mut index = Self::default();
+        let mut seen = HashMap::new();
         for (message, raw, change) in mentions {
+            if message == 0 {
+                continue;
+            }
             let Some((path, location)) = relative(project, raw) else {
                 continue;
             };
-            if let Some(&i) = positions.get(&path) {
-                let file = &mut index.files[i];
-                file.change |= change;
-                if file.location.is_empty() {
-                    file.location = location;
+            let i = if let Some(&i) = positions.get(&path) {
+                i
+            } else {
+                if index.files.len() == MAX_FILES {
+                    index.truncated = true;
+                    continue;
                 }
-            } else if index.files.len() < MAX_FILES {
-                positions.insert(path.clone(), index.files.len());
+                let i = index.files.len();
+                positions.insert(path.clone(), i);
                 index.files.push(File {
                     path,
-                    location,
-                    message,
-                    change,
+                    mentions: Vec::new(),
+                    selected: None,
+                    change: false,
                 });
-            } else {
-                index.truncated = true;
+                i
+            };
+            let file = &mut index.files[i];
+            file.change |= change;
+            // An inline link and a tool path in the same message are one
+            // stop. Only that message may supply its missing line/column.
+            let at = *seen.entry((i, message)).or_insert_with(|| {
+                file.mentions.push(Mention {
+                    message,
+                    location: String::new(),
+                });
+                file.mentions.len() - 1
+            });
+            if file.mentions[at].location.is_empty() {
+                file.mentions[at].location = location;
             }
         }
+        // Files are ranked newest first, but each file's stops follow
+        // transcript order. History prepends can have higher message IDs.
+        for file in &mut index.files {
+            file.mentions.reverse();
+        }
         index
+    }
+
+    fn restore_choices(&mut self, previous: &Self) {
+        let choices: HashMap<_, _> = previous
+            .files
+            .iter()
+            .filter_map(|f| f.selected.map(|id| (f.path.as_str(), id)))
+            .collect();
+        for file in &mut self.files {
+            file.selected = choices
+                .get(file.path.as_str())
+                .copied()
+                .filter(|id| file.mentions.iter().any(|m| m.message == *id));
+        }
     }
 }
 
@@ -228,7 +294,8 @@ impl FileMenu {
     }
 
     fn update(self: &Rc<Self>) {
-        let index = Index::collect(&self.project, &self.find.rows.borrow());
+        let mut index = Index::collect(&self.project, &self.find.rows.borrow());
+        index.restore_choices(&self.index.borrow());
         if *self.index.borrow() != index || self.summary.text().is_empty() {
             *self.index.borrow_mut() = index;
             self.populate();
@@ -240,6 +307,62 @@ impl FileMenu {
         while let Some(row) = self.list.first_child() {
             self.list.remove(&row);
         }
+    }
+
+    fn picker(self: &Rc<Self>, i: usize, file: &File, name: &gtk::Label) -> gtk::Box {
+        let picker = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        let previous = gtk::Button::with_label("上一处");
+        let next = gtk::Button::with_label("下一处");
+        let position = gtk::Label::new(None);
+        position.set_accessible_role(gtk::AccessibleRole::Status);
+        picker.append(&previous);
+        picker.append(&position);
+        picker.append(&next);
+
+        // Change only this row, keeping the popover, filter and scroll intact.
+        let name = name.clone();
+        let back = previous.downgrade();
+        let forward = next.downgrade();
+        let show = Rc::new(move |file: &File| {
+            let (Some(back), Some(forward)) = (back.upgrade(), forward.upgrade()) else {
+                return;
+            };
+            let cursor = file.cursor();
+            let total = file.mentions.len();
+            let reference = format!("{}{}", file.path, file.mentions[cursor].location);
+            name.set_text(&reference);
+            name.set_tooltip_text(Some(&reference));
+            position.set_text(&format!("{} / {total}", cursor + 1));
+            back.set_sensitive(cursor > 0);
+            forward.set_sensitive(cursor + 1 < total);
+        });
+        show(file);
+        for (button, delta, hint) in [
+            (previous, -1, "选择上一条提及此文件的消息"),
+            (next, 1, "选择下一条提及此文件的消息"),
+        ] {
+            button.add_css_class("codex-chip");
+            button.set_focus_on_click(false);
+            button.set_tooltip_text(Some(hint));
+            button.update_property(&[gtk::accessible::Property::Label(&format!(
+                "{hint} · {}",
+                file.path
+            ))]);
+            let weak = Rc::downgrade(self);
+            let show = show.clone();
+            button.connect_clicked(move |button| {
+                let Some(files) = weak.upgrade() else { return };
+                if !files.button.is_active() || !button.is_ancestor(&files.list) {
+                    return;
+                }
+                let mut index = files.index.borrow_mut();
+                if let Some(file) = index.files.get_mut(i) {
+                    file.step(delta);
+                    show(file);
+                }
+            });
+        }
+        picker
     }
 
     fn populate(self: &Rc<Self>) {
@@ -256,21 +379,28 @@ impl FileMenu {
                 continue;
             }
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            let info = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            let title = gtk::Box::new(gtk::Orientation::Horizontal, 4);
             let name = chrome_label(&file.path);
             name.set_wrap(false);
             name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-            name.set_tooltip_text(Some(&format!("{}{}", file.path, file.location)));
-            row.append(&name);
+            name.set_tooltip_text(Some(&format!("{}{}", file.path, file.current().location)));
+            title.append(&name);
             if file.change {
                 let badge = gtk::Label::new(Some("fileChange"));
                 badge.add_css_class("codex-badge");
                 badge.set_tooltip_text(Some("来自 fileChange 操作，未核实磁盘状态"));
-                row.append(&badge);
+                title.append(&badge);
             }
+            info.append(&title);
+            if file.mentions.len() > 1 {
+                info.append(&self.picker(i, file, &name));
+            }
+            row.append(&info);
             for (label, tip) in [
                 ("预览", "确认后预览本地文件"),
                 ("插入", "将相对路径追加到草稿"),
-                ("定位", "跳到最后提到此文件的消息"),
+                ("定位", "跳到所选的文件引用消息"),
             ] {
                 let button = gtk::Button::with_label(label);
                 button.add_css_class("codex-chip");
@@ -296,9 +426,11 @@ impl FileMenu {
                     files.button.popdown();
                     match label {
                         "预览" => {
-                            let path = files
-                                .project
-                                .join(format!("{}{}", file.path, file.location));
+                            let path = files.project.join(format!(
+                                "{}{}",
+                                file.path,
+                                file.current().location
+                            ));
                             if let Some(path) = path.to_str() {
                                 (files.preview)(files.button.upcast_ref(), path);
                             }
@@ -306,7 +438,7 @@ impl FileMenu {
                         "插入" => {
                             append_draft_text(&files.editor, &files.overflow, &file.path, false)
                         }
-                        _ => files.find.locate_reference(file.message),
+                        _ => files.find.locate_reference(file.current().message),
                     }
                 });
                 row.append(&button);
@@ -403,17 +535,58 @@ mod tests {
         let index = Index::from_mentions(Path::new(ROOT), mentions.into_iter());
         assert_eq!(index.files.len(), MAX_FILES);
         assert!(index.truncated);
-        assert_eq!(
-            index.files[0],
-            File {
-                path: "a.rs".into(),
-                location: ":5:4".into(),
-                message: 3,
-                change: true
-            }
-        );
+        let file = &index.files[0];
+        assert_eq!(file.path, "a.rs");
+        assert!(file.change);
+        assert_eq!(file.mentions.len(), 3);
+        assert_eq!(file.mentions[0].location, ":1");
+        assert_eq!(file.mentions[1].location, ":5:4");
+        assert_eq!(file.current().message, 3);
+        assert!(file.current().location.is_empty());
         assert_eq!(index.files[1].path, "b.md");
         assert!(!index.files[1].change);
+    }
+
+    #[test]
+    fn references_follow_document_order_and_restore_only_the_selected_file_and_message() {
+        // The iterator is newest-first. IDs do not sort like loaded history.
+        let newest = [
+            (0, "a.rs:999", false),
+            (6, "b.rs", false),
+            (6, "a.rs", false),
+            (4, "a.rs", false),
+            (4, "./a.rs:4:2", true),
+            (91, "a.rs:1", false),
+            (4, "/nonexistent/project/a.rs:66", false),
+        ];
+        let build = |start| Index::from_mentions(Path::new(ROOT), newest[start..].iter().copied());
+        let mut old = build(3);
+        let mut current = build(0);
+        current.restore_choices(&old);
+        assert_eq!(current.files.len(), 2);
+        let a = &current.files[1];
+        assert_eq!(
+            a.mentions.iter().map(|m| m.message).collect::<Vec<_>>(),
+            [91, 4, 6]
+        );
+        assert!(a.change && a.current().location.is_empty());
+        assert_eq!(a.current().message, 6);
+        old.files[0].step(-1);
+        old.files[0].step(-1);
+        assert_eq!(old.files[0].current().message, 91);
+        old.files[0].step(1);
+        old.files[0].step(1);
+        current.restore_choices(&old);
+        let a = &current.files[1];
+        assert_eq!(a.current().message, 4);
+        assert_eq!(a.current().location, ":4:2");
+        assert_eq!(current.files[0].selected, None);
+
+        let mut trimmed = Index::from_mentions(Path::new(ROOT), newest[..3].iter().copied());
+        trimmed.restore_choices(&current);
+        assert_eq!(trimmed.files[1].selected, None);
+        assert_eq!(trimmed.files[1].current().message, 6);
+        assert!(trimmed.files[1].current().location.is_empty());
     }
 
     #[test]
@@ -510,7 +683,58 @@ mod tests {
         action(1).emit_clicked();
         assert_eq!(text(), "draft \n\na.rs");
         menu.button.popup();
+        let info = || menu.list.first_child().unwrap().first_child().unwrap();
+        assert_eq!(info().first_child(), info().last_child()); // one mention
+        let mut newer = entries[0].clone();
+        newer.id = 3;
+        newer.paths = vec!["a.rs:24:9".into(), "./a.rs".into()];
+        entries.insert(1, newer);
+        apply(&entries);
+        let picker = || {
+            let controls = info().last_child().unwrap();
+            let prev = controls
+                .first_child()
+                .and_downcast::<gtk::Button>()
+                .unwrap();
+            let count = prev.next_sibling().and_downcast::<gtk::Label>().unwrap();
+            let next = controls.last_child().and_downcast::<gtk::Button>().unwrap();
+            (prev, count, next)
+        };
+        let (prev, count, next) = picker();
+        assert_eq!(count.text(), "2 / 2");
+        assert!(prev.is_sensitive() && !next.is_sensitive());
+        prev.emit_clicked();
+        assert_eq!(count.text(), "1 / 2");
+        assert!(!prev.is_sensitive() && next.is_sensitive());
+        assert!(menu.button.is_active() && expanded.borrow().is_empty());
+        assert_eq!(text(), "draft \n\na.rs");
+        let stale_action = action(0);
+        menu.filter.set_text("no match");
+        menu.filter.set_text("a.rs");
+        next.emit_clicked();
+        stale_action.emit_clicked();
+        assert!(menu.button.is_active() && expanded.borrow().is_empty());
+        assert_eq!(picker().1.text(), "1 / 2");
+
+        // Retain the chosen message, but use its updated source location.
+        entries[0].paths = vec!["a.rs:6:3".into()];
+        let mut oldest = entries[0].clone();
+        oldest.id = 41;
+        oldest.paths = vec!["a.rs:1".into()];
+        entries.insert(0, oldest);
+        apply(&entries);
+        assert_eq!(picker().1.text(), "2 / 3");
+        action(2).emit_clicked();
+        assert_eq!(
+            opened.borrow().last().unwrap(),
+            "/nonexistent/project/a.rs:6:3"
+        );
+        menu.button.popup();
         action(0).emit_clicked();
+        assert_eq!(*expanded.borrow(), HashSet::from([8]));
+        entries.remove(0);
+        entries.remove(1);
+        apply(&entries);
         assert!(expanded.borrow().contains(&8));
         assert!(find.rows.borrow()[0].fold.as_ref().unwrap().0.is_expanded());
         menu.button.popup();
@@ -526,7 +750,7 @@ mod tests {
         menu.button.popup();
         assert!(menu.filter.text().is_empty());
         assert!(menu.summary.text().contains("还没有"));
-        assert_eq!(opened.borrow().len(), 1);
+        assert_eq!(opened.borrow().len(), 2);
         window.close();
     }
 }

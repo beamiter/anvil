@@ -2363,7 +2363,6 @@ fn open(project: PathBuf) {
 mod composer_tests {
     use super::*;
     use gtk::gdk::{Key, ModifierType as Mods};
-    use gtk::prelude::*;
 
     #[test]
     fn additions_preserve_text_and_charge_utf8_and_quote_overhead() {
