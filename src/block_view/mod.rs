@@ -14406,10 +14406,21 @@ impl TermView {
                         canvas.upgrade(),
                         active_block.try_borrow(),
                     ) {
+                        // The command header and both card borders share the
+                        // transcript viewport with the grid. A PTY taller than
+                        // the clip skips rows on PageUp. Reserve the same
+                        // space at the prompt so starting a command cannot
+                        // reflow it. Fullscreen takeover hides the card.
+                        let mut height = chat::canvas_height(&scroll).unwrap_or_default();
+                        if canvas.has_css_class("block-native-canvas")
+                            && !canvas.has_css_class("chat-native-surface")
+                        {
+                            height = height.saturating_sub(block_reference::HEADER_HEIGHT + 2);
+                        }
                         if let Some(grid) = active.layout_shared(
                             &terminal,
                             canvas.width(),
-                            chat::canvas_height(&scroll).unwrap_or_default(),
+                            height,
                             bstate.get(),
                             live_force_full_for_layout.get(),
                         ) {
@@ -15177,6 +15188,7 @@ impl TermView {
             let layout = layout_active_surface.clone();
             let pending = Rc::new(Cell::new(false));
             let scroll = block_scroll.downgrade();
+            let history = terminal.scrollback().downgrade();
             let debouncer = scroll_debouncer.clone();
             let request_layout: Rc<dyn Fn()> = Rc::new(move || {
                 let Some(focus) = focus.upgrade() else {
@@ -15188,9 +15200,20 @@ impl TermView {
                 let pending = pending.clone();
                 let layout = layout.clone();
                 let scroll = scroll.clone();
+                let history = history.clone();
                 let debouncer = debouncer.clone();
                 focus.add_tick_callback(move |_, _| {
                     pending.set(false);
+                    // While reading history, the buffer holds a projection
+                    // with an overscan row. Measuring it as live output and
+                    // pinning the outer card would shift the reading position.
+                    // Resize and font changes still have their own layout path.
+                    if history
+                        .upgrade()
+                        .is_some_and(|adj| adj.value() + adj.page_size() + 0.5 < adj.upper())
+                    {
+                        return glib::ControlFlow::Break;
+                    }
                     layout();
                     if let Some(scroll) = scroll.upgrade() {
                         debouncer.pin_to_bottom_deferred(&scroll);
@@ -18256,6 +18279,14 @@ impl TermView {
     /// removes paste markers from the body unconditionally and returns the whole
     /// payload as one buffer, so there is no longer a body write to attack.
     pub fn paste_from_clipboard(&self) {
+        #[cfg(anvil_shared_terminal)]
+        {
+            let shared = self.active.borrow().shared_terminal().cloned();
+            if shared.is_some_and(|terminal| terminal.embedded().pane().paste_image_if_available())
+            {
+                return;
+            }
+        }
         let widget = self.active.borrow().focus_widget();
         let selection_feed_hold = self.selection_feed_hold.clone();
         let sink = self.paste_sink();

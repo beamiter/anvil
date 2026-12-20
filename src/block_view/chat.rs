@@ -251,13 +251,14 @@ pub(super) fn layout(
         #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
         let terminal = active.borrow().legacy_terminal().cloned();
         let in_transcript = target == ChatSurface::Running;
-        if !in_transcript {
-            if let Some(header) = holder
-                .first_child()
-                .filter(|child| child.has_css_class("block-reference-header"))
-            {
-                header.set_visible(false);
-            }
+        if let Some(header) = holder
+            .first_child()
+            .filter(|child| child.has_css_class("block-reference-header"))
+        {
+            // Restore the header before measuring the card on return from a
+            // fullscreen editor. Waiting for the elapsed-time timer would
+            // push the last rows below the dock after scrolling has settled.
+            header.set_visible(in_transcript);
         }
         let prompt = target.composer_docked();
         let native = matches!(target, ChatSurface::Passthrough | ChatSurface::Fullscreen);

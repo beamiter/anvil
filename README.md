@@ -1847,6 +1847,17 @@ Node installations managed by NVM when a desktop launcher supplies a minimal
 ### Claude / Codex CLI 会话滚动
 
 本地终端默认让 Claude 使用 classic renderer。Codex 按自己的 `[tui]` 设置选择渲染模式。
+
+在本地全屏 Codex CLI 会话中，可以直接操作回复和侧栏里的图片。
+
+- **左键单击** 用系统默认图片查看器打开预览图。
+- **`Ctrl` + 左键单击** 复制预览图到剪贴板。已有的链接仍优先按链接处理。
+- **`Ctrl+Shift+V` 或 `Shift+Insert`** 粘贴文字或将剪贴板中的截图添加为附件。
+- **`Shift+Enter`** 在输入框里换行，继续编辑草稿。
+
+打开或复制的图片保留 Codex 发给终端的像素，分辨率可能低于原文件。
+图片粘贴已在 Codex CLI 0.179.0 上验证。使用旧版时可直接按 `Ctrl+V` 让 Codex 读取截图。
+
 在支持侧栏的 Codex 全屏会话中，点击回复里的图片链接即可在侧栏预览。
 在 Codex CLI 0.172.0-alpha.2 中，按 `Ctrl+X` 再按 `t` 打开 **Open in sidebar**，选中代码、Markdown 或图片文件并回车。
 打开预览后，按 `Ctrl+X` 再按 `s` 聚焦侧栏，按 `Ctrl+X` 再按 `z` 可放大或还原预览。

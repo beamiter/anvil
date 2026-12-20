@@ -657,6 +657,7 @@ impl KeybindingMap {
         bind("Ctrl+Shift+C", Action::Copy);
         bind("Ctrl+Shift+Space", Action::QuickSelect);
         bind("Ctrl+Shift+V", Action::Paste);
+        bind("Shift+Insert", Action::Paste);
         bind("Ctrl+=", Action::FontIncrease);
         bind("Ctrl+minus", Action::FontDecrease);
         bind("Ctrl+0", Action::FontReset);
@@ -1460,6 +1461,7 @@ history_palette = "F10"
             ("Ctrl+Shift+C", Action::Copy),
             ("Ctrl+Shift+Space", Action::QuickSelect),
             ("Ctrl+Shift+V", Action::Paste),
+            ("Shift+Insert", Action::Paste),
             ("Ctrl+=", Action::FontIncrease),
             ("Ctrl+minus", Action::FontDecrease),
             ("Ctrl+0", Action::FontReset),
