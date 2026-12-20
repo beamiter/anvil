@@ -1846,9 +1846,14 @@ Node installations managed by NVM when a desktop launcher supplies a minimal
 
 ### Claude / Codex CLI 会话滚动
 
-本地终端默认让 Claude 使用 classic renderer。Codex 按自己的 `[tui]` 设置选择渲染模式，
-支持备用屏幕的侧栏及其中的图片预览。主屏会话可拖动右侧滑轨阅读历史，
-滚动范围受终端的 scrollback 容量限制。
+本地终端默认让 Claude 使用 classic renderer。Codex 按自己的 `[tui]` 设置选择渲染模式。
+在支持侧栏的 Codex 全屏会话中，点击回复里的图片链接即可在侧栏预览。
+在 Codex CLI 0.172.0-alpha.2 中，按 `Ctrl+X` 再按 `t` 打开 **Open in sidebar**，选中代码、Markdown 或图片文件并回车。
+打开预览后，按 `Ctrl+X` 再按 `s` 聚焦侧栏，按 `Ctrl+X` 再按 `z` 可放大或还原预览。
+按 `Ctrl+X` 再按 `c` 回到主输入框。
+打开多张图片后，用 `←` 和 `→` 切换，按 `Esc` 关闭当前预览。调整窗口大小时，图片会随侧栏重新定位。
+
+主屏会话可拖动右侧滑轨阅读历史，滚动范围受终端的 scrollback 容量限制。
 运行中的 Codex / Claude 会话也支持直接按 `PageUp` / `PageDown` 翻阅，
 相邻页保留两行上下文；滚轮和翻页沿同一条逐帧轨迹移动，触控板与拖动滑轨
 直接跟随手势。向上阅读时，后续输出不会抢回阅读位置。
