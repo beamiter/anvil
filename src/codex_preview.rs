@@ -295,7 +295,7 @@ pub(crate) enum Target {
 // The PTY foreground group can be the npm launcher or the binary itself.
 // A title, OSC hint, shell command containing "codex" or remote output alone
 // cannot authorize a local file open.
-fn foreground_codex(child: i32) -> Option<i32> {
+pub(crate) fn foreground_codex(child: i32) -> Option<i32> {
     let pid = process::foreground_pgid_via_stat(child)?;
     let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
     match exe.file_name()?.to_str()? {

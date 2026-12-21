@@ -102,6 +102,9 @@ click_moves_cursor = true
 mouse_reporting_enabled = true
 focus_reporting_enabled = true
 scroll_reporting_enabled = true
+
+# Animate confirmed row shifts in local fullscreen Codex CLI.
+codex_smooth_scroll = true
 allow_remote_clipboard_write = false
 
 # Desktop notifications for commands that run at least the threshold duration,

@@ -842,6 +842,7 @@ pub struct Config {
     pub(crate) mouse_reporting_enabled: bool,
     pub(crate) focus_reporting_enabled: bool,
     pub(crate) scroll_reporting_enabled: bool,
+    pub(crate) codex_smooth_scroll: bool,
     pub(crate) preserve_live_scrollback: bool,
     /// Show anvil-side AI surfaces (per-block error explain button, the
     /// session AI panel, and the `?` palette prefix). Default on; flip to
@@ -993,6 +994,7 @@ impl Config {
             mouse_reporting_enabled: true,
             focus_reporting_enabled: true,
             scroll_reporting_enabled: true,
+            codex_smooth_scroll: true,
             preserve_live_scrollback: false,
             ai_enabled: false,
             ai_panel_visible: false,
@@ -1424,6 +1426,7 @@ struct FileConfig {
     mouse_reporting_enabled: Option<bool>,
     focus_reporting_enabled: Option<bool>,
     scroll_reporting_enabled: Option<bool>,
+    codex_smooth_scroll: Option<bool>,
     preserve_live_scrollback: Option<bool>,
     notify_long_blocks: Option<bool>,
     notify_long_block_threshold_ms: Option<u64>,
@@ -1621,6 +1624,7 @@ fn file_config_from_table(table: &toml::Table) -> FileConfig {
         scroll_reporting_enabled: table
             .get("scroll_reporting_enabled")
             .and_then(|v| v.as_bool()),
+        codex_smooth_scroll: table.get("codex_smooth_scroll").and_then(|v| v.as_bool()),
         preserve_live_scrollback: table
             .get("preserve_live_scrollback")
             .and_then(|v| v.as_bool()),
@@ -2299,6 +2303,7 @@ fn resolve_file_config(fc: FileConfig) -> (Config, Vec<Theme>, KeybindingMap) {
         mouse_reporting_enabled: fc.mouse_reporting_enabled.unwrap_or(true),
         focus_reporting_enabled: fc.focus_reporting_enabled.unwrap_or(true),
         scroll_reporting_enabled: fc.scroll_reporting_enabled.unwrap_or(true),
+        codex_smooth_scroll: fc.codex_smooth_scroll.unwrap_or(true),
         preserve_live_scrollback: fc.preserve_live_scrollback.unwrap_or(false),
         ai_enabled: env_bool("ANVIL_AI_ENABLED")
             .or(fc.ai_enabled)

@@ -10,6 +10,9 @@ use std::collections::HashSet;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
+#[path = "codex_scroll.rs"]
+mod codex_scroll;
+
 pub(crate) fn runtime<P: Pty>(widget: &gtk::Widget, pane: &Rc<TerminalPane<P>>) {
     if let (Some(root), Some(pid)) = (
         widget.downcast_ref::<gtk::Box>(),
@@ -19,7 +22,15 @@ pub(crate) fn runtime<P: Pty>(widget: &gtk::Widget, pane: &Rc<TerminalPane<P>>) 
     }
 }
 
-pub(crate) fn embedded<P: Pty>(root: &gtk::Box, terminal: &Rc<EmbeddedTerminal<P>>, pid: i32) {
+pub(crate) fn embedded<P: Pty>(
+    root: &gtk::Box,
+    terminal: &Rc<EmbeddedTerminal<P>>,
+    pid: i32,
+    smooth: bool,
+) {
+    if smooth {
+        codex_scroll::install(terminal, pid);
+    }
     install(root, terminal.pane(), pid, Some(Rc::downgrade(terminal)));
 }
 

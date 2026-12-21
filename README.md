@@ -1848,6 +1848,9 @@ Node installations managed by NVM when a desktop launcher supplies a minimal
 
 本地终端默认让 Claude 使用 classic renderer。Codex 按自己的 `[tui]` 设置选择渲染模式。
 
+在 Block 和 Chat 中，全屏 Codex 仍决定每格滚轮移动多少行。终端比对滚动前后的文字，确认行高和位移后，只平滑移动对应的正文区域。中英文混排触发行高调整时，会短暂保留上一帧，避免输入栏跟着上下跳。
+无法确认连续文字、正在选择文本或系统关闭 GTK 动画时，直接显示原生画面。要单独关闭这项效果，可在终端的 config.toml 顶层设置 `codex_smooth_scroll = false`，然后打开新终端。无需改动 Codex 配置。
+
 在本地全屏 Codex CLI 会话中，可以直接操作回复和侧栏里的图片。
 
 - **左键单击** 用系统默认图片查看器打开预览图。
