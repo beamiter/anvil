@@ -2243,6 +2243,7 @@ fn open(project: PathBuf) {
     install_draft_action(&document, &find, &editor, &overflow);
     let files =
         files::FileMenu::install(&header_row, &find, &editor, &overflow, &preview, &project);
+    outer.insert_child_after(files.review_row(), Some(&load_older));
     {
         let client = client.clone();
         let closed = closed.clone();

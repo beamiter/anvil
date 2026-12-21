@@ -165,6 +165,7 @@ impl MessageFind {
                 if let Some(toggle) = toggle.upgrade() {
                     toggle.set_active(false);
                 }
+                find.leave_file();
                 find.reset_navigation();
                 find.queue_scroll(Destination::Bottom);
                 find.refresh_navigation();
@@ -304,6 +305,7 @@ impl MessageFind {
     }
 
     fn go_to_question(self: &Rc<Self>, id: u64) {
+        self.leave_file();
         self.pause_reading(Some(id));
         self.queue_scroll(Destination::Position {
             id,

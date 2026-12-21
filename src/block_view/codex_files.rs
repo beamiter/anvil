@@ -11,6 +11,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
+#[path = "codex_review.rs"]
+mod review;
+
 const MAX_FILES: usize = 256;
 const PAGE: usize = 48;
 
@@ -510,6 +513,7 @@ pub(super) struct FileMenu {
     button: gtk::MenuButton,
     filter: gtk::SearchEntry,
     note_filter: gtk::SearchEntry,
+    reader: review::Reader,
     checklist: gtk::Box,
     summary: gtk::Label,
     progress: gtk::Label,
@@ -570,6 +574,7 @@ impl FileMenu {
         search.append(&scope);
         body.append(&search);
         let summary = chrome_label("");
+        summary.set_max_width_chars(16);
         summary.set_accessible_role(gtk::AccessibleRole::Status);
         let status = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let progress = gtk::Label::new(None);
@@ -578,6 +583,8 @@ impl FileMenu {
         progress.add_css_class("codex-badge");
         status.append(&summary);
         status.append(&progress);
+        let reader = review::Reader::new();
+        status.append(&reader.launch);
         let checklist = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         status.append(&checklist);
         body.append(&status);
@@ -613,6 +620,7 @@ impl FileMenu {
             button,
             filter,
             note_filter,
+            reader,
             checklist,
             summary,
             progress,
@@ -630,9 +638,22 @@ impl FileMenu {
             index: RefCell::default(),
         });
         let weak = Rc::downgrade(&files);
+        find.on_reader_navigation(move || {
+            if let Some(files) = weak.upgrade() {
+                files.end_review();
+            }
+        });
+        // Size the filtered contents before GTK presents the popover. Resizing
+        // an empty mapped popover on X11 can cause it to dismiss itself.
+        let weak = Rc::downgrade(&files);
+        files.button.set_create_popup_func(move |_| {
+            if let Some(files) = weak.upgrade() {
+                files.update(true);
+            }
+        });
+        let weak = Rc::downgrade(&files);
         popup.connect_show(move |_| {
             let Some(files) = weak.upgrade() else { return };
-            files.update(true);
             if let Some(edit) = files.editing.borrow().as_ref() {
                 edit.input.grab_focus();
             } else if files.scope.selected() == PICKED {
@@ -684,6 +705,7 @@ impl FileMenu {
 
     pub(super) fn reset(&self) {
         self.button.popdown();
+        self.end_review();
         self.index.take();
         self.editing.take();
         self.notes.take();
@@ -705,6 +727,7 @@ impl FileMenu {
         // temporarily superseded while the menu was closed.
         let active = self.button.is_active();
         if active
+            || self.reader.active()
             || self.editing.borrow().is_some()
             || !self.notes.borrow().0.is_empty()
             || self.index.borrow().files.iter().any(|f| f.reviewed)
@@ -716,7 +739,7 @@ impl FileMenu {
     fn update(self: &Rc<Self>, visible: bool) {
         let mut index = Index::collect(&self.project, &self.find.rows.borrow());
         index.restore_choices(&self.index.borrow());
-        if *self.index.borrow() != index || self.summary.text().is_empty() {
+        if *self.index.borrow() != index || (visible && self.summary.text().is_empty()) {
             self.selection.borrow_mut().reconcile(&index);
             self.notes.borrow_mut().reconcile(&index);
             if let Some(edit) = self.editing.borrow_mut().as_mut() {
@@ -728,6 +751,7 @@ impl FileMenu {
             }
             let anchor = self.anchor(&index);
             *self.index.borrow_mut() = index;
+            self.reconcile_review();
             if visible {
                 self.populate();
                 if let Some(anchor) = anchor {
@@ -764,6 +788,7 @@ impl FileMenu {
         });
         if focused.is_some()
             || self.actions.focus_child().is_some()
+            || self.reader.launch.focus_child().is_some()
             || self.checklist.focus_child().is_some()
             || self.note_bar.focus_child().is_some()
         {
@@ -825,6 +850,7 @@ impl FileMenu {
         self.rendered.borrow_mut().clear();
         self.summary.set_text("");
         self.progress.set_visible(false);
+        self.reader.clear_launch();
         if let Some(button) = self.checklist.first_child() {
             self.checklist.remove(&button);
         }
@@ -1284,6 +1310,7 @@ impl FileMenu {
         let (reviewed, total) = self.index.borrow().progress();
         self.progress.set_text(&format!("已阅 {reviewed}/{total}"));
         self.progress.set_visible(total != 0);
+        self.update_launch(total);
         // Retire queued clicks when the set of files, notes or marks changes.
         if let Some(old) = self.checklist.first_child() {
             self.checklist.remove(&old);
@@ -1348,6 +1375,7 @@ impl FileMenu {
                 return;
             }
             files.button.popdown();
+            files.end_review();
             files.find.locate_reference(change);
         });
         row.track("change", &jump);
@@ -1373,6 +1401,7 @@ impl FileMenu {
             }
             let reviewed = button.is_active();
             files.index.borrow_mut().files[i].reviewed = reviewed;
+            files.reconcile_review();
             if files.scope.selected() == PENDING {
                 let focused = button.has_focus();
                 files.populate();
@@ -1515,7 +1544,10 @@ impl FileMenu {
                         "插入" => {
                             append_draft_text(&files.editor, &files.overflow, &file.path, false);
                         }
-                        _ => files.find.locate_reference(file.current().message),
+                        _ => {
+                            files.end_review();
+                            files.find.locate_reference(file.current().message);
+                        }
                     }
                 });
                 row.track(label, &button);
@@ -1958,6 +1990,7 @@ mod tests {
             Rc::new(move |_, path| observed.borrow_mut().push(path.to_owned()));
         let root = Path::new(ROOT);
         let menu = FileMenu::install(&header, &find, &editor, &overflow, &preview, root);
+        outer.insert_child_after(menu.review_row(), Some(&header));
         let mut entries = vec![
             Entry {
                 id: 8,
@@ -2428,6 +2461,7 @@ mod tests {
         assert_eq!(text(), base);
         assert_eq!(opened.borrow().len(), 2);
         refresh_preserves_file_focus(&menu, apply);
+        review::check_review(&menu, apply);
         window.close();
     }
 }

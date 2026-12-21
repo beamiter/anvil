@@ -154,6 +154,7 @@ pub(super) struct MessageFind {
     pub(super) rows: RefCell<Vec<RenderedEntry>>,
     expanded: Rc<RefCell<HashSet<u64>>>,
     toggle: gtk::ToggleButton,
+    leave_file: RefCell<Option<Box<dyn Fn()>>>,
     entry: gtk::SearchEntry,
     scope: gtk::DropDown,
     scope_focus: Cell<Option<glib::SourceId>>,
@@ -222,6 +223,7 @@ impl MessageFind {
             rows: RefCell::new(Vec::new()),
             expanded,
             toggle: toggle.clone(),
+            leave_file: RefCell::default(),
             entry,
             scope,
             scope_focus: Cell::new(None),
@@ -294,6 +296,7 @@ impl MessageFind {
             let Some(find) = weak.upgrade() else { return };
             bar.set_visible(toggle.is_active());
             if toggle.is_active() {
+                find.leave_file();
                 find.entry.grab_focus();
             } else {
                 find.reset_query();
@@ -410,6 +413,16 @@ impl MessageFind {
         }
         drop(rows);
         self.locate_message(id, Destination::Match { id, query });
+    }
+
+    pub(super) fn on_reader_navigation(&self, leave: impl Fn() + 'static) {
+        self.leave_file.replace(Some(Box::new(leave)));
+    }
+
+    fn leave_file(&self) {
+        if let Some(leave) = self.leave_file.borrow().as_ref() {
+            leave();
+        }
     }
 
     pub(super) fn locate_reference(self: &Rc<Self>, id: u64) {
