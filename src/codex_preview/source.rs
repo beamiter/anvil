@@ -29,8 +29,8 @@ pub(super) struct Location {
 impl Preview {
     pub(crate) fn notice(&self) -> Option<&'static str> {
         match self.action {
-            Action::Help => Some("e Edit · o Open · f Folder · y Link · x Quote · r Code · v Actions · t Tree · s Files · b Blame · d Diff"),
-            Action::Quote | Action::Raw if self.location.is_none() =>
+            Action::Help => Some("a Add · w Copy all · u Undo · z Clear · x Quote · r Code · y Link · e Edit · o Open · f Folder · v Actions · t Tree · s Files · b Blame · d Diff"),
+            Action::Quote | Action::Raw | Action::Add if self.location.is_none() =>
                 Some("Show highlighted code or widen the preview to show line numbers."),
             _ => None,
         }
@@ -41,7 +41,10 @@ impl Preview {
         let Some(Body { rows, highlight }) = self.body.take() else {
             return false;
         };
-        if self.action == Action::Help {
+        if matches!(
+            self.action,
+            Action::Help | Action::Bundle | Action::Undo | Action::Clear
+        ) {
             return true;
         }
         let left = self.divider.map_or(1, |x| x + 2);
@@ -58,7 +61,7 @@ impl Preview {
             self.location = Some(Location::single(line));
             return true;
         }
-        let copy = matches!(self.action, Action::Quote | Action::Raw);
+        let copy = matches!(self.action, Action::Quote | Action::Raw | Action::Add);
         let mut selected = Location::default();
         let mut first_number = None;
         let mut top_fragment = None;
@@ -146,7 +149,7 @@ fn marker(text: &str, mut x: usize, style: impl Fn(usize) -> Option<Style>) -> O
     found
 }
 
-fn read_source(path: &Path) -> Option<String> {
+pub(super) fn read_source(path: &Path) -> Option<String> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
@@ -314,42 +317,56 @@ impl Location {
         self.payload(&read_source(path)?, path, action)
     }
 
+    pub(super) fn selected(&self, source: &str) -> Option<Lines> {
+        Some(self.verify(source)?.lines)
+    }
+
     fn payload(&self, source: &str, path: &Path, action: Action) -> Option<Target> {
-        let Lines { first, last } = self.verify(source)?.lines;
-        let mut code = String::new();
-        for line in source
-            .lines()
-            .skip(first as usize - 1)
-            .take((last - first + 1) as usize)
-        {
-            if code.len() + line.len() + 1 > MAX_COPY
-                || line.chars().any(|c| {
-                    c != '\t'
-                        && (c.is_control()
-                            || jterm_core::review_input::is_terminal_visual_spoofing_character(c))
-                })
-            {
-                return None;
-            }
-            code.push_str(line);
-            code.push('\n');
-        }
+        let lines = self.selected(source)?;
         if action == Action::Raw {
-            code.pop();
+            let mut text = code_lines(source, lines)?;
+            text.pop();
             return Some(Target::Copy {
-                text: code,
+                text,
                 message: "Source code copied",
             });
         }
-        let link = reference(path, Some(Lines { first, last }))?;
-        let language = language(path);
-        let ticks = code.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
-        let fence = "`".repeat(3.max(ticks + 1));
         Some(Target::Copy {
-            text: format!("{link}\n\n{fence}{language}\n{code}{fence}"),
+            text: quote(source, path, lines)?,
             message: "Markdown code quote copied",
         })
     }
+}
+
+// Include the separator before the closing fence. A shorter file must not
+// turn an earlier verified range into a silently truncated quotation.
+fn code_lines(source: &str, Lines { first, last }: Lines) -> Option<String> {
+    let mut code = String::new();
+    let mut lines = source.lines().skip(first as usize - 1);
+    for _ in first..=last {
+        let line = lines.next()?;
+        if code.len() + line.len() + 1 > MAX_COPY
+            || line.chars().any(|c| {
+                c != '\t'
+                    && (c.is_control()
+                        || jterm_core::review_input::is_terminal_visual_spoofing_character(c))
+            })
+        {
+            return None;
+        }
+        code.push_str(line);
+        code.push('\n');
+    }
+    Some(code)
+}
+
+pub(super) fn quote(source: &str, path: &Path, lines: Lines) -> Option<String> {
+    let code = code_lines(source, lines)?;
+    let link = reference(path, Some(lines))?;
+    let language = language(path);
+    let ticks = code.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(3.max(ticks + 1));
+    Some(format!("{link}\n\n{fence}{language}\n{code}{fence}"))
 }
 
 // Compare a visual row, accounting for tab expansion, trimmed padding and
@@ -428,6 +445,53 @@ mod tests {
         let mut p = preview(Action::Quote, rows, true);
         assert!(p.capture(|_, _| Some((false, true, false))));
         p.location.unwrap()
+    }
+
+    #[test]
+    fn additions_wait_for_restore_and_local_commands_need_no_path() {
+        use super::super::{collection, Collection, Feedback};
+
+        let path = Path::new(file!()).canonicalize().unwrap();
+        let source = read_source(&path).unwrap();
+        let mut items = Collection::default();
+        let foreground = std::process::id() as i32;
+        let local = |items: &mut Collection, action| {
+            let mut p = preview(action, &[], false);
+            p.foreground = foreground;
+            assert!(p.capture(|_, _| panic!("local action should not inspect source cells")));
+            items.local(&p).unwrap()
+        };
+        for (i, line) in source.lines().take(2).enumerate() {
+            let numbered = format!("{} {line}", i + 1);
+            let mut p = preview(Action::Add, &[&numbered], true);
+            p.foreground = foreground;
+            assert!(p.capture(|_, c| Some((c == 1, c >= 3, false))));
+            assert!(items.local(&p).is_none());
+            let Target::Collect(excerpt) = collection::capture(&p, path.clone()) else {
+                panic!()
+            };
+            if i == 0 {
+                assert!(matches!(
+                    local(&mut items, Action::Bundle),
+                    Feedback::Notice(_)
+                ));
+            }
+            items.add(excerpt);
+        }
+        let Feedback::Copy { text, .. } = local(&mut items, Action::Bundle) else {
+            panic!()
+        };
+        assert!(text.contains("#L1)") && text.contains("#L2)"));
+        local(&mut items, Action::Undo);
+        let Feedback::Copy { text, .. } = local(&mut items, Action::Bundle) else {
+            panic!()
+        };
+        assert_eq!(text, quote(&source, &path, Lines::single(1)).unwrap());
+        local(&mut items, Action::Clear);
+        assert!(matches!(
+            local(&mut items, Action::Bundle),
+            Feedback::Notice(_)
+        ));
     }
 
     #[test]

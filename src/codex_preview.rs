@@ -17,6 +17,10 @@ pub(crate) enum Action {
     Quote,
     Raw,
     Help,
+    Add,
+    Bundle,
+    Undo,
+    Clear,
     Tool(Tool),
     Click {
         row: usize,
@@ -35,6 +39,10 @@ impl Action {
             'x' => Some(Self::Quote),
             'r' => Some(Self::Raw),
             'h' => Some(Self::Help),
+            'a' => Some(Self::Add),
+            'w' => Some(Self::Bundle),
+            'u' => Some(Self::Undo),
+            'z' => Some(Self::Clear),
             'v' => Some(Self::Tool(Tool::Actions)),
             't' => Some(Self::Tool(Tool::Tree)),
             's' => Some(Self::Tool(Tool::Files)),
@@ -200,6 +208,10 @@ fn reference(path: &Path, lines: Option<Lines>) -> Option<String> {
     Some(format!("[{label}]({href})"))
 }
 
+#[path = "codex_preview/collection.rs"]
+mod collection;
+pub(crate) use collection::Collection;
+
 #[path = "codex_preview/source.rs"]
 mod source;
 use source::Location;
@@ -247,10 +259,17 @@ pub(crate) enum Poll {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Feedback {
+    Notice(&'static str),
+    Copy { text: String, message: &'static str },
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Target {
     Vim(PathBuf, Option<VimStart>),
     Copy { text: String, message: &'static str },
     Notice(&'static str),
+    Collect(collection::Excerpt),
     System(PathBuf),
 }
 
@@ -520,7 +539,13 @@ impl Preview {
                 .as_deref()
                 .is_none_or(|tab| matches_name(tab, path))
         });
-        Poll::Restore(path.and_then(|path| target(path, self.action, self.location.as_ref())))
+        Poll::Restore(path.and_then(|path| {
+            if self.action == Action::Add {
+                Some(collection::capture(self, path))
+            } else {
+                target(path, self.action, self.location.as_ref())
+            }
+        }))
     }
 }
 
@@ -548,7 +573,12 @@ fn path_view(rows: &[&str], divider: Option<usize>) -> Option<PathBuf> {
 }
 
 fn target(path: PathBuf, action: Action, location: Option<&Location>) -> Option<Target> {
-    if action == Action::Help || !path.is_absolute() || !path.is_file() {
+    if matches!(
+        action,
+        Action::Help | Action::Bundle | Action::Undo | Action::Clear | Action::Add
+    ) || !path.is_absolute()
+        || !path.is_file()
+    {
         return None;
     }
     if action == Action::Folder {
@@ -703,6 +733,42 @@ mod tests {
         assert!(Preview::begin(&rows.join("\n"), -1, Action::Open).is_none());
         rows[2] = "    │ focus sidebar · c copy path";
         assert!(focused_panel(&rows, None).is_none());
+    }
+
+    #[test]
+    fn collection_gestures_are_lowercase_and_require_a_live_selection_for_add() {
+        let mut collection = Collection::default();
+        for (key, action) in [
+            ('a', Action::Add),
+            ('w', Action::Bundle),
+            ('u', Action::Undo),
+            ('z', Action::Clear),
+        ] {
+            assert_eq!(Action::key(key), Some(action));
+            assert_eq!(Action::key(key.to_ascii_uppercase()), None);
+            let mut preview = Preview {
+                started: Instant::now(),
+                child: -1,
+                foreground: -1,
+                header: String::new(),
+                divider: None,
+                clicked_tab: None,
+                action,
+                gutter_click: None,
+                location: None,
+                body: Some(Body {
+                    rows: vec!["unmarked".into()],
+                    highlight: false,
+                }),
+            };
+            assert!(preview.capture(|_, _| Some((false, false, false))));
+            // Help, empty collections and unsupported additions consume
+            // the shortcut without sending a synthetic key to the PTY.
+            assert!(matches!(
+                collection.local(&preview),
+                Some(Feedback::Notice(_))
+            ));
+        }
     }
 
     #[test]

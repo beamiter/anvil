@@ -1,11 +1,12 @@
 //! Route explicit gestures on the live Codex file preview only. The runtime
 //! observer exists just for this transaction, never for ordinary PTY output.
-use crate::codex_preview::{open_system, Action, Poll, Preview, Target};
+use crate::codex_preview::{open_system, Action, Collection, Feedback, Poll, Preview, Target};
 use crate::quick_select_dialog::Alternate;
 use gtk::{gdk, glib, prelude::*};
 use jterm_gtk_view::{Color, EmbeddedTerminal, Pty, TerminalPane};
 use relm4::{adw, gtk};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
@@ -79,6 +80,15 @@ fn painted(view: &gtk::TextView) -> glib::GString {
     buffer.text(&buffer.start_iter(), &buffer.end_iter(), false)
 }
 
+// One instance per installed pane. Keep saved excerpts across temporary
+// focus changes, but discard input state if key releases go to another pane.
+#[derive(Default)]
+struct State {
+    pending: Cell<Option<glib::SourceId>>,
+    pressed: RefCell<HashSet<u32>>,
+    collection: RefCell<Collection>,
+}
+
 fn install<P: Pty>(
     root: &gtk::Box,
     pane: &Rc<TerminalPane<P>>,
@@ -96,21 +106,21 @@ fn install<P: Pty>(
             .ok()?
             .im_context()
     });
-    let pending = Rc::new(Cell::new(None::<glib::SourceId>));
+    let state = Rc::new(State::default());
     let clicks = Rc::new(Clicks::default());
-    let cancel = pending.clone();
+    let cancel = state.clone();
     let reset = clicks.clone();
     screen.connect_has_focus_notify(move |screen| {
         if !screen.has_focus() {
             reset.reset();
-            if let Some(task) = cancel.take() {
+            cancel.pressed.borrow_mut().clear();
+            if let Some(task) = cancel.pending.take() {
                 task.remove();
             }
         }
     });
     let pane = Rc::downgrade(pane);
     let root = root.downgrade();
-    let pressed_key = Cell::new(None);
     let pressed_mouse = Cell::new(false);
     events.connect_event(move |_, event| {
         use gdk::EventType::*;
@@ -133,8 +143,13 @@ fn install<P: Pty>(
             return glib::Propagation::Proceed;
         };
         let action = match event.event_type() {
-            KeyRelease if key.is_some_and(|k| pressed_key.get() == Some(k.keycode())) => {
-                pressed_key.set(None);
+            KeyRelease if key.is_some_and(|k| state.pressed.borrow_mut().remove(&k.keycode())) => {
+                return glib::Propagation::Stop;
+            }
+            // One action per physical press, especially for undo and clear.
+            KeyPress
+                if plain && key.is_some_and(|k| state.pressed.borrow().contains(&k.keycode())) =>
+            {
                 return glib::Propagation::Stop;
             }
             ButtonRelease if primary() && pressed_mouse.take() => return glib::Propagation::Stop,
@@ -176,22 +191,22 @@ fn install<P: Pty>(
         let Some(preview) = Preview::begin(&painted(pane.screen()), pid, action) else {
             return glib::Propagation::Proceed;
         };
-        if let Some(task) = pending.take() {
-            pending.set(Some(task));
-            return glib::Propagation::Stop;
-        }
-        if !start(
+        if let Some(task) = state.pending.take() {
+            state.pending.set(Some(task));
+        } else if !start(
             &pane,
             root.clone(),
             pid,
             embedded.clone(),
             action,
             preview,
-            pending.clone(),
+            state.clone(),
         ) {
             return glib::Propagation::Proceed;
         }
-        pressed_key.set(key.map(|key| key.keycode()));
+        if let Some(key) = key {
+            state.pressed.borrow_mut().insert(key.keycode());
+        }
         pressed_mouse.set(matches!(action, Action::Click { .. }));
         glib::Propagation::Stop
     });
@@ -221,7 +236,7 @@ fn start<P: Pty>(
     embedded: Option<Weak<EmbeddedTerminal<P>>>,
     action: Action,
     mut preview: Preview,
-    pending: Rc<Cell<Option<glib::SourceId>>>,
+    state: Rc<State>,
 ) -> bool {
     let runtime = if let Some(owner) = pane.runtime() {
         let (Ok(ticket), Ok(observer)) = (pane.view_attachment(), owner.observe()) else {
@@ -235,6 +250,7 @@ fn start<P: Pty>(
     let pane = Rc::downgrade(pane);
     let mut requested = false;
     let deadline = Instant::now() + Duration::from_secs(2);
+    let owner = state.clone();
     let mut step = move || -> Option<()> {
         let pane = pane.upgrade()?;
         let root = root.upgrade()?;
@@ -285,7 +301,15 @@ fn start<P: Pty>(
                 }) {
                     return None;
                 }
-                if let Some(message) = preview.notice() {
+                let feedback = owner.collection.borrow_mut().local(&preview);
+                if let Some(feedback) = feedback {
+                    let message = match feedback {
+                        Feedback::Notice(message) => message,
+                        Feedback::Copy { text, message } => {
+                            pane.screen().clipboard().set_text(&text);
+                            message
+                        }
+                    };
                     notice(&root, message);
                     return None;
                 }
@@ -309,6 +333,10 @@ fn start<P: Pty>(
                         pane.screen().clipboard().set_text(&text);
                         notice(&root, message);
                     }
+                    Target::Collect(excerpt) => {
+                        let message = owner.collection.borrow_mut().add(excerpt);
+                        notice(&root, message);
+                    }
                     Target::Notice(message) => notice(&root, message),
                     Target::System(path) => {
                         if let Err(error) = open_system(&path) {
@@ -322,17 +350,17 @@ fn start<P: Pty>(
             Poll::Restore(_) => None,
         }
     };
-    let active = pending.clone();
+    let active = state.clone();
     let task = glib::timeout_add_local(Duration::from_millis(12), move || {
-        let id = active.take();
+        let id = active.pending.take();
         if step().is_some() {
-            active.set(id);
+            active.pending.set(id);
             glib::ControlFlow::Continue
         } else {
             glib::ControlFlow::Break
         }
     });
-    pending.set(Some(task));
+    state.pending.set(Some(task));
     true
 }
 
