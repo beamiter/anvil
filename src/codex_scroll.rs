@@ -1,6 +1,6 @@
 //! Smooth the *presented* rows of a local fullscreen Codex transcript. GTK
 //! still sends the original wheel event. No extra input, history, or PTY resize.
-use super::gtk;
+use super::{gtk, Grid};
 use gtk::{gdk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
 use jterm_gtk_view::{EmbeddedTerminal, Pty};
 use std::cell::{Cell, RefCell};
@@ -15,7 +15,7 @@ struct Gesture {
     direction: i32,
     waiting_since: Option<i64>,
     initial_height: i32,
-    before: glib::GString,
+    before: Rc<glib::GString>,
     size: (i32, i32),
     travel: Vec<Travel<gsk::RenderNode>>,
 }
@@ -26,6 +26,7 @@ mod imp {
     #[derive(Default)]
     pub struct ScrollClip {
         pub(super) view: glib::WeakRef<gtk::TextView>,
+        pub(super) grid: std::cell::OnceCell<Rc<Grid>>,
         pub(super) last: RefCell<Option<gsk::RenderNode>>,
         pub(super) gesture: RefCell<Option<Gesture>>,
         pub(super) changed: Cell<bool>,
@@ -162,7 +163,7 @@ impl Gesture {
         previous: Option<gsk::RenderNode>,
         now: i64,
     ) {
-        let text = super::painted(view);
+        let text = clip.text(view);
         if text == self.before {
             return;
         }
@@ -356,6 +357,14 @@ fn draw(
 }
 
 impl ScrollClip {
+    fn text(&self, view: &gtk::TextView) -> Rc<glib::GString> {
+        self.imp()
+            .grid
+            .get()
+            .expect("installed scroll clip")
+            .text(view)
+    }
+
     fn end_frames(&self) {
         if let Some((clock, handler)) = self.imp().layout.take() {
             clock.disconnect(handler);
@@ -381,7 +390,7 @@ impl ScrollClip {
         } else {
             // The first wheel precedes the application's next grid. Do
             // not keep a copy of ordinary command output while idle.
-            let before = super::painted(view);
+            let before = self.text(view);
             imp.changed.set(false);
             *pending = Some(Gesture {
                 deadline,
@@ -447,7 +456,7 @@ impl ScrollClip {
     }
 }
 
-pub(super) fn install<P: Pty>(terminal: &Rc<EmbeddedTerminal<P>>, pid: i32) {
+pub(super) fn install<P: Pty>(terminal: &Rc<EmbeddedTerminal<P>>, pid: i32, grid: &Rc<Grid>) {
     let view = terminal.pane().screen();
     let Some(scroll) = view.parent().and_downcast::<gtk::ScrolledWindow>() else {
         return;
@@ -460,6 +469,7 @@ pub(super) fn install<P: Pty>(terminal: &Rc<EmbeddedTerminal<P>>, pid: i32) {
     }
     let clip: ScrollClip = glib::Object::new();
     clip.imp().view.set(Some(view));
+    clip.imp().grid.get_or_init(|| grid.clone());
     overlay.set_child(Some(&clip));
     scroll.set_parent(&clip);
     let weak = clip.downgrade();

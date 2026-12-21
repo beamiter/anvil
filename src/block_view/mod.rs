@@ -13594,6 +13594,7 @@ impl TermView {
                 terminal.embedded(),
                 pty.pid_i32(),
                 config.codex_smooth_scroll,
+                &terminal.codex_grid,
             );
         }
         if *mode == crate::config::TerminalMode::Block {

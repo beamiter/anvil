@@ -22,7 +22,7 @@ pub(super) struct SharedActiveTerminal {
     pub(super) widget: gtk::Widget,
     space_layout: gtk::pango::Layout,
     #[cfg(target_os = "linux")]
-    codex_grid: Rc<crate::codex_preview_gtk::Grid>,
+    pub(super) codex_grid: Rc<crate::codex_preview_gtk::Grid>,
     input: Rc<OnceCell<InputBinding>>,
 }
 

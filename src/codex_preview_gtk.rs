@@ -33,9 +33,10 @@ pub(crate) fn embedded<P: Pty>(
     terminal: &Rc<EmbeddedTerminal<P>>,
     pid: i32,
     smooth: bool,
+    grid: &Rc<Grid>,
 ) {
     if smooth {
-        codex_scroll::install(terminal, pid);
+        codex_scroll::install(terminal, pid, grid);
     }
     install(root, terminal.pane(), pid, Some(Rc::downgrade(terminal)));
 }
@@ -91,20 +92,9 @@ impl ArtifactPress {
         // advances. A nominal cell width drifts after Chinese text and emoji.
         let point = view_point(pane, event)?;
         let view = pane.screen();
-        let (x, y) = view.window_to_buffer_coords(
-            gtk::TextWindowType::Widget,
-            point.x().floor() as i32,
-            point.y().floor() as i32,
-        );
-        let it = view.iter_at_location(x, y)?;
+        let it = pointer_iter(view, &point)?;
         let row = it.line();
-        let mut from = it;
-        from.set_line_offset(0);
-        let mut to = it;
-        if !to.ends_line() {
-            to.forward_to_line_end();
-        }
-        let text = view.buffer().text(&from, &to, false);
+        let text = row_text(view, it);
         let uri = sandbox::link_at(&text, it.line_offset() as usize)?;
         let foreground = foreground_codex(pid)?;
         if let Some(terminal) = embedded {
@@ -124,6 +114,81 @@ impl ArtifactPress {
             foreground,
             at: Instant::now(),
         })
+    }
+}
+
+fn pointer_iter(view: &gtk::TextView, point: &gtk::graphene::Point) -> Option<gtk::TextIter> {
+    let (x, y) = view.window_to_buffer_coords(
+        gtk::TextWindowType::Widget,
+        point.x().floor() as i32,
+        point.y().floor() as i32,
+    );
+    view.iter_at_location(x, y)
+}
+
+fn row_text(view: &gtk::TextView, it: gtk::TextIter) -> glib::GString {
+    let mut from = it;
+    from.set_line_offset(0);
+    let mut to = it;
+    if !to.ends_line() {
+        to.forward_to_line_end();
+    }
+    view.buffer().text(&from, &to, false)
+}
+
+// The pointer is a hint only. Clicks always resolve the current text and
+// foreground process again, even if the pointer hasn't moved.
+#[derive(Default)]
+struct Hover {
+    row: RefCell<Option<(i32, glib::GString)>>,
+    cursor: RefCell<Option<(gdk::Cursor, Option<gdk::Cursor>)>>,
+}
+
+impl Hover {
+    fn clear(&self, view: &gtk::TextView) {
+        self.row.take();
+        self.restore(view);
+    }
+
+    fn restore(&self, view: &gtk::TextView) {
+        if let Some((hand, old)) = self.cursor.take() {
+            if view.cursor().as_ref() == Some(&hand) {
+                view.set_cursor(old.as_ref());
+            }
+        }
+    }
+
+    fn update<P: Pty>(
+        &self,
+        pane: &TerminalPane<P>,
+        event: &gdk::Event,
+        pid: i32,
+        embedded: Option<&Weak<EmbeddedTerminal<P>>>,
+    ) {
+        let view = pane.screen();
+        let it = view_point(pane, event).and_then(|p| pointer_iter(view, &p));
+        let Some(it) = it.filter(|_| focused(pane)) else {
+            return self.clear(view);
+        };
+        let hit = {
+            let mut cache = self.row.borrow_mut();
+            if cache.as_ref().is_none_or(|(row, _)| *row != it.line()) {
+                *cache = Some((it.line(), row_text(view, it)));
+            }
+            cache.as_ref().is_some_and(|(_, text)| {
+                sandbox::link_at(text, it.line_offset() as usize).is_some()
+            })
+        };
+        if !hit {
+            self.restore(view);
+        } else if self.cursor.borrow().is_none()
+            && ArtifactPress::hit(pane, event, pid, embedded).is_some()
+        {
+            if let Some(hand) = gdk::Cursor::from_name("pointer", None) {
+                self.cursor.replace(Some((hand.clone(), view.cursor())));
+                view.set_cursor(Some(&hand));
+            }
+        }
     }
 }
 
@@ -170,6 +235,7 @@ fn painted(view: &gtk::TextView) -> glib::GString {
 struct State {
     pending: Cell<Option<glib::SourceId>>,
     artifact: RefCell<Option<ArtifactPress>>,
+    hover: Hover,
     pressed: RefCell<HashSet<u32>>,
     collection: RefCell<Collection>,
     notice: glib::WeakRef<adw::Toast>,
@@ -209,9 +275,17 @@ fn install<P: Pty>(
             reset.reset();
             cancel.pressed.borrow_mut().clear();
             cancel.artifact.take();
+            cancel.hover.clear(screen);
             if let Some(task) = cancel.pending.take() {
                 task.remove();
             }
+        }
+    });
+    let clear = Rc::downgrade(&state);
+    let weak_view = screen.downgrade();
+    screen.buffer().connect_changed(move |_| {
+        if let (Some(state), Some(view)) = (clear.upgrade(), weak_view.upgrade()) {
+            state.hover.clear(&view);
         }
     });
     let pane = Rc::downgrade(pane);
@@ -227,12 +301,27 @@ fn install<P: Pty>(
             }) {
                 state.artifact.take();
             }
+            if let Some(pane) = pane.upgrade() {
+                if event.modifier_state().intersects(
+                    gtk::accelerator_get_default_mod_mask()
+                        | gdk::ModifierType::BUTTON1_MASK
+                        | gdk::ModifierType::BUTTON2_MASK
+                        | gdk::ModifierType::BUTTON3_MASK,
+                ) {
+                    state.hover.clear(pane.screen());
+                } else {
+                    state.hover.update(&pane, event, pid, embedded.as_ref());
+                }
+            }
             return glib::Propagation::Proceed;
         }
         if matches!(
             event.event_type(),
             Scroll | KeyPress | ButtonPress | LeaveNotify
         ) {
+            if let Some(pane) = pane.upgrade() {
+                state.hover.clear(pane.screen());
+            }
             state.artifact.take();
         }
         if !matches!(

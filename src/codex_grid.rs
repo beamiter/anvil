@@ -12,6 +12,7 @@ pub(crate) struct Grid {
     css: gtk::CssProvider,
     active: Cell<bool>,
     dirty: Cell<bool>,
+    snapshot: RefCell<Option<Rc<glib::GString>>>,
     retries: Cell<u8>,
     fallback: RefCell<Option<gtk::TextTag>>,
     spacing: RefCell<BTreeMap<(bool, i32), gtk::TextTag>>,
@@ -66,13 +67,28 @@ impl Grid {
         let weak = Rc::downgrade(&grid);
         view.buffer().connect_changed(move |_| {
             if let Some(grid) = weak.upgrade() {
+                grid.snapshot.take();
                 grid.schedule();
             }
         });
         grid
     }
 
+    // A single immutable copy serves both divider layout and the matching
+    // wheel paint. The first wheel can use the last completed layout directly.
+    pub(super) fn text(&self, view: &gtk::TextView) -> Rc<glib::GString> {
+        if let Some(text) = self.snapshot.borrow().as_ref() {
+            return text.clone();
+        }
+        let text = Rc::new(super::painted(view));
+        if self.active.get() && text.len() <= 512 * 1024 {
+            self.snapshot.replace(Some(text.clone()));
+        }
+        text
+    }
+
     fn disconnect(&self) {
+        self.snapshot.take();
         self.dirty.set(false);
         if let Some((clock, id)) = self.clock.take() {
             clock.disconnect(id);
@@ -112,6 +128,7 @@ impl Grid {
             view.style_context()
                 .add_provider(&self.css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
         } else {
+            self.snapshot.take();
             self.dirty.set(false);
             view.style_context().remove_provider(&self.css);
             self.clear(view);
@@ -148,7 +165,7 @@ impl Grid {
         if buffer.has_selection() || buffer.char_count() > 128 * 1024 || buffer.line_count() > 512 {
             return;
         }
-        let painted = super::painted(view);
+        let painted = self.text(view);
         if !painted.contains('│') {
             if self.fallback.borrow().is_some() || !self.spacing.borrow().is_empty() {
                 self.clear(view);
@@ -211,6 +228,9 @@ impl Grid {
             let mut start = 0;
             let mut gap = 0;
             let line = y as i32;
+            // Grapheme annotations are sparse and ordered by terminal column.
+            // Advance once through them instead of looking up every cell.
+            let mut clusters = frame.row_clusters(y).peekable();
             for (x, c) in row.cells.iter().enumerate() {
                 if x > last {
                     break;
@@ -231,9 +251,9 @@ impl Grid {
                     );
                     start = offset + 1;
                 }
-                let count = frame
-                    .cluster_text(y, x)
-                    .map_or(1, |s| s.chars().count() as i32);
+                let count = clusters
+                    .next_if(|(col, _)| *col == x)
+                    .map_or(1, |(_, s)| s.chars().count() as i32);
                 gap = if c.character == ' ' && count == 1 {
                     gap + 1
                 } else {
