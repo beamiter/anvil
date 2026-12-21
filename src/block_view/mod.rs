@@ -14898,6 +14898,21 @@ impl TermView {
                 .push(Box::new(move |_| onboarding.human_input_observed()));
         }
         let alt_screen_callbacks: AltScreenCallbacks = Rc::new(RefCell::new(vec![]));
+        #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+        if let Some(terminal) = &shared_active {
+            let surface = Rc::downgrade(terminal);
+            let child = pty.pid_i32();
+            alt_screen_callbacks
+                .borrow_mut()
+                .push(Box::new(move |transition| {
+                    if let Some(surface) = surface.upgrade() {
+                        surface.set_codex_grid(
+                            transition == AltScreenTransition::Entered
+                                && crate::codex_preview::foreground_codex(child).is_some(),
+                        );
+                    }
+                }));
+        }
         {
             let native = native_transcript_scroll.clone();
             alt_screen_callbacks

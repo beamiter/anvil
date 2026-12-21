@@ -21,6 +21,8 @@ pub(super) struct SharedActiveTerminal {
     output_start: Cell<Option<TranscriptAnchor>>,
     pub(super) widget: gtk::Widget,
     space_layout: gtk::pango::Layout,
+    #[cfg(target_os = "linux")]
+    codex_grid: Rc<crate::codex_preview_gtk::Grid>,
     input: Rc<OnceCell<InputBinding>>,
 }
 
@@ -157,6 +159,8 @@ impl SharedActiveTerminal {
             .is_unified()
             .then(|| TranscriptView::new(terminal.clone()));
         Ok(Rc::new(Self {
+            #[cfg(target_os = "linux")]
+            codex_grid: crate::codex_preview_gtk::Grid::attach(&terminal, &space_layout),
             terminal,
             output: Rc::new(ActiveTerminalOutput {
                 runtime,
@@ -354,10 +358,18 @@ impl SharedActiveTerminal {
         self.terminal.resize(cols, rows)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn set_codex_grid(&self, active: bool) {
+        self.codex_grid
+            .set_active(self.screen(), &self.space_layout, active);
+    }
+
     pub(super) fn update_theme(&self, config: &Config, scale: f64) {
         let theme = SharedTerminal::theme_at_scale(config, scale);
         self.space_layout.set_font_description(Some(&theme.font));
         self.terminal.pane().set_theme(theme);
+        #[cfg(target_os = "linux")]
+        self.codex_grid.refresh(self.screen(), &self.space_layout);
         self.set_history_row_limit(config.terminal_scrollback_lines as usize);
     }
 

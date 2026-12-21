@@ -10,6 +10,10 @@ use std::collections::HashSet;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
+#[path = "codex_grid.rs"]
+mod codex_grid;
+pub(crate) use codex_grid::Grid;
+
 #[path = "codex_scroll.rs"]
 mod codex_scroll;
 
