@@ -341,6 +341,18 @@ struct Note {
     version: Option<Version>,
 }
 
+impl Note {
+    fn matches(&self, query: &str) -> bool {
+        query.is_empty()
+            || self.path.to_lowercase().contains(query)
+            || self.text.to_lowercase().contains(query)
+    }
+
+    fn is_current(&self, index: &Index) -> bool {
+        self.version.is_some() && self.version == index.version(&self.path)
+    }
+}
+
 #[derive(Default)]
 struct Notes(Vec<Note>);
 
@@ -379,10 +391,59 @@ impl Notes {
         true
     }
 
+    // Export the complete loaded change index in file-list order. Neither
+    // a mention's line number nor the current filter is part of this report.
+    fn checklist(&self, index: &Index) -> Option<String> {
+        let (read, total) = index.progress();
+        if total == 0 {
+            return None;
+        }
+        let mut text = format!("### 审查清单 · 已阅 {read}/{total}\n");
+        let mut skipped = self.0.len();
+        for file in index.files.iter().filter(|f| f.newest_change.is_some()) {
+            text.push_str(if file.reviewed {
+                "\n- [x] "
+            } else {
+                "\n- [ ] "
+            });
+            // Choose a code span longer than every backtick run in the
+            // filename. Padding keeps edge backticks clear of the delimiter.
+            let path = &file.path;
+            let ticks = path.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+            let delimiter = "`".repeat(ticks + 1);
+            let space = if ticks == 0 { "" } else { " " };
+            text.push_str(&format!("{delimiter}{space}{path}{space}{delimiter}"));
+            if let Some(note) = self.get(path).filter(|n| n.is_current(index)) {
+                skipped -= 1;
+                // Two spaces for the list item and four for its code block.
+                // Normalize line separators *before* indentation so even a
+                // bare CR cannot start a link, image, fence or another task.
+                let normalized = note
+                    .text
+                    .replace("\r\n", "\n")
+                    .replace(['\r', '\u{85}', '\u{2028}', '\u{2029}'], "\n");
+                let body = jterm_core::review_input::safe_multiline_display(
+                    &normalized,
+                    MAX_NOTE_CHARS * 4,
+                );
+                text.push('\n');
+                for line in body.lines() {
+                    text.push_str("\n      ");
+                    text.push_str(line);
+                }
+                text.push('\n');
+            }
+        }
+        if skipped != 0 {
+            text.push_str(&format!("\n\n已跳过 {skipped} 条待核对批注。"));
+        }
+        Some(text)
+    }
+
     fn draft(&self, index: &Index) -> String {
         let mut text = String::new();
         for note in &self.0 {
-            if note.version.is_none() || note.version != index.version(&note.path) {
+            if !note.is_current(index) {
                 continue;
             }
             if text.is_empty() {
@@ -419,6 +480,8 @@ pub(super) struct FileMenu {
     overflow: gtk::Label,
     button: gtk::MenuButton,
     filter: gtk::SearchEntry,
+    note_filter: gtk::SearchEntry,
+    checklist: gtk::Box,
     summary: gtk::Label,
     progress: gtk::Label,
     browser: gtk::Box,
@@ -453,6 +516,13 @@ impl FileMenu {
         let filter = gtk::SearchEntry::new();
         filter.set_placeholder_text(Some("按项目相对路径筛选…"));
         filter.update_property(&[gtk::accessible::Property::Label("筛选会话文件")]);
+        // Keep the two queries separate so searching private note text
+        // never hides files when returning to an ordinary path scope.
+        let note_filter = gtk::SearchEntry::new();
+        note_filter.set_placeholder_text(Some("按批注正文或路径筛选…"));
+        note_filter.update_property(&[gtk::accessible::Property::Label("筛选批注正文或路径")]);
+        note_filter.set_visible(false);
+        note_filter.set_hexpand(true);
         let search = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         filter.set_hexpand(true);
         let scope = gtk::DropDown::from_strings(&[
@@ -465,6 +535,7 @@ impl FileMenu {
         ]);
         scope.update_property(&[gtk::accessible::Property::Label("会话文件范围")]);
         search.append(&filter);
+        search.append(&note_filter);
         search.append(&scope);
         body.append(&search);
         let summary = chrome_label("");
@@ -476,6 +547,8 @@ impl FileMenu {
         progress.add_css_class("codex-badge");
         status.append(&summary);
         status.append(&progress);
+        let checklist = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        status.append(&checklist);
         body.append(&status);
         let note_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         note_bar.set_visible(false);
@@ -508,6 +581,8 @@ impl FileMenu {
             overflow: overflow.clone(),
             button,
             filter,
+            note_filter,
+            checklist,
             summary,
             progress,
             browser: body,
@@ -527,32 +602,36 @@ impl FileMenu {
             files.update(true);
             if let Some(edit) = files.editing.borrow().as_ref() {
                 edit.input.grab_focus();
-            } else if matches!(files.scope.selected(), PICKED | NOTED) {
+            } else if files.scope.selected() == PICKED {
                 files.scope.grab_focus();
+            } else if files.scope.selected() == NOTED {
+                files.note_filter.grab_focus();
             } else {
                 files.filter.grab_focus();
             };
         });
-        let close = files.button.downgrade();
-        files.filter.connect_stop_search(move |_| {
-            if let Some(button) = close.upgrade() {
-                button.popdown();
-            }
-        });
-        let weak = Rc::downgrade(&files);
-        files
-            .filter
-            .connect_notify_local(Some("text"), move |_, _| {
-                if let Some(files) = weak.upgrade().filter(|m| m.button.is_active()) {
+        for field in [&files.filter, &files.note_filter] {
+            let close = files.button.downgrade();
+            field.connect_stop_search(move |_| {
+                if let Some(button) = close.upgrade() {
+                    button.popdown();
+                }
+            });
+            let weak = Rc::downgrade(&files);
+            field.connect_notify_local(Some("text"), move |_, _| {
+                if let Some(files) = weak.upgrade().filter(|m| m.browsing()) {
                     files.populate();
                 }
             });
+        }
         let weak = Rc::downgrade(&files);
         files.scope.connect_selected_notify(move |scope| {
             if let Some(files) = weak.upgrade() {
                 files
                     .filter
                     .set_sensitive(!matches!(scope.selected(), PICKED | NOTED));
+                files.filter.set_visible(scope.selected() != NOTED);
+                files.note_filter.set_visible(scope.selected() == NOTED);
                 if files.button.is_active() {
                     files.populate();
                 }
@@ -575,6 +654,7 @@ impl FileMenu {
         self.scope.set_selected(0);
         self.clear_actions();
         self.filter.set_text("");
+        self.note_filter.set_text("");
         self.clear();
     }
 
@@ -617,6 +697,9 @@ impl FileMenu {
     fn clear(&self) {
         self.summary.set_text("");
         self.progress.set_visible(false);
+        if let Some(button) = self.checklist.first_child() {
+            self.checklist.remove(&button);
+        }
         while let Some(row) = self.list.first_child() {
             self.list.remove(&row);
         }
@@ -685,6 +768,7 @@ impl FileMenu {
 
     fn matches(&self, index: &Index) -> Vec<usize> {
         let query = self.filter.text().trim().to_lowercase();
+        let note_query = self.note_filter.text().trim().to_lowercase();
         let scope = self.scope.selected();
         let selection = self.selection.borrow();
         // Inspect the whole batch even if a path filter hid earlier choices.
@@ -698,7 +782,12 @@ impl FileMenu {
                     .is_some_and(|id| index.last_turn_changes.contains(&id)),
                 PICKED => selection.position(&file.path).is_some(),
                 NOTED => {
-                    self.notes.borrow().get(&file.path).is_some() && file.newest_change.is_some()
+                    file.newest_change.is_some()
+                        && self
+                            .notes
+                            .borrow()
+                            .get(&file.path)
+                            .is_some_and(|n| n.matches(&note_query))
                 }
                 _ => true,
             };
@@ -1055,10 +1144,50 @@ impl FileMenu {
         self.note_bar.append(&button);
     }
 
-    fn update_progress(&self) {
+    fn update_progress(self: &Rc<Self>) {
         let (reviewed, total) = self.index.borrow().progress();
         self.progress.set_text(&format!("已阅 {reviewed}/{total}"));
         self.progress.set_visible(total != 0);
+        // Retire queued clicks when the set of files, notes or marks changes.
+        if let Some(old) = self.checklist.first_child() {
+            self.checklist.remove(&old);
+        }
+        self.checklist.set_visible(total != 0);
+        if total == 0 {
+            return;
+        }
+        let button = gtk::Button::with_label("复制清单");
+        button.add_css_class("codex-chip");
+        button.set_focus_on_click(false);
+        button.set_tooltip_text(Some(&format!(
+            "复制全部 {total} 个已索引变更文件的审查清单和有效批注（Markdown），不受筛选影响"
+        )));
+        button.update_property(&[gtk::accessible::Property::Label(
+            "复制全部审查清单和有效批注",
+        )]);
+        let weak = Rc::downgrade(self);
+        button.connect_clicked(move |button| {
+            let Some(files) = weak.upgrade() else { return };
+            if !files.browsing() || !button.is_ancestor(&files.checklist) {
+                return;
+            }
+            let Some(text) = files.notes.borrow().checklist(&files.index.borrow()) else {
+                return;
+            };
+            let content = gtk::gdk::ContentProvider::for_value(&text.to_value());
+            if button.clipboard().set_content(Some(&content)).is_ok() {
+                button.set_label("已复制");
+            } else {
+                button.set_label("复制失败");
+            }
+            let weak = button.downgrade();
+            gtk::glib::timeout_add_local_once(std::time::Duration::from_secs(2), move || {
+                if let Some(button) = weak.upgrade() {
+                    button.set_label("复制清单");
+                }
+            });
+        });
+        self.checklist.append(&button);
     }
 
     fn review_controls(self: &Rc<Self>, i: usize, file: &File, change: u64) -> gtk::Box {
@@ -1122,8 +1251,9 @@ impl FileMenu {
         if self.scope.selected() == NOTED {
             // Retain detached notes for copying/deletion, without reusing
             // an unrelated mention or offering a preview of a missing row.
+            let query = self.note_filter.text().trim().to_lowercase();
             for note in &self.notes.borrow().0 {
-                if index.version(&note.path).is_none() {
+                if index.version(&note.path).is_none() && note.matches(&query) {
                     let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
                     let name = chrome_label(&format!("记录已移出 · {}", note.path));
                     name.set_wrap(false);
@@ -1245,10 +1375,12 @@ impl FileMenu {
             self.list.append(&row);
         }
         let mut status = if self.scope.selected() == NOTED {
-            if count == 0 {
+            if self.notes.borrow().0.is_empty() {
                 "尚无批注。请在变更记录里选择批注。".to_owned()
+            } else if count == 0 {
+                "没有匹配的批注或路径".to_owned()
             } else {
-                format!("已批注 {count} 个文件")
+                format!("匹配 {count} 个已批注文件")
             }
         } else if index.files.is_empty() {
             "已加载的消息中还没有项目文件引用".to_owned()
@@ -1511,6 +1643,49 @@ mod tests {
         assert_eq!(failed.progress(), (0, 2));
         entry.item_type = "activityGroup".into();
         assert!(Change::from_entry(&entry).is_none());
+    }
+
+    #[test]
+    fn checklist_uses_only_relative_change_paths_and_verified_notes_as_literal_code() {
+        let mut notes = Notes::default();
+        assert!(notes.checklist(&Index::default()).is_none());
+        let mut index = Index::from_mentions(
+            Path::new(ROOT),
+            [
+                (2, "a.rs:9:2", false),
+                (3, "mention.md", false),
+                (7, "``b`.rs`", true),
+                (5, "/nonexistent/project/a.rs:1", true),
+                (4, "gone.rs", true),
+            ]
+            .into_iter(),
+        );
+        index
+            .versions
+            .extend([(4, [4; 32]), (5, [5; 32]), (7, [7; 32])]);
+        index.files[0].reviewed = true;
+        for (path, text) in [
+            ("gone.rs", "detached secret"),
+            ("``b`.rs`", "expired secret"),
+            (
+                "a.rs",
+                "测试\r\n```\r![x](https://example.org/p)\n\n- [x] injected\n<img src=x>",
+            ),
+        ] {
+            assert!(notes.save(&index, path, index.version(path).unwrap(), text));
+        }
+        index.versions.insert(7, [8; 32]);
+        index.files.pop();
+        // Recheck at export even before a UI reconciliation has run.
+        let expected = concat!(
+            "### 审查清单 · 已阅 1/2\n\n- [x] `a.rs`\n\n",
+            "      测试\n      ```\n      ![x](https://example.org/p)\n      \n",
+            "      - [x] injected\n      <img src=x>\n\n",
+            "- [ ] ``` ``b`.rs` ```\n\n已跳过 2 条待核对批注。"
+        );
+        assert_eq!(notes.checklist(&index).unwrap(), expected);
+        assert_eq!(index.progress(), (1, 2));
+        assert_eq!(notes.0.len(), 3);
     }
 
     #[test]
@@ -1915,11 +2090,47 @@ mod tests {
         save().emit_clicked();
         assert!(menu.editing.borrow().is_none());
         let base = text().to_string();
+        let copy = || {
+            menu.checklist
+                .first_child()
+                .and_downcast::<gtk::Button>()
+                .unwrap()
+        };
+        let clipboard = window.clipboard();
+        let read = || {
+            gtk::glib::MainContext::default()
+                .block_on(clipboard.read_text_future())
+                .unwrap()
+                .unwrap()
+        };
+        clipboard.set_text("existing");
+        let detached_copy = copy();
+        review().1.set_active(true);
+        detached_copy.emit_clicked();
+        assert_eq!(read(), "existing");
         let old_follow = follow();
         menu.filter.set_text("other");
         menu.scope.set_selected(NOTED);
         assert_eq!(annotate().label().as_deref(), Some("已批注"));
         assert!(!menu.filter.is_sensitive());
+        menu.note_filter.set_text("第二行");
+        assert!(menu.list.first_child().is_some());
+        menu.note_filter.set_text("A.RS");
+        assert!(menu.list.first_child().is_some());
+        menu.note_filter.set_text("non-matching");
+        assert!(menu.list.first_child().is_none());
+        copy().emit_clicked();
+        let report = read();
+        assert!(report.contains("已阅 1/2"));
+        assert!(report.contains("- [x] `a.rs`\n\n      第一行\n      第二行"));
+        assert!(report.contains("- [ ] `older.rs`"));
+        assert!(!report.contains(ROOT) && !report.contains("related.md"));
+        assert_eq!(menu.selection.borrow().draft(false), picked);
+        assert_eq!(menu.filter.text(), "other");
+        assert_eq!(menu.index.borrow().progress(), (1, 2));
+        assert_eq!(menu.notes.borrow().0.len(), 1);
+        assert!(menu.button.is_active());
+        menu.note_filter.set_text("");
         old_follow.emit_clicked();
         assert_eq!(text(), base);
         editor.set_editable(false);
@@ -1958,6 +2169,11 @@ mod tests {
         apply(&entries);
         menu.button.popup();
         assert!(!follow().is_sensitive());
+        menu.note_filter.set_text("重新编辑");
+        copy().emit_clicked();
+        let report = read();
+        assert!(report.contains("跳过 1 条") && !report.contains("重新编辑"));
+        assert!(!report.contains("a.rs"));
         menu.list
             .first_child()
             .unwrap()
@@ -2000,6 +2216,7 @@ mod tests {
         detached.emit_clicked();
         stale_save.emit_clicked();
         assert!(menu.notes.borrow().0.is_empty() && menu.editing.borrow().is_none());
+        assert!(menu.note_filter.text().is_empty());
         assert_eq!(text(), base);
         assert_eq!(opened.borrow().len(), 2);
         window.close();
