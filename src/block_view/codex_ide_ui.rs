@@ -23,6 +23,8 @@ mod drafts;
 mod files;
 #[path = "codex_find.rs"]
 mod find;
+#[path = "codex_steer.rs"]
+mod steer;
 
 pub(crate) fn choose_project(origin: &gtk::Widget, initial: Option<&Path>) {
     let dialog = gtk::Window::builder()
@@ -1401,6 +1403,8 @@ fn open(project: PathBuf) {
     send_row.append(&attach_image);
     send_row.append(&recover);
     send_row.append(&hint);
+    let steer_slot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    send_row.append(&steer_slot);
     send_row.append(&send);
     composer.append(&send_row);
     outer.append(&composer);
@@ -1470,7 +1474,41 @@ fn open(project: PathBuf) {
     let revision: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
 
     let reading_image = Rc::new(Cell::new(false));
+    let composing = Rc::new(Cell::new(false));
+    let steering = {
+        let client = client.clone();
+        let error = error.downgrade();
+        let project = project.clone();
+        steer::Control::new(
+            &steer_slot,
+            &editor,
+            &reading_image,
+            &composing,
+            move |thread, token, text| {
+                let state = client.borrow();
+                let Some(client) = state.as_ref() else {
+                    return false;
+                };
+                let now = client.snapshot();
+                if Path::new(&now.root) != project
+                    || now.thread_id.as_deref() != Some(thread)
+                    || steer::available(&now) != Some(token)
+                {
+                    return false;
+                }
+                if let Err(message) = client.steer(token, text) {
+                    if let Some(error) = error.upgrade() {
+                        error.set_text(&message);
+                        error.set_visible(true);
+                    }
+                    return false;
+                }
+                true
+            },
+        )
+    };
     let sync_send_button = {
+        let steering = Rc::downgrade(&steering);
         let reading_image = reading_image.clone();
         let bar = attached_bar.downgrade();
         let send = send.downgrade();
@@ -1482,25 +1520,38 @@ fn open(project: PathBuf) {
             };
             let buffer = editor.buffer();
             let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
+            let images = bar.upgrade().is_some_and(|b| b.is_visible());
             send.set_sensitive(
-                can_submit.get()
-                    && !reading_image.get()
-                    && (!text.trim().is_empty() || bar.upgrade().is_some_and(|b| b.is_visible())),
+                can_submit.get() && !reading_image.get() && (!text.trim().is_empty() || images),
             );
+            if let Some(steering) = steering.upgrade() {
+                steering.sync(&text, images);
+            }
         })
     };
     {
         let sync = sync_send_button.clone();
-        attached_bar.connect_visible_notify(move |_| sync());
+        let steering = Rc::downgrade(&steering);
+        attached_bar.connect_visible_notify(move |_| {
+            if let Some(steering) = steering.upgrade() {
+                steering.input_changed();
+            }
+            sync();
+        });
     }
     let new_buffer = {
+        let steering = Rc::downgrade(&steering);
         let sync = sync_send_button.clone();
         let overflow = overflow.clone();
         move || {
             let buffer = gtk::TextBuffer::new(None::<&gtk::TextTagTable>);
             let sync = sync.clone();
             let overflow = overflow.clone();
+            let steering = steering.clone();
             buffer.connect_changed(move |_| {
+                if let Some(steering) = steering.upgrade() {
+                    steering.input_changed();
+                }
                 overflow.set_visible(false);
                 sync();
             });
@@ -1543,6 +1594,7 @@ fn open(project: PathBuf) {
         let drafts = drafts.clone();
         let editor = editor.downgrade();
         let show = show_draft.clone();
+        let revision = revision.clone();
         recover.connect_clicked(move |button| {
             let Some(editor) = editor.upgrade() else {
                 return;
@@ -1553,6 +1605,9 @@ fn open(project: PathBuf) {
             editor.reset_im_context();
             let has_text = editor.buffer().char_count() != 0;
             if drafts.borrow_mut().cycle_saved(has_text) {
+                // Rebind the running turn to this draft even if the server
+                // remains silent. The retired generation cannot submit.
+                revision.set(None);
                 show();
                 editor.grab_focus();
             }
@@ -1850,12 +1905,19 @@ fn open(project: PathBuf) {
             move |_| do_send(),
         )
     };
-    let composing = Rc::new(Cell::new(false));
     {
         let input = editor.downgrade();
         let composing = composing.clone();
         let composing_ref = composing.clone();
-        editor.connect_preedit_changed(move |_, text| composing_ref.set(!text.is_empty()));
+        let steering = Rc::downgrade(&steering);
+        let sync = sync_send_button.clone();
+        editor.connect_preedit_changed(move |_, text| {
+            composing_ref.set(!text.is_empty());
+            if let Some(steering) = steering.upgrade() {
+                steering.input_changed();
+            }
+            sync();
+        });
         let key_ctrl = gtk::EventControllerKey::new();
         key_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
         // A held shortcut must not retry a failed turn, or send a draft
@@ -1929,9 +1991,26 @@ fn open(project: PathBuf) {
             }
         })
     };
-    {
-        let client = client.clone();
+    let stop_turn = {
+        let steering = Rc::downgrade(&steering);
         let error = error.clone();
+        move |client: &Client| match client.interrupt() {
+            Ok(()) => {
+                // A last acknowledgment can arrive between this local stop
+                // and the next snapshot. Leave the interrupted draft intact.
+                if let Some(steering) = steering.upgrade() {
+                    steering.reset();
+                }
+            }
+            Err(message) => {
+                error.set_text(&message);
+                error.set_visible(true);
+            }
+        }
+    };
+    {
+        let stop_turn = stop_turn.clone();
+        let client = client.clone();
         let preview_stack = preview_stack.clone();
         let switch_thread = switch_thread.clone();
         let composing = composing.clone();
@@ -1949,10 +2028,7 @@ fn open(project: PathBuf) {
                 }
                 if let Some(client) = client.borrow().as_ref() {
                     if client.snapshot().running {
-                        if let Err(message) = client.interrupt() {
-                            error.set_text(&message);
-                            error.set_visible(true);
-                        }
+                        stop_turn(client);
                         return glib::Propagation::Stop;
                     }
                 }
@@ -1970,13 +2046,9 @@ fn open(project: PathBuf) {
 
     {
         let client = client.clone();
-        let error = error.clone();
         interrupt.connect_clicked(move |_| {
             if let Some(client) = client.borrow().as_ref() {
-                if let Err(message) = client.interrupt() {
-                    error.set_text(&message);
-                    error.set_visible(true);
-                }
+                stop_turn(client);
             }
         });
     }
@@ -2158,21 +2230,36 @@ fn open(project: PathBuf) {
             }
         });
     }
+    let expanded = Rc::new(RefCell::new(HashSet::new()));
+    let find = find::MessageFind::install(
+        &header_row,
+        &outer,
+        &scroll,
+        &document,
+        &editor,
+        &preview_stack,
+        expanded.clone(),
+    );
+    install_draft_action(&document, &find, &editor, &overflow);
+    let files =
+        files::FileMenu::install(&header_row, &find, &editor, &overflow, &preview, &project);
     {
         let client = client.clone();
         let closed = closed.clone();
         let drafts = drafts.clone();
         let confirming = Rc::new(Cell::new(false));
+        let files = Rc::downgrade(&files);
         window.connect_close_request(move |window| {
             let unsent = {
                 let book = drafts.borrow();
                 book.has_drafts(book.active.buffer.char_count() != 0)
             };
-            if !closed.get() && unsent {
+            let has_notes = files.upgrade().is_some_and(|menu| menu.has_notes());
+            if !closed.get() && (unsent || has_notes) {
                 if !confirming.replace(true) {
                     let dialog = gtk::AlertDialog::builder()
-                        .message("关闭并丢弃未发送的草稿？")
-                        .detail("此项目窗口还有未发送或未确认送达的消息。关闭后将清除所有会话的草稿和附图选择。")
+                        .message("关闭并丢弃草稿和批注？")
+                        .detail("关闭此项目窗口将清除所有会话的草稿、附图选择和批注，包括正在编辑的批注。尚未确认送达的消息也会从窗口中移除。")
                         .buttons(["继续编辑", "丢弃并关闭"])
                         .cancel_button(0).default_button(0).modal(true).build();
                     let weak = window.downgrade();
@@ -2206,25 +2293,6 @@ fn open(project: PathBuf) {
     }
 
     let weak = window.downgrade();
-    let expanded = Rc::new(RefCell::new(HashSet::new()));
-    let find = find::MessageFind::install(
-        &header_row,
-        &outer,
-        &scroll,
-        &document,
-        &editor,
-        &preview_stack,
-        expanded.clone(),
-    );
-    install_draft_action(&document, &find, &editor, &overflow);
-    let files = files::FileMenu::install(
-        &header_row,
-        &find,
-        &editor,
-        &overflow,
-        &preview,
-        &preview_project,
-    );
     let editor_for_updates = editor.clone();
     let chip_generation = Cell::new(0);
     glib::timeout_add_local(Duration::from_millis(100), move || {
@@ -2271,6 +2339,7 @@ fn open(project: PathBuf) {
         }
         let state = client.borrow();
         let Some(client) = state.as_ref() else {
+            steering.reset();
             can_submit.set(false);
             sync_send_button();
             interrupt.set_sensitive(false);
@@ -2357,10 +2426,13 @@ fn open(project: PathBuf) {
         editor.set_editable(editable);
         recover.set_sensitive(editable);
         attached_bar.set_sensitive(editable);
+        steering.observe(&snapshot, &drafts);
         let message = if snapshot.approval.is_some() {
             "等待审批 · 可写下一条，不会自动发送"
         } else if sending {
             PENDING_HINT
+        } else if steering.waiting() {
+            "补充待确认 · 可继续编辑，不会自动发送"
         } else if snapshot.running {
             "回复中 · 可写下一条，不会自动发送"
         } else if disconnected {

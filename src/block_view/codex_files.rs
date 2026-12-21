@@ -472,6 +472,35 @@ struct NoteEdit {
     changed: Option<gtk::glib::SignalHandlerId>,
 }
 
+// A row is always retired on refresh. Keep its visual position and the
+// identity of each control separate from the callbacks on its widgets.
+struct FileRow {
+    path: String,
+    root: gtk::Box,
+    controls: Vec<(&'static str, gtk::Widget)>,
+}
+
+impl FileRow {
+    fn new(path: &str) -> Self {
+        Self {
+            path: path.to_owned(),
+            root: gtk::Box::new(gtk::Orientation::Horizontal, 4),
+            controls: Vec::new(),
+        }
+    }
+
+    fn track(&mut self, key: &'static str, widget: &impl IsA<gtk::Widget>) {
+        self.controls.push((key, widget.as_ref().clone()));
+    }
+}
+
+struct Anchor {
+    path: String,
+    action: Option<&'static str>,
+    offset: f64,
+    scroll: f64,
+}
+
 pub(super) struct FileMenu {
     project: PathBuf,
     find: Rc<MessageFind>,
@@ -490,6 +519,8 @@ pub(super) struct FileMenu {
     editing: RefCell<Option<NoteEdit>>,
     notes: RefCell<Notes>,
     list: gtk::Box,
+    scroll: gtk::ScrolledWindow,
+    rendered: RefCell<Vec<FileRow>>,
     scope: gtk::DropDown,
     actions: gtk::Box,
     selection: RefCell<Selection>,
@@ -591,6 +622,8 @@ impl FileMenu {
             editing: RefCell::default(),
             notes: RefCell::default(),
             list,
+            scroll,
+            rendered: RefCell::default(),
             scope,
             actions,
             selection: RefCell::default(),
@@ -640,6 +673,15 @@ impl FileMenu {
         files
     }
 
+    pub(super) fn has_notes(&self) -> bool {
+        !self.notes.borrow().0.is_empty()
+            || self
+                .editing
+                .borrow()
+                .as_ref()
+                .is_some_and(|edit| edit.input.buffer().char_count() != 0)
+    }
+
     pub(super) fn reset(&self) {
         self.button.popdown();
         self.index.take();
@@ -684,9 +726,13 @@ impl FileMenu {
                     self.edit_buttons(edit, true);
                 }
             }
+            let anchor = self.anchor(&index);
             *self.index.borrow_mut() = index;
             if visible {
                 self.populate();
+                if let Some(anchor) = anchor {
+                    self.restore_anchor(anchor);
+                }
             } else {
                 self.clear();
                 self.clear_actions();
@@ -694,7 +740,89 @@ impl FileMenu {
         }
     }
 
+    // Preserve the focused control, or the first visible file when the user
+    // is scrolling with focus in the search field. Never focus a replacement
+    // action if its evidence or the selected line/column has changed.
+    fn anchor(&self, incoming: &Index) -> Option<Anchor> {
+        if !self.browsing() || !self.list.is_mapped() {
+            return None;
+        }
+        let rows = self.rendered.borrow();
+        let scroll = self.scroll.vadjustment().value();
+        let focused = rows.iter().find(|row| row.root.focus_child().is_some());
+        let action = focused.and_then(|row| {
+            let previous = self.index.borrow();
+            let before = previous.files.iter().find(|f| f.path == row.path)?;
+            let after = incoming.files.iter().find(|f| f.path == row.path)?;
+            if before != after || previous.version(&row.path) != incoming.version(&row.path) {
+                return None;
+            }
+            row.controls
+                .iter()
+                .find(|(_, w)| w.has_focus())
+                .map(|(key, _)| *key)
+        });
+        if focused.is_some()
+            || self.actions.focus_child().is_some()
+            || self.checklist.focus_child().is_some()
+            || self.note_bar.focus_child().is_some()
+        {
+            self.scope.grab_focus();
+        }
+        let row = focused.or_else(|| {
+            rows.iter().find(|row| {
+                row.root
+                    .compute_bounds(&self.scroll)
+                    .is_some_and(|r| r.y() + r.height() > 0.0)
+            })
+        })?;
+        Some(Anchor {
+            path: row.path.clone(),
+            action,
+            offset: f64::from(row.root.compute_bounds(&self.scroll)?.y()),
+            scroll,
+        })
+    }
+
+    fn restore_anchor(&self, anchor: Anchor) {
+        let rows = self.rendered.borrow();
+        let Some(row) = rows.iter().find(|row| row.path == anchor.path) else {
+            return;
+        };
+        let action = row
+            .controls
+            .iter()
+            .find(|(key, _)| Some(*key) == anchor.action)
+            .map(|(_, button)| button.downgrade());
+        // Focusing a still-unallocated replacement scrolls GTK to the top.
+        // Wait for the new layout and leave later focus or scroll input alone.
+        let root = row.root.downgrade();
+        let scope = self.scope.downgrade();
+        let first = std::cell::Cell::new(true);
+        self.scroll.add_tick_callback(move |scroll, _| {
+            if first.replace(false) {
+                return gtk::glib::ControlFlow::Continue;
+            }
+            if let Some(bounds) = root.upgrade().and_then(|row| row.compute_bounds(scroll)) {
+                let adjustment = scroll.vadjustment();
+                if (adjustment.value() - anchor.scroll).abs() < 1.0 {
+                    let position = adjustment.value() + f64::from(bounds.y()) - anchor.offset;
+                    if let Some(button) = action.as_ref().and_then(|w| w.upgrade()) {
+                        if button.is_sensitive()
+                            && scope.upgrade().is_some_and(|s| s.focus_child().is_some())
+                        {
+                            button.grab_focus();
+                        }
+                    }
+                    adjustment.set_value(position);
+                }
+            }
+            gtk::glib::ControlFlow::Break
+        });
+    }
+
     fn clear(&self) {
+        self.rendered.borrow_mut().clear();
         self.summary.set_text("");
         self.progress.set_visible(false);
         if let Some(button) = self.checklist.first_child() {
@@ -705,12 +833,20 @@ impl FileMenu {
         }
     }
 
-    fn picker(self: &Rc<Self>, i: usize, file: &File, name: &gtk::Label) -> gtk::Box {
+    fn picker(
+        self: &Rc<Self>,
+        i: usize,
+        file: &File,
+        name: &gtk::Label,
+        row: &mut FileRow,
+    ) -> gtk::Box {
         let picker = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         let previous = gtk::Button::with_label("上一处");
         let next = gtk::Button::with_label("下一处");
         let position = gtk::Label::new(None);
         position.set_accessible_role(gtk::AccessibleRole::Status);
+        row.track("previous", &previous);
+        row.track("next", &next);
         picker.append(&previous);
         picker.append(&position);
         picker.append(&next);
@@ -1190,7 +1326,13 @@ impl FileMenu {
         self.checklist.append(&button);
     }
 
-    fn review_controls(self: &Rc<Self>, i: usize, file: &File, change: u64) -> gtk::Box {
+    fn review_controls(
+        self: &Rc<Self>,
+        i: usize,
+        file: &File,
+        change: u64,
+        row: &mut FileRow,
+    ) -> gtk::Box {
         let controls = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         let jump = gtk::Button::with_label("看变更");
         jump.add_css_class("codex-chip");
@@ -1208,8 +1350,11 @@ impl FileMenu {
             files.button.popdown();
             files.find.locate_reference(change);
         });
+        row.track("change", &jump);
         controls.append(&jump);
-        controls.append(&self.note_button(&file.path));
+        let note = self.note_button(&file.path);
+        row.track("note", &note);
+        controls.append(&note);
 
         let mark = gtk::ToggleButton::new();
         mark.add_css_class("codex-chip");
@@ -1239,6 +1384,7 @@ impl FileMenu {
                 files.update_progress();
             }
         });
+        row.track("mark", &mark);
         controls.append(&mark);
         controls
     }
@@ -1254,21 +1400,22 @@ impl FileMenu {
             let query = self.note_filter.text().trim().to_lowercase();
             for note in &self.notes.borrow().0 {
                 if index.version(&note.path).is_none() && note.matches(&query) {
-                    let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+                    let row = FileRow::new(&note.path);
                     let name = chrome_label(&format!("记录已移出 · {}", note.path));
                     name.set_wrap(false);
                     name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
                     name.set_tooltip_text(Some(&note.path));
-                    row.append(&name);
-                    row.append(&self.note_button(&note.path));
-                    self.list.append(&row);
+                    row.root.append(&name);
+                    row.root.append(&self.note_button(&note.path));
+                    self.list.append(&row.root);
+                    self.rendered.borrow_mut().push(row);
                     count += 1;
                 }
             }
         }
         for i in matches.into_iter().take(PAGE) {
             let file = &index.files[i];
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            let mut row = FileRow::new(&file.path);
             let info = gtk::Box::new(gtk::Orientation::Vertical, 2);
             let title = gtk::Box::new(gtk::Orientation::Horizontal, 4);
             let check = gtk::CheckButton::new();
@@ -1278,6 +1425,7 @@ impl FileMenu {
                 "选择 {}",
                 file.path
             ))]);
+            row.track("select", &check);
             title.append(&check);
             let name = chrome_label(&format!("{}{}", file.path, file.current().location));
             name.set_wrap(false);
@@ -1286,10 +1434,10 @@ impl FileMenu {
             title.append(&name);
             info.append(&title);
             if let Some(change) = file.newest_change {
-                info.append(&self.review_controls(i, file, change));
+                info.append(&self.review_controls(i, file, change, &mut row));
             }
             if file.mentions.len() > 1 {
-                let picker = self.picker(i, file, &name);
+                let picker = self.picker(i, file, &name, &mut row);
                 check
                     .bind_property("active", &picker, "sensitive")
                     .invert_boolean()
@@ -1325,7 +1473,7 @@ impl FileMenu {
                     files.update_actions();
                 }
             });
-            row.append(&info);
+            row.root.append(&info);
             for (label, tip) in [
                 ("预览", "确认后预览本地文件"),
                 ("插入", "将相对路径追加到草稿"),
@@ -1370,9 +1518,11 @@ impl FileMenu {
                         _ => files.find.locate_reference(file.current().message),
                     }
                 });
-                row.append(&button);
+                row.track(label, &button);
+                row.root.append(&button);
             }
-            self.list.append(&row);
+            self.list.append(&row.root);
+            self.rendered.borrow_mut().push(row);
         }
         let mut status = if self.scope.selected() == NOTED {
             if self.notes.borrow().0.is_empty() {
@@ -1724,6 +1874,57 @@ mod tests {
             notes.draft(&index),
             format!("{FOLLOW_UP}\n\n- src/文件0.rs\n  已核对")
         );
+    }
+
+    fn refresh_preserves_file_focus(menu: &Rc<FileMenu>, apply: impl Fn(&[Entry])) {
+        let settle = || {
+            gtk::glib::MainContext::default().block_on(gtk::glib::timeout_future(
+                std::time::Duration::from_millis(320),
+            ));
+        };
+        let change = |id| Entry {
+            id,
+            kind: "activity".into(),
+            item_type: "fileChange".into(),
+            status: "completed".into(),
+            text: "更新".into(),
+            details: "+ row".into(),
+            paths: vec![format!("src/item-{id}.rs:7")],
+        };
+        let mut entries = (10..36).map(change).collect::<Vec<_>>();
+        apply(&entries);
+        menu.scope.set_selected(PENDING);
+        settle();
+        let mark = || {
+            let rows = menu.rendered.borrow();
+            let row = rows.iter().find(|r| r.path == "src/item-23.rs").unwrap();
+            row.controls
+                .iter()
+                .find(|(key, _)| *key == "mark")
+                .unwrap()
+                .1
+                .clone()
+                .downcast::<gtk::ToggleButton>()
+                .unwrap()
+        };
+        let y = || mark().compute_bounds(&menu.scroll).unwrap().y();
+        let retired = mark();
+        assert!(retired.grab_focus());
+        settle();
+        let before = y();
+        assert!(menu.scroll.vadjustment().value() > 0.0);
+        entries.push(change(36));
+        apply(&entries);
+        settle();
+        assert!(mark().has_focus());
+        assert!((y() - before).abs() < 2.0, "before={before}, after={}", y());
+        retired.set_active(true);
+        assert!(!mark().is_active());
+        entries[13].details.push_str("\n+ replacement");
+        apply(&entries);
+        settle();
+        assert!(menu.scope.focus_child().is_some());
+        assert!(!mark().is_active());
     }
 
     #[test]
@@ -2082,13 +2283,18 @@ mod tests {
         let inactive = action(2);
         annotate().emit_clicked();
         inactive.emit_clicked();
+        assert!(!menu.has_notes());
         assert!(!save().is_sensitive());
         input().set_text(&"测".repeat(MAX_NOTE_CHARS + 1));
+        menu.button.popdown();
+        assert!(menu.has_notes());
+        menu.button.popup();
         assert!(!save().is_sensitive());
         input().set_text("第一行\n第二行");
         assert!(save().is_sensitive());
         save().emit_clicked();
         assert!(menu.editing.borrow().is_none());
+        assert!(menu.has_notes());
         let base = text().to_string();
         let copy = || {
             menu.checklist
@@ -2201,6 +2407,7 @@ mod tests {
             .and_downcast::<gtk::Button>()
             .unwrap();
         remove.emit_clicked();
+        assert!(!menu.has_notes());
         assert!(menu.notes.borrow().0.is_empty());
         assert!(menu.list.first_child().is_none());
         menu.filter.set_text("a.rs");
@@ -2215,10 +2422,12 @@ mod tests {
         menu.button.popup();
         detached.emit_clicked();
         stale_save.emit_clicked();
+        assert!(!menu.has_notes());
         assert!(menu.notes.borrow().0.is_empty() && menu.editing.borrow().is_none());
         assert!(menu.note_filter.text().is_empty());
         assert_eq!(text(), base);
         assert_eq!(opened.borrow().len(), 2);
+        refresh_preserves_file_focus(&menu, apply);
         window.close();
     }
 }
