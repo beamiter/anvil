@@ -1052,6 +1052,39 @@ fn bind_draft_button(
     refresh
 }
 
+fn bind_history_retry(
+    slot: &gtk::Box,
+    editor: &gtk::TextView,
+    drafts: &ComposerDrafts,
+    retry: impl Fn(&str) + 'static,
+) -> impl Fn(bool) {
+    let refresh = bind_draft_button(
+        slot,
+        editor,
+        drafts,
+        || {
+            let button = gtk::Button::with_label("重试加载当前对话");
+            button.add_css_class("codex-chip");
+            button
+        },
+        move |thread| {
+            if let Some(id) = thread {
+                retry(id);
+            }
+        },
+    );
+    let slot = slot.downgrade();
+    move |visible| {
+        // A later failure for the same thread also gets a new button.
+        if visible {
+            refresh();
+        }
+        if let Some(slot) = slot.upgrade() {
+            slot.set_visible(visible);
+        }
+    }
+}
+
 fn sync_decisions(
     controls: &gtk::Box,
     displayed: &Cell<Option<u64>>,
@@ -1335,6 +1368,47 @@ fn filtered_threads(
         .collect()
 }
 
+// Replacing the model while the popup is open can redirect an in-flight
+// gesture to another thread, even if the two titles are identical.
+fn hold_thread_rows(threads: &gtk::DropDown, sync: Rc<dyn Fn()>) -> Rc<dyn Fn()> {
+    let Some(popup) = std::iter::successors(threads.first_child(), |w| w.next_sibling())
+        .find_map(|child| child.downcast::<gtk::Popover>().ok())
+    else {
+        return sync;
+    };
+    let pending = Rc::new(Cell::new(false));
+    let closing = Rc::new(Cell::new(false));
+    let refresh = {
+        let pending = pending.clone();
+        let closing = closing.clone();
+        let popup = popup.downgrade();
+        Rc::new(move || {
+            if closing.get() || popup.upgrade().is_some_and(|p| p.is_visible()) {
+                pending.set(true);
+            } else {
+                sync();
+            }
+        })
+    };
+    let flush = refresh.clone();
+    popup.connect_closed(move |_| {
+        // GTK may notify the selection after closing. Even a rejected
+        // resume must not replace the model inside that notification.
+        if !closing.replace(true) {
+            let closing = closing.clone();
+            let pending = pending.clone();
+            let flush = flush.clone();
+            glib::idle_add_local_once(move || {
+                closing.set(false);
+                if pending.replace(false) {
+                    flush();
+                }
+            });
+        }
+    });
+    refresh
+}
+
 fn selected_thread(active: Option<&str>, rows: &[(String, String)]) -> Option<u32> {
     match active {
         None => Some(0),
@@ -1453,8 +1527,7 @@ fn open(project: PathBuf) {
     error.set_visible(false);
     outer.append(&error);
 
-    let retry_history = gtk::Button::with_label("重试加载当前对话");
-    retry_history.add_css_class("codex-chip");
+    let retry_history = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     retry_history.set_halign(gtk::Align::Center);
     retry_history.set_visible(false);
     outer.append(&retry_history);
@@ -1809,6 +1882,7 @@ fn open(project: PathBuf) {
             updating.set(false);
         })
     };
+    let sync_threads_dropdown = hold_thread_rows(&threads, sync_threads_dropdown);
     {
         let sync = sync_threads_dropdown.clone();
         thread_filter.connect_search_changed(move |_| sync());
@@ -2199,22 +2273,20 @@ fn open(project: PathBuf) {
         let switch_thread = switch_thread.clone();
         new_thread.connect_clicked(move |_| switch_thread(None));
     }
-    {
-        // Selecting the current GTK dropdown row emits no change signal.
+    let show_retry = {
         let switch_thread = switch_thread.clone();
         let client = client.clone();
-        let active_thread_id = active_thread_id.clone();
-        retry_history.connect_clicked(move |_| {
+        let revision = revision.clone();
+        bind_history_retry(&retry_history, &editor, &drafts, move |id| {
             let Some(snapshot) = client.borrow().as_ref().map(Client::snapshot) else {
                 return;
             };
-            if let Some(id) = retryable_history(&snapshot) {
-                if active_thread_id.borrow().as_deref() == Some(id) {
-                    switch_thread(Some(id));
-                }
+            if revision.get() == Some(snapshot.revision) && retryable_history(&snapshot) == Some(id)
+            {
+                switch_thread(Some(id));
             }
-        });
-    }
+        })
+    };
     {
         let client = client.clone();
         let error = error.clone();
@@ -2511,7 +2583,7 @@ fn open(project: PathBuf) {
             refresh_threads.set_sensitive(false);
             archive_thread.set_sensitive(false);
             attach_image.set_sensitive(false);
-            retry_history.set_visible(false);
+            show_retry(false);
             load_older.set_sensitive(false);
             threads.set_sensitive(false);
             thread_filter.set_sensitive(false);
@@ -2623,7 +2695,7 @@ fn open(project: PathBuf) {
         attach_image.set_sensitive(editable && !disconnected);
         threads.set_sensitive(idle);
         thread_filter.set_sensitive(idle);
-        retry_history.set_visible(idle && retryable_history(&snapshot).is_some());
+        show_retry(idle && retryable_history(&snapshot).is_some());
         load_older.set_visible(snapshot.has_more_turns);
         load_older.set_sensitive(idle && snapshot.has_more_turns);
         interrupt.set_sensitive(snapshot.running);
@@ -3086,6 +3158,29 @@ mod composer_tests {
         before_reconnect.emit_clicked();
         assert_eq!(history.borrow().len(), 1);
         assert_eq!(editor.buffer().char_count(), 12);
+
+        // GTK can deliver the keyboard click after the retry control has
+        // disappeared and been shown for another failure.
+        let attempts = Rc::new(RefCell::new(Vec::new()));
+        let log = attempts.clone();
+        let show_retry = bind_history_retry(&slot, &editor, &drafts, move |id| {
+            log.borrow_mut().push(id.to_owned());
+        });
+        observe(Some("first"), 4, true);
+        show_retry(true);
+        let first = button();
+        first.emit_activate();
+        show_retry(false);
+        observe(Some("second"), 5, true);
+        show_retry(true);
+        first.emit_clicked();
+        let stale = button();
+        stale.emit_activate();
+        show_retry(true);
+        stale.emit_clicked();
+        assert!(attempts.borrow().is_empty());
+        button().emit_clicked();
+        assert_eq!(*attempts.borrow(), ["second"]);
         window.close();
     }
 
@@ -3184,6 +3279,41 @@ mod composer_tests {
             paths: vec![],
         });
         assert_eq!(retryable_history(&state), None);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn thread_refresh_waits_until_the_open_popup_finishes_selecting() {
+        gtk::init().unwrap();
+        let window = gtk::Window::new();
+        let threads = gtk::DropDown::from_strings(&["新对话", "同名", "同名"]);
+        window.set_child(Some(&threads));
+        window.present();
+        let popup = threads.last_child().and_downcast::<gtk::Popover>().unwrap();
+        let rows = Rc::new(Cell::new(["A", "B"]));
+        let refresh = hold_thread_rows(&threads, {
+            let rows = rows.clone();
+            Rc::new(move || {
+                let [a, b] = rows.get();
+                rows.set([b, a]);
+            })
+        });
+        popup.popup();
+        refresh();
+        refresh();
+        assert_eq!(rows.get()[0], "A");
+        popup.popdown();
+        // A removed thread triggers an immediate refresh when resume fails.
+        refresh();
+        assert_eq!(rows.get()[0], "A");
+        let context = glib::MainContext::default();
+        for _ in 0..128 {
+            if !context.iteration(false) {
+                break;
+            }
+        }
+        assert_eq!(rows.get()[0], "B");
+        window.close();
     }
 
     #[test]
