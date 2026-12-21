@@ -1288,6 +1288,63 @@ fn bind_image_paste(
     });
 }
 
+// Search the server-provided fields and parked flags, never the user's
+// draft or note contents. Only the first whole word can be a filter.
+fn filtered_threads(
+    rows: &[(String, String, bool)],
+    query: &str,
+    has_draft: impl Fn(&str) -> bool,
+) -> Vec<(String, String)> {
+    enum Scope {
+        All,
+        Draft,
+        Review,
+    }
+    let query = query.trim().to_lowercase();
+    let (first, tail) = query
+        .split_once(char::is_whitespace)
+        .unwrap_or((&query, ""));
+    let (scope, text) = match first {
+        "@review" => (Scope::Review, tail.trim_start()),
+        "@draft" => (Scope::Draft, tail.trim_start()),
+        "@@review" | "@@draft" => (Scope::All, &query[1..]),
+        _ => (Scope::All, query.as_str()),
+    };
+    rows.iter()
+        .filter_map(|(id, title, review)| {
+            if !text.is_empty()
+                && !title.to_lowercase().contains(text)
+                && !id.to_lowercase().contains(text)
+            {
+                return None;
+            }
+            let draft = has_draft(id);
+            match scope {
+                Scope::Review if !review => return None,
+                Scope::Draft if !draft => return None,
+                _ => {}
+            }
+            let label = match (draft, review) {
+                (true, true) => format!("【草稿】【审查】{title}"),
+                (true, false) => format!("【草稿】{title}"),
+                (false, true) => format!("【审查】{title}"),
+                (false, false) => title.clone(),
+            };
+            Some((id.clone(), label))
+        })
+        .collect()
+}
+
+fn selected_thread(active: Option<&str>, rows: &[(String, String)]) -> Option<u32> {
+    match active {
+        None => Some(0),
+        Some(id) => rows
+            .iter()
+            .position(|(candidate, _)| candidate == id)
+            .map(|index| (index + 1) as u32),
+    }
+}
+
 fn retryable_history(snapshot: &Snapshot) -> Option<&str> {
     if snapshot.error.is_some()
         && snapshot.entries.is_empty()
@@ -1351,6 +1408,9 @@ fn open(project: PathBuf) {
     toolbar.add_css_class("codex-toolbar");
     let thread_filter = gtk::SearchEntry::new();
     thread_filter.set_placeholder_text(Some("筛选历史…"));
+    thread_filter.set_tooltip_text(Some(
+        "按标题或 ID 筛选。用 @review 找审查记录，@draft 找草稿，后面可加空格和关键词。\n用 @@review 或 @@draft 搜索字面内容。不会搜索批注或草稿正文。"
+    ));
     thread_filter.set_width_chars(10);
     let threads = gtk::DropDown::from_strings(&["新对话"]);
     threads.set_hexpand(true);
@@ -1710,38 +1770,27 @@ fn open(project: PathBuf) {
         let active_thread_id = active_thread_id.clone();
         let updating = updating.clone();
         let drafts = drafts.clone();
-        let new_draft = Cell::new(false);
+        let previous_flags = Cell::new((false, false));
         Rc::new(move || {
             let (Some(threads), Some(thread_filter)) = (threads.upgrade(), thread_filter.upgrade())
             else {
                 return;
             };
-            let query = thread_filter.text().trim().to_ascii_lowercase();
             let drafts = drafts.borrow();
             let marked = drafts.parked_for(None);
-            let filtered: Vec<(String, String)> = all_threads
-                .borrow()
-                .iter()
-                .filter(|(id, title, _)| {
-                    query.is_empty()
-                        || title.to_ascii_lowercase().contains(&query)
-                        || id.to_ascii_lowercase().contains(&query)
-                })
-                .map(|(id, title, review)| {
-                    // Decorate only the displayed title, after filtering on server fields.
-                    let name = match (drafts.parked_for(Some(id)), review) {
-                        (true, true) => format!("【草稿】【审查】{title}"),
-                        (true, false) => format!("【草稿】{title}"),
-                        (false, true) => format!("【审查】{title}"),
-                        (false, false) => title.clone(),
-                    };
-                    (id.clone(), name)
-                })
-                .collect();
+            let filtered = filtered_threads(&all_threads.borrow(), &thread_filter.text(), |id| {
+                drafts.parked_for(Some(id))
+            });
             drop(drafts);
-            if new_draft.replace(marked) != marked || *visible_threads.borrow() != filtered {
-                updating.set(true);
-                let mut names = Vec::with_capacity(filtered.len() + 1);
+            // GTK auto-selects row zero in a non-empty model, even when
+            // asked to select INVALID_LIST_POSITION. Keep a hidden owner
+            // separate from the real new-thread action and server results.
+            let selected = selected_thread(active_thread_id.borrow().as_deref(), &filtered);
+            let flags = (marked, selected.is_none());
+            let placeholder = (filtered.len() + 1) as u32;
+            updating.set(true);
+            if previous_flags.replace(flags) != flags || *visible_threads.borrow() != filtered {
+                let mut names = Vec::with_capacity(filtered.len() + 2);
                 names.push(if marked {
                     "【草稿】新对话"
                 } else {
@@ -1750,20 +1799,13 @@ fn open(project: PathBuf) {
                 for (_, title) in &filtered {
                     names.push(title.as_str());
                 }
+                if selected.is_none() {
+                    names.push("当前对话（列表外）");
+                }
                 threads.set_model(Some(&gtk::StringList::new(&names)));
                 *visible_threads.borrow_mut() = filtered;
-                updating.set(false);
             }
-            updating.set(true);
-            // A filtered-out thread is still the owner of the editor.
-            let selected_idx = active_thread_id.borrow().as_ref().map_or(0, |id| {
-                visible_threads
-                    .borrow()
-                    .iter()
-                    .position(|(candidate, _)| candidate == id)
-                    .map_or(gtk::INVALID_LIST_POSITION, |index| (index + 1) as u32)
-            });
-            threads.set_selected(selected_idx);
+            threads.set_selected(selected.unwrap_or(placeholder));
             updating.set(false);
         })
     };
@@ -3071,6 +3113,52 @@ mod composer_tests {
         assert_eq!(*calls.borrow(), [(2, true)]);
         sync_decisions(&controls, &displayed, None, &decide);
         assert!(controls.first_child().is_none());
+    }
+
+    #[test]
+    fn history_filters_match_flags_and_original_titles_or_ids_in_list_order() {
+        let rows = [
+            ("Job-A".into(), "支付 Café".into(), true),
+            ("Job-B".into(), "支付".into(), false),
+            ("Job-C".into(), "修复 @draft".into(), true),
+            ("Job-D".into(), "【审查】".into(), false),
+        ];
+        let search = |q| filtered_threads(&rows, q, |id| matches!(id, "Job-B" | "Job-C"));
+        let ids = |q| search(q).into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(ids("  "), ["Job-A", "Job-B", "Job-C", "Job-D"]);
+        assert_eq!(ids("  @ReView  "), ["Job-A", "Job-C"]);
+        assert_eq!(ids("@DRAFT"), ["Job-B", "Job-C"]);
+        let reviews = search("@review");
+        assert_eq!(selected_thread(None, &reviews), Some(0));
+        assert_eq!(selected_thread(Some("Job-B"), &reviews), None);
+        assert_eq!(selected_thread(Some("Job-C"), &reviews), Some(2));
+        assert_eq!(ids("@review　 支付 CAFÉ "), ["Job-A"]);
+        assert_eq!(ids("@draft\t job-b"), ["Job-B"]);
+        assert_eq!(ids("@review @draft"), ["Job-C"]);
+        assert_eq!(search("job-C")[0].1, "【草稿】【审查】修复 @draft");
+        assert_eq!(ids("【审查】"), ["Job-D"]);
+        assert!(ids("@draft 【审查】").is_empty());
+        assert!(ids("@review job-b").is_empty());
+    }
+
+    #[test]
+    fn history_filters_require_a_whole_first_word_and_allow_literal_search() {
+        let rows = [
+            ("a".into(), "@review notes".into(), false),
+            ("b".into(), "@reviewed".into(), false),
+            ("c".into(), "prefix @drafted".into(), false),
+            ("d".into(), "@draft".into(), false),
+        ];
+        let search = |q| filtered_threads(&rows, q, |_| false);
+        assert!(search("@review").is_empty());
+        assert!(search("@draft").is_empty());
+        assert_eq!(search(" @reviewed "), [("b".into(), "@reviewed".into())]);
+        assert_eq!(search("@@review").len(), 2);
+        assert_eq!(search("@@review NOTES")[0].0, "a");
+        assert_eq!(search("@@draft").len(), 2);
+        assert!(search("@@drafted").is_empty());
+        assert!(search("@@reviewed").is_empty());
+        assert_eq!(search("prefix @draft")[0].0, "c");
     }
 
     #[test]
