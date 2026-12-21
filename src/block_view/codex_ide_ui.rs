@@ -7,7 +7,8 @@ use crate::preview_syntax::{
 use gtk::glib;
 use gtk::prelude::*;
 use jterm_core::codex_ide::{
-    Approval, Client, Entry, ModelOption, PastedImage, Permission, IMAGE_MIMES, MAX_PASTE_BYTES,
+    Approval, Client, Entry, ModelOption, PastedImage, Permission, Snapshot, IMAGE_MIMES,
+    MAX_PASTE_BYTES,
 };
 use relm4::gtk;
 use std::cell::{Cell, RefCell};
@@ -1287,6 +1288,21 @@ fn bind_image_paste(
     });
 }
 
+fn retryable_history(snapshot: &Snapshot) -> Option<&str> {
+    if snapshot.error.is_some()
+        && snapshot.entries.is_empty()
+        && can_send(
+            snapshot.ready,
+            snapshot.running,
+            snapshot.approval.is_some(),
+        )
+    {
+        snapshot.thread_id.as_deref()
+    } else {
+        None
+    }
+}
+
 fn begin_thread_switch(editor: &gtk::TextView) {
     editor.reset_im_context();
     editor.set_editable(false);
@@ -1376,6 +1392,12 @@ fn open(project: PathBuf) {
     error.add_css_class("error");
     error.set_visible(false);
     outer.append(&error);
+
+    let retry_history = gtk::Button::with_label("重试加载当前对话");
+    retry_history.add_css_class("codex-chip");
+    retry_history.set_halign(gtk::Align::Center);
+    retry_history.set_visible(false);
+    outer.append(&retry_history);
 
     let load_older = gtk::Button::with_label("加载更早的对话记录");
     load_older.add_css_class("codex-chip");
@@ -1530,7 +1552,8 @@ fn open(project: PathBuf) {
     let closed = Rc::new(Cell::new(false));
     let can_submit = Rc::new(Cell::new(false));
     let displayed_approval = Cell::new(None);
-    let all_threads: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
+    let all_threads = Rc::new(RefCell::new(Vec::<(String, String, bool)>::new()));
+    let archiving = Rc::new(Cell::new(false));
     let visible_threads: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
     let active_thread_id: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let model_options: Rc<RefCell<Vec<ModelOption>>> = Rc::new(RefCell::new(Vec::new()));
@@ -1699,17 +1722,18 @@ fn open(project: PathBuf) {
             let filtered: Vec<(String, String)> = all_threads
                 .borrow()
                 .iter()
-                .filter(|(id, title)| {
+                .filter(|(id, title, _)| {
                     query.is_empty()
                         || title.to_ascii_lowercase().contains(&query)
                         || id.to_ascii_lowercase().contains(&query)
                 })
-                .map(|(id, title)| {
+                .map(|(id, title, review)| {
                     // Decorate only the displayed title, after filtering on server fields.
-                    let name = if drafts.parked_for(Some(id)) {
-                        format!("【草稿】{title}")
-                    } else {
-                        title.clone()
+                    let name = match (drafts.parked_for(Some(id)), review) {
+                        (true, true) => format!("【草稿】【审查】{title}"),
+                        (true, false) => format!("【草稿】{title}"),
+                        (false, true) => format!("【审查】{title}"),
+                        (false, false) => title.clone(),
                     };
                     (id.clone(), name)
                 })
@@ -2027,6 +2051,7 @@ fn open(project: PathBuf) {
     }
 
     let switch_thread = {
+        let archiving = archiving.clone();
         let client = client.clone();
         let error = error.clone();
         let can_submit = can_submit.clone();
@@ -2040,8 +2065,17 @@ fn open(project: PathBuf) {
             }
             let state = client.borrow();
             let Some(client) = state.as_ref() else { return };
+            let snapshot = client.snapshot();
+            if id.is_some()
+                && snapshot.thread_id.as_deref() == id
+                && retryable_history(&snapshot).is_none()
+            {
+                sync_threads();
+                return;
+            }
             match id.map_or_else(|| client.new_thread(), |id| client.resume(id)) {
                 Ok(()) => {
+                    archiving.set(false);
                     // A failed resume keeps the old owner. Wait for the server
                     // before making any provisional selection editable.
                     can_submit.set(false);
@@ -2124,6 +2158,22 @@ fn open(project: PathBuf) {
         new_thread.connect_clicked(move |_| switch_thread(None));
     }
     {
+        // Selecting the current GTK dropdown row emits no change signal.
+        let switch_thread = switch_thread.clone();
+        let client = client.clone();
+        let active_thread_id = active_thread_id.clone();
+        retry_history.connect_clicked(move |_| {
+            let Some(snapshot) = client.borrow().as_ref().map(Client::snapshot) else {
+                return;
+            };
+            if let Some(id) = retryable_history(&snapshot) {
+                if active_thread_id.borrow().as_deref() == Some(id) {
+                    switch_thread(Some(id));
+                }
+            }
+        });
+    }
+    {
         let client = client.clone();
         let error = error.clone();
         refresh_threads.connect_clicked(move |_| {
@@ -2136,6 +2186,7 @@ fn open(project: PathBuf) {
         });
     }
     let bind_archive = {
+        let archiving = archiving.clone();
         let client = client.clone();
         let error = error.clone();
         let owner = drafts.clone();
@@ -2173,6 +2224,7 @@ fn open(project: PathBuf) {
                     }
                     match client.archive_thread(id) {
                         Ok(()) => {
+                            archiving.set(true);
                             can_submit.set(false);
                             editor.set_editable(false);
                             sync();
@@ -2262,7 +2314,9 @@ fn open(project: PathBuf) {
         let show = show_draft.clone();
         let send = bind_send.clone();
         let archive = bind_archive.clone();
+        let archiving = archiving.clone();
         reconnect.connect_clicked(move |_| {
+            archiving.set(false);
             let has_text = drafts.borrow().active.buffer.char_count() != 0;
             drafts.borrow_mut().disconnect(has_text);
             show();
@@ -2415,6 +2469,7 @@ fn open(project: PathBuf) {
             refresh_threads.set_sensitive(false);
             archive_thread.set_sensitive(false);
             attach_image.set_sensitive(false);
+            retry_history.set_visible(false);
             load_older.set_sensitive(false);
             threads.set_sensitive(false);
             thread_filter.set_sensitive(false);
@@ -2526,6 +2581,7 @@ fn open(project: PathBuf) {
         attach_image.set_sensitive(editable && !disconnected);
         threads.set_sensitive(idle);
         thread_filter.set_sensitive(idle);
+        retry_history.set_visible(idle && retryable_history(&snapshot).is_some());
         load_older.set_visible(snapshot.has_more_turns);
         load_older.set_sensitive(idle && snapshot.has_more_turns);
         interrupt.set_sensitive(snapshot.running);
@@ -2582,19 +2638,27 @@ fn open(project: PathBuf) {
             effort_drop.set_sensitive(false);
         }
 
-        let pairs: Vec<(String, String)> = snapshot
-            .threads
-            .iter()
-            .map(|thread| (thread.id.clone(), thread.title.clone()))
-            .collect();
-        *all_threads.borrow_mut() = pairs;
         let switched = *active_thread_id.borrow() != snapshot.thread_id;
         if switched {
             bind_send();
             bind_archive();
-            files.reset();
+            // Missing from the bounded thread list alone does not mean
+            // archived. Retire a review only after our archive took effect.
+            let archived = archiving.replace(false) && snapshot.thread_id.is_none();
+            files.switch_review_thread(active_thread_id.borrow().as_deref(), &snapshot, archived);
             find.reset();
         }
+        *all_threads.borrow_mut() = snapshot
+            .threads
+            .iter()
+            .map(|thread| {
+                (
+                    thread.id.clone(),
+                    thread.title.clone(),
+                    files.parked_review(&thread.id),
+                )
+            })
+            .collect();
         *active_thread_id.borrow_mut() = snapshot.thread_id.clone();
         sync_threads_dropdown();
 
@@ -2631,7 +2695,7 @@ fn open(project: PathBuf) {
             approval_box.set_visible(false);
         }
 
-        if update_entries(
+        let files_changed = update_entries(
             &find,
             &document,
             &snapshot.entries,
@@ -2639,9 +2703,8 @@ fn open(project: PathBuf) {
             &expanded,
             &preview,
             &preview_project,
-        ) {
-            files.refresh();
-        }
+        );
+        files.refresh_review_thread(snapshot.ready, files_changed);
         glib::ControlFlow::Continue
     });
     window.present();
@@ -3008,6 +3071,31 @@ mod composer_tests {
         assert_eq!(*calls.borrow(), [(2, true)]);
         sync_decisions(&controls, &displayed, None, &decide);
         assert!(controls.first_child().is_none());
+    }
+
+    #[test]
+    fn only_a_failed_empty_history_allows_retry_of_the_active_thread() {
+        let mut state = Snapshot {
+            ready: true,
+            thread_id: Some("A".into()),
+            ..Default::default()
+        };
+        assert_eq!(retryable_history(&state), None);
+        state.error = Some("turns/list failed".into());
+        assert_eq!(retryable_history(&state), Some("A"));
+        state.ready = false;
+        assert_eq!(retryable_history(&state), None);
+        state.ready = true;
+        state.entries.push(Entry {
+            id: 1,
+            kind: "user".into(),
+            item_type: "userMessage".into(),
+            text: "hello".into(),
+            status: String::new(),
+            details: String::new(),
+            paths: vec![],
+        });
+        assert_eq!(retryable_history(&state), None);
     }
 
     #[test]

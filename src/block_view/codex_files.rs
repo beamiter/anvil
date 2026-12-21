@@ -15,6 +15,8 @@ use std::rc::Rc;
 mod note_keys;
 #[path = "codex_review.rs"]
 mod review;
+#[path = "codex_review_cache.rs"]
+mod review_cache;
 
 const MAX_FILES: usize = 256;
 const PAGE: usize = 48;
@@ -24,9 +26,31 @@ const PAGE: usize = 48;
 pub(super) struct Change {
     pub(super) status: String,
     digest: [u8; 32],
+    complete: bool,
 }
 
 impl Change {
+    fn complete_details(entry: &Entry) -> bool {
+        // Published activity details include the caption ahead of the patch.
+        let details = entry
+            .details
+            .strip_prefix(&entry.text)
+            .unwrap_or(&entry.details)
+            .trim_start();
+        // CRLF normalization after clipping may leave an ellipsis in the
+        // middle of a multi-file patch without a size warning.
+        if details.trim().is_empty() || details.contains('…') {
+            return false;
+        }
+        // A path and operation alone provide no evidence of a version.
+        !details.starts_with("--- ")
+            || details.split("\n\n--- ").all(|section| {
+                section
+                    .split_once('\n')
+                    .is_some_and(|(_, body)| !body.trim().is_empty())
+            })
+    }
+
     pub(super) fn from_entry(entry: &Entry) -> Option<Self> {
         if entry.id == 0 || entry.item_type != "fileChange" || entry.paths.is_empty() {
             return None;
@@ -42,6 +66,13 @@ impl Change {
         }
         Some(Self {
             status: entry.status.clone(),
+            // A clipped preview cannot prove the hidden patch is unchanged
+            // after history reload, even when its visible prefix matches.
+            complete: entry.status == "completed"
+                && Self::complete_details(entry)
+                && !entry.text.contains("仅统计前 24 项")
+                && !entry.text.contains("仅索引前 24 个路径")
+                && !entry.text.contains("差异预览已达上限"),
             digest: sum.digest().try_into().expect("SHA-256 digest length"),
         })
     }
@@ -142,6 +173,7 @@ struct Index {
     truncated: bool,
     last_turn_changes: HashSet<u64>,
     versions: HashMap<u64, [u8; 32]>,
+    complete: HashSet<u64>,
 }
 
 impl Index {
@@ -162,10 +194,14 @@ impl Index {
                 )
         });
         let mut index = Self::from_mentions(project, mentions);
-        index.versions.extend(
-            rows.iter()
-                .filter_map(|row| row.change.as_ref().map(|change| (row.id, change.digest))),
-        );
+        for row in rows {
+            if let Some(change) = &row.change {
+                index.versions.insert(row.id, change.digest);
+                if change.complete {
+                    index.complete.insert(row.id);
+                }
+            }
+        }
         // IDs can run backwards across pages. A pending prompt (id 0)
         // must not start a new turn or hide the previous review targets.
         if let Some(start) = rows
@@ -526,6 +562,7 @@ pub(super) struct FileMenu {
     note_bar: gtk::Box,
     editing: RefCell<Option<NoteEdit>>,
     notes: RefCell<Notes>,
+    history: RefCell<review_cache::History>,
     list: gtk::Box,
     scroll: gtk::ScrolledWindow,
     rendered: RefCell<Vec<FileRow>>,
@@ -633,6 +670,7 @@ impl FileMenu {
             note_bar,
             editing: RefCell::default(),
             notes: RefCell::default(),
+            history: RefCell::default(),
             list,
             scroll,
             rendered: RefCell::default(),
@@ -699,7 +737,8 @@ impl FileMenu {
     }
 
     pub(super) fn has_notes(&self) -> bool {
-        !self.notes.borrow().0.is_empty()
+        self.history.borrow().has_notes()
+            || !self.notes.borrow().0.is_empty()
             || self
                 .editing
                 .borrow()
@@ -2547,6 +2586,7 @@ mod tests {
         refresh_preserves_file_focus(&menu, apply);
         review::check_review(&menu, apply);
         review::check_review_note(&menu, apply);
+        review_cache::tests::check_switch(&menu, apply);
         window.close();
     }
 }
