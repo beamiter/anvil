@@ -814,15 +814,20 @@ fn draft_addition(draft: &str, source: &str, quote: bool) -> Option<String> {
     (draft.len() + addition.len() <= MAX_PROMPT_BYTES).then_some(addition)
 }
 
-fn append_draft_text(editor: &gtk::TextView, overflow: &gtk::Label, source: &str, quote: bool) {
+fn append_draft_text(
+    editor: &gtk::TextView,
+    overflow: &gtk::Label,
+    source: &str,
+    quote: bool,
+) -> bool {
     if !editor.is_editable() || !editor.is_sensitive() || source.trim().is_empty() {
-        return;
+        return false;
     }
     let buffer = editor.buffer();
     let draft = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
     let Some(addition) = draft_addition(&draft, source, quote) else {
         overflow.set_visible(true);
-        return;
+        return false;
     };
     // Append as a single undoable edit, even with selected draft text.
     buffer.begin_user_action();
@@ -831,6 +836,7 @@ fn append_draft_text(editor: &gtk::TextView, overflow: &gtk::Label, source: &str
     buffer.end_user_action();
     editor.grab_focus();
     editor.scroll_mark_onscreen(&buffer.get_insert());
+    true
 }
 
 fn install_draft_action(

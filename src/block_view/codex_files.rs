@@ -6,14 +6,14 @@ use super::{
 use crate::local_reference;
 use gtk::prelude::*;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 const MAX_FILES: usize = 256;
 const PAGE: usize = 48;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Mention {
     message: u64,
     location: String,
@@ -25,7 +25,7 @@ struct File {
     mentions: Vec<Mention>,
     // None follows the newest reference. Explicit choices survive new rows.
     selected: Option<u64>,
-    change: bool,
+    newest_change: Option<u64>,
 }
 
 impl File {
@@ -105,6 +105,7 @@ pub(super) fn relative(project: &Path, raw: &str) -> Option<(String, String)> {
 struct Index {
     files: Vec<File>,
     truncated: bool,
+    last_turn_changes: HashSet<u64>,
 }
 
 impl Index {
@@ -124,7 +125,21 @@ impl Index {
                         .map(|p| (row.id, p.as_str(), row.item_type == "fileChange")),
                 )
         });
-        Self::from_mentions(project, mentions)
+        let mut index = Self::from_mentions(project, mentions);
+        // IDs can run backwards across pages. A pending prompt (id 0)
+        // must not start a new turn or hide the previous review targets.
+        if let Some(start) = rows
+            .iter()
+            .rposition(|row| row.kind == "user" && row.id != 0)
+        {
+            index.last_turn_changes.extend(
+                rows[start + 1..]
+                    .iter()
+                    .filter(|row| row.item_type == "fileChange" && row.id != 0)
+                    .map(|row| row.id),
+            );
+        }
+        index
     }
 
     fn from_mentions<'a>(
@@ -154,12 +169,14 @@ impl Index {
                     path,
                     mentions: Vec::new(),
                     selected: None,
-                    change: false,
+                    newest_change: None,
                 });
                 i
             };
             let file = &mut index.files[i];
-            file.change |= change;
+            if change {
+                file.newest_change.get_or_insert(message);
+            }
             // An inline link and a tool path in the same message are one
             // stop. Only that message may supply its missing line/column.
             let at = *seen.entry((i, message)).or_insert_with(|| {
@@ -196,6 +213,57 @@ impl Index {
     }
 }
 
+const MAX_SELECTED: usize = 32;
+const REVIEW: &str = "请只读审查以下位置涉及的改动，重点检查正确性、回归风险和缺失的测试。按严重程度列出有依据的问题，注明文件、行号和触发条件。若未发现问题，请说明剩余风险。不要修改文件。";
+
+// Store the exact source, not a cursor or a row index. A new mention must
+// never redirect an already checked reference, even while the menu is closed.
+#[derive(Default)]
+struct Selection(Vec<(String, Mention)>);
+
+impl Selection {
+    fn position(&self, path: &str) -> Option<usize> {
+        self.0.iter().position(|(p, _)| p == path)
+    }
+
+    fn add(&mut self, file: &mut File) {
+        if self.0.len() < MAX_SELECTED && self.position(&file.path).is_none() {
+            file.selected = Some(file.current().message);
+            self.0.push((file.path.clone(), file.current().clone()));
+        }
+    }
+
+    fn reconcile(&mut self, index: &Index) {
+        self.0.retain(|(path, source)| {
+            index
+                .files
+                .iter()
+                .any(|f| &f.path == path && f.current() == source)
+        });
+    }
+
+    fn draft(&self, review: bool) -> String {
+        let mut text = String::new();
+        if review && !self.0.is_empty() {
+            text.push_str(REVIEW);
+            text.push('\n');
+        }
+        for (path, source) in &self.0 {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str("- ");
+            text.push_str(path);
+            text.push_str(&source.location);
+        }
+        text
+    }
+}
+
+const CHANGES: u32 = 1;
+const LAST_TURN: u32 = 2;
+const PICKED: u32 = 3;
+
 pub(super) struct FileMenu {
     project: PathBuf,
     find: Rc<MessageFind>,
@@ -206,6 +274,9 @@ pub(super) struct FileMenu {
     filter: gtk::SearchEntry,
     summary: gtk::Label,
     list: gtk::Box,
+    scope: gtk::DropDown,
+    actions: gtk::Box,
+    selection: RefCell<Selection>,
     index: RefCell<Index>,
 }
 
@@ -229,7 +300,13 @@ impl FileMenu {
         let filter = gtk::SearchEntry::new();
         filter.set_placeholder_text(Some("按项目相对路径筛选…"));
         filter.update_property(&[gtk::accessible::Property::Label("筛选会话文件")]);
-        body.append(&filter);
+        let search = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        filter.set_hexpand(true);
+        let scope = gtk::DropDown::from_strings(&["全部", "变更记录", "本轮变更", "已选位置"]);
+        scope.update_property(&[gtk::accessible::Property::Label("会话文件范围")]);
+        search.append(&filter);
+        search.append(&scope);
+        body.append(&search);
         let summary = chrome_label("");
         summary.set_accessible_role(gtk::AccessibleRole::Status);
         body.append(&summary);
@@ -241,6 +318,8 @@ impl FileMenu {
             .child(&list)
             .build();
         body.append(&scroll);
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        body.append(&actions);
         popup.set_child(Some(&body));
         button.set_popover(Some(&popup));
         super::restore_input_after_popup(&button, &popup);
@@ -255,13 +334,20 @@ impl FileMenu {
             filter,
             summary,
             list,
+            scope,
+            actions,
+            selection: RefCell::default(),
             index: RefCell::default(),
         });
         let weak = Rc::downgrade(&files);
         popup.connect_show(move |_| {
             let Some(files) = weak.upgrade() else { return };
             files.update();
-            files.filter.grab_focus();
+            if files.scope.selected() == PICKED {
+                files.scope.grab_focus();
+            } else {
+                files.filter.grab_focus();
+            }
         });
         let close = files.button.downgrade();
         files.filter.connect_stop_search(move |_| {
@@ -277,12 +363,24 @@ impl FileMenu {
                     files.populate();
                 }
             });
+        let weak = Rc::downgrade(&files);
+        files.scope.connect_selected_notify(move |scope| {
+            if let Some(files) = weak.upgrade() {
+                files.filter.set_sensitive(scope.selected() != PICKED);
+                if files.button.is_active() {
+                    files.populate();
+                }
+            }
+        });
         files
     }
 
     pub(super) fn reset(&self) {
         self.button.popdown();
         self.index.take();
+        self.selection.take();
+        self.scope.set_selected(0);
+        self.clear_actions();
         self.filter.set_text("");
         self.clear();
     }
@@ -297,6 +395,7 @@ impl FileMenu {
         let mut index = Index::collect(&self.project, &self.find.rows.borrow());
         index.restore_choices(&self.index.borrow());
         if *self.index.borrow() != index || self.summary.text().is_empty() {
+            self.selection.borrow_mut().reconcile(&index);
             *self.index.borrow_mut() = index;
             self.populate();
         }
@@ -355,38 +454,169 @@ impl FileMenu {
                 if !files.button.is_active() || !button.is_ancestor(&files.list) {
                     return;
                 }
+                if !button.is_sensitive() {
+                    return;
+                }
                 let mut index = files.index.borrow_mut();
                 if let Some(file) = index.files.get_mut(i) {
                     file.step(delta);
                     show(file);
                 }
+                drop(index);
+                files.update_actions();
             });
         }
         picker
     }
 
+    fn matches(&self, index: &Index) -> Vec<usize> {
+        let query = self.filter.text().trim().to_lowercase();
+        let scope = self.scope.selected();
+        let selection = self.selection.borrow();
+        // Inspect the whole batch even if a path filter hid earlier choices.
+        let mut matches = Vec::new();
+        for (i, file) in index.files.iter().enumerate() {
+            let in_scope = match scope {
+                CHANGES => file.newest_change.is_some(),
+                LAST_TURN => file
+                    .newest_change
+                    .is_some_and(|id| index.last_turn_changes.contains(&id)),
+                PICKED => selection.position(&file.path).is_some(),
+                _ => true,
+            };
+            if in_scope
+                && (scope == PICKED
+                    || query.is_empty()
+                    || file.path.to_lowercase().contains(&query))
+            {
+                matches.push(i);
+            }
+        }
+        if scope == PICKED {
+            matches.sort_by_key(|&i| selection.position(&index.files[i].path));
+        }
+        matches
+    }
+
+    fn clear_actions(&self) {
+        while let Some(child) = self.actions.first_child() {
+            self.actions.remove(&child);
+        }
+    }
+
+    // Retire delayed keyboard activations along with the selection or
+    // visible results that the user saw when pressing the button.
+    fn update_actions(self: &Rc<Self>) {
+        self.clear_actions();
+        let selection = self.selection.borrow();
+        let count = selection.0.len();
+        let status = chrome_label(&format!("已选 {count}/{MAX_SELECTED}"));
+        status.set_accessible_role(gtk::AccessibleRole::Status);
+        status.set_wrap(false);
+        status.set_width_chars(8);
+        self.actions.append(&status);
+        let index = self.index.borrow();
+        let available = self
+            .matches(&index)
+            .into_iter()
+            .take(PAGE)
+            .filter(|&i| selection.position(&index.files[i].path).is_none())
+            .take(MAX_SELECTED - count)
+            .count();
+        for (label, tip) in [
+            (
+                "选本页",
+                format!("按显示顺序再选 {available} 个，最多 {MAX_SELECTED} 个"),
+            ),
+            ("清空", "取消全部选择，保留草稿".into()),
+            (
+                "插入所选",
+                "把所有已选位置按选择顺序追加到草稿，包含筛选外的文件".into(),
+            ),
+            (
+                "审查草稿",
+                format!("{REVIEW}（追加全部已选位置，不自动发送或更改权限）"),
+            ),
+        ] {
+            let button = gtk::Button::with_label(label);
+            button.add_css_class("codex-chip");
+            button.set_tooltip_text(Some(&tip));
+            match label {
+                "选本页" => button.set_sensitive(available > 0),
+                "清空" => button.set_sensitive(count > 0),
+                _ if count == 0 => button.set_sensitive(false),
+                _ => {
+                    self.editor
+                        .bind_property("editable", &button, "sensitive")
+                        .sync_create()
+                        .build();
+                }
+            }
+            let weak = Rc::downgrade(self);
+            button.connect_clicked(move |button| {
+                let Some(files) = weak.upgrade() else { return };
+                if !files.button.is_active()
+                    || !button.is_ancestor(&files.actions)
+                    || !button.is_sensitive()
+                {
+                    return;
+                }
+                match label {
+                    "选本页" => {
+                        let mut index = files.index.borrow_mut();
+                        let visible = files.matches(&index);
+                        let mut selection = files.selection.borrow_mut();
+                        for i in visible.into_iter().take(PAGE) {
+                            selection.add(&mut index.files[i]);
+                        }
+                    }
+                    "清空" => {
+                        files.selection.take();
+                    }
+                    _ => {
+                        let text = files.selection.borrow().draft(label == "审查草稿");
+                        files.button.popdown();
+                        if append_draft_text(&files.editor, &files.overflow, &text, false) {
+                            files.selection.take();
+                            files.clear();
+                            files.clear_actions();
+                            if files.scope.selected() == PICKED {
+                                files.scope.set_selected(0);
+                            }
+                        }
+                        return;
+                    }
+                }
+                files.populate();
+            });
+            self.actions.append(&button);
+        }
+    }
+
     fn populate(self: &Rc<Self>) {
         self.clear();
         let index = self.index.borrow();
-        let query = self.filter.text().trim().to_lowercase();
-        let mut count = 0;
-        for (i, file) in index.files.iter().enumerate() {
-            if !query.is_empty() && !file.path.to_lowercase().contains(&query) {
-                continue;
-            }
-            count += 1;
-            if count > PAGE {
-                continue;
-            }
+        let matches = self.matches(&index);
+        let count = matches.len();
+        for i in matches.into_iter().take(PAGE) {
+            let file = &index.files[i];
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
             let info = gtk::Box::new(gtk::Orientation::Vertical, 2);
             let title = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-            let name = chrome_label(&file.path);
+            let check = gtk::CheckButton::new();
+            check.set_active(self.selection.borrow().position(&file.path).is_some());
+            check.set_tooltip_text(Some("选中后锁定当前引用，取消勾选可换到其他位置"));
+            check.update_property(&[gtk::accessible::Property::Label(&format!(
+                "选择 {}",
+                file.path
+            ))]);
+            title.append(&check);
+            let name = chrome_label(&format!("{}{}", file.path, file.current().location));
             name.set_wrap(false);
             name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
             name.set_tooltip_text(Some(&format!("{}{}", file.path, file.current().location)));
             title.append(&name);
-            if file.change {
+            if file.newest_change.is_some() {
                 let badge = gtk::Label::new(Some("变更记录"));
                 badge.add_css_class("codex-badge");
                 badge.set_tooltip_text(Some("Codex 报告了文件变更，未核实磁盘状态"));
@@ -394,8 +624,42 @@ impl FileMenu {
             }
             info.append(&title);
             if file.mentions.len() > 1 {
-                info.append(&self.picker(i, file, &name));
+                let picker = self.picker(i, file, &name);
+                check
+                    .bind_property("active", &picker, "sensitive")
+                    .invert_boolean()
+                    .sync_create()
+                    .build();
+                info.append(&picker);
             }
+            let weak = Rc::downgrade(self);
+            check.connect_toggled(move |check| {
+                let Some(files) = weak.upgrade() else { return };
+                if !files.button.is_active() || !check.is_ancestor(&files.list) {
+                    return;
+                }
+                let mut index = files.index.borrow_mut();
+                let file = &mut index.files[i];
+                let mut selection = files.selection.borrow_mut();
+                if check.is_active() {
+                    if selection.0.len() == MAX_SELECTED {
+                        drop(selection);
+                        drop(index);
+                        check.set_active(false);
+                        return;
+                    }
+                    selection.add(file);
+                } else if let Some(n) = selection.position(&file.path) {
+                    selection.0.remove(n);
+                }
+                drop(selection);
+                drop(index);
+                if files.scope.selected() == PICKED {
+                    files.populate();
+                } else {
+                    files.update_actions();
+                }
+            });
             row.append(&info);
             for (label, tip) in [
                 ("预览", "确认后预览本地文件"),
@@ -436,7 +700,7 @@ impl FileMenu {
                             }
                         }
                         "插入" => {
-                            append_draft_text(&files.editor, &files.overflow, &file.path, false)
+                            append_draft_text(&files.editor, &files.overflow, &file.path, false);
                         }
                         _ => files.find.locate_reference(file.current().message),
                     }
@@ -447,10 +711,16 @@ impl FileMenu {
         }
         let mut status = if index.files.is_empty() {
             "已加载的消息中还没有项目文件引用".to_owned()
+        } else if self.scope.selected() == PICKED && self.selection.borrow().0.is_empty() {
+            "勾选文件即可锁定当前行列位置".to_owned()
+        } else if self.scope.selected() == LAST_TURN && count == 0 {
+            "最近一次已确认的提问后没有匹配的文件变更记录".to_owned()
         } else if count == 0 {
             "没有匹配的路径，请调整筛选条件".to_owned()
         } else if count > PAGE {
             format!("匹配 {count} 个，仅显示前 {PAGE} 个，请缩小范围")
+        } else if self.scope.selected() == PICKED {
+            format!("显示 {count} 个位置 · 按选择顺序")
         } else {
             format!("共 {count} 个文件引用 · 最近提及优先")
         };
@@ -458,6 +728,7 @@ impl FileMenu {
             status.push_str(&format!(" · 最近 {MAX_FILES} 个文件"));
         }
         self.summary.set_text(&status);
+        self.update_actions();
     }
 }
 
@@ -465,7 +736,6 @@ impl FileMenu {
 mod tests {
     use super::*;
     use jterm_core::codex_ide::Entry;
-    use std::collections::HashSet;
     const ROOT: &str = "/nonexistent/project";
 
     #[test]
@@ -537,14 +807,14 @@ mod tests {
         assert!(index.truncated);
         let file = &index.files[0];
         assert_eq!(file.path, "a.rs");
-        assert!(file.change);
+        assert_eq!(file.newest_change, Some(10));
         assert_eq!(file.mentions.len(), 3);
         assert_eq!(file.mentions[0].location, ":1");
         assert_eq!(file.mentions[1].location, ":5:4");
         assert_eq!(file.current().message, 3);
         assert!(file.current().location.is_empty());
         assert_eq!(index.files[1].path, "b.md");
-        assert!(!index.files[1].change);
+        assert!(index.files[1].newest_change.is_none());
     }
 
     #[test]
@@ -569,7 +839,7 @@ mod tests {
             a.mentions.iter().map(|m| m.message).collect::<Vec<_>>(),
             [91, 4, 6]
         );
-        assert!(a.change && a.current().location.is_empty());
+        assert!(a.newest_change == Some(4) && a.current().location.is_empty());
         assert_eq!(a.current().message, 6);
         old.files[0].step(-1);
         old.files[0].step(-1);
@@ -587,6 +857,57 @@ mod tests {
         assert_eq!(trimmed.files[1].selected, None);
         assert_eq!(trimmed.files[1].current().message, 6);
         assert!(trimmed.files[1].current().location.is_empty());
+    }
+
+    #[test]
+    fn batch_is_bounded_ordered_and_never_follows_a_replaced_location() {
+        let project = Path::new(ROOT);
+        let mut selection = Selection::default();
+        assert!(selection.draft(true).is_empty());
+        let mut source = Index::from_mentions(
+            project,
+            [
+                (6, "src/测试.rs:9:4", true),
+                (2, "b.md", false),
+                (91, "src/测试.rs:1", false),
+            ]
+            .into_iter(),
+        );
+        selection.add(&mut source.files[1]);
+        selection.add(&mut source.files[0]);
+        selection.add(&mut source.files[1]);
+        let expected = "- b.md\n- src/测试.rs:9:4";
+        assert_eq!(selection.draft(false), expected);
+        assert_eq!(selection.draft(true), format!("{REVIEW}\n\n{expected}"));
+
+        let mut updated = |mentions: &[(u64, &str, bool)]| {
+            let mut index = Index::from_mentions(project, mentions.iter().copied());
+            index.restore_choices(&source);
+            selection.reconcile(&index);
+            selection.draft(false)
+        };
+        assert_eq!(
+            updated(&[
+                (1, "src/测试.rs:32", false),
+                (6, "src/测试.rs:9:4", true),
+                (2, "b.md", false)
+            ]),
+            expected
+        );
+        assert_eq!(
+            updated(&[(6, "src/测试.rs:9:5", true), (2, "b.md", false)]),
+            "- b.md"
+        );
+        assert!(updated(&[(3, "b.md", false)]).is_empty());
+
+        let names: Vec<_> = (0..PAGE).map(|i| format!("item{i}.rs")).collect();
+        let mut page =
+            Index::from_mentions(project, names.iter().map(|name| (1, name.as_str(), false)));
+        for file in &mut page.files {
+            selection.add(file);
+        }
+        assert_eq!(selection.0.len(), MAX_SELECTED);
+        assert_eq!(selection.draft(false).lines().last(), Some("- item31.rs"));
     }
 
     #[test]
@@ -667,8 +988,8 @@ mod tests {
         removed.emit_clicked();
         assert_eq!(text(), "draft ");
         assert_eq!(menu.list.first_child(), menu.list.last_child());
-        assert!(menu.index.borrow().files[1].change);
-        assert!(!menu.index.borrow().files[0].change);
+        assert_eq!(menu.index.borrow().files[1].newest_change, Some(8));
+        assert!(menu.index.borrow().files[0].newest_change.is_none());
         assert!(opened.borrow().is_empty());
         action(2).emit_clicked();
         assert_eq!(
@@ -745,11 +1066,97 @@ mod tests {
         assert!(menu.summary.text().contains("没有匹配"));
         stale.emit_clicked();
         assert_eq!(text(), "draft \n\na.rs");
+        // A batch spans filters. Stale actions cannot append a replacement,
+        // failed edits preserve the selection, and success is a single undo.
+        entries[0].paths = vec!["a.rs:5:2".into()];
+        apply(&entries);
+        let check = || {
+            info()
+                .first_child()
+                .unwrap()
+                .first_child()
+                .and_downcast::<gtk::CheckButton>()
+                .unwrap()
+        };
+        let batch = |index: i32| {
+            let mut action = menu.actions.last_child().unwrap();
+            for _ in 0..index {
+                action = action.prev_sibling().unwrap();
+            }
+            action.downcast::<gtk::Button>().unwrap()
+        };
+        check().set_active(true);
+        let obsolete = batch(0);
+        menu.filter.set_text("");
+        menu.scope.set_selected(1);
+        assert_eq!(menu.list.first_child(), menu.list.last_child());
+        menu.scope.set_selected(0);
+        batch(3).emit_clicked();
+        assert_eq!(
+            menu.selection.borrow().draft(false),
+            "- a.rs:5:2\n- related.md"
+        );
+        obsolete.emit_clicked();
+        assert_eq!(text(), "draft \n\na.rs");
+        menu.filter.set_text("related");
+        menu.scope.set_selected(PICKED);
+        assert!(!menu.filter.is_sensitive());
+        assert_ne!(menu.list.first_child(), menu.list.last_child());
+        assert!(check().is_active());
+        editor.set_editable(false);
+        assert!(!batch(0).is_sensitive() && !batch(1).is_sensitive());
+        editor.set_editable(true);
+        buffer.set_text(&"a".repeat(128 * 1024));
+        batch(0).emit_clicked();
+        assert_eq!(text().len(), 128 * 1024);
+        assert_eq!(menu.selection.borrow().0.len(), 2);
+        buffer.set_text("draft");
+        menu.button.popup();
+        batch(0).emit_clicked();
+        assert_eq!(
+            text(),
+            format!("draft\n\n{REVIEW}\n\n- a.rs:5:2\n- related.md")
+        );
+        assert!(menu.selection.borrow().0.is_empty());
+        buffer.undo();
+        assert_eq!(text(), "draft");
+        menu.button.popup();
+        menu.filter.set_text("");
+        batch(3).emit_clicked();
+        let obsolete = batch(1);
+        entries[0].paths = vec!["a.rs:6:2".into()];
+        apply(&entries);
+        assert_eq!(menu.selection.borrow().draft(false), "- related.md");
+        obsolete.emit_clicked();
+        assert_eq!(text(), "draft");
         menu.reset();
+        assert!(menu.selection.borrow().0.is_empty());
         apply(&[]);
         menu.button.popup();
         assert!(menu.filter.text().is_empty());
         assert!(menu.summary.text().contains("还没有"));
+        // Last-turn membership follows transcript order, including an
+        // earlier page with larger ids and a pending question at the end.
+        menu.scope.set_selected(LAST_TURN);
+        let mut question = entries[1].clone();
+        question.id = 73;
+        let mut earlier = entries[0].clone();
+        earlier.id = 94;
+        earlier.paths = vec!["older.rs".into()];
+        apply(&entries);
+        assert!(menu.list.first_child().is_none());
+        entries.insert(0, question.clone());
+        entries.insert(0, earlier);
+        apply(&entries);
+        batch(3).emit_clicked();
+        assert_eq!(menu.selection.borrow().draft(false), "- a.rs:6:2");
+        question.id = 77;
+        entries.push(question);
+        apply(&entries);
+        assert!(menu.list.first_child().is_none());
+        menu.scope.set_selected(PICKED);
+        batch(1).emit_clicked();
+        assert_eq!(text(), "draft\n\n- a.rs:6:2");
         assert_eq!(opened.borrow().len(), 2);
         window.close();
     }
