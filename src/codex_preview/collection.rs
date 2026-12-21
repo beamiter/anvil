@@ -1,24 +1,45 @@
 //! An in-memory collection owned by one terminal. New excerpts are staged
 //! by the path transaction and admitted only after its restore was accepted.
-use super::{source, Action, Feedback, Lines, Preview, Target};
+use super::{reference, source, Action, Feedback, Lines, Preview, Target};
 use std::{collections::HashMap, fmt, path::PathBuf};
 
 const MAX_ITEMS: usize = 8;
 const MAX_BYTES: usize = 64 * 1024;
 const EMPTY: &str = "No excerpts. Press a to add visible code.";
-const STALE: &str =
-    "Source changed or unavailable. Re-add the range or clear with z. Nothing copied.";
-const STATUS: [&str; MAX_ITEMS + 1] = [
-    "Collection cleared",
-    "1/8 excerpts · w Copy all · u Undo · z Clear",
-    "2/8 excerpts · w Copy all · u Undo · z Clear",
-    "3/8 excerpts · w Copy all · u Undo · z Clear",
-    "4/8 excerpts · w Copy all · u Undo · z Clear",
-    "5/8 excerpts · w Copy all · u Undo · z Clear",
-    "6/8 excerpts · w Copy all · u Undo · z Clear",
-    "7/8 excerpts · w Copy all · u Undo · z Clear",
-    "8/8 excerpts · w Copy all · u Undo · z Clear",
-];
+// The WebView receives only fixed notices. The slot number identifies the
+// first problem in collection order without exposing file or source text.
+macro_rules! numbered {
+    ($before:literal, $after:literal) => {
+        [
+            concat!($before, "1", $after),
+            concat!($before, "2", $after),
+            concat!($before, "3", $after),
+            concat!($before, "4", $after),
+            concat!($before, "5", $after),
+            concat!($before, "6", $after),
+            concat!($before, "7", $after),
+            concat!($before, "8", $after),
+        ]
+    };
+}
+
+const STATUS: [&str; MAX_ITEMS] = numbered!(
+    "",
+    "/8 collected · i Check · w Copy all · l Links only · u Remove last"
+);
+const VERIFIED: [&str; MAX_ITEMS] = numbered!(
+    "All verified · ",
+    "/8 collected · w Copy all · l Links only"
+);
+const STALE: [&str; MAX_ITEMS] = numbered!(
+    "Excerpt ",
+    " changed or unavailable. Re-add it or press g to drop all stale excerpts."
+);
+const KEPT: [&str; MAX_ITEMS] = numbered!(
+    "Dropped stale excerpts · ",
+    "/8 left · w Copy all · l Links only"
+);
+const CLEARED: &str = "Collection cleared";
 
 // A shell can start several successive Codex processes on the same PTY.
 // Check Linux process start time as well as the reusable process group ID.
@@ -95,15 +116,17 @@ impl Collection {
             }
         }
         match preview.action {
-            Action::Bundle => Some(self.bundle()),
-            Action::Undo => Some(Feedback::Notice(if self.items.pop().is_some() {
-                STATUS[self.items.len()]
-            } else {
-                EMPTY
+            Action::Bundle | Action::Links | Action::Check | Action::Prune => {
+                Some(self.checked(preview.action))
+            }
+            Action::Undo => Some(Feedback::Notice(match self.items.pop() {
+                None => EMPTY,
+                Some(_) if self.items.is_empty() => CLEARED,
+                Some(_) => STATUS[self.items.len() - 1],
             })),
             Action::Clear => {
                 self.items.clear();
-                Some(Feedback::Notice(STATUS[0]))
+                Some(Feedback::Notice(CLEARED))
             }
             _ => preview.notice().map(Feedback::Notice),
         }
@@ -142,18 +165,15 @@ impl Collection {
             return "Updated the collected range. Press w to copy all.";
         }
         self.items.push(excerpt);
-        STATUS[self.items.len()]
+        STATUS[self.items.len() - 1]
     }
 
-    fn bundle(&self) -> Feedback {
-        if self.items.is_empty() {
-            return Feedback::Notice(EMPTY);
-        }
-        // Recheck only explicitly collected lines. Read each file once, even
-        // if several nonadjacent excerpts came from it. No partial writes.
+    // Each gesture sees one snapshot per file, even for nonadjacent ranges.
+    // Check again on prune: a file may have recovered since the last warning.
+    fn stale_indices(&self) -> Vec<usize> {
         let mut sources = HashMap::new();
-        let mut text = String::new();
-        for item in &self.items {
+        let mut stale = Vec::new();
+        for (index, item) in self.items.iter().enumerate() {
             let file = sources
                 .entry(&item.path)
                 .or_insert_with(|| source::read_source(&item.path));
@@ -163,17 +183,59 @@ impl Collection {
                 .as_ref()
                 != Some(&item.markdown)
             {
-                return Feedback::Notice(STALE);
+                stale.push(index);
             }
-            if !text.is_empty() {
-                text.push_str("\n\n");
+        }
+        stale
+    }
+
+    fn checked(&mut self, action: Action) -> Feedback {
+        if self.items.is_empty() {
+            return Feedback::Notice(EMPTY);
+        }
+        let stale = self.stale_indices();
+        if let Some(&first) = stale.first() {
+            if action != Action::Prune {
+                return Feedback::Notice(STALE[first]);
             }
-            text.push_str(&item.markdown);
+            for index in stale.into_iter().rev() {
+                self.items.remove(index);
+            }
+            return Feedback::Notice(if self.items.is_empty() {
+                "All excerpts were stale. Collection cleared."
+            } else {
+                KEPT[self.items.len() - 1]
+            });
         }
-        Feedback::Copy {
-            text,
-            message: "Collected Markdown copied · z Clear",
-        }
+
+        // Build the clipboard payload only after every range passed. Construct
+        // links from path and lines, never by slicing the stored source text.
+        let mut text = String::new();
+        let message = match action {
+            Action::Bundle => {
+                for item in &self.items {
+                    if !text.is_empty() {
+                        text.push_str("\n\n");
+                    }
+                    text.push_str(&item.markdown);
+                }
+                "Collected Markdown copied · z Clear"
+            }
+            Action::Links => {
+                for item in &self.items {
+                    let Some(link) = reference(&item.path, Some(item.lines)) else {
+                        return Feedback::Notice("Cannot format all links. Nothing copied.");
+                    };
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(&link);
+                }
+                "Collected links copied without code · z Clear"
+            }
+            _ => return Feedback::Notice(VERIFIED[self.items.len() - 1]),
+        };
+        Feedback::Copy { text, message }
     }
 }
 
@@ -213,7 +275,7 @@ mod tests {
         ]
         .join("\n\n");
         for _ in 0..2 {
-            let Feedback::Copy { text, .. } = items.bundle() else {
+            let Feedback::Copy { text, .. } = items.checked(Action::Bundle) else {
                 panic!()
             };
             assert_eq!(text, expected);
@@ -221,13 +283,59 @@ mod tests {
         // A single stale item invalidates the whole bundle. Re-adding
         // that same range refreshes its slot without losing the others.
         items.items[0].markdown.push('!');
-        assert_eq!(items.bundle(), Feedback::Notice(STALE));
+        assert_eq!(items.checked(Action::Bundle), Feedback::Notice(STALE[0]));
         items.add(sample(&file, 2));
-        let Feedback::Copy { text, .. } = items.bundle() else {
+        let Feedback::Copy { text, .. } = items.checked(Action::Bundle) else {
             panic!()
         };
         assert_eq!(text, expected);
         assert!(!format!("{items:?}").contains("collection.rs"));
+    }
+
+    #[test]
+    fn stale_slots_block_both_formats_and_pruning_preserves_valid_ranges_in_order() {
+        let file = Path::new(file!()).canonicalize().unwrap();
+        let other = file.with_file_name("source.rs");
+        let mut items = Collection::default();
+        items.add(sample(&file, 1));
+        items.add(sample(&file, 3));
+        items.add(sample(&other, 1));
+        items.add(sample(&file, 2));
+        items.items[1].markdown.push('!');
+        items.items[3].path = file.join("unreadable");
+        for action in [Action::Check, Action::Bundle, Action::Links] {
+            assert_eq!(items.checked(action), Feedback::Notice(STALE[1]));
+            assert_eq!(items.items.len(), 4);
+        }
+        assert_eq!(items.checked(Action::Prune), Feedback::Notice(KEPT[1]));
+        assert_eq!(items.items, [sample(&file, 1), sample(&other, 1)]);
+        assert_eq!(items.checked(Action::Check), Feedback::Notice(VERIFIED[1]));
+        let Feedback::Copy { text, .. } = items.checked(Action::Links) else {
+            panic!()
+        };
+        let links = [&file, &other].map(|path| reference(path, Some(Lines::single(1))).unwrap());
+        assert_eq!(text, links.join("\n"));
+        assert!(matches!(
+            items.checked(Action::Bundle),
+            Feedback::Copy { .. }
+        ));
+    }
+
+    #[test]
+    fn prune_rechecks_recovered_sources_and_can_empty_the_collection() {
+        let file = Path::new(file!()).canonicalize().unwrap();
+        let mut items = Collection::default();
+        items.add(sample(&file, 1));
+        items.items[0].markdown.push('!');
+        assert_eq!(items.checked(Action::Check), Feedback::Notice(STALE[0]));
+        items.items[0].markdown.pop();
+        assert_eq!(items.checked(Action::Prune), Feedback::Notice(VERIFIED[0]));
+        assert_eq!(items.items, [sample(&file, 1)]);
+        items.items[0].markdown.push('!');
+        assert!(matches!(items.checked(Action::Prune), Feedback::Notice(_)));
+        for action in [Action::Check, Action::Prune, Action::Bundle, Action::Links] {
+            assert_eq!(items.checked(action), Feedback::Notice(EMPTY));
+        }
     }
 
     #[test]
@@ -237,14 +345,14 @@ mod tests {
         for n in 1..=MAX_ITEMS as u32 {
             items.add(sample(&file, n));
         }
-        let full = items.bundle();
+        let full = items.checked(Action::Bundle);
         assert!(matches!(full, Feedback::Copy { .. }));
         items.add(sample(&file, MAX_ITEMS as u32 + 1));
-        assert_eq!(items.bundle(), full);
+        assert_eq!(items.checked(Action::Bundle), full);
         let mut huge = sample(&file, 1);
         huge.markdown = "x".repeat(MAX_BYTES);
         items.add(huge);
-        assert_eq!(items.bundle(), full);
+        assert_eq!(items.checked(Action::Bundle), full);
     }
 
     #[test]

@@ -19,6 +19,9 @@ pub(crate) enum Action {
     Help,
     Add,
     Bundle,
+    Links,
+    Check,
+    Prune,
     Undo,
     Clear,
     Tool(Tool),
@@ -41,6 +44,9 @@ impl Action {
             'h' => Some(Self::Help),
             'a' => Some(Self::Add),
             'w' => Some(Self::Bundle),
+            'l' => Some(Self::Links),
+            'i' => Some(Self::Check),
+            'g' => Some(Self::Prune),
             'u' => Some(Self::Undo),
             'z' => Some(Self::Clear),
             'v' => Some(Self::Tool(Tool::Actions)),
@@ -50,6 +56,19 @@ impl Action {
             'd' => Some(Self::Tool(Tool::Diff)),
             _ => None,
         }
+    }
+
+    fn local_only(self) -> bool {
+        matches!(
+            self,
+            Self::Help
+                | Self::Bundle
+                | Self::Links
+                | Self::Check
+                | Self::Prune
+                | Self::Undo
+                | Self::Clear
+        )
     }
 }
 
@@ -492,10 +511,15 @@ impl Preview {
         }
         let foreground = foreground_codex(pid)?;
         let body = Body {
-            rows: source
-                .iter()
-                .map(|row| panel(row, divider).unwrap_or_default().to_owned())
-                .collect(),
+            // Local shortcuts only need the already verified sidebar focus.
+            rows: if action.local_only() {
+                Vec::new()
+            } else {
+                source
+                    .iter()
+                    .map(|row| panel(row, divider).unwrap_or_default().to_owned())
+                    .collect()
+            },
             highlight,
         };
         Some(Self {
@@ -573,12 +597,7 @@ fn path_view(rows: &[&str], divider: Option<usize>) -> Option<PathBuf> {
 }
 
 fn target(path: PathBuf, action: Action, location: Option<&Location>) -> Option<Target> {
-    if matches!(
-        action,
-        Action::Help | Action::Bundle | Action::Undo | Action::Clear | Action::Add
-    ) || !path.is_absolute()
-        || !path.is_file()
-    {
+    if action.local_only() || action == Action::Add || !path.is_absolute() || !path.is_file() {
         return None;
     }
     if action == Action::Folder {
@@ -741,6 +760,9 @@ mod tests {
         for (key, action) in [
             ('a', Action::Add),
             ('w', Action::Bundle),
+            ('l', Action::Links),
+            ('i', Action::Check),
+            ('g', Action::Prune),
             ('u', Action::Undo),
             ('z', Action::Clear),
         ] {

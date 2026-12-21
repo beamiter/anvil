@@ -29,7 +29,11 @@ pub(super) struct Location {
 impl Preview {
     pub(crate) fn notice(&self) -> Option<&'static str> {
         match self.action {
-            Action::Help => Some("a Add · w Copy all · u Undo · z Clear · x Quote · r Code · y Link · e Edit · o Open · f Folder · v Actions · t Tree · s Files · b Blame · d Diff"),
+            Action::Help => Some(concat!(
+                "a Add · i Check · w Copy all · l Links only · g Drop stale · u Remove last · z Clear\n",
+                "x Quote · r Code · y Link · e Edit · o Open · f Folder\n",
+                "v Actions · t Tree · s Files · b Blame · d Diff",
+            )),
             Action::Quote | Action::Raw | Action::Add if self.location.is_none() =>
                 Some("Show highlighted code or widen the preview to show line numbers."),
             _ => None,
@@ -41,10 +45,7 @@ impl Preview {
         let Some(Body { rows, highlight }) = self.body.take() else {
             return false;
         };
-        if matches!(
-            self.action,
-            Action::Help | Action::Bundle | Action::Undo | Action::Clear
-        ) {
+        if self.action.local_only() {
             return true;
         }
         let left = self.divider.map_or(1, |x| x + 2);
@@ -478,6 +479,14 @@ mod tests {
             }
             items.add(excerpt);
         }
+        for action in [Action::Check, Action::Prune] {
+            assert!(matches!(local(&mut items, action), Feedback::Notice(_)));
+        }
+        let Feedback::Copy { text, .. } = local(&mut items, Action::Links) else {
+            panic!()
+        };
+        assert_eq!(text.lines().count(), 2);
+        assert!(text.contains("#L1)\n") && text.ends_with("#L2)"));
         let Feedback::Copy { text, .. } = local(&mut items, Action::Bundle) else {
             panic!()
         };
