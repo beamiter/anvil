@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 #[path = "codex_preview/motion.rs"]
 mod motion;
-use motion::{Band, Travel};
+use motion::{Band, Columns, Travel};
 
 struct Gesture {
     deadline: i64,
@@ -17,7 +17,7 @@ struct Gesture {
     initial_height: i32,
     before: glib::GString,
     size: (i32, i32),
-    travel: Option<Travel<gsk::RenderNode>>,
+    travel: Vec<Travel<gsk::RenderNode>>,
 }
 
 mod imp {
@@ -104,18 +104,28 @@ mod imp {
                     }
                 }
             }
-            let mut animated = false;
-            if let Some(travel) = &gesture.travel {
-                let remaining = travel.remaining(now).round() as i32;
-                if remaining != 0 {
-                    super::draw(out, &current, travel, remaining, obj.width(), obj.height());
-                    animated = true;
-                } else {
-                    gesture.travel = None;
-                }
+            // Mixed font fallback can give successive paragraphs different
+            // heights. Paint each uniform run once and keep intervening rows
+            // (plus all UI outside the moving area) on the newest frame.
+            gesture
+                .travel
+                .retain(|motion| motion.remaining(now).round() != 0.);
+            let mut fixed_top = 0;
+            for motion in &gesture.travel {
+                super::stationary(out, &current, fixed_top, motion.band.top, obj.width());
+                super::draw(
+                    out,
+                    &current,
+                    motion,
+                    motion.remaining(now).round() as i32,
+                    obj.width(),
+                );
+                fixed_top = motion.band.bottom;
             }
-            if !animated {
+            if fixed_top == 0 {
                 out.append_node(&current);
+            } else {
+                super::stationary(out, &current, fixed_top, obj.height(), obj.width());
             }
             self.last.replace(Some(current));
             self.gesture.replace(Some(gesture));
@@ -140,7 +150,7 @@ impl Gesture {
         // A fallback font can enlarge the grid for one or two frames.
         // Never wait indefinitely for a fit that GTK cannot provide.
         let height = content_height(view);
-        now - start >= 80_000
+        now - start >= 125_000
             || height <= self.initial_height + 1
             || height <= view.visible_rect().height() + 1
     }
@@ -157,24 +167,35 @@ impl Gesture {
             return;
         }
         let old = std::mem::replace(&mut self.before, text);
-        let travel = self.travel.take();
+        let mut prior = std::mem::take(&mut self.travel);
         let Some(previous) = previous else { return };
-        let Some(shift) = motion::detect(old.as_str(), self.before.as_str(), self.direction) else {
+        let Some((shift, columns)) = motion::detect_columns(
+            old.as_str(),
+            self.before.as_str(),
+            self.direction,
+            jterm_core::char_width::cached_char_width,
+        ) else {
             return;
         };
-        // GTK may pad CJK rows or round a scaled font differently. Only
-        // translate a run with a uniform, measured paragraph stride.
-        let Some(band) = layout(view, clip, shift.band) else {
+        let Some(bands) = layout(view, clip, shift.band, columns, &self.before) else {
             return;
         };
-        let (region, stride) = band;
-        self.travel = Some(Travel::advance(
-            travel,
-            region,
-            shift.rows * stride,
-            now,
-            previous,
-        ));
+        for (region, stride) in bands {
+            if region.bottom - region.top <= shift.rows.abs() * stride {
+                continue;
+            }
+            let old_motion = prior
+                .iter()
+                .position(|t| t.band == region)
+                .map(|i| prior.swap_remove(i));
+            self.travel.push(Travel::advance(
+                old_motion,
+                region,
+                shift.rows * stride,
+                now,
+                previous.clone(),
+            ));
+        }
         self.deadline = now + 110_000;
     }
 }
@@ -183,27 +204,100 @@ fn layout(
     view: &gtk::TextView,
     clip: &ScrollClip,
     rows: std::ops::Range<usize>,
-) -> Option<(Band, i32)> {
+    columns: Columns,
+    text: &str,
+) -> Option<Vec<(Band, i32)>> {
     let buffer = view.buffer();
-    let (y, stride) = view.line_yrange(&buffer.iter_at_line(rows.start as i32)?);
-    let (last, height) = view.line_yrange(&buffer.iter_at_line(rows.end as i32 - 1)?);
-    let span = rows.len() as i32 * stride;
-    if stride <= 0 || height != stride || last + height - y != span {
-        return None;
+    let mut runs: Vec<(Band, i32)> = Vec::new();
+    let mut lines = text.split('\n').skip(rows.start);
+    for row in rows {
+        let line = lines.next()?;
+        let (y, stride) = view.line_yrange(&buffer.iter_at_line(row as i32)?);
+        let (_, y) = view.buffer_to_window_coords(gtk::TextWindowType::Widget, 0, y);
+        let top = view
+            .compute_point(clip, &graphene::Point::new(0., y as f32))?
+            .y()
+            .round() as i32;
+        let bottom = top + stride;
+        if stride <= 0 || top < 0 || bottom > clip.height() {
+            return None;
+        }
+
+        // Measure the divider on this paragraph, not the tab header. CJK
+        // fallback and fractional advances can change both X and Y.
+        let horizontal = match columns {
+            Columns::All => Columns::All,
+            Columns::Left(col) | Columns::Right(col) => {
+                let mut at = 0;
+                let index = line.chars().position(|ch| {
+                    let found = at == col && ch == '│';
+                    at += jterm_core::char_width::cached_char_width(ch);
+                    found
+                })?;
+                let iter = buffer.iter_at_line_offset(row as i32, index as i32)?;
+                if iter.char() != '│' {
+                    return None;
+                }
+                let rect = view.iter_location(&iter);
+                let (x, _) = view.buffer_to_window_coords(gtk::TextWindowType::Widget, rect.x(), 0);
+                let start = view
+                    .compute_point(clip, &graphene::Point::new(x as f32, 0.))?
+                    .x()
+                    .round() as i32;
+                let end = start + rect.width();
+                if start <= 0 || end <= start || end >= clip.width() {
+                    return None;
+                }
+                if matches!(columns, Columns::Left(_)) {
+                    Columns::Left(start as usize)
+                } else {
+                    Columns::Right(end as usize - 1)
+                }
+            }
+        };
+        if let Some((band, height)) = runs.last_mut() {
+            if band.bottom > top {
+                return None;
+            }
+            if band.bottom == top && *height == stride {
+                // Intersect moving columns. A stationary glyph must never
+                // enter even a neighboring row's translated clip.
+                band.columns = match (band.columns, horizontal) {
+                    (Columns::Left(a), Columns::Left(b)) => Columns::Left(a.min(b)),
+                    (Columns::Right(a), Columns::Right(b)) => Columns::Right(a.max(b)),
+                    _ => Columns::All,
+                };
+                band.bottom = bottom;
+                continue;
+            }
+        }
+        // Keep the antialiased edge of the sticky prompt on the live layer.
+        let top = top + i32::from(runs.is_empty());
+        runs.push((
+            Band {
+                columns: horizontal,
+                top,
+                bottom,
+            },
+            stride,
+        ));
     }
-    let (_, top) = view.buffer_to_window_coords(gtk::TextWindowType::Widget, 0, y);
-    let point = view.compute_point(clip, &graphene::Point::new(0.0, top as f32))?;
-    let top = point.y().round() as i32;
-    let bottom = top + span;
-    // The final antialiased pixel of a sticky prompt can extend to the
-    // next paragraph boundary. Keep that edge in the stationary layer.
-    (top >= 0 && bottom <= clip.height()).then_some((
-        Band {
-            top: top + 1,
-            bottom,
-        },
-        stride,
-    ))
+    // Bound rendering work for pathological alternating line heights.
+    runs.retain(|(band, stride)| band.bottom - band.top >= 3 * stride - 1);
+    (runs.len() <= 8).then_some(runs)
+}
+
+fn stationary(out: &gtk::Snapshot, node: &gsk::RenderNode, top: i32, bottom: i32, width: i32) {
+    if top < bottom {
+        out.push_clip(&graphene::Rect::new(
+            0.,
+            top as f32,
+            width as f32,
+            (bottom - top) as f32,
+        ));
+        out.append_node(node);
+        out.pop();
+    }
 }
 
 fn draw(
@@ -212,16 +306,36 @@ fn draw(
     travel: &Travel<gsk::RenderNode>,
     lag: i32,
     width: i32,
-    height: i32,
 ) {
+    let Band {
+        top,
+        bottom,
+        columns,
+    } = travel.band;
+    let horizontal = columns.range(width as usize);
+    let x = horizontal.start as i32;
+    let right = horizontal.end as i32;
+    // The opposite side, including the divider, is always the newest grid.
+    for (left, extent) in [(0, x), (right, width - right)] {
+        if extent > 0 {
+            out.push_clip(&graphene::Rect::new(
+                left as f32,
+                top as f32,
+                extent as f32,
+                (bottom - top) as f32,
+            ));
+            out.append_node(current);
+            out.pop();
+        }
+    }
     let slice = |node: &gsk::RenderNode, lo: i32, hi: i32, offset: i32| {
         if hi <= lo {
             return;
         }
         out.push_clip(&graphene::Rect::new(
-            0.,
+            x as f32,
             lo as f32,
-            width as f32,
+            (right - x) as f32,
             (hi - lo) as f32,
         ));
         out.save();
@@ -230,9 +344,6 @@ fn draw(
         out.restore();
         out.pop();
     };
-    let Band { top, bottom } = travel.band;
-    slice(current, 0, top, 0);
-    slice(current, bottom, height, 0);
     // Fill only the exposed strip from each previous frame. Never stretch,
     // blend or double-paint text at the boundary between raw snapshots.
     let mut offset = -lag.clamp(top - bottom, bottom - top);
@@ -270,6 +381,9 @@ impl ScrollClip {
         let mut pending = imp.gesture.borrow_mut();
         if let Some(gesture) = pending.as_mut() {
             gesture.direction = direction;
+            // A second notch can arrive while the first row-fit timer is
+            // pending. Give its own output the same bounded fit window.
+            gesture.waiting_since = None;
             gesture.deadline = deadline;
         } else {
             // The first wheel precedes the application's next grid. Do
@@ -283,7 +397,7 @@ impl ScrollClip {
                 initial_height: content_height(view),
                 before,
                 size: (self.width(), self.height()),
-                travel: None,
+                travel: Vec::new(),
             });
         }
         drop(pending);
@@ -330,7 +444,7 @@ impl ScrollClip {
                 .gesture
                 .borrow()
                 .as_ref()
-                .is_some_and(|g| g.travel.is_some())
+                .is_some_and(|g| !g.travel.is_empty())
             {
                 clip.queue_draw();
             }

@@ -9,13 +9,90 @@ pub(super) struct Shift {
 }
 
 pub(super) fn detect(old: &str, new: &str, direction: i32) -> Option<Shift> {
+    let from: Vec<_> = old.split('\n').collect();
+    let to: Vec<_> = new.split('\n').collect();
+    match_rows(&from, &to, direction)
+}
+
+// A file preview and the conversation share a terminal row, but they have
+// separate scroll positions. The divider cell itself always stays fixed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Columns {
+    All,
+    Left(usize),
+    Right(usize),
+}
+
+impl Columns {
+    pub fn range(self, cols: usize) -> Range<usize> {
+        match self {
+            Self::All => 0..cols,
+            Self::Left(n) => 0..n.min(cols),
+            Self::Right(n) => (n + 1).min(cols)..cols,
+        }
+    }
+}
+
+// GTK supplies Unicode text with wide continuations omitted. Native grids
+// supply a scalar per cell, including continuations. Never split by byte.
+pub(super) fn detect_columns(
+    old: &str,
+    new: &str,
+    direction: i32,
+    width: impl Fn(char) -> usize + Copy,
+) -> Option<(Shift, Columns)> {
+    let header = |text: &str| {
+        let first = text.lines().next()?;
+        let (left, right) = first.split_once('│')?;
+        if !right.contains('×') {
+            return None;
+        }
+        Some(left.chars().map(width).sum::<usize>())
+    };
+    let col = match (header(old), header(new)) {
+        (None, None) => return detect(old, new, direction).map(|s| (s, Columns::All)),
+        (Some(a), Some(b)) if a == b && a >= 8 => a,
+        _ => return None,
+    };
+    fn split<'a>(
+        s: &'a str,
+        col: usize,
+        width: impl Fn(char) -> usize,
+    ) -> Option<(Vec<&'a str>, Vec<&'a str>)> {
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        for row in s.split('\n') {
+            if left.len() == 512 {
+                return None;
+            }
+            let mut x = 0;
+            let (i, _) = row.char_indices().find(|&(_, c)| {
+                let hit = x == col && c == '│';
+                x += width(c);
+                hit
+            })?;
+            left.push(&row[..i]);
+            right.push(&row[i + '│'.len_utf8()..]);
+        }
+        Some((left, right))
+    }
+    let (a, b) = split(old, col, width)?;
+    let (c, d) = split(new, col, width)?;
+    // Never combine two unrelated movements, such as a tab switch and
+    // a redraw in the conversation. A stable column has no translation.
+    match (match_rows(&a, &c, direction), match_rows(&b, &d, direction)) {
+        (Some(s), None) => Some((s, Columns::Left(col))),
+        (None, Some(s)) => Some((s, Columns::Right(col))),
+        _ => None,
+    }
+}
+
+fn match_rows(old: &[&str], new: &[&str], direction: i32) -> Option<Shift> {
     let (from, to) = match direction {
         1 => (old, new),
         -1 => (new, old),
         _ => return None,
     };
-    let from: Vec<_> = from.split('\n').collect();
-    let to: Vec<_> = to.split('\n').collect();
     let n = from.len();
     if n != to.len() || !(6..=512).contains(&n) {
         return None;
@@ -67,6 +144,7 @@ pub(super) fn detect(old: &str, new: &str, direction: i32) -> Option<Shift> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Band {
+    pub columns: Columns,
     pub top: i32,
     pub bottom: i32,
 }
@@ -123,6 +201,30 @@ mod tests {
     const B: &str = "prompt\nx\na\nb\nc\nd\ne\n\n› draft\nstatus";
 
     #[test]
+    fn sidebar_motion_respects_wide_cells_and_a_stationary_divider() {
+        let screen = |left: &str, right: &str| {
+            let mut lines = vec!["中文    │ 文件.rs ×".to_string()];
+            for (l, r) in left.chars().zip(right.chars()) {
+                lines.push(format!("中{l}     │ {r} ┃"));
+            }
+            lines.push("› 输入  │ esc close".into());
+            lines.join("\n")
+        };
+        let w = |ch: char| if ch as u32 >= 0x4e00 { 2 } else { 1 };
+        let a = screen("123456", "abcdef");
+        let b = screen("123456", "xabcde");
+        let c = screen("234567", "xabcde");
+        let (s, cols) = detect_columns(&a, &b, 1, w).unwrap();
+        assert_eq!(cols.range(25), 9..25);
+        assert_eq!(s.band, 1..7);
+        assert_eq!(detect_columns(&b, &c, -1, w).unwrap().1.range(25), 0..8);
+        assert!(detect_columns(&a, &b.replacen("│", " ", 1), 1, w).is_none());
+        assert!(detect_columns(&a, &b.replace("│ b", "┃ b"), 1, w).is_none());
+        assert!(detect_columns(&a, &screen("012345", "xabcde"), 1, w).is_none());
+        assert!(detect_columns(&a, &b, -1, w).is_none());
+    }
+
+    #[test]
     fn only_the_moving_lines_slide() {
         assert_eq!(
             detect(A, B, 1),
@@ -164,6 +266,7 @@ mod tests {
     #[test]
     fn retarget_is_bounded_and_reversal_discards_forward_motion() {
         let band = Band {
+            columns: Columns::All,
             top: 20,
             bottom: 500,
         };
