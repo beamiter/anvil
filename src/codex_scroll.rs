@@ -150,7 +150,7 @@ impl Gesture {
         // A fallback font can enlarge the grid for one or two frames.
         // Never wait indefinitely for a fit that GTK cannot provide.
         let height = content_height(view);
-        now - start >= 125_000
+        now - start >= 48_000
             || height <= self.initial_height + 1
             || height <= view.visible_rect().height() + 1
     }
@@ -173,7 +173,7 @@ impl Gesture {
             old.as_str(),
             self.before.as_str(),
             self.direction,
-            jterm_core::char_width::cached_char_width,
+            unicode_width::UnicodeWidthStr::width,
         ) else {
             return;
         };
@@ -225,36 +225,34 @@ fn layout(
 
         // Measure the divider on this paragraph, not the tab header. CJK
         // fallback and fractional advances can change both X and Y.
+        let edges = |col| {
+            let index = motion::divider(line, col, unicode_width::UnicodeWidthStr::width)?;
+            let offset = line[..index].chars().count();
+            let iter = buffer.iter_at_line_offset(row as i32, offset as i32)?;
+            if iter.char() != '│' {
+                return None;
+            }
+            let rect = view.iter_location(&iter);
+            let (x, _) = view.buffer_to_window_coords(gtk::TextWindowType::Widget, rect.x(), 0);
+            let start = view
+                .compute_point(clip, &graphene::Point::new(x as f32, 0.))?
+                .x()
+                .round() as i32;
+            let end = start + rect.width();
+            if start <= 0 || end <= start || end >= clip.width() {
+                return None;
+            }
+            Some((start as usize, end as usize - 1))
+        };
         let horizontal = match columns {
             Columns::All => Columns::All,
-            Columns::Left(col) | Columns::Right(col) => {
-                let mut at = 0;
-                let index = line.chars().position(|ch| {
-                    let found = at == col && ch == '│';
-                    at += jterm_core::char_width::cached_char_width(ch);
-                    found
-                })?;
-                let iter = buffer.iter_at_line_offset(row as i32, index as i32)?;
-                if iter.char() != '│' {
-                    return None;
-                }
-                let rect = view.iter_location(&iter);
-                let (x, _) = view.buffer_to_window_coords(gtk::TextWindowType::Widget, rect.x(), 0);
-                let start = view
-                    .compute_point(clip, &graphene::Point::new(x as f32, 0.))?
-                    .x()
-                    .round() as i32;
-                let end = start + rect.width();
-                if start <= 0 || end <= start || end >= clip.width() {
-                    return None;
-                }
-                if matches!(columns, Columns::Left(_)) {
-                    Columns::Left(start as usize)
-                } else {
-                    Columns::Right(end as usize - 1)
-                }
-            }
+            Columns::Left(col) => Columns::Left(edges(col)?.0),
+            Columns::Right(col) => Columns::Right(edges(col)?.1),
+            Columns::Between(a, b) => Columns::Between(edges(a)?.1, edges(b)?.0),
         };
+        if horizontal.range(clip.width() as usize).is_empty() {
+            return None;
+        }
         if let Some((band, height)) = runs.last_mut() {
             if band.bottom > top {
                 return None;
@@ -265,7 +263,11 @@ fn layout(
                 band.columns = match (band.columns, horizontal) {
                     (Columns::Left(a), Columns::Left(b)) => Columns::Left(a.min(b)),
                     (Columns::Right(a), Columns::Right(b)) => Columns::Right(a.max(b)),
-                    _ => Columns::All,
+                    (Columns::Between(a, b), Columns::Between(c, d)) if a.max(c) + 1 < b.min(d) => {
+                        Columns::Between(a.max(c), b.min(d))
+                    }
+                    (Columns::All, Columns::All) => Columns::All,
+                    _ => return None,
                 };
                 band.bottom = bottom;
                 continue;
@@ -344,22 +346,15 @@ fn draw(
         out.restore();
         out.pop();
     };
-    // Fill only the exposed strip from each previous frame. Never stretch,
-    // blend or double-paint text at the boundary between raw snapshots.
-    let mut offset = -lag.clamp(top - bottom, bottom - top);
+    // One raw previous frame covers the entire exposed strip.
+    let offset = -lag.clamp(top - bottom, bottom - top);
     slice(current, top + offset.max(0), bottom + offset.min(0), offset);
-    for (delta, node) in &travel.edges {
-        let next = offset + delta;
-        if offset < 0 {
-            slice(node, bottom + offset, bottom + next.min(0), next);
-        } else {
-            slice(node, top + next.max(0), top + offset, next);
-        }
-        if next.signum() != offset.signum() {
-            break;
-        }
-        offset = next;
-    }
+    let (lo, hi) = if offset < 0 {
+        (bottom + offset, bottom)
+    } else {
+        (top, top + offset)
+    };
+    slice(&travel.old, lo, hi, offset + travel.delta);
 }
 
 impl ScrollClip {

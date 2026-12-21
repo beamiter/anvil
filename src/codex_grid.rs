@@ -13,6 +13,7 @@ pub(crate) struct Grid {
     active: Cell<bool>,
     dirty: Cell<bool>,
     retries: Cell<u8>,
+    fallback: RefCell<Option<gtk::TextTag>>,
     spacing: RefCell<BTreeMap<(bool, i32), gtk::TextTag>>,
     clock: RefCell<Option<(gdk::FrameClock, glib::SignalHandlerId)>>,
 }
@@ -119,6 +120,9 @@ impl Grid {
 
     fn clear(&self, view: &gtk::TextView) {
         let table = view.buffer().tag_table();
+        if let Some(tag) = self.fallback.take() {
+            table.remove(&tag);
+        }
         for (_, tag) in self.spacing.take() {
             table.remove(&tag);
         }
@@ -146,7 +150,7 @@ impl Grid {
         }
         let painted = super::painted(view);
         if !painted.contains('│') {
-            if !self.spacing.borrow().is_empty() {
+            if self.fallback.borrow().is_some() || !self.spacing.borrow().is_empty() {
                 self.clear(view);
             }
             return;
@@ -183,6 +187,7 @@ impl Grid {
             self.clear(view);
             return;
         }
+        self.stabilize_rows(&buffer, &painted);
         // Resizing and changing titles create new gap widths throughout a
         // session. Reclaim tags that are no longer attached to any text.
         if self.spacing.borrow().len() >= 192 {
@@ -228,6 +233,46 @@ impl Grid {
                     0
                 };
                 offset += count;
+            }
+        }
+    }
+
+    // CSS sets an absolute height on each Pango run, but GTK combines
+    // the largest ascent and descent from *different* runs. A CJK line can
+    // therefore be a pixel taller and move the composer on each wheel step.
+    // Let the separator set the baseline. Limit the other runs' contribution
+    // to line metrics without changing glyph size, width or buffer contents.
+    fn stabilize_rows(&self, buffer: &gtk::TextBuffer, painted: &str) {
+        let existing = self.fallback.borrow().clone();
+        let tag = if let Some(tag) = existing {
+            tag
+        } else {
+            let tag = gtk::TextTag::builder().line_height(0.65).build();
+            if !buffer.tag_table().add(&tag) {
+                return;
+            }
+            self.fallback.replace(Some(tag.clone()));
+            tag
+        };
+        // Leave ASCII shaping and cursor geometry untouched. Work in GTK
+        // character offsets and tag contiguous fallback runs in one call.
+        let mut offset = 0;
+        for text in painted.split('\n') {
+            let mut start = None;
+            let has_divider = text.contains('│');
+            for ch in text.chars().chain(std::iter::once('\n')) {
+                if has_divider && !ch.is_ascii() && ch != '│' {
+                    start.get_or_insert(offset);
+                } else if let Some(left) = start.take() {
+                    let from = buffer.iter_at_offset(left);
+                    let to = buffer.iter_at_offset(offset);
+                    let mut next = from;
+                    if !from.has_tag(&tag) || (next.forward_to_tag_toggle(Some(&tag)) && next < to)
+                    {
+                        buffer.apply_tag(&tag, &from, &to);
+                    }
+                }
+                offset += 1;
             }
         }
     }

@@ -14,12 +14,12 @@ pub(super) fn detect(old: &str, new: &str, direction: i32) -> Option<Shift> {
     match_rows(&from, &to, direction)
 }
 
-// A file preview and the conversation share a terminal row, but they have
-// separate scroll positions. The divider cell itself always stays fixed.
+// Physical columns of the moving pane. Divider cells always stay fixed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Columns {
     All,
     Left(usize),
+    Between(usize, usize),
     Right(usize),
 }
 
@@ -28,63 +28,100 @@ impl Columns {
         match self {
             Self::All => 0..cols,
             Self::Left(n) => 0..n.min(cols),
+            Self::Between(a, b) => (a + 1).min(cols)..b.min(cols),
             Self::Right(n) => (n + 1).min(cols)..cols,
         }
     }
 }
 
-// GTK supplies Unicode text with wide continuations omitted. Native grids
-// supply a scalar per cell, including continuations. Never split by byte.
+// A divider may also occur inside a message or source file. Check its
+// physical column, using grapheme-aware width for GTK and cells for grids.
+pub(super) fn divider(row: &str, col: usize, width: impl Fn(&str) -> usize) -> Option<usize> {
+    row.match_indices('│')
+        .find_map(|(i, _)| (width(&row[..i]) == col).then_some(i))
+}
+
 pub(super) fn detect_columns(
     old: &str,
     new: &str,
     direction: i32,
-    width: impl Fn(char) -> usize + Copy,
+    width: impl Fn(&str) -> usize + Copy,
 ) -> Option<(Shift, Columns)> {
     let header = |text: &str| {
-        let first = text.lines().next()?;
-        let (left, right) = first.split_once('│')?;
-        if !right.contains('×') {
+        let first = text.split('\n').next()?;
+        let Some((left, rest)) = first.split_once('│') else {
+            return Some(Columns::All);
+        };
+        let center = left.trim_start().starts_with("Command Center");
+        let file = rest.contains('×');
+        if !center && !file {
+            return Some(Columns::All);
+        }
+        let a = width(left);
+        if a < 8 {
             return None;
         }
-        Some(left.chars().map(width).sum::<usize>())
+        match rest.split_once('│') {
+            None => Some(Columns::Left(a)),
+            Some((middle, right)) if center && right.contains('×') && !right.contains('│') => {
+                let b = a + 1 + width(middle);
+                (b > a + 1).then_some(Columns::Between(a, b))
+            }
+            _ => None,
+        }
     };
-    let col = match (header(old), header(new)) {
-        (None, None) => return detect(old, new, direction).map(|s| (s, Columns::All)),
-        (Some(a), Some(b)) if a == b && a >= 8 => a,
-        _ => return None,
+    let layout = header(old)?;
+    if header(new)? != layout {
+        return None;
+    }
+    let (a, b) = match layout {
+        Columns::All => return detect(old, new, direction).map(|s| (s, Columns::All)),
+        Columns::Left(a) => (a, None),
+        Columns::Between(a, b) => (a, Some(b)),
+        Columns::Right(_) => return None,
     };
     fn split<'a>(
-        s: &'a str,
-        col: usize,
-        width: impl Fn(char) -> usize,
-    ) -> Option<(Vec<&'a str>, Vec<&'a str>)> {
-        let mut left = Vec::new();
-        let mut right = Vec::new();
-        for row in s.split('\n') {
-            if left.len() == 512 {
+        text: &'a str,
+        a: usize,
+        b: Option<usize>,
+        width: impl Fn(&str) -> usize + Copy,
+    ) -> Option<[Vec<&'a str>; 3]> {
+        let mut panes = [Vec::new(), Vec::new(), Vec::new()];
+        for row in text.split('\n') {
+            if panes[0].len() == 512 {
                 return None;
             }
-            let mut x = 0;
-            let (i, _) = row.char_indices().find(|&(_, c)| {
-                let hit = x == col && c == '│';
-                x += width(c);
-                hit
-            })?;
-            left.push(&row[..i]);
-            right.push(&row[i + '│'.len_utf8()..]);
+            let i = divider(row, a, width)?;
+            panes[0].push(&row[..i]);
+            let rest = &row[i + '│'.len_utf8()..];
+            if let Some(b) = b {
+                let j = divider(rest, b - a - 1, width)?;
+                panes[1].push(&rest[..j]);
+                panes[2].push(&rest[j + '│'.len_utf8()..]);
+            } else {
+                panes[1].push(rest);
+            }
         }
-        Some((left, right))
+        Some(panes)
     }
-    let (a, b) = split(old, col, width)?;
-    let (c, d) = split(new, col, width)?;
-    // Never combine two unrelated movements, such as a tab switch and
-    // a redraw in the conversation. A stable column has no translation.
-    match (match_rows(&a, &c, direction), match_rows(&b, &d, direction)) {
-        (Some(s), None) => Some((s, Columns::Left(col))),
-        (None, Some(s)) => Some((s, Columns::Right(col))),
-        _ => None,
+    let from = split(old, a, b, width)?;
+    let to = split(new, a, b, width)?;
+    // A single wheel response cannot scroll two independent panes.
+    let mut moving = None;
+    for (i, (before, after)) in from.iter().zip(&to).enumerate() {
+        if let Some(shift) = match_rows(before, after, direction) {
+            if moving.is_some() {
+                return None;
+            }
+            let columns = match (i, b) {
+                (0, _) => Columns::Left(a),
+                (1, Some(b)) => Columns::Between(a, b),
+                _ => Columns::Right(b.unwrap_or(a)),
+            };
+            moving = Some((shift, columns));
+        }
     }
+    moving
 }
 
 fn match_rows(old: &[&str], new: &[&str], direction: i32) -> Option<Shift> {
@@ -151,45 +188,43 @@ pub(super) struct Band {
 
 pub(super) struct Travel<T> {
     pub band: Band,
-    // Newest first. Keep only raw GTK nodes, never a nested animated frame.
-    pub edges: Vec<(i32, T)>,
+    pub old: T,
+    pub delta: i32,
     anchor: i64,
+    duration: i64,
     pixels: f64,
 }
 
 impl<T> Travel<T> {
     pub fn remaining(&self, now: i64) -> f64 {
-        let t = (now.saturating_sub(self.anchor) as f64 / 82_000.0).clamp(0.0, 1.0);
+        let t = (now.saturating_sub(self.anchor) as f64 / self.duration as f64).clamp(0.0, 1.0);
         self.pixels * (1.0 - t).powi(2)
     }
 
     pub fn advance(previous: Option<Self>, band: Band, delta: i32, now: i64, old: T) -> Self {
-        let mut edges = vec![(delta, old)];
-        let mut pixels = f64::from(delta);
-        if let Some(prior) = previous.filter(|p| p.band == band) {
-            let tail = prior.remaining(now);
-            if tail.signum() == pixels.signum() {
-                pixels += tail;
-                let mut available = delta.abs();
-                for (step, node) in prior.edges.into_iter().take(3) {
-                    if f64::from(available) >= pixels.abs() {
-                        break;
-                    }
-                    available += step.abs();
-                    edges.push((step, node));
-                }
-                pixels = pixels.clamp(-f64::from(available), f64::from(available));
-            } else {
-                // A reversal starts at the visible position. Never keep
-                // animating toward the old destination after reversal.
-                pixels += tail.clamp(-pixels.abs(), pixels.abs());
-            }
-        }
+        let step = f64::from(delta);
+        let tail = previous
+            .filter(|p| p.band == band)
+            .map_or(0., |p| p.remaining(now));
+        // The PTY has already moved. Show part of that movement on the
+        // first paint, then catch up faster during a burst. Bound latency to
+        // one confirmed step so we never need a queue of historical frames.
+        let (duration, pixels) = if tail.abs() < 0.5 {
+            (64_000, step)
+        } else if tail.signum() == step.signum() {
+            (48_000, step + tail)
+        } else {
+            (44_000, step + tail.clamp(-step.abs(), step.abs()))
+        };
+        let lead = 8_000;
+        let first = pixels * (1.0 - lead as f64 / duration as f64).powi(2);
         Self {
             band,
-            edges,
-            anchor: now - 6_000,
-            pixels,
+            old,
+            delta,
+            anchor: now,
+            duration: duration - lead,
+            pixels: first.clamp(-step.abs(), step.abs()),
         }
     }
 }
@@ -201,6 +236,58 @@ mod tests {
     const B: &str = "prompt\nx\na\nb\nc\nd\ne\n\n› draft\nstatus";
 
     #[test]
+    fn only_one_pane_can_move_with_command_center_open() {
+        let screen = |left: &str, chat: &str, file: &str| {
+            let mut lines = vec!["Command Center│chat    │ 文件.rs ×".to_owned()];
+            for ((l, c), r) in left.chars().zip(chat.chars()).zip(file.chars()) {
+                lines.push(format!("☁️ {l}          │文{c}     │ {r} │ fn"));
+            }
+            lines.push("esc back      │› draft │ status".into());
+            lines.join("\n")
+        };
+        let width = |s: &str| {
+            s.chars()
+                .map(|c| match c {
+                    '文' | '☁' => 2,
+                    '\u{fe0f}' => 0,
+                    _ => 1,
+                })
+                .sum()
+        };
+        let a = screen("abcdef", "123456", "ABCDEF");
+        let b = screen("abcdef", "012345", "ABCDEF");
+        let moving = |x: &str, y: &str| detect_columns(x, y, 1, width).map(|(_, c)| c.range(48));
+        assert_eq!(moving(&a, &b), Some(15..23));
+        assert_eq!(
+            moving(&a, &screen("zabcde", "123456", "ABCDEF")),
+            Some(0..14)
+        );
+        assert_eq!(
+            moving(&a, &screen("abcdef", "123456", "ZABCDE")),
+            Some(24..48)
+        );
+        assert!(moving(&a, &screen("zabcde", "012345", "ABCDEF")).is_none());
+        assert!(moving(&a, &b.replace("│ B", "  B")).is_none());
+        let close_file = |s: &str| {
+            s.lines()
+                .map(|row| {
+                    row.rsplit_once('│')
+                        .unwrap()
+                        .0
+                        .split('│')
+                        .take(2)
+                        .collect::<Vec<_>>()
+                        .join("│")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let single = close_file(&a);
+        assert_eq!(moving(&single, &close_file(&b)), Some(15..48));
+        assert!(moving(&single, &b).is_none());
+    }
+
+    #[test]
     fn sidebar_motion_respects_wide_cells_and_a_stationary_divider() {
         let screen = |left: &str, right: &str| {
             let mut lines = vec!["中文    │ 文件.rs ×".to_string()];
@@ -210,7 +297,11 @@ mod tests {
             lines.push("› 输入  │ esc close".into());
             lines.join("\n")
         };
-        let w = |ch: char| if ch as u32 >= 0x4e00 { 2 } else { 1 };
+        let w = |s: &str| {
+            s.chars()
+                .map(|ch| if ch as u32 >= 0x4e00 { 2 } else { 1 })
+                .sum()
+        };
         let a = screen("123456", "abcdef");
         let b = screen("123456", "xabcde");
         let c = screen("234567", "xabcde");
@@ -271,6 +362,8 @@ mod tests {
             bottom: 500,
         };
         let mut t = Travel::advance(None, band, 22, 0, ());
+        assert!((t.remaining(0) - 22. * (7. / 8.) * (7. / 8.)).abs() < 0.01);
+        assert_eq!(t.remaining(56_000), 0.);
         let mut last = 22.0;
         for now in (0..100_000).step_by(8_000) {
             assert!(t.remaining(now) < last || last == 0.0);
@@ -279,11 +372,13 @@ mod tests {
         assert_eq!(last, 0.0);
         for tick in 0..20 {
             t = Travel::advance(Some(t), band, 22, tick * 10_000, ());
-            assert!(t.edges.len() <= 4 && t.remaining(tick * 10_000) <= 88.0);
+            assert!(t.remaining(tick * 10_000) <= 22.0);
         }
-        t = Travel::advance(Some(t), band, -22, 240_000, ());
+        assert_eq!(t.duration, 40_000);
+        t = Travel::advance(Some(t), band, -22, 201_000, ());
+        assert!(t.remaining(201_000) < 0.);
         assert!(t.remaining(240_000) <= 0.0);
-        assert_eq!(t.edges.len(), 1);
+        assert_eq!(t.duration, 36_000);
         assert_eq!(t.remaining(340_000), 0.0);
     }
 }
