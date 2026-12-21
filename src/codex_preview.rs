@@ -231,6 +231,9 @@ fn reference(path: &Path, lines: Option<Lines>) -> Option<String> {
 mod collection;
 pub(crate) use collection::Collection;
 
+#[path = "codex_preview/sandbox.rs"]
+pub(crate) mod sandbox;
+
 #[path = "codex_preview/source.rs"]
 mod source;
 use source::Location;
@@ -685,6 +688,10 @@ pub(crate) fn open_system(path: &Path) -> io::Result<()> {
     if !path.is_absolute() || !(path.is_dir() || (desktop_file(path, false) && path.is_file())) {
         return Err(io::Error::other("Invalid local preview target"));
     }
+    launch_system(path)
+}
+
+fn launch_system(path: &Path) -> io::Result<()> {
     let mut child = Command::new("xdg-open")
         .arg(path)
         .stdin(Stdio::null())

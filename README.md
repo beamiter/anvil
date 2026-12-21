@@ -1869,6 +1869,8 @@ Node installations managed by NVM when a desktop launcher supplies a minimal
 按 `Ctrl+X` 再按 `c` 回到主输入框。
 打开多张图片后，用 `←` 和 `→` 切换，按 `Esc` 关闭当前预览。调整窗口大小时，图片会随侧栏重新定位。
 
+本机前台运行 Codex CLI 时，单击回复中蓝色的 `sandbox:/mnt/data/…` 路径，即可用系统默认应用打开图片、报告、表格或 ZIP 文件，无需按 Ctrl。请点击路径本身。文件必须仍在本机的 `/mnt/data` 目录内，远程会话和指向目录外的符号链接不会触发打开。
+
 在本地全屏 Codex 中，单击文件链接即可预览。聚焦侧栏后，即使底栏没列出快捷键，也能用以下操作。
 
 | 操作 | 效果 |

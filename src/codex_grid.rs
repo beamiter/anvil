@@ -202,17 +202,24 @@ impl Grid {
                 }
             }
         }
+        // Nothing to the right of the last divider can affect its position.
+        // A right-hand preview may contain hundreds of annotated cells.
+        let last = *rails.last_key_value().expect("nonempty divider set").0;
+        let margin = view.left_margin();
         for (y, row) in frame.rows().iter().enumerate() {
             let mut offset = 0;
             let mut start = 0;
             let mut gap = 0;
             let line = y as i32;
             for (x, c) in row.cells.iter().enumerate() {
+                if x > last {
+                    break;
+                }
                 if c.flags.wide_continuation() {
                     continue;
                 }
                 if c.character == '│' && rails.contains_key(&x) {
-                    let left = f64::from(view.left_margin()) + x as f64 * advance;
+                    let left = f64::from(margin) + x as f64 * advance;
                     let center = left + advance * 0.5;
                     self.fit(
                         view,

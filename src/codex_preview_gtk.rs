@@ -1,6 +1,8 @@
 //! Route explicit gestures on the live Codex file preview only. The runtime
 //! observer exists just for this transaction, never for ordinary PTY output.
-use crate::codex_preview::{open_system, Action, Collection, Feedback, Poll, Preview, Target};
+use crate::codex_preview::{
+    foreground_codex, open_system, sandbox, Action, Collection, Feedback, Poll, Preview, Target,
+};
 use crate::quick_select_dialog::Alternate;
 use gtk::{gdk, glib, prelude::*};
 use jterm_gtk_view::{Color, EmbeddedTerminal, Pty, TerminalPane};
@@ -38,7 +40,7 @@ pub(crate) fn embedded<P: Pty>(
     install(root, terminal.pane(), pid, Some(Rc::downgrade(terminal)));
 }
 
-fn click_cell<P: Pty>(pane: &TerminalPane<P>, event: &gdk::Event) -> Option<(usize, usize)> {
+fn view_point<P: Pty>(pane: &TerminalPane<P>, event: &gdk::Event) -> Option<gtk::graphene::Point> {
     let (x, y) = event.position()?;
     let screen = pane.screen();
     let native = screen.native()?;
@@ -50,12 +52,79 @@ fn click_cell<P: Pty>(pane: &TerminalPane<P>, event: &gdk::Event) -> Option<(usi
         screen,
         &gtk::graphene::Point::new((x - dx) as f32, (y - dy) as f32),
     )?;
+    Some(point)
+}
+
+fn click_cell<P: Pty>(pane: &TerminalPane<P>, event: &gdk::Event) -> Option<(usize, usize)> {
+    let point = view_point(pane, event)?;
     let (left, top, width, height) = pane.cell_metrics();
     let col = (point.x().floor() as i32 - left).div_euclid(width.max(1));
     let row = (point.y().floor() as i32 - top).div_euclid(height.max(1));
     let (cols, rows) = pane.grid_size();
     ((0..i32::from(cols)).contains(&col) && (0..i32::from(rows)).contains(&row))
         .then_some((row as usize, col as usize))
+}
+
+struct ArtifactPress {
+    point: gtk::graphene::Point,
+    row: i32,
+    uri: String,
+    foreground: i32,
+    at: Instant,
+}
+
+impl ArtifactPress {
+    fn moved(&self, point: &gtk::graphene::Point) -> bool {
+        (self.point.x() - point.x()).abs() > 4. || (self.point.y() - point.y()).abs() > 4.
+    }
+
+    fn hit<P: Pty>(
+        pane: &TerminalPane<P>,
+        event: &gdk::Event,
+        pid: i32,
+        embedded: Option<&Weak<EmbeddedTerminal<P>>>,
+    ) -> Option<Self> {
+        if !focused(pane) {
+            return None;
+        }
+        // Use the painted paragraph, including font fallback and fractional
+        // advances. A nominal cell width drifts after Chinese text and emoji.
+        let point = view_point(pane, event)?;
+        let view = pane.screen();
+        let (x, y) = view.window_to_buffer_coords(
+            gtk::TextWindowType::Widget,
+            point.x().floor() as i32,
+            point.y().floor() as i32,
+        );
+        let it = view.iter_at_location(x, y)?;
+        let row = it.line();
+        let mut from = it;
+        from.set_line_offset(0);
+        let mut to = it;
+        if !to.ends_line() {
+            to.forward_to_line_end();
+        }
+        let text = view.buffer().text(&from, &to, false);
+        let uri = sandbox::link_at(&text, it.line_offset() as usize)?;
+        let foreground = foreground_codex(pid)?;
+        if let Some(terminal) = embedded {
+            if !terminal
+                .upgrade()?
+                .inspect(|t| t.alternate_screen_active() && !t.publication_held())
+            {
+                return None;
+            }
+        } else if pane.runtime()?.child_pid() != Some(pid) {
+            return None;
+        }
+        Some(Self {
+            point,
+            row,
+            uri: uri.to_owned(),
+            foreground,
+            at: Instant::now(),
+        })
+    }
 }
 
 #[derive(Default)]
@@ -100,6 +169,7 @@ fn painted(view: &gtk::TextView) -> glib::GString {
 #[derive(Default)]
 struct State {
     pending: Cell<Option<glib::SourceId>>,
+    artifact: RefCell<Option<ArtifactPress>>,
     pressed: RefCell<HashSet<u32>>,
     collection: RefCell<Collection>,
     notice: glib::WeakRef<adw::Toast>,
@@ -138,6 +208,7 @@ fn install<P: Pty>(
         if !screen.has_focus() {
             reset.reset();
             cancel.pressed.borrow_mut().clear();
+            cancel.artifact.take();
             if let Some(task) = cancel.pending.take() {
                 task.remove();
             }
@@ -148,6 +219,22 @@ fn install<P: Pty>(
     let pressed_mouse = Cell::new(false);
     events.connect_event(move |_, event| {
         use gdk::EventType::*;
+        if event.event_type() == MotionNotify {
+            if state.artifact.borrow().as_ref().is_some_and(|press| {
+                pane.upgrade()
+                    .and_then(|p| view_point(&p, event))
+                    .is_none_or(|point| press.moved(&point))
+            }) {
+                state.artifact.take();
+            }
+            return glib::Propagation::Proceed;
+        }
+        if matches!(
+            event.event_type(),
+            Scroll | KeyPress | ButtonPress | LeaveNotify
+        ) {
+            state.artifact.take();
+        }
         if !matches!(
             event.event_type(),
             ButtonPress | ButtonRelease | KeyPress | KeyRelease
@@ -166,6 +253,28 @@ fn install<P: Pty>(
         let Some(pane) = pane.upgrade() else {
             return glib::Propagation::Proceed;
         };
+        // Observe without consuming either half of Codex's mouse report.
+        // A drag, changed target, focus loss or switch of foreground cancels.
+        if event.event_type() == ButtonRelease && primary() {
+            if let Some(press) = state.artifact.take() {
+                if plain && press.at.elapsed() < Duration::from_millis(650) {
+                    if let Some(hit) = ArtifactPress::hit(&pane, event, pid, embedded.as_ref()) {
+                        if press.foreground == hit.foreground
+                            && press.row == hit.row
+                            && !press.moved(&hit.point)
+                            && press.uri == hit.uri
+                        {
+                            if let Err(message) = sandbox::open(&hit.uri) {
+                                if let Some(root) = root.upgrade() {
+                                    notice(&root, &state, message);
+                                }
+                            }
+                        }
+                    }
+                }
+                return glib::Propagation::Proceed;
+            }
+        }
         let action = match event.event_type() {
             KeyRelease if key.is_some_and(|k| state.pressed.borrow_mut().remove(&k.keycode())) => {
                 return glib::Propagation::Stop;
@@ -178,6 +287,11 @@ fn install<P: Pty>(
             }
             ButtonRelease if primary() && pressed_mouse.take() => return glib::Propagation::Stop,
             ButtonPress if plain && primary() => {
+                if let Some(hit) = ArtifactPress::hit(&pane, event, pid, embedded.as_ref()) {
+                    clicks.reset();
+                    state.artifact.replace(Some(hit));
+                    return glib::Propagation::Proceed;
+                }
                 let Some((row, col)) = click_cell(&pane, event) else {
                     clicks.reset();
                     return glib::Propagation::Proceed;

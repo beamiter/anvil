@@ -209,17 +209,19 @@ fn layout(
 ) -> Option<Vec<(Band, i32)>> {
     let buffer = view.buffer();
     let mut runs: Vec<(Band, i32)> = Vec::new();
+    // All rows share the same scroll origin and widget translation for
+    // the duration of this synchronous layout. Only their glyph extents vary.
+    let (x0, y0) = view.buffer_to_window_coords(gtk::TextWindowType::Widget, 0, 0);
+    let origin = view.compute_point(clip, &graphene::Point::new(x0 as f32, y0 as f32))?;
+    let width = clip.width();
+    let height = clip.height();
     let mut lines = text.split('\n').skip(rows.start);
     for row in rows {
         let line = lines.next()?;
         let (y, stride) = view.line_yrange(&buffer.iter_at_line(row as i32)?);
-        let (_, y) = view.buffer_to_window_coords(gtk::TextWindowType::Widget, 0, y);
-        let top = view
-            .compute_point(clip, &graphene::Point::new(0., y as f32))?
-            .y()
-            .round() as i32;
+        let top = (origin.y() + y as f32).round() as i32;
         let bottom = top + stride;
-        if stride <= 0 || top < 0 || bottom > clip.height() {
+        if stride <= 0 || top < 0 || bottom > height {
             return None;
         }
 
@@ -233,13 +235,9 @@ fn layout(
                 return None;
             }
             let rect = view.iter_location(&iter);
-            let (x, _) = view.buffer_to_window_coords(gtk::TextWindowType::Widget, rect.x(), 0);
-            let start = view
-                .compute_point(clip, &graphene::Point::new(x as f32, 0.))?
-                .x()
-                .round() as i32;
+            let start = (origin.x() + rect.x() as f32).round() as i32;
             let end = start + rect.width();
-            if start <= 0 || end <= start || end >= clip.width() {
+            if start <= 0 || end <= start || end >= width {
                 return None;
             }
             Some((start as usize, end as usize - 1))
@@ -250,7 +248,7 @@ fn layout(
             Columns::Right(col) => Columns::Right(edges(col)?.1),
             Columns::Between(a, b) => Columns::Between(edges(a)?.1, edges(b)?.0),
         };
-        if horizontal.range(clip.width() as usize).is_empty() {
+        if horizontal.range(width as usize).is_empty() {
             return None;
         }
         if let Some((band, height)) = runs.last_mut() {
