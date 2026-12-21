@@ -610,6 +610,10 @@ fn collect_paths(entry: &Entry) -> Vec<String> {
     paths
 }
 
+fn unconfirmed_input(entry: &Entry) -> bool {
+    entry.kind == "status" && entry.item_type == "unconfirmedInput"
+}
+
 fn append_entry(
     document: &gtk::Box,
     entry: &Entry,
@@ -632,7 +636,9 @@ fn append_entry(
 
     if entry.kind != "activity" {
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let unconfirmed = unconfirmed_input(entry);
         let role_text = match entry.kind.as_str() {
+            _ if unconfirmed => "发送未确认",
             "user" if entry.id == 0 => "你 · 待确认",
             "user" => "你",
             "assistant" if entry.item_type == "plan" => "Codex · 计划",
@@ -660,17 +666,30 @@ fn append_entry(
             header.append(&button);
             compose = Some(button);
         }
-        if entry.kind == "assistant" {
-            let copy = gtk::Button::with_label("复制");
+        if entry.kind == "assistant" || (unconfirmed && !entry.text.trim().is_empty()) {
+            let (title, hint) = if unconfirmed {
+                ("复制原文", "只复制原始文字，不包含提示和附图，不发送")
+            } else {
+                ("复制", "复制本条完整回复")
+            };
+            let copy = gtk::Button::with_label(title);
             copy.add_css_class("codex-chip");
-            copy.set_tooltip_text(Some("复制本条完整回复"));
+            copy.set_tooltip_text(Some(hint));
             let copy_src = raw_text.clone();
+            let owner = document.downgrade();
             copy.connect_clicked(move |button| {
-                button.clipboard().set_text(&copy_src.borrow());
+                if owner.upgrade().is_some_and(|doc| button.is_ancestor(&doc)) {
+                    button.clipboard().set_text(&copy_src.borrow());
+                }
             });
             header.append(&copy);
         }
         content.append(&header);
+        if unconfirmed && !entry.details.is_empty() {
+            let notice = label(&entry.details);
+            notice.add_css_class("dim-label");
+            content.append(&notice);
+        }
         if entry.kind == "assistant" {
             let md_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
             render_markdown_into(&md_box, &entry.text, entry.id);
@@ -678,6 +697,7 @@ fn append_entry(
             body_box = Some(md_box);
         } else {
             let lbl = label(&entry.text);
+            lbl.set_visible(!unconfirmed || !entry.text.trim().is_empty());
             content.append(&lbl);
             body_label = Some(lbl);
         }
@@ -913,6 +933,43 @@ fn send_shortcut(key: gtk::gdk::Key, mods: gtk::gdk::ModifierType) -> bool {
         && (held == Mods::CONTROL_MASK || held == Mods::META_MASK)
 }
 
+// A physical key press keeps its meaning until release, even if the first
+// event cancels IME preedit, dismisses a preview or changes editor focus.
+#[derive(Default)]
+struct HeldShortcuts {
+    escape: Cell<bool>,
+    send: Cell<Option<u32>>,
+}
+
+impl HeldShortcuts {
+    fn repeat(&self, key: gtk::gdk::Key, code: u32, send: bool) -> bool {
+        if key == gtk::gdk::Key::Escape {
+            return self.escape.replace(true);
+        }
+        if self.send.get() == Some(code) {
+            return true;
+        }
+        if send {
+            self.send.set(Some(code));
+        }
+        false
+    }
+
+    fn release(&self, key: gtk::gdk::Key, code: u32) {
+        if key == gtk::gdk::Key::Escape {
+            self.escape.set(false);
+        }
+        if self.send.get() == Some(code) {
+            self.send.set(None);
+        }
+    }
+
+    fn reset(&self) {
+        self.escape.set(false);
+        self.send.set(None);
+    }
+}
+
 fn latest_user_id(entries: &[Entry]) -> u64 {
     entries
         .iter()
@@ -1064,7 +1121,7 @@ fn update_entries(
                     && old.item_type == new.item_type
                     && old.source_paths == new.paths
                     && ((old.text == new.text && old.details == new.details)
-                        || old.paths == collect_paths(new))
+                        || (!unconfirmed_input(new) && old.paths == collect_paths(new)))
             })
             .count()
     };
@@ -1228,6 +1285,14 @@ fn bind_image_paste(
             }
         });
     });
+}
+
+fn begin_thread_switch(editor: &gtk::TextView) {
+    editor.reset_im_context();
+    editor.set_editable(false);
+    // Move focus during the user's action. A later server response can then
+    // unlock the draft without taking focus back from another control.
+    editor.grab_focus();
 }
 
 fn open(project: PathBuf) {
@@ -1922,37 +1987,40 @@ fn open(project: PathBuf) {
         key_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
         // A held shortcut must not retry a failed turn, or send a draft
         // automatically when a pending approval finishes.
-        let pressed = Rc::new(Cell::new(None));
+        let pressed = Rc::new(HeldShortcuts::default());
         let released = pressed.clone();
-        key_ctrl.connect_key_released(move |_, _, code, _| {
-            if released.get() == Some(code) {
-                released.set(None);
-            }
-        });
+        key_ctrl.connect_key_released(move |_, key, code, _| released.release(key, code));
         let reset = pressed.clone();
         window.connect_is_active_notify(move |window| {
             if !window.is_active() {
-                reset.set(None);
+                reset.reset();
             }
         });
         key_ctrl.connect_key_pressed(move |controller, key, code, mods| {
-            if pressed.get() == Some(code) {
+            let send = send_shortcut(key, mods);
+            if pressed.repeat(key, code, send) {
                 return glib::Propagation::Stop;
             }
-            if !send_shortcut(key, mods) {
+            // The input method can end preedit synchronously. Do not let
+            // that same Escape reach the window's interrupt handler.
+            let cancel_preedit = key == gtk::gdk::Key::Escape
+                && shortcut_modifiers(mods).is_empty()
+                && composing.get();
+            if !send && !cancel_preedit {
                 return glib::Propagation::Proceed;
             }
-            pressed.set(Some(code));
-            if !input.upgrade().is_some_and(|editor| editor.has_focus()) {
+            let Some(editor) = input.upgrade().filter(|editor| editor.has_focus()) else {
                 return glib::Propagation::Proceed;
-            }
-            if let (Some(editor), Some(event)) = (input.upgrade(), controller.current_event()) {
+            };
+            if let Some(event) = controller.current_event() {
                 let preedit = composing.get();
                 if editor.im_context_filter_keypress(&event) || preedit || composing.get() {
                     return glib::Propagation::Stop;
                 }
             }
-            do_send();
+            if send {
+                do_send();
+            }
             glib::Propagation::Stop
         });
         window.add_controller(key_ctrl);
@@ -1978,8 +2046,7 @@ fn open(project: PathBuf) {
                     // before making any provisional selection editable.
                     can_submit.set(false);
                     if let Some(editor) = editor.upgrade() {
-                        editor.reset_im_context();
-                        editor.set_editable(false);
+                        begin_thread_switch(&editor);
                     }
                     sync_send();
                 }
@@ -2941,6 +3008,119 @@ mod composer_tests {
         assert_eq!(*calls.borrow(), [(2, true)]);
         sync_decisions(&controls, &displayed, None, &decide);
         assert!(controls.first_child().is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn thread_switch_focus_is_immediate_and_does_not_override_later_input() {
+        gtk::init().unwrap();
+        let window = gtk::Window::new();
+        let outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let action = gtk::Button::with_label("新对话");
+        let editor = gtk::TextView::new();
+        let other = gtk::TextView::new();
+        outer.append(&action);
+        outer.append(&editor);
+        outer.append(&other);
+        window.set_child(Some(&outer));
+        window.present();
+
+        // Inspect logical focus even before the display server activates
+        // this test window.
+        assert!(action.grab_focus());
+        begin_thread_switch(&editor);
+        assert!(editor.is_focus() && !editor.is_editable());
+        editor.set_buffer(Some(&gtk::TextBuffer::new(None::<&gtk::TextTagTable>)));
+        editor.set_editable(true);
+        assert!(editor.is_focus());
+
+        begin_thread_switch(&editor);
+        assert!(other.grab_focus());
+        editor.set_buffer(Some(&gtk::TextBuffer::new(None::<&gtk::TextTagTable>)));
+        editor.set_editable(true);
+        assert!(other.is_focus());
+        window.close();
+    }
+
+    #[test]
+    fn a_held_escape_cannot_turn_into_interrupt_or_rearm_send() {
+        let held = HeldShortcuts::default();
+        assert!(!held.repeat(Key::Escape, 9, false));
+        // The IME finishes, focus moves, or an acknowledgment arrives.
+        assert!(held.repeat(Key::Escape, 9, false));
+        assert!(!held.repeat(Key::Return, 36, true));
+        held.release(Key::n, 57);
+        assert!(held.repeat(Key::Escape, 9, false));
+        held.release(Key::Escape, 9);
+        assert!(held.repeat(Key::Return, 36, false));
+        assert!(!held.repeat(Key::Escape, 9, false));
+        held.release(Key::Return, 36);
+        assert!(held.repeat(Key::Escape, 9, false));
+        held.reset();
+        assert!(!held.repeat(Key::Escape, 9, false));
+        assert!(!held.repeat(Key::Return, 36, true));
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn unconfirmed_input_copies_only_the_original_text_on_demand() {
+        gtk::init().unwrap();
+        let document = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let expanded = Rc::new(RefCell::new(HashSet::new()));
+        let preview: NativePreview = Rc::new(|_, _| panic!("unexpected preview"));
+        let render = |kind: &str, item_type: &str, text: &str| {
+            append_entry(
+                &document,
+                &Entry {
+                    id: 7,
+                    kind: kind.into(),
+                    item_type: item_type.into(),
+                    status: "unconfirmed".into(),
+                    text: text.into(),
+                    details: "请核对会话记录后再决定是否重发。".into(),
+                    paths: vec!["/project/local.png".into()],
+                },
+                &expanded,
+                &preview,
+                Path::new("/project"),
+            )
+        };
+        let clipboard = document.clipboard();
+        let read = || {
+            glib::MainContext::default()
+                .block_on(clipboard.read_text_future())
+                .unwrap()
+                .unwrap()
+        };
+        let original = "  请保留缩进\n**原文**  ";
+        clipboard.set_text("之前的内容");
+        let row = render("status", "unconfirmedInput", original);
+        assert!(row.question.is_none() && row.compose.is_none());
+        let header = row.root.first_child().unwrap();
+        let title = header.first_child().and_downcast::<gtk::Label>().unwrap();
+        assert_eq!(title.text(), "发送未确认");
+        let hint = header.next_sibling().and_downcast::<gtk::Label>().unwrap();
+        assert_eq!(hint.text(), row.details);
+        assert_eq!(row.body_label.as_ref().unwrap().text(), original);
+        let copy = header.last_child().and_downcast::<gtk::Button>().unwrap();
+        assert_eq!(copy.label().as_deref(), Some("复制原文"));
+        assert_eq!(read(), "之前的内容");
+        copy.emit_clicked();
+        assert_eq!(read(), original);
+        document.remove(&row.root);
+        clipboard.set_text("新会话");
+        copy.emit_clicked();
+        for (kind, item_type, text) in [
+            ("status", "unconfirmedInput", ""),
+            ("status", "unconfirmedInput", " \t "),
+            ("status", "other", original),
+            ("notice", "unconfirmedInput", original),
+        ] {
+            let row = render(kind, item_type, text);
+            let header = row.root.first_child().unwrap();
+            assert!(header.last_child().unwrap().is::<gtk::Label>());
+        }
+        assert_eq!(read(), "新会话");
     }
 
     #[test]
