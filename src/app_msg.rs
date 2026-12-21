@@ -27,6 +27,7 @@ pub(crate) enum AppMsg {
     AgentWorkspaceVisible(bool),
     ToggleInspector,
     FocusShell,
+    OpenCodexIde,
     MinimizeWindow,
     ToggleMaximizedWindow,
     WindowMaximized(bool),

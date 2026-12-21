@@ -52,6 +52,7 @@ mod chat_layout_tests;
 #[cfg(anvil_shared_terminal)]
 mod codex_compact;
 mod codex_ide_ui;
+pub(crate) use codex_ide_ui::choose_project as open_codex_ide;
 mod command_row;
 mod cross_block_matches;
 mod cross_selection;
@@ -13594,9 +13595,6 @@ impl TermView {
                 pty.pid_i32(),
                 config.codex_smooth_scroll,
             );
-        }
-        if docked_input {
-            codex_ide_ui::install(&root, cwd);
         }
         if *mode == crate::config::TerminalMode::Block {
             root.add_css_class("block-command-canvas");

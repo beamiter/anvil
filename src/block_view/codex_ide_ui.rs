@@ -22,18 +22,7 @@ mod files;
 #[path = "codex_find.rs"]
 mod find;
 
-pub(super) fn install(root: &gtk::Box, initial_directory: Option<&str>) {
-    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    bar.set_halign(gtk::Align::End);
-    let launch = gtk::Button::with_label("Codex IDE…");
-    launch.set_tooltip_text(Some("选择项目目录，打开原生 Codex 对话"));
-    bar.append(&launch);
-    root.prepend(&bar);
-    let initial = initial_directory.map(PathBuf::from);
-    launch.connect_clicked(move |launch| choose_project(launch.upcast_ref(), initial.as_deref()));
-}
-
-fn choose_project(origin: &gtk::Widget, initial: Option<&Path>) {
+pub(crate) fn choose_project(origin: &gtk::Widget, initial: Option<&Path>) {
     let dialog = gtk::Window::builder()
         .title("Codex IDE · 选择项目")
         .modal(true)

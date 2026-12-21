@@ -2537,6 +2537,10 @@ impl SimpleComponent for AppModel {
                 self.sync_workspace_navigation();
             }
             AppMsg::WorkspaceAction(action) => self.workspace_action(action, &sender),
+            AppMsg::OpenCodexIde => {
+                let cwd = self.active_cwd();
+                crate::block_view::open_codex_ide(self.window.upcast_ref(), cwd.as_deref());
+            }
             AppMsg::FocusShell => {
                 self.show_terminal_workspace();
                 if let Some(terminal) = self.active_terminal() {

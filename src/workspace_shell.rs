@@ -1203,6 +1203,14 @@ impl Chrome {
             control.set_halign(gtk::Align::Center);
             rail.append(&control);
         }
+        let ide = button("conversation", "Codex IDE", sender, AppMsg::OpenCodexIde);
+        ide.set_size_request(
+            tokens::SELECTED_RAIL_SIZE as i32,
+            tokens::SELECTED_RAIL_SIZE as i32,
+        );
+        ide.set_halign(gtk::Align::Center);
+        ide.set_tooltip_text(Some("Codex IDE · 选择本机项目目录，打开原生 Codex 对话"));
+        rail.append(&ide);
         if let Some(selected) = rail.first_child() {
             selected.add_css_class("shell-selected");
         }
