@@ -5,6 +5,7 @@ use super::{
 };
 use crate::local_reference;
 use gtk::prelude::*;
+use jterm_core::codex_ide::Entry;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -12,6 +13,34 @@ use std::rc::Rc;
 
 const MAX_FILES: usize = 256;
 const PAGE: usize = 48;
+
+// Cache one fixed-size version per rendered change, shared by all its
+// paths. A manual review only covers the evidence visible at that time.
+pub(super) struct Change {
+    pub(super) status: String,
+    digest: [u8; 32],
+}
+
+impl Change {
+    pub(super) fn from_entry(entry: &Entry) -> Option<Self> {
+        if entry.id == 0 || entry.item_type != "fileChange" || entry.paths.is_empty() {
+            return None;
+        }
+        let mut sum = gtk::glib::Checksum::new(gtk::glib::ChecksumType::Sha256)
+            .expect("GLib supports SHA-256");
+        for part in [&entry.status, &entry.text, &entry.details]
+            .into_iter()
+            .chain(&entry.paths)
+        {
+            sum.update(&part.len().to_le_bytes());
+            sum.update(part.as_bytes());
+        }
+        Some(Self {
+            status: entry.status.clone(),
+            digest: sum.digest().try_into().expect("SHA-256 digest length"),
+        })
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Mention {
@@ -26,6 +55,7 @@ struct File {
     // None follows the newest reference. Explicit choices survive new rows.
     selected: Option<u64>,
     newest_change: Option<u64>,
+    reviewed: bool,
 }
 
 impl File {
@@ -106,6 +136,7 @@ struct Index {
     files: Vec<File>,
     truncated: bool,
     last_turn_changes: HashSet<u64>,
+    versions: HashMap<u64, [u8; 32]>,
 }
 
 impl Index {
@@ -126,6 +157,10 @@ impl Index {
                 )
         });
         let mut index = Self::from_mentions(project, mentions);
+        index.versions.extend(
+            rows.iter()
+                .filter_map(|row| row.change.as_ref().map(|change| (row.id, change.digest))),
+        );
         // IDs can run backwards across pages. A pending prompt (id 0)
         // must not start a new turn or hide the previous review targets.
         if let Some(start) = rows
@@ -170,6 +205,7 @@ impl Index {
                     mentions: Vec::new(),
                     selected: None,
                     newest_change: None,
+                    reviewed: false,
                 });
                 i
             };
@@ -202,14 +238,32 @@ impl Index {
         let choices: HashMap<_, _> = previous
             .files
             .iter()
-            .filter_map(|f| f.selected.map(|id| (f.path.as_str(), id)))
+            .map(|f| (f.path.as_str(), f))
             .collect();
         for file in &mut self.files {
-            file.selected = choices
-                .get(file.path.as_str())
-                .copied()
+            let Some(old) = choices.get(file.path.as_str()) else {
+                continue;
+            };
+            file.selected = old
+                .selected
                 .filter(|id| file.mentions.iter().any(|m| m.message == *id));
+            file.reviewed = old.reviewed
+                && file.newest_change.is_some_and(|id| {
+                    old.newest_change == Some(id)
+                        && self
+                            .versions
+                            .get(&id)
+                            .is_some_and(|v| previous.versions.get(&id) == Some(v))
+                });
         }
+    }
+
+    fn progress(&self) -> (usize, usize) {
+        let changes = self.files.iter().filter(|f| f.newest_change.is_some());
+        (
+            changes.clone().filter(|f| f.reviewed).count(),
+            changes.count(),
+        )
     }
 }
 
@@ -263,6 +317,7 @@ impl Selection {
 const CHANGES: u32 = 1;
 const LAST_TURN: u32 = 2;
 const PICKED: u32 = 3;
+const PENDING: u32 = 4;
 
 pub(super) struct FileMenu {
     project: PathBuf,
@@ -273,6 +328,7 @@ pub(super) struct FileMenu {
     button: gtk::MenuButton,
     filter: gtk::SearchEntry,
     summary: gtk::Label,
+    progress: gtk::Label,
     list: gtk::Box,
     scope: gtk::DropDown,
     actions: gtk::Box,
@@ -302,14 +358,22 @@ impl FileMenu {
         filter.update_property(&[gtk::accessible::Property::Label("筛选会话文件")]);
         let search = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         filter.set_hexpand(true);
-        let scope = gtk::DropDown::from_strings(&["全部", "变更记录", "本轮变更", "已选位置"]);
+        let scope =
+            gtk::DropDown::from_strings(&["全部", "变更记录", "本轮变更", "已选位置", "待审查"]);
         scope.update_property(&[gtk::accessible::Property::Label("会话文件范围")]);
         search.append(&filter);
         search.append(&scope);
         body.append(&search);
         let summary = chrome_label("");
         summary.set_accessible_role(gtk::AccessibleRole::Status);
-        body.append(&summary);
+        let status = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let progress = gtk::Label::new(None);
+        progress.set_accessible_role(gtk::AccessibleRole::Status);
+        progress.set_tooltip_text(Some("全部已收录的变更文件。已阅仅作个人记录，不影响审批。"));
+        progress.add_css_class("codex-badge");
+        status.append(&summary);
+        status.append(&progress);
+        body.append(&status);
         let list = gtk::Box::new(gtk::Orientation::Vertical, 4);
         let scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
@@ -333,6 +397,7 @@ impl FileMenu {
             button,
             filter,
             summary,
+            progress,
             list,
             scope,
             actions,
@@ -342,7 +407,7 @@ impl FileMenu {
         let weak = Rc::downgrade(&files);
         popup.connect_show(move |_| {
             let Some(files) = weak.upgrade() else { return };
-            files.update();
+            files.update(true);
             if files.scope.selected() == PICKED {
                 files.scope.grab_focus();
             } else {
@@ -386,23 +451,32 @@ impl FileMenu {
     }
 
     pub(super) fn refresh(self: &Rc<Self>) {
-        if self.button.is_active() {
-            self.update();
+        // Do not resurrect a reviewed version that was evicted or
+        // temporarily superseded while the menu was closed.
+        let active = self.button.is_active();
+        if active || self.index.borrow().files.iter().any(|f| f.reviewed) {
+            self.update(active);
         }
     }
 
-    fn update(self: &Rc<Self>) {
+    fn update(self: &Rc<Self>, visible: bool) {
         let mut index = Index::collect(&self.project, &self.find.rows.borrow());
         index.restore_choices(&self.index.borrow());
         if *self.index.borrow() != index || self.summary.text().is_empty() {
             self.selection.borrow_mut().reconcile(&index);
             *self.index.borrow_mut() = index;
-            self.populate();
+            if visible {
+                self.populate();
+            } else {
+                self.clear();
+                self.clear_actions();
+            }
         }
     }
 
     fn clear(&self) {
         self.summary.set_text("");
+        self.progress.set_visible(false);
         while let Some(row) = self.list.first_child() {
             self.list.remove(&row);
         }
@@ -478,6 +552,7 @@ impl FileMenu {
         for (i, file) in index.files.iter().enumerate() {
             let in_scope = match scope {
                 CHANGES => file.newest_change.is_some(),
+                PENDING => file.newest_change.is_some() && !file.reviewed,
                 LAST_TURN => file
                     .newest_change
                     .is_some_and(|id| index.last_turn_changes.contains(&id)),
@@ -593,6 +668,64 @@ impl FileMenu {
         }
     }
 
+    fn update_progress(&self) {
+        let (reviewed, total) = self.index.borrow().progress();
+        self.progress.set_text(&format!("已阅 {reviewed}/{total}"));
+        self.progress.set_visible(total != 0);
+    }
+
+    fn review_controls(self: &Rc<Self>, i: usize, file: &File, change: u64) -> gtk::Box {
+        let controls = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        let jump = gtk::Button::with_label("看变更");
+        jump.add_css_class("codex-chip");
+        jump.set_tooltip_text(Some("展开最近一次变更记录，不切换已选位置或标为已阅"));
+        jump.update_property(&[gtk::accessible::Property::Label(&format!(
+            "查看最近一次变更 · {}",
+            file.path
+        ))]);
+        let weak = Rc::downgrade(self);
+        jump.connect_clicked(move |button| {
+            let Some(files) = weak.upgrade() else { return };
+            if !files.button.is_active() || !button.is_ancestor(&files.list) {
+                return;
+            }
+            files.button.popdown();
+            files.find.locate_reference(change);
+        });
+        controls.append(&jump);
+
+        let mark = gtk::ToggleButton::new();
+        mark.add_css_class("codex-chip");
+        mark.set_label(if file.reviewed { "已阅" } else { "未阅" });
+        mark.set_active(file.reviewed);
+        mark.set_tooltip_text(Some("切换此文件的已阅状态，仅本会话可见，不会批准操作"));
+        mark.update_property(&[gtk::accessible::Property::Label(&format!(
+            "标为已阅 · {}",
+            file.path
+        ))]);
+        let weak = Rc::downgrade(self);
+        mark.connect_toggled(move |button| {
+            let Some(files) = weak.upgrade() else { return };
+            if !files.button.is_active() || !button.is_ancestor(&files.list) {
+                return;
+            }
+            let reviewed = button.is_active();
+            files.index.borrow_mut().files[i].reviewed = reviewed;
+            if files.scope.selected() == PENDING {
+                let focused = button.has_focus();
+                files.populate();
+                if focused {
+                    files.scope.grab_focus();
+                }
+            } else {
+                button.set_label(if reviewed { "已阅" } else { "未阅" });
+                files.update_progress();
+            }
+        });
+        controls.append(&mark);
+        controls
+    }
+
     fn populate(self: &Rc<Self>) {
         self.clear();
         let index = self.index.borrow();
@@ -616,13 +749,10 @@ impl FileMenu {
             name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
             name.set_tooltip_text(Some(&format!("{}{}", file.path, file.current().location)));
             title.append(&name);
-            if file.newest_change.is_some() {
-                let badge = gtk::Label::new(Some("变更记录"));
-                badge.add_css_class("codex-badge");
-                badge.set_tooltip_text(Some("Codex 报告了文件变更，未核实磁盘状态"));
-                title.append(&badge);
-            }
             info.append(&title);
+            if let Some(change) = file.newest_change {
+                info.append(&self.review_controls(i, file, change));
+            }
             if file.mentions.len() > 1 {
                 let picker = self.picker(i, file, &name);
                 check
@@ -715,6 +845,11 @@ impl FileMenu {
             "勾选文件即可锁定当前行列位置".to_owned()
         } else if self.scope.selected() == LAST_TURN && count == 0 {
             "最近一次已确认的提问后没有匹配的文件变更记录".to_owned()
+        } else if self.scope.selected() == PENDING
+            && count == 0
+            && self.filter.text().trim().is_empty()
+        {
+            "当前没有待审查的变更记录".to_owned()
         } else if count == 0 {
             "没有匹配的路径，请调整筛选条件".to_owned()
         } else if count > PAGE {
@@ -728,6 +863,7 @@ impl FileMenu {
             status.push_str(&format!(" · 最近 {MAX_FILES} 个文件"));
         }
         self.summary.set_text(&status);
+        self.update_progress();
         self.update_actions();
     }
 }
@@ -735,7 +871,6 @@ impl FileMenu {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jterm_core::codex_ide::Entry;
     const ROOT: &str = "/nonexistent/project";
 
     #[test]
@@ -911,6 +1046,62 @@ mod tests {
     }
 
     #[test]
+    fn review_follows_a_files_latest_change_not_its_latest_mention() {
+        let mut entry = Entry {
+            id: 21,
+            kind: "activity".into(),
+            item_type: "fileChange".into(),
+            status: "completed".into(),
+            text: "文件 2".into(),
+            details: "+ old".into(),
+            paths: vec!["a.rs".into(), "b.rs".into()],
+        };
+        let build = |entry: &Entry| {
+            let mut index = Index::from_mentions(
+                Path::new(ROOT),
+                [
+                    (3, "a.rs:14", false),
+                    (entry.id, "a.rs", true),
+                    (21, "b.rs", true),
+                    (91, "a.rs:1", true),
+                ]
+                .into_iter(),
+            );
+            index
+                .versions
+                .insert(entry.id, Change::from_entry(entry).unwrap().digest);
+            index
+        };
+        let mut first = build(&entry);
+        first.files[0].reviewed = true;
+        let mut next = build(&entry);
+        next.restore_choices(&first);
+        assert_eq!(next.files[0].current().message, 3);
+        assert_eq!(next.files[0].newest_change, Some(21));
+        assert_eq!(next.progress(), (1, 2));
+        assert!(next.files[0].reviewed && !next.files[1].reviewed);
+
+        // A lower id may be a newer edit. Identical displayed content is
+        // insufficient to carry review across distinct changes.
+        entry.id = 4;
+        let mut replaced = build(&entry);
+        replaced.restore_choices(&first);
+        assert_eq!(replaced.progress(), (0, 2));
+        entry.id = 21;
+        entry.details.push_str("\n+ more");
+        let mut streamed = build(&entry);
+        streamed.restore_choices(&first);
+        assert_eq!(streamed.progress(), (0, 2));
+        entry.details = "+ old".into();
+        entry.status = "failed".into();
+        let mut failed = build(&entry);
+        failed.restore_choices(&first);
+        assert_eq!(failed.progress(), (0, 2));
+        entry.item_type = "activityGroup".into();
+        assert!(Change::from_entry(&entry).is_none());
+    }
+
+    #[test]
     #[ignore = "requires a GTK display"]
     fn file_menu_filters_revalidates_and_acts_only_on_current_references() {
         gtk::init().unwrap();
@@ -1005,7 +1196,10 @@ mod tests {
         assert_eq!(text(), "draft \n\na.rs");
         menu.button.popup();
         let info = || menu.list.first_child().unwrap().first_child().unwrap();
-        assert_eq!(info().first_child(), info().last_child()); // one mention
+        assert_eq!(
+            info().first_child().unwrap().next_sibling(),
+            info().last_child()
+        ); // one mention, no picker
         let mut newer = entries[0].clone();
         newer.id = 3;
         newer.paths = vec!["a.rs:24:9".into(), "./a.rs".into()];
@@ -1156,6 +1350,78 @@ mod tests {
         assert!(menu.list.first_child().is_none());
         menu.scope.set_selected(PICKED);
         batch(1).emit_clicked();
+        assert_eq!(text(), "draft\n\n- a.rs:6:2");
+        // Reviewing and selecting a historical mention are independent.
+        // Jumping opens the change even with a newer prose reference.
+        let mut prose = entries[1].clone();
+        prose.id = 99;
+        prose.kind = "assistant".into();
+        prose.item_type = "agentMessage".into();
+        prose.paths = vec!["a.rs:9".into()];
+        entries.push(prose);
+        apply(&entries);
+        menu.button.popup();
+        menu.scope.set_selected(PENDING);
+        menu.filter.set_text("a.rs");
+        let review = || {
+            let controls = info().first_child().unwrap().next_sibling().unwrap();
+            let jump = controls
+                .first_child()
+                .and_downcast::<gtk::Button>()
+                .unwrap();
+            let mark = controls
+                .last_child()
+                .and_downcast::<gtk::ToggleButton>()
+                .unwrap();
+            (jump, mark)
+        };
+        let (stale_jump, stale_mark) = review();
+        assert_eq!(menu.progress.text(), "已阅 0/2");
+        picker().2.emit_clicked();
+        assert_eq!(picker().1.text(), "2 / 2");
+        check().set_active(true);
+        assert_eq!(menu.selection.borrow().draft(false), "- a.rs:9");
+        stale_mark.set_active(true);
+        assert!(menu.list.first_child().is_none());
+        assert_eq!(menu.progress.text(), "已阅 1/2");
+        stale_jump.emit_clicked();
+        assert!(menu.button.is_active());
+        menu.scope.set_selected(CHANGES);
+        assert!(review().1.is_active());
+        entries[2].details = "+ revision".into();
+        apply(&entries);
+        assert_eq!(menu.progress.text(), "已阅 0/2");
+        stale_mark.set_active(false);
+        stale_mark.set_active(true);
+        assert!(!review().1.is_active());
+        review().1.set_active(true);
+        entries[2].status = "completed".into();
+        apply(&entries);
+        assert!(!review().1.is_active());
+        let (jump, mark) = review();
+        mark.set_active(true);
+        mark.set_active(false);
+        assert_eq!(menu.progress.text(), "已阅 0/2");
+        mark.set_active(true);
+        expanded.borrow_mut().clear();
+        jump.emit_clicked();
+        assert!(!menu.button.is_active());
+        assert_eq!(*expanded.borrow(), HashSet::from([8]));
+        assert_eq!(menu.selection.borrow().draft(false), "- a.rs:9");
+        menu.button.popup();
+        assert!(review().1.is_active());
+        menu.button.popdown();
+        // Once evicted while closed, an old version cannot reappear as read.
+        let removed = entries.remove(2);
+        apply(&entries);
+        entries.insert(2, removed);
+        apply(&entries);
+        menu.button.popup();
+        assert!(!review().1.is_active());
+        review().1.set_active(true);
+        menu.reset();
+        menu.button.popup();
+        assert_eq!(menu.progress.text(), "已阅 0/2");
         assert_eq!(text(), "draft\n\n- a.rs:6:2");
         assert_eq!(opened.borrow().len(), 2);
         window.close();

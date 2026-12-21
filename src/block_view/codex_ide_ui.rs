@@ -584,6 +584,7 @@ struct RenderedEntry {
     compose: Option<gtk::Button>,
     kind: String,
     item_type: String,
+    change: Option<files::Change>,
     text: String,
     details: String,
     paths: Vec<String>,
@@ -759,6 +760,7 @@ fn append_entry(
         source_paths: entry.paths.clone(),
         kind: entry.kind.clone(),
         item_type: entry.item_type.clone(),
+        change: files::Change::from_entry(entry),
         text: entry.text.clone(),
         details: entry.details.clone(),
         paths,
@@ -1065,7 +1067,7 @@ fn update_entries(
             .count()
     };
     let same_prefix = !switched && retained == current.len();
-    let paths_changed = !same_prefix || current.len() != entries.len();
+    let mut files_changed = !same_prefix || current.len() != entries.len();
     let mut questions_changed = switched
         || (!same_prefix
             && current
@@ -1086,6 +1088,13 @@ fn update_entries(
         changed_layout = true;
     }
     for (old, new) in current.iter_mut().zip(entries) {
+        // A streamed edit may replace a diff or finish without changing its paths.
+        if let Some(change) = &old.change {
+            if change.status != new.status || old.text != new.text || old.details != new.details {
+                old.change = files::Change::from_entry(new);
+                files_changed = true;
+            }
+        }
         if old.text == new.text && old.details == new.details {
             continue;
         }
@@ -1138,7 +1147,7 @@ fn update_entries(
     if questions_changed {
         find.refresh_directory();
     }
-    paths_changed
+    files_changed
 }
 
 fn bind_image_paste(

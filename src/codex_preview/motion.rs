@@ -80,12 +80,12 @@ pub(super) fn detect_columns(
         Columns::Between(a, b) => (a, Some(b)),
         Columns::Right(_) => return None,
     };
-    fn split<'a>(
-        text: &'a str,
+    fn split(
+        text: &str,
         a: usize,
         b: Option<usize>,
         width: impl Fn(&str) -> usize + Copy,
-    ) -> Option<[Vec<&'a str>; 3]> {
+    ) -> Option<[Vec<&str>; 3]> {
         let mut panes = [Vec::new(), Vec::new(), Vec::new()];
         for row in text.split('\n') {
             if panes[0].len() == 512 {
