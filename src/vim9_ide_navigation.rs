@@ -5,6 +5,7 @@ use super::*;
 use jterm_core::vim9::{
     parse_vim9_location as parse_position, vim9_palette_matches, vim9_palette_query,
     Vim9PaletteCommand, Vim9ProjectFile, Vim9ProjectIndex, Vim9QuickOpenQuery, Vim9Snapshot,
+    Vim9WorkbenchAction,
 };
 use std::sync::Arc;
 
@@ -221,6 +222,67 @@ impl QuickOpenTarget {
     }
 }
 
+// A button belongs to the source shown when it was rendered. A cursor move
+// or edit between refreshes must never retarget the click to another source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QuickAction {
+    action: Vim9WorkbenchAction,
+    window: i64,
+    buffer: i64,
+    changedtick: u64,
+    line: u64,
+    column: u64,
+}
+
+impl QuickAction {
+    fn at(action: Vim9WorkbenchAction, editor: &Vim9Snapshot) -> Self {
+        Self {
+            action,
+            window: editor.window,
+            buffer: editor.buffer,
+            changedtick: editor.changedtick,
+            line: editor.line,
+            column: editor.column,
+        }
+    }
+
+    fn available(query: &str, editor: &Vim9Snapshot) -> Vec<(Self, &'static str)> {
+        if !query.is_empty() {
+            return Vec::new();
+        }
+        Vim9WorkbenchAction::QUICK_ACTIONS
+            .into_iter()
+            .filter(|(action, _)| {
+                Vim9PaletteCommand::Workbench(*action)
+                    .unavailable_reason(editor)
+                    .is_none()
+            })
+            .map(|(action, label)| (Self::at(action, editor), label))
+            .collect()
+    }
+
+    fn command(self, editor: &Vim9Snapshot) -> Result<Vim9Command, &'static str> {
+        if self != Self::at(self.action, editor) {
+            return Err("Vim source changed. Choose the action again.");
+        }
+        Vim9PaletteCommand::Workbench(self.action).command(editor)
+    }
+}
+
+fn picker_button_bar() -> gtk::FlowBox {
+    let bar = gtk::FlowBox::new();
+    bar.set_selection_mode(gtk::SelectionMode::None);
+    bar.set_homogeneous(true);
+    bar.set_min_children_per_line(1);
+    bar.set_max_children_per_line(5);
+    bar.set_row_spacing(4);
+    bar.set_column_spacing(4);
+    bar.set_margin_start(12);
+    bar.set_margin_end(12);
+    bar.set_visible(false);
+    bar
+}
+
 pub(super) struct QuickOpen {
     index: Rc<RefCell<Vim9ProjectIndex>>,
     dialog: adw::Dialog,
@@ -228,6 +290,8 @@ pub(super) struct QuickOpen {
     refresh: gtk::Button,
     help: gtk::Label,
     query: gtk::SearchEntry,
+    action_bar: gtk::FlowBox,
+    quick_actions: RefCell<Vec<(QuickAction, &'static str)>>,
     section_filters: gtk::FlowBox,
     section_buttons: RefCell<Vec<(String, gtk::Button)>>,
     section_detail: gtk::Label,
@@ -274,16 +338,9 @@ impl QuickOpen {
         query.set_margin_start(12);
         query.set_margin_end(12);
         content.append(&query);
-        let section_filters = gtk::FlowBox::new();
-        section_filters.set_selection_mode(gtk::SelectionMode::None);
-        section_filters.set_homogeneous(true);
-        section_filters.set_min_children_per_line(1);
-        section_filters.set_max_children_per_line(5);
-        section_filters.set_row_spacing(4);
-        section_filters.set_column_spacing(4);
-        section_filters.set_margin_start(12);
-        section_filters.set_margin_end(12);
-        section_filters.set_visible(false);
+        let action_bar = picker_button_bar();
+        content.append(&action_bar);
+        let section_filters = picker_button_bar();
         content.append(&section_filters);
         let section_detail = label("");
         section_detail.set_wrap(true);
@@ -316,6 +373,8 @@ impl QuickOpen {
             refresh,
             help,
             query,
+            action_bar,
+            quick_actions: RefCell::new(Vec::new()),
             section_filters,
             section_buttons: RefCell::new(Vec::new()),
             section_detail,
@@ -423,7 +482,7 @@ impl QuickOpen {
         });
     }
 
-    fn sync(&self) {
+    fn sync(self: &Rc<Self>) {
         if self.dismissing.get() || self.closed.get() {
             return;
         }
@@ -432,6 +491,7 @@ impl QuickOpen {
             self.activation_error.borrow_mut().take();
         }
         let editor = self.session.snapshot();
+        self.sync_quick_actions(&query, &editor);
         self.sync_sections(&query, &editor);
         if let Some(command_query) = vim9_palette_query(&query) {
             self.sync_commands(&query, command_query, &editor);
@@ -451,6 +511,38 @@ impl QuickOpen {
         } else {
             format!("{kind} · {}", visible(&context))
         });
+    }
+
+    fn sync_quick_actions(self: &Rc<Self>, query: &str, editor: &Vim9Snapshot) {
+        let actions = QuickAction::available(query, editor);
+        if *self.quick_actions.borrow() == actions {
+            return;
+        }
+        while let Some(child) = self.action_bar.first_child() {
+            self.action_bar.remove(&child);
+        }
+        for &(item, label) in &actions {
+            let button = gtk::Button::with_label(label);
+            button.set_widget_name(&format!("vim9-action-{}", item.action.capability()));
+            button.set_tooltip_text(Some(item.action.title()));
+            let weak = Rc::downgrade(self);
+            button.connect_clicked(move |button| {
+                let Some(this) = weak.upgrade() else { return };
+                // The debounced search signal may still be pending. A detached
+                // button from a previous query or source must also stay inert.
+                if this.closed.get()
+                    || this.dismissing.get()
+                    || !this.query.text().is_empty()
+                    || !button.is_ancestor(&this.action_bar)
+                {
+                    return;
+                }
+                this.dispatch(item.command(&this.session.snapshot()));
+            });
+            self.action_bar.insert(&button, -1);
+        }
+        self.action_bar.set_visible(!actions.is_empty());
+        *self.quick_actions.borrow_mut() = actions;
     }
 
     fn sync_sections(&self, query: &str, editor: &Vim9Snapshot) {
@@ -502,7 +594,8 @@ impl QuickOpen {
     }
 
     fn sync_commands(&self, query: &str, command_query: &str, editor: &Vim9Snapshot) {
-        let commands = vim9_palette_matches(command_query, 100)
+        // The bounded command catalog already exceeds the file result limit.
+        let commands = vim9_palette_matches(command_query, usize::MAX)
             .into_iter()
             .map(|command| (command, command.unavailable_reason(editor)))
             .collect::<Vec<_>>();
@@ -708,7 +801,11 @@ impl QuickOpen {
         }
         // Query and stable row identity were reconciled by the caller. Check
         // live eligibility again immediately before sending the typed action.
-        let command = match target.command(&self.session.snapshot()) {
+        self.dispatch(target.command(&self.session.snapshot()));
+    }
+
+    fn dispatch(&self, command: Result<Vim9Command, &'static str>) {
+        let command = match command {
             Ok(command) => command,
             Err(error) => {
                 self.report_error(error);
@@ -736,6 +833,57 @@ fn destination(query: &Vim9QuickOpenQuery) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_actions_follow_query_capabilities_and_displayed_source() {
+        let mut editor = Vim9Snapshot {
+            connected: true,
+            mode: "n".into(),
+            window: 1003,
+            buffer: 7,
+            changedtick: 18,
+            line: 42,
+            column: 9,
+            ..Default::default()
+        };
+        assert!(QuickAction::available("", &editor).is_empty());
+        editor.capabilities = vec!["simple_changes".into(), "simple_quick_open".into()];
+        for query in ["src", ">", " "] {
+            assert!(QuickAction::available(query, &editor).is_empty());
+        }
+        let items = QuickAction::available("", &editor);
+        assert_eq!(
+            items.iter().map(|(_, label)| *label).collect::<Vec<_>>(),
+            ["Quick Open", "Changes"]
+        );
+        let open = items[0].0;
+        assert!(matches!(
+            open.command(&editor),
+            Ok(Vim9Command::Workbench {
+                command: Vim9WorkbenchAction::SimpleQuickOpen,
+                window: 1003,
+                buffer: 7,
+                changedtick: 18,
+                line: 42,
+                column: 9,
+            })
+        ));
+        let rejects = |change: fn(&mut Vim9Snapshot)| {
+            let mut changed = editor.clone();
+            change(&mut changed);
+            assert!(open.command(&changed).is_err());
+        };
+        rejects(|s| s.window += 1);
+        rejects(|s| s.buffer += 1);
+        rejects(|s| s.changedtick += 1);
+        rejects(|s| s.line += 1);
+        rejects(|s| s.column += 1);
+        rejects(|s| s.waiting_for_input = true);
+        rejects(|s| s.connected = false);
+        rejects(|s| s.capabilities.clear());
+        editor.waiting_for_input = true;
+        assert!(QuickAction::available("", &editor).is_empty());
+    }
 
     #[test]
     fn stable_rows_preserve_selection_but_do_not_replay_an_old_destination() {

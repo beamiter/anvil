@@ -9,6 +9,13 @@ rename, code actions, Git status/diff/current hunk, Markdown preview, key help,
 or the Simple workbench. Availability follows the plugins and current buffer;
 an unavailable action explains what it needs.
 
+Press **Ctrl+Shift+P** and leave the field empty to launch **Quick Open**,
+**Actions**, **Problems**, **Windows** or **Changes** with a click. The buttons
+wrap in narrow windows. Vim only shows actions it can run in the current
+buffer. Typing hides the buttons and clearing the field restores them. Each
+click checks the window, buffer, edit revision and cursor again. File search,
+Enter and Vim's **Ctrl+P** keep their usual behavior.
+
 The picker also shows the Simple configuration's cached Git branch/change
 counts, diagnostic counts, remote workspace label and large-file mode when
 available. The same context appears in the optional native status bar. No

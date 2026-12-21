@@ -1004,6 +1004,11 @@ fn native_vim9_command_palette_modes_and_live_availability() {
     wait_for(widget, "command catalog", || {
         contains(&picker, "Save all buffers") && contains(&picker, "Ctrl+Shift+S")
     });
+    assert_eq!(
+        descendants::<gtk::ListBoxRow>(list.upcast_ref()).len(),
+        jterm_core::vim9::vim9_palette_matches("", usize::MAX).len(),
+        "the full command catalog must remain reachable past the file result limit"
+    );
     assert!(!named_button(picker.upcast_ref(), "Refresh project file index").is_visible());
     assert_eq!(picker.title(), "Quick open command");
     assert!(navigation::native_text_has_focus(&native_window));
@@ -1116,7 +1121,7 @@ fn native_vim9_command_palette_modes_and_live_availability() {
         format!(
             "let g:vim9_simple_branch = 'palette-main'\n\
              function! VimrcWorkbenchCapabilities()\n\
-               return ['simple_git_status', 'simple_workbench']\n\
+               return ['simple_git_status', 'simple_workbench', 'simple_quick_open']\n\
              endfunction\n\
              function! VimrcWorkbenchState()\n\
                return {{'provider':'simple', 'git':{{'head':g:vim9_simple_branch,'ahead':1}}, 'diagnostics':{{'warning':2}}}}\n\
@@ -1130,13 +1135,33 @@ fn native_vim9_command_palette_modes_and_live_availability() {
     .unwrap();
     editor.write_test_input(format!(":source {}\r", provider.display()).as_bytes());
     let (picker, query, _) = open_picker();
+    let quick_open = |dialog: &adw::Dialog| {
+        descendants::<gtk::Button>(dialog.upcast_ref())
+            .into_iter()
+            .find(|button| button.widget_name() == "vim9-action-simple_quick_open")
+    };
+    wait_for(widget, "live Simple quick action", || {
+        quick_open(&picker).is_some_and(|button| button.is_mapped())
+    });
+    let stale = quick_open(&picker).unwrap();
+    assert!(navigation::native_text_has_focus(&native_window));
     query.set_text(">simple git status");
+    stale.emit_clicked(); // Before the debounced search refresh.
+    assert!(!action_output.exists());
     stage(b"anvil-palette-stage: wait-13\n");
     wait_for(widget, "Simple provider in native palette", || {
         contains(&picker, "Simple: Show Git status")
             && contains(&picker, "palette-main ↑1")
             && contains(&picker, "W2")
+            && quick_open(&picker).is_none()
     });
+    query.set_text("");
+    wait_for(
+        widget,
+        "quick action restored after clearing search",
+        || quick_open(&picker).is_some_and(|button| button.is_mapped()),
+    );
+    stale.emit_clicked(); // Detached, even though the same query is back.
     let section_button = |name: &str| {
         descendants::<gtk::Button>(picker.upcast_ref())
             .into_iter()
@@ -1197,9 +1222,20 @@ fn native_vim9_command_palette_modes_and_live_availability() {
                 .is_ok_and(|text| text == "simple_git_status\n")
     });
     assert_eq!(
-        std::fs::read_to_string(action_output).unwrap(),
+        std::fs::read_to_string(&action_output).unwrap(),
         "simple_git_status\n"
     );
+    let (picker, _, _) = open_picker();
+    wait_for(widget, "quick action restored on empty query", || {
+        quick_open(&picker).is_some_and(|button| button.is_mapped())
+    });
+    quick_open(&picker).unwrap().emit_clicked();
+    wait_for(widget, "direct Simple action returns focus to Vim", || {
+        native_window.visible_dialog().is_none()
+            && editor.has_focus()
+            && std::fs::read_to_string(&action_output)
+                .is_ok_and(|text| text == "simple_quick_open\n")
+    });
     let (picker, query, list) = open_picker();
     query.set_text(">format");
     stage(b"anvil-palette-stage: wait-19\n");
