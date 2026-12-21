@@ -30,7 +30,7 @@ impl Preview {
     pub(crate) fn notice(&self) -> Option<&'static str> {
         match self.action {
             Action::Help => Some(concat!(
-                "a Add · i Check · w Copy all · l Links only · g Drop stale · u Remove last · z Clear\n",
+                "a Add · i Check · n Relocate · w Copy all · l Links only · g Drop stale · u Remove last · z Clear\n",
                 "x Quote · r Code · y Link · e Edit · o Open · f Folder\n",
                 "v Actions · t Tree · s Files · b Blame · d Diff",
             )),
@@ -341,7 +341,7 @@ impl Location {
 
 // Include the separator before the closing fence. A shorter file must not
 // turn an earlier verified range into a silently truncated quotation.
-fn code_lines(source: &str, Lines { first, last }: Lines) -> Option<String> {
+pub(super) fn code_lines(source: &str, Lines { first, last }: Lines) -> Option<String> {
     let mut code = String::new();
     let mut lines = source.lines().skip(first as usize - 1);
     for _ in first..=last {
@@ -363,6 +363,10 @@ fn code_lines(source: &str, Lines { first, last }: Lines) -> Option<String> {
 
 pub(super) fn quote(source: &str, path: &Path, lines: Lines) -> Option<String> {
     let code = code_lines(source, lines)?;
+    format_quote(&code, path, lines)
+}
+
+pub(super) fn format_quote(code: &str, path: &Path, lines: Lines) -> Option<String> {
     let link = reference(path, Some(lines))?;
     let language = language(path);
     let ticks = code.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
@@ -479,7 +483,7 @@ mod tests {
             }
             items.add(excerpt);
         }
-        for action in [Action::Check, Action::Prune] {
+        for action in [Action::Check, Action::Relocate, Action::Prune] {
             assert!(matches!(local(&mut items, action), Feedback::Notice(_)));
         }
         let Feedback::Copy { text, .. } = local(&mut items, Action::Links) else {

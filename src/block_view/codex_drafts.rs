@@ -1,5 +1,6 @@
 //! One in-memory draft book per project window. Keeping the actual GTK
 //! buffer with its thread also isolates undo, selection and delayed paste.
+use jterm_core::codex_ide::{Attachment, PastedImage};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
 
@@ -7,7 +8,7 @@ const MAX_IMAGES: usize = 8;
 
 pub(crate) struct Draft<B> {
     pub buffer: B,
-    pub images: Vec<String>,
+    pub images: Vec<Attachment>,
 }
 
 impl<B> Draft<B> {
@@ -216,7 +217,7 @@ impl<B> Drafts<B> {
         if self.generation != generation {
             return Err("会话已变化，请重新选择图片。");
         }
-        let path = image_path(&self.project, path)?;
+        let path = Attachment::File(image_path(&self.project, path)?);
         if self.active.images.contains(&path) {
             return Err("这张图片已附加。");
         }
@@ -227,8 +228,18 @@ impl<B> Drafts<B> {
         Ok(())
     }
 
-    pub fn images_for_send(&self) -> Result<Vec<String>, &'static str> {
-        for path in &self.active.images {
+    pub fn paste(&mut self, generation: u64, image: PastedImage) -> Result<(), String> {
+        if generation != self.generation {
+            return Err("会话或草稿已变化，请重新粘贴。".into());
+        }
+        Attachment::paste_into(&mut self.active.images, image)
+    }
+
+    pub fn images_for_send(&self) -> Result<Vec<Attachment>, &'static str> {
+        for item in &self.active.images {
+            let Attachment::File(path) = item else {
+                continue;
+            };
             if image_path(&self.project, Path::new(path))? != *path {
                 return Err("图片路径已变化，请移除后重新选择。");
             }
@@ -330,10 +341,10 @@ mod tests {
         book.active.buffer = "B".into();
         observe(&mut book, None, 3, 0, true);
         assert_eq!(book.active.buffer, " 新对话\n🤖 ");
-        assert_eq!(book.active.images, ["/project/new.png"]);
+        assert_eq!(book.active.images, [Attachment::from("/project/new.png")]);
         observe(&mut book, Some("a"), 4, 9, true);
         assert!(book.active.buffer.is_empty());
-        assert_eq!(book.active.images, ["/project/a.gif"]);
+        assert_eq!(book.active.images, [Attachment::from("/project/a.gif")]);
         observe(&mut book, Some("b"), 5, 11, true);
         assert_eq!(book.active.buffer, "B");
         assert!(book.active.images.is_empty());
@@ -368,7 +379,7 @@ mod tests {
             Change::Unconfirmed
         );
         assert_eq!(book.active.buffer, "first turn");
-        assert_eq!(book.active.images, ["/project/first.png"]);
+        assert_eq!(book.active.images, [Attachment::from("/project/first.png")]);
         assert!(!book.sending());
         book.submitted(5, 0, String::new());
         assert_eq!(
@@ -436,7 +447,7 @@ mod tests {
         observe(&mut book, Some("a"), 4, 10, true);
         assert_eq!(book.generation(), generation);
         assert_eq!(book.active.buffer, "second");
-        assert_eq!(book.active.images, ["second.png"]);
+        assert_eq!(book.active.images, [Attachment::from("second.png")]);
         assert!(!book.cycle_saved(true));
     }
 
@@ -457,15 +468,15 @@ mod tests {
         assert_eq!(book.saved_count(), 0);
         assert!(book.has_drafts(false));
         observe(&mut book, Some("a"), 6, 0, true);
-        assert_eq!(book.active.images, ["next-only.png"]);
+        assert_eq!(book.active.images, [Attachment::from("next-only.png")]);
         assert!(book.cycle_saved(false));
         assert_eq!(book.active.buffer, "first");
-        assert_eq!(book.active.images, ["first.png"]);
+        assert_eq!(book.active.images, [Attachment::from("first.png")]);
         assert!(book.cycle_saved(true));
         assert_eq!(book.active.buffer, "second");
         book.active.buffer.clear();
         assert!(book.cycle_saved(false));
-        assert_eq!(book.active.images, ["next-only.png"]);
+        assert_eq!(book.active.images, [Attachment::from("next-only.png")]);
         assert_eq!(book.saved_count(), 1);
         book.active.images.clear();
         observe(&mut book, Some("b"), 7, 0, true);
@@ -571,7 +582,7 @@ mod tests {
         assert!(book.attach(book.generation(), &canonical).is_err());
         assert_eq!(
             book.images_for_send().unwrap(),
-            [canonical.to_str().unwrap()]
+            [Attachment::from(canonical.to_str().unwrap())]
         );
     }
 

@@ -21,6 +21,7 @@ pub(crate) enum Action {
     Bundle,
     Links,
     Check,
+    Relocate,
     Prune,
     Undo,
     Clear,
@@ -46,6 +47,7 @@ impl Action {
             'w' => Some(Self::Bundle),
             'l' => Some(Self::Links),
             'i' => Some(Self::Check),
+            'n' => Some(Self::Relocate),
             'g' => Some(Self::Prune),
             'u' => Some(Self::Undo),
             'z' => Some(Self::Clear),
@@ -65,6 +67,7 @@ impl Action {
                 | Self::Bundle
                 | Self::Links
                 | Self::Check
+                | Self::Relocate
                 | Self::Prune
                 | Self::Undo
                 | Self::Clear
@@ -769,6 +772,7 @@ mod tests {
             ('w', Action::Bundle),
             ('l', Action::Links),
             ('i', Action::Check),
+            ('n', Action::Relocate),
             ('g', Action::Prune),
             ('u', Action::Undo),
             ('z', Action::Clear),

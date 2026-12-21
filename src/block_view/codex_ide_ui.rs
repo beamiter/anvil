@@ -6,7 +6,9 @@ use crate::preview_syntax::{
 };
 use gtk::glib;
 use gtk::prelude::*;
-use jterm_core::codex_ide::{Approval, Client, Entry, ModelOption};
+use jterm_core::codex_ide::{
+    Approval, Client, Entry, ModelOption, PastedImage, Permission, IMAGE_MIMES, MAX_PASTE_BYTES,
+};
 use relm4::gtk;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -917,8 +919,9 @@ fn rebuild_attachment_chips(bar: &gtk::FlowBox, drafts: &ComposerDrafts) {
     let generation = drafts.borrow().generation();
     let items = drafts.borrow().active.images.clone();
     bar.set_visible(!items.is_empty());
-    for path in items {
-        let name = path.rsplit('/').next().unwrap_or(&path);
+    for item in items {
+        let path = item.label();
+        let name = path.rsplit('/').next().unwrap_or(path);
         let chip = gtk::Button::with_label(&format!("▧ {name} ×"));
         chip.add_css_class("codex-chip");
         chip.set_tooltip_text(Some(&format!("移除附图：{path}")));
@@ -928,7 +931,7 @@ fn rebuild_attachment_chips(bar: &gtk::FlowBox, drafts: &ComposerDrafts) {
             if drafts.borrow().generation() != generation || !button.is_sensitive() {
                 return;
             }
-            drafts.borrow_mut().active.images.retain(|p| p != &path);
+            drafts.borrow_mut().active.images.retain(|p| p != &item);
             if let Some(bar) = bar_weak.upgrade() {
                 rebuild_attachment_chips(&bar, &drafts);
             }
@@ -1132,6 +1135,84 @@ fn update_entries(
     paths_changed
 }
 
+fn bind_image_paste(
+    editor: &gtk::TextView,
+    drafts: &ComposerDrafts,
+    attached_bar: &gtk::FlowBox,
+    error: &gtk::Label,
+    reading: Rc<Cell<bool>>,
+    sync: Rc<dyn Fn()>,
+) {
+    let drafts = drafts.clone();
+    let bar = attached_bar.downgrade();
+    let error = error.downgrade();
+    editor.connect_paste_clipboard(move |editor| {
+        if !editor.is_editable() || !editor.has_focus() {
+            return;
+        }
+        let clipboard = editor.clipboard();
+        let formats = clipboard.formats();
+        if !IMAGE_MIMES
+            .iter()
+            .any(|mime| formats.contain_mime_type(mime))
+        {
+            return;
+        }
+        editor.stop_signal_emission_by_name("paste-clipboard");
+        if reading.replace(true) {
+            return;
+        }
+        sync();
+        let reading = reading.clone();
+        let sync = sync.clone();
+        let generation = drafts.borrow().generation();
+        let drafts = drafts.clone();
+        let bar = bar.clone();
+        let error = error.clone();
+        let editor = editor.downgrade();
+        glib::spawn_future_local(async move {
+            let result = glib::future_with_timeout(Duration::from_secs(5), async {
+                let (stream, _) = clipboard
+                    .read_future(&IMAGE_MIMES, glib::Priority::DEFAULT)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let mut bytes = Vec::new();
+                while bytes.len() <= MAX_PASTE_BYTES {
+                    let chunk = stream
+                        .read_bytes_future(65536, glib::Priority::DEFAULT)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                PastedImage::from_bytes(&bytes)
+            })
+            .await
+            .unwrap_or_else(|_| Err("读取剪贴板图片超时".into()));
+            reading.set(false);
+            sync();
+            let (Some(bar), Some(error), Some(editor)) =
+                (bar.upgrade(), error.upgrade(), editor.upgrade())
+            else {
+                return;
+            };
+            if !editor.is_editable() || drafts.borrow().generation() != generation {
+                return;
+            }
+            let added = result.and_then(|image| drafts.borrow_mut().paste(generation, image));
+            match added {
+                Ok(()) => rebuild_attachment_chips(&bar, &drafts),
+                Err(message) => {
+                    error.set_text(&message);
+                    error.set_visible(true);
+                }
+            }
+        });
+    });
+}
+
 fn open(project: PathBuf) {
     let window = gtk::Window::builder()
         .title(format!(
@@ -1280,9 +1361,15 @@ fn open(project: PathBuf) {
     composer.append(&overflow);
 
     let send_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let permissions = gtk::DropDown::from_strings(&Permission::ALL.map(Permission::label));
+    permissions.set_tooltip_text(Some(
+        "当前对话权限 · 完全访问允许跨项目读写、联网和执行命令，无需逐次批准",
+    ));
+    permissions.set_selected(1);
+    permissions.set_sensitive(false);
     let attach_image = gtk::Button::with_label("附图…");
     attach_image.set_tooltip_text(Some("选择当前项目内的 PNG/JPEG/WebP/GIF 图片随消息发送"));
-    const IDLE_HINT: &str = "Ctrl+Enter 发送 · Esc 关闭预览或中断 · 审批逐次确认";
+    const IDLE_HINT: &str = "Ctrl+V 附图 · Ctrl+Enter 发送 · Esc 中断";
     const PENDING_HINT: &str = "送达待确认 · 可写下一条，不会自动发送";
     let recover = gtk::Button::new();
     recover.set_visible(false);
@@ -1295,6 +1382,7 @@ fn open(project: PathBuf) {
     hint.set_tooltip_text(Some(IDLE_HINT));
     hint.add_css_class("dim-label");
     let send = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    send_row.append(&permissions);
     send_row.append(&attach_image);
     send_row.append(&recover);
     send_row.append(&hint);
@@ -1366,7 +1454,10 @@ fn open(project: PathBuf) {
     let updating = Rc::new(Cell::new(false));
     let revision: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
 
+    let reading_image = Rc::new(Cell::new(false));
     let sync_send_button = {
+        let reading_image = reading_image.clone();
+        let bar = attached_bar.downgrade();
         let send = send.downgrade();
         let editor = editor.downgrade();
         let can_submit = can_submit.clone();
@@ -1376,9 +1467,17 @@ fn open(project: PathBuf) {
             };
             let buffer = editor.buffer();
             let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
-            send.set_sensitive(can_submit.get() && !text.trim().is_empty());
+            send.set_sensitive(
+                can_submit.get()
+                    && !reading_image.get()
+                    && (!text.trim().is_empty() || bar.upgrade().is_some_and(|b| b.is_visible())),
+            );
         })
     };
+    {
+        let sync = sync_send_button.clone();
+        attached_bar.connect_visible_notify(move |_| sync());
+    }
     let new_buffer = {
         let sync = sync_send_button.clone();
         let overflow = overflow.clone();
@@ -1514,6 +1613,50 @@ fn open(project: PathBuf) {
         thread_filter.connect_search_changed(move |_| sync());
     }
 
+    bind_image_paste(
+        &editor,
+        &drafts,
+        &attached_bar,
+        &error,
+        reading_image.clone(),
+        sync_send_button.clone(),
+    );
+    {
+        let client = client.clone();
+        let updating = updating.clone();
+        let error = error.clone();
+        let parent = window.downgrade();
+        permissions.connect_selected_notify(move |drop| {
+            if updating.get() || !drop.is_sensitive() {return;}
+            let Some(&permission) = Permission::ALL.get(drop.selected() as usize) else { return };
+            let Some(before) = client.borrow().as_ref().map(Client::snapshot) else { return };
+            // Display only acknowledged permissions, including while confirming.
+            updating.set(true);
+            drop.set_selected(before.permission as u32);
+            updating.set(false);
+            if permission == before.permission { return; }
+            let client = client.clone();
+            let error = error.clone();
+            let apply = move || {
+                let guard = client.borrow();
+                let Some(client) = guard.as_ref() else {return};
+                if !std::sync::Arc::ptr_eq(&before, &client.snapshot()) {return;}
+                if let Err(message) = client.set_permission(permission) {
+                    error.set_text(&message);
+                    error.set_visible(true);
+                }
+            };
+            if permission == Permission::Full {
+                let Some(window) = parent.upgrade() else {return};
+                gtk::AlertDialog::builder().message("允许本对话完全访问？")
+                    .detail("Codex 可读写项目外的文件、联网并执行命令，无需逐次批准。切换对话后恢复工作区权限。")
+                    .buttons(["取消","允许完全访问"]).cancel_button(0).default_button(0).modal(true).build()
+                    .choose(Some(&window),None::<&gtk::gio::Cancellable>,move |answer| {
+                        if matches!(answer, Ok(1)) {apply();}
+                    });
+            } else {apply();}
+        });
+    }
     {
         let window_weak = window.downgrade();
         let project_dir = project.clone();
@@ -1627,12 +1770,12 @@ fn open(project: PathBuf) {
             let Some(editor) = editor.upgrade() else {
                 return;
             };
-            if !can_submit.get() || drafts.borrow().sending() {
+            if reading_image.get() || !can_submit.get() || drafts.borrow().sending() {
                 return;
             }
             let buffer = editor.buffer();
             let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
-            if text.trim().is_empty() {
+            if text.trim().is_empty() && drafts.borrow().active.images.is_empty() {
                 return;
             }
             let state = client.borrow();
@@ -1653,7 +1796,7 @@ fn open(project: PathBuf) {
                 .borrow()
                 .images_for_send()
                 .map_err(str::to_owned)
-                .and_then(|images| client.send_with_images(&text, images));
+                .and_then(|images| client.send_with_attachments(&text, images));
             match result {
                 Ok(()) => {
                     // Queueing is not delivery. Retain the original buffer and
@@ -1893,8 +2036,6 @@ fn open(project: PathBuf) {
         let client = client.clone();
         let error = error.clone();
         let model_options = model_options.clone();
-        let effort_options = effort_options.clone();
-        let effort_drop_ref = effort_drop.clone();
         let updating = updating.clone();
         model_drop.connect_selected_notify(move |drop| {
             if updating.get() {
@@ -1904,12 +2045,10 @@ fn open(project: PathBuf) {
             let Some(chosen) = models.get(drop.selected() as usize) else {
                 return;
             };
-            let effort = chosen.default_effort.clone().or_else(|| {
-                effort_options
-                    .borrow()
-                    .get(effort_drop_ref.selected() as usize)
-                    .cloned()
-            });
+            let effort = chosen
+                .default_effort
+                .clone()
+                .or_else(|| chosen.efforts.first().cloned());
             if let Some(client) = client.borrow().as_ref() {
                 if let Err(message) = client.set_model(Some(chosen.id.clone()), effort) {
                     error.set_text(&message);
@@ -2128,6 +2267,7 @@ fn open(project: PathBuf) {
             threads.set_sensitive(false);
             thread_filter.set_sensitive(false);
             model_drop.set_sensitive(false);
+            permissions.set_sensitive(false);
             effort_drop.set_sensitive(false);
             return glib::ControlFlow::Continue;
         };
@@ -2234,6 +2374,11 @@ fn open(project: PathBuf) {
         load_older.set_visible(snapshot.has_more_turns);
         load_older.set_sensitive(idle && snapshot.has_more_turns);
         interrupt.set_sensitive(snapshot.running);
+
+        updating.set(true);
+        permissions.set_selected(snapshot.permission as u32);
+        permissions.set_sensitive(idle);
+        updating.set(false);
 
         // Update model & effort selectors.
         let has_models = !snapshot.models.is_empty();
@@ -2416,6 +2561,65 @@ mod composer_tests {
         approval.diff = "+ abbreviated".into();
         approval.text = serde_json::json!({"changes":[{"diff": "+ <i>tail</i>"}]}).to_string();
         assert!(approval_body(&approval).ends_with(&approval.text));
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn image_paste_attaches_in_memory_and_text_paste_remains_native() {
+        gtk::init().unwrap();
+        let window = gtk::Window::new();
+        let editor = gtk::TextView::new();
+        window.set_child(Some(&editor));
+        window.present();
+        editor.grab_focus();
+        let wait = |done: &dyn Fn() -> bool| {
+            let start = std::time::Instant::now();
+            while !done() {
+                assert!(start.elapsed() < Duration::from_secs(4));
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        wait(&|| editor.has_focus());
+        let drafts = Rc::new(RefCell::new(drafts::Drafts::new(
+            "/project".into(),
+            editor.buffer(),
+        )));
+        let bar = gtk::FlowBox::new();
+        let error = gtk::Label::new(None);
+        let reading = Rc::new(Cell::new(false));
+        bind_image_paste(
+            &editor,
+            &drafts,
+            &bar,
+            &error,
+            reading.clone(),
+            Rc::new(|| {}),
+        );
+        let png = gtk::gdk::MemoryTexture::new(
+            1,
+            1,
+            gtk::gdk::MemoryFormat::R8g8b8a8,
+            &glib::Bytes::from_static(&[80, 90, 100, 255]),
+            4,
+        );
+        let provider = gtk::gdk::ContentProvider::for_bytes("image/png", &png.save_to_png_bytes());
+        editor.clipboard().set_content(Some(&provider)).unwrap();
+        editor.emit_paste_clipboard();
+        wait(&|| !reading.get());
+        let images = drafts.borrow().images_for_send().unwrap();
+        assert_eq!(images.len(), 1, "{}", error.text());
+        assert!(matches!(
+            &images[0],
+            jterm_core::codex_ide::Attachment::Pasted(_)
+        ));
+        assert!(bar.first_child().is_some());
+        assert_eq!(editor.buffer().char_count(), 0);
+        editor.clipboard().set_text("原文");
+        editor.emit_paste_clipboard();
+        wait(&|| editor.buffer().char_count() == 2);
+        assert_eq!(drafts.borrow().active.images.len(), 1);
+        window.close();
     }
 
     #[test]

@@ -33,7 +33,7 @@ const VERIFIED: [&str; MAX_ITEMS] = numbered!(
 );
 const STALE: [&str; MAX_ITEMS] = numbered!(
     "Excerpt ",
-    " changed or unavailable. Re-add it or press g to drop all stale excerpts."
+    " changed or unavailable. n Relocate · g Drop stale · a Re-add"
 );
 const KEPT: [&str; MAX_ITEMS] = numbered!(
     "Dropped stale excerpts · ",
@@ -69,6 +69,7 @@ pub(crate) struct Excerpt {
     job: Job,
     path: PathBuf,
     lines: Lines,
+    code: String,
     markdown: String,
 }
 
@@ -88,11 +89,13 @@ pub(super) fn capture(preview: &Preview, path: PathBuf) -> Target {
         let job = Job::current(preview.foreground)?;
         let source = source::read_source(&path)?;
         let lines = preview.location.as_ref()?.selected(&source)?;
-        let markdown = source::quote(&source, &path, lines)?;
+        let code = source::code_lines(&source, lines)?;
+        let markdown = source::format_quote(&code, &path, lines)?;
         Some(Target::Collect(Excerpt {
             job,
             path,
             lines,
+            code,
             markdown,
         }))
     };
@@ -106,7 +109,88 @@ pub(crate) struct Collection {
     items: Vec<Excerpt>,
 }
 
+// Pad both ends so only whole lines match, including an unterminated last
+// line. Restart one byte after the leading newline to detect overlaps.
+fn unique_range(source: &str, code: &str) -> Option<Lines> {
+    if code.trim().is_empty() {
+        return None;
+    }
+    let mut text = String::from("\n");
+    for line in source.lines() {
+        text.push_str(line);
+        text.push('\n');
+    }
+    let needle = format!("\n{code}");
+    let start = text.find(&needle)?;
+    if text[start + 1..].contains(&needle) {
+        return None;
+    }
+    let first = 1 + text[..start].bytes().filter(|b| *b == b'\n').count() as u32;
+    Some(Lines {
+        first,
+        last: first + code.lines().count() as u32 - 1,
+    })
+}
+
+const COLLISION: &str = "Two excerpts resolve to the same range. Nothing moved.";
+const TOO_LARGE: &str = "Updated collection exceeds 64 KiB. Nothing moved.";
+const MOVED: &str = "Relocated and verified · w Copy all · l Links only";
+const UNRESOLVED: [&str; MAX_ITEMS] = numbered!(
+    "No unique match for excerpt ",
+    ". Nothing moved. Re-add it or press g to drop stale excerpts."
+);
+
 impl Collection {
+    // Stage every replacement before committing. A failed search must not
+    // silently change any of the user's references or touch the clipboard.
+    fn relocate(&mut self) -> Feedback {
+        if self.items.is_empty() {
+            return Feedback::Notice(EMPTY);
+        }
+        let mut sources = HashMap::new();
+        let mut updates = Vec::new();
+        let mut ranges = Vec::new();
+        let mut bytes = 2 * (self.items.len() - 1);
+        for (index, item) in self.items.iter().enumerate() {
+            let Some(src) = sources
+                .entry(&item.path)
+                .or_insert_with(|| source::read_source(&item.path))
+                .as_deref()
+            else {
+                return Feedback::Notice(UNRESOLVED[index]);
+            };
+            let lines = if source::code_lines(src, item.lines).as_ref() == Some(&item.code) {
+                bytes += item.markdown.len();
+                item.lines
+            } else {
+                let Some(lines) = unique_range(src, &item.code) else {
+                    return Feedback::Notice(UNRESOLVED[index]);
+                };
+                let Some(markdown) = source::quote(src, &item.path, lines) else {
+                    return Feedback::Notice(UNRESOLVED[index]);
+                };
+                bytes += markdown.len();
+                updates.push((index, lines, markdown));
+                lines
+            };
+            if ranges.contains(&(&item.path, lines)) {
+                return Feedback::Notice(COLLISION);
+            }
+            ranges.push((&item.path, lines));
+        }
+        if bytes > MAX_BYTES {
+            return Feedback::Notice(TOO_LARGE);
+        }
+        if updates.is_empty() {
+            return Feedback::Notice(VERIFIED[self.items.len() - 1]);
+        }
+        for (index, lines, markdown) in updates {
+            self.items[index].lines = lines;
+            self.items[index].markdown = markdown;
+        }
+        Feedback::Notice(MOVED)
+    }
+
     // Called only after a physical gesture on the focused local Codex pane.
     // These actions do not need the current path or a synthetic PTY key.
     pub(crate) fn local(&mut self, preview: &Preview) -> Option<Feedback> {
@@ -119,6 +203,7 @@ impl Collection {
             Action::Bundle | Action::Links | Action::Check | Action::Prune => {
                 Some(self.checked(preview.action))
             }
+            Action::Relocate => Some(self.relocate()),
             Action::Undo => Some(Feedback::Notice(match self.items.pop() {
                 None => EMPTY,
                 Some(_) if self.items.is_empty() => CLEARED,
@@ -252,11 +337,72 @@ mod tests {
         let lines = Lines::single(n);
         let markdown = source::quote(&source::read_source(path).unwrap(), path, lines).unwrap();
         Excerpt {
+            code: source::code_lines(&source::read_source(path).unwrap(), lines).unwrap(),
             job: job(),
             path: path.into(),
             lines,
             markdown,
         }
+    }
+
+    #[test]
+    fn relocation_requires_unique_complete_lines_including_overlaps() {
+        assert_eq!(
+            unique_range("prefix中文\r\n中文\r\n\tend", "中文\n\tend\n"),
+            Some(Lines { first: 2, last: 3 })
+        );
+        assert_eq!(unique_range("prefix中文\n中文!\n", "中文\n"), None);
+        assert_eq!(unique_range("x\nx\nx\n", "x\nx\n"), None);
+        assert_eq!(unique_range(" \n", " \n"), None);
+    }
+
+    #[test]
+    fn relocation_is_atomic_and_rebuilds_both_exports() {
+        let file = Path::new(file!()).canonicalize().unwrap();
+        let mut items = Collection::default();
+        assert_eq!(items.relocate(), Feedback::Notice(EMPTY));
+        for n in [1, 2] {
+            let mut item = sample(&file, n);
+            item.lines = Lines::single(n + 10);
+            item.markdown = source::format_quote(&item.code, &file, item.lines).unwrap();
+            items.add(item);
+        }
+        let original = items.items[0].markdown.clone();
+        items.items[1].code.push_str("missing\n");
+        assert_eq!(items.relocate(), Feedback::Notice(UNRESOLVED[1]));
+        assert_eq!(items.items[0].lines, Lines::single(11));
+        assert_eq!(items.items[0].markdown, original);
+        items.items[1].code = sample(&file, 2).code;
+        assert_eq!(items.checked(Action::Links), Feedback::Notice(STALE[0]));
+        assert_eq!(items.relocate(), Feedback::Notice(MOVED));
+        assert_eq!(items.relocate(), Feedback::Notice(VERIFIED[1]));
+        assert_eq!(items.items, [sample(&file, 1), sample(&file, 2)]);
+        for action in [Action::Links, Action::Bundle] {
+            let Feedback::Copy { text, .. } = items.checked(action) else {
+                panic!()
+            };
+            assert!(text.contains("#L1)"));
+            assert!(text.contains("#L2)"));
+            assert!(!text.contains("#L11)"));
+        }
+    }
+
+    #[test]
+    fn relocation_rejects_collisions_and_oversized_exports() {
+        let file = Path::new(file!()).canonicalize().unwrap();
+        let mut items = Collection::default();
+        items.add(sample(&file, 1));
+        let mut moved = sample(&file, 1);
+        moved.lines = Lines::single(3);
+        moved.markdown = source::format_quote(&moved.code, &file, moved.lines).unwrap();
+        items.add(moved);
+        assert_eq!(items.relocate(), Feedback::Notice(COLLISION));
+        assert_eq!(items.items[1].lines, Lines::single(3));
+
+        items.items[0] = sample(&file, 2);
+        items.items[0].markdown = "x".repeat(MAX_BYTES - items.items[1].markdown.len() - 1);
+        assert_eq!(items.relocate(), Feedback::Notice(TOO_LARGE));
+        assert_eq!(items.items[1].lines, Lines::single(3));
     }
 
     #[test]
