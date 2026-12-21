@@ -11,6 +11,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
+#[path = "codex_note_keys.rs"]
+mod note_keys;
 #[path = "codex_review.rs"]
 mod review;
 
@@ -472,6 +474,7 @@ struct NoteEdit {
     notice: gtk::Label,
     buttons: gtk::Box,
     back: gtk::glib::WeakRef<gtk::Button>,
+    review: Option<Version>,
     changed: Option<gtk::glib::SignalHandlerId>,
 }
 
@@ -502,6 +505,7 @@ struct Anchor {
     action: Option<&'static str>,
     offset: f64,
     scroll: f64,
+    focus_target: Option<f64>,
 }
 
 pub(super) struct FileMenu {
@@ -786,6 +790,20 @@ impl FileMenu {
                 .find(|(_, w)| w.has_focus())
                 .map(|(key, _)| *key)
         });
+        // GTK scrolls a newly focused control into view over several frames.
+        // Capture the edge it is heading for before detaching the old row.
+        let focus_target = focused.and_then(|row| {
+            let (_, button) = row.controls.iter().find(|(key, _)| Some(*key) == action)?;
+            let bounds = button.compute_bounds(&self.scroll)?;
+            let overflow = bounds.y() + bounds.height() - self.scroll.height() as f32;
+            if bounds.y() < 0.0 {
+                Some(scroll + f64::from(bounds.y()))
+            } else if overflow > 0.0 {
+                Some(scroll + f64::from(overflow))
+            } else {
+                None
+            }
+        });
         if focused.is_some()
             || self.actions.focus_child().is_some()
             || self.reader.launch.focus_child().is_some()
@@ -806,6 +824,7 @@ impl FileMenu {
             action,
             offset: f64::from(row.root.compute_bounds(&self.scroll)?.y()),
             scroll,
+            focus_target,
         })
     }
 
@@ -828,9 +847,29 @@ impl FileMenu {
             if first.replace(false) {
                 return gtk::glib::ControlFlow::Continue;
             }
-            if let Some(bounds) = root.upgrade().and_then(|row| row.compute_bounds(scroll)) {
+            if let Some(bounds) = root
+                .upgrade()
+                .filter(|row| row.is_mapped() && row.is_ancestor(scroll))
+                .and_then(|row| row.compute_bounds(scroll))
+            {
                 let adjustment = scroll.vadjustment();
-                if (adjustment.value() - anchor.scroll).abs() < 1.0 {
+                if let Some(target) = anchor.focus_target {
+                    // Continue the focus scroll on the live control. Restoring
+                    // the intermediate offset here would leave it off screen.
+                    let value = adjustment.value();
+                    if value >= anchor.scroll.min(target) - 1.0
+                        && value <= anchor.scroll.max(target) + 1.0
+                        && scope.upgrade().is_some_and(|s| s.focus_child().is_some())
+                    {
+                        if let Some(button) = action
+                            .as_ref()
+                            .and_then(|w| w.upgrade())
+                            .filter(|w| w.is_sensitive())
+                        {
+                            button.grab_focus();
+                        }
+                    }
+                } else if (adjustment.value() - anchor.scroll).abs() < 1.0 {
                     let position = adjustment.value() + f64::from(bounds.y()) - anchor.offset;
                     if let Some(button) = action.as_ref().and_then(|w| w.upgrade()) {
                         if button.is_sensitive()
@@ -1134,6 +1173,7 @@ impl FileMenu {
             input.buffer().set_text(&note.text);
         }
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        note_keys::install(&input, &buttons, &self.button);
         self.note_panel.append(&name);
         self.note_panel.append(&notice);
         self.note_panel.append(&scroll);
@@ -1145,6 +1185,7 @@ impl FileMenu {
             notice,
             buttons,
             back: gtk::glib::WeakRef::new(),
+            review: None,
             changed: None,
         };
         self.edit_buttons(&mut edit, note.is_some_and(|n| n.version.is_none()));
@@ -1152,6 +1193,7 @@ impl FileMenu {
         self.note_panel.set_visible(true);
         edit.input.grab_focus();
         *self.editing.borrow_mut() = Some(edit);
+        self.sync_review_note();
     }
 
     fn edit_buttons(self: &Rc<Self>, edit: &mut NoteEdit, stale: bool) {
@@ -1240,11 +1282,17 @@ impl FileMenu {
                         }
                     }
                 }
+                let review = files.editing_current_review(edit);
                 drop(current);
+                if review {
+                    files.return_to_review();
+                    return;
+                }
                 files.browser.set_visible(true);
                 files.populate();
                 let back = files.editing.take().and_then(|edit| edit.back.upgrade());
                 files.clear_note_panel();
+                files.sync_review_note();
                 if !back.is_some_and(|button| button.grab_focus()) {
                     files.scope.grab_focus();
                 }
@@ -1594,6 +1642,32 @@ impl FileMenu {
     }
 }
 
+// The popover has its own frame clock. Its animated viewport can still
+// be moving after a focused button first becomes visible.
+#[cfg(test)]
+fn wait_for_layout(widget: &impl IsA<gtk::Widget>, ready: impl Fn() -> bool) {
+    use std::time::{Duration, Instant};
+    let frames = Rc::new(std::cell::Cell::new(0));
+    let count = frames.clone();
+    let callback = widget.add_tick_callback(move |_, _| {
+        count.set(count.get() + 1);
+        gtk::glib::ControlFlow::Continue
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut since = 0;
+    while Instant::now() < deadline {
+        gtk::glib::MainContext::default()
+            .block_on(gtk::glib::timeout_future(Duration::from_millis(16)));
+        if !ready() {
+            since = frames.get();
+        } else if frames.get() >= since + 4 {
+            break;
+        }
+    }
+    callback.remove();
+    assert!(frames.get() >= since + 4, "GTK menu did not settle");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1909,11 +1983,6 @@ mod tests {
     }
 
     fn refresh_preserves_file_focus(menu: &Rc<FileMenu>, apply: impl Fn(&[Entry])) {
-        let settle = || {
-            gtk::glib::MainContext::default().block_on(gtk::glib::timeout_future(
-                std::time::Duration::from_millis(320),
-            ));
-        };
         let change = |id| Entry {
             id,
             kind: "activity".into(),
@@ -1926,7 +1995,7 @@ mod tests {
         let mut entries = (10..36).map(change).collect::<Vec<_>>();
         apply(&entries);
         menu.scope.set_selected(PENDING);
-        settle();
+        wait_for_layout(&menu.scroll, || menu.scroll.height() > 0);
         let mark = || {
             let rows = menu.rendered.borrow();
             let row = rows.iter().find(|r| r.path == "src/item-23.rs").unwrap();
@@ -1940,21 +2009,36 @@ mod tests {
                 .unwrap()
         };
         let y = || mark().compute_bounds(&menu.scroll).unwrap().y();
-        let retired = mark();
-        assert!(retired.grab_focus());
-        settle();
-        let before = y();
-        assert!(menu.scroll.vadjustment().value() > 0.0);
+        // Refresh immediately after keyboard focus starts its scroll, then
+        // refresh once more after the animated adjustment has settled.
+        assert!(mark().grab_focus());
         entries.push(change(36));
         apply(&entries);
-        settle();
+        let retired = mark();
+        let previous = std::cell::Cell::new(-1.0);
+        wait_for_layout(&menu.scroll, || {
+            let scroll = menu.scroll.vadjustment().value();
+            previous.replace(scroll) == scroll
+                && retired.has_focus()
+                && menu.scroll.vadjustment().value() > 0.0
+                && y() + retired.height() as f32 <= menu.scroll.height() as f32
+        });
+        assert!(retired.has_focus());
+        let before = y();
+        assert!(menu.scroll.vadjustment().value() > 0.0);
+        assert!(before >= 0.0 && before + retired.height() as f32 <= menu.scroll.height() as f32);
+        entries.push(change(37));
+        apply(&entries);
+        wait_for_layout(&menu.scroll, || {
+            mark().has_focus() && (y() - before).abs() < 2.0
+        });
         assert!(mark().has_focus());
         assert!((y() - before).abs() < 2.0, "before={before}, after={}", y());
         retired.set_active(true);
         assert!(!mark().is_active());
         entries[13].details.push_str("\n+ replacement");
         apply(&entries);
-        settle();
+        wait_for_layout(&menu.scroll, || menu.scope.focus_child().is_some());
         assert!(menu.scope.focus_child().is_some());
         assert!(!mark().is_active());
     }
@@ -2462,6 +2546,7 @@ mod tests {
         assert_eq!(opened.borrow().len(), 2);
         refresh_preserves_file_focus(&menu, apply);
         review::check_review(&menu, apply);
+        review::check_review_note(&menu, apply);
         window.close();
     }
 }

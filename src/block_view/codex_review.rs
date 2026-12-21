@@ -11,6 +11,12 @@ struct Target {
     version: Version,
 }
 
+impl Target {
+    fn matches_note(&self, path: &str, version: Option<Version>) -> bool {
+        self.path == path && Some(self.version) == version
+    }
+}
+
 impl Index {
     fn next_unread(&self, after: Option<&Target>) -> Option<Target> {
         let offset = after
@@ -42,17 +48,19 @@ pub(super) struct Reader {
     pub(super) launch: gtk::Box,
     row: gtk::Box,
     current: RefCell<Option<Review>>,
+    note: gtk::glib::WeakRef<gtk::Button>,
 }
 
 impl Reader {
     pub(super) fn new() -> Self {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         row.set_visible(false);
         let launch = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         Self {
             launch,
             row,
             current: RefCell::default(),
+            note: gtk::glib::WeakRef::new(),
         }
     }
 
@@ -67,6 +75,7 @@ impl Reader {
     }
 
     fn detach(&self) {
+        self.note.set(None);
         while let Some(child) = self.row.first_child() {
             self.row.remove(&child);
         }
@@ -139,6 +148,94 @@ impl FileMenu {
             && button.is_ancestor(&self.reader.row)
     }
 
+    // A dismissed popover can still hold an unfinished note. Never replace
+    // its buffer when the user moves on to another file in the review bar.
+    pub(super) fn sync_review_note(&self) {
+        let Some(button) = self.reader.note.upgrade() else {
+            return;
+        };
+        let review = self.reader.current.borrow();
+        let Some(review) = review.as_ref() else {
+            return;
+        };
+        let path = &review.at.path;
+        let editing = self.editing.borrow();
+        let notes = self.notes.borrow();
+        let blocked = if editing.as_ref().is_some_and(|e| &e.path != path) {
+            Some("请先在会话文件中完成其他文件的批注")
+        } else if notes.get(path).is_none() && notes.0.len() >= super::MAX_NOTES {
+            Some("已达到 32 个文件的批注上限")
+        } else {
+            None
+        };
+        button.set_sensitive(blocked.is_none());
+        let hint = blocked.unwrap_or(if editing.is_some() {
+            "继续编辑未保存的批注"
+        } else if notes.get(path).is_some() {
+            "编辑此文件的批注"
+        } else {
+            "给此文件写批注，不会自动标为已阅"
+        });
+        button.set_tooltip_text(Some(&format!("{hint} · {path}")));
+    }
+
+    fn review_note_button(self: &Rc<Self>, target: &Target) -> gtk::Button {
+        let button = gtk::Button::with_label("批注");
+        button.add_css_class("codex-chip");
+        button.set_focus_on_click(false);
+        button.update_property(&[gtk::accessible::Property::Label(&format!(
+            "批注 · {}",
+            target.path
+        ))]);
+        self.reader.note.set(Some(&button));
+        self.sync_review_note();
+        let weak = Rc::downgrade(self);
+        let target = target.clone();
+        button.connect_clicked(move |button| {
+            let Some(files) = weak.upgrade() else { return };
+            if !files.live_review_button(button)
+                || files.index.borrow().version(&target.path) != Some(target.version)
+            {
+                return;
+            }
+            if files.editing.borrow().is_none() {
+                files.open_note(&target.path);
+            }
+            {
+                let mut editing = files.editing.borrow_mut();
+                let Some(edit) = editing.as_mut() else { return };
+                if !target.matches_note(&edit.path, edit.version) {
+                    return;
+                }
+                edit.review = Some(target.version);
+            }
+            // Prepare the editor before GTK measures and maps the popover.
+            files.button.popup();
+        });
+        button
+    }
+
+    pub(super) fn editing_current_review(&self, edit: &super::NoteEdit) -> bool {
+        self.reader
+            .current
+            .borrow()
+            .as_ref()
+            .is_some_and(|r| r.at.matches_note(&edit.path, edit.review))
+    }
+
+    pub(super) fn return_to_review(&self) {
+        self.button.popdown();
+        self.editing.take();
+        self.clear_note_panel();
+        // Refresh the hidden file list the next time it is opened. Leave
+        // the transcript and the selected mention exactly where they are.
+        self.summary.set_text("");
+        self.sync_review_note();
+        if !self.reader.note.upgrade().is_some_and(|b| b.grab_focus()) {
+            self.button.grab_focus();
+        }
+    }
+
     pub(super) fn end_review(&self) {
         if self.reader.row.focus_child().is_some() {
             self.button.grab_focus();
@@ -192,7 +289,10 @@ impl FileMenu {
         let (done, total) = state.progress;
         let progress = gtk::Label::new(Some(&format!("已阅 {done}/{total}")));
         progress.add_css_class("codex-badge");
+        progress.set_ellipsize(gtk::pango::EllipsizeMode::Start);
+        progress.set_tooltip_text(Some(&format!("全部已索引变更 · 已阅 {done}/{total}")));
         row.append(&progress);
+        row.append(&self.review_note_button(target));
         let mark = gtk::Button::with_label(if state.marked {
             "撤销已阅"
         } else {
@@ -341,10 +441,142 @@ pub(super) fn check_review(menu: &Rc<FileMenu>, apply: impl Fn(&[super::Entry]))
     assert_eq!(menu.index.borrow().progress(), (0, 2));
 }
 
+// Run on the display fixture's GTK thread, independently of earlier notes.
+#[cfg(test)]
+pub(super) fn check_review_note(menu: &Rc<FileMenu>, apply: impl Fn(&[super::Entry])) {
+    menu.reset();
+    let mut change = super::Entry {
+        id: 24,
+        kind: "activity".into(),
+        item_type: "fileChange".into(),
+        status: "completed".into(),
+        text: "变更".into(),
+        details: "+ initial".into(),
+        paths: vec!["src/a.rs:7".into(), "src/b.rs:3".into()],
+    };
+    apply(std::slice::from_ref(&change));
+    menu.button.popup();
+    menu.filter.set_text("a.rs");
+    menu.scope.set_selected(super::CHANGES);
+    let selection = {
+        let mut index = menu.index.borrow_mut();
+        let file = index
+            .files
+            .iter_mut()
+            .find(|f| f.path == "src/a.rs")
+            .unwrap();
+        menu.selection.borrow_mut().add(file);
+        menu.selection.borrow().draft(false)
+    };
+    let draft = menu.editor.buffer().text(
+        &menu.editor.buffer().start_iter(),
+        &menu.editor.buffer().end_iter(),
+        true,
+    );
+    menu.reader
+        .launch
+        .first_child()
+        .and_downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
+    let annotate = || menu.reader.note.upgrade().unwrap();
+    let input = || menu.editing.borrow().as_ref().unwrap().input.buffer();
+    let save = || {
+        menu.editing
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .buttons
+            .last_child()
+            .and_downcast::<gtk::Button>()
+            .unwrap()
+    };
+    let next = || {
+        menu.review_row()
+            .last_child()
+            .unwrap()
+            .prev_sibling()
+            .and_downcast::<gtk::Button>()
+            .unwrap()
+    };
+    let cancel = || save().prev_sibling().and_downcast::<gtk::Button>().unwrap();
+    let text =
+        |buffer: &gtk::TextBuffer| buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+    let saved = || menu.notes.borrow().get("src/b.rs").unwrap().text.clone();
+    let check_return = || {
+        assert!(menu.reader.active() && !menu.button.is_active());
+        assert!(menu.editing.borrow().is_none());
+        super::wait_for_layout(menu.review_row(), || annotate().has_focus());
+        assert!(annotate().has_focus());
+        assert_eq!(menu.filter.text(), "a.rs");
+        assert_eq!(menu.scope.selected(), super::CHANGES);
+        assert_eq!(menu.selection.borrow().draft(false), selection);
+        assert_eq!(text(&menu.editor.buffer()), draft);
+        assert_eq!(menu.index.borrow().progress(), (0, 2));
+    };
+
+    annotate().emit_clicked();
+    assert!(menu.button.is_active());
+    assert_eq!(menu.editing.borrow().as_ref().unwrap().path, "src/b.rs");
+    input().set_text("仅对 b 的批注\n第二行");
+    save().emit_clicked();
+    check_return();
+    assert_eq!(saved(), "仅对 b 的批注\n第二行");
+    annotate().emit_clicked();
+    assert_eq!(text(&input()), saved());
+    input().set_text("unsaved");
+    cancel().emit_clicked();
+    check_return();
+    assert_eq!(saved(), "仅对 b 的批注\n第二行");
+
+    let old_button = annotate();
+    old_button.emit_clicked();
+    let buffer = input();
+    buffer.set_text("retained");
+    menu.button.popdown();
+    next().emit_clicked();
+    assert!(!annotate().is_sensitive());
+    old_button.emit_clicked();
+    assert!(!menu.button.is_active());
+    next().emit_clicked();
+    annotate().emit_clicked();
+    assert_eq!(input(), buffer);
+    let old_save = save();
+    change.details.push_str("\n+ revised");
+    apply(std::slice::from_ref(&change));
+    old_save.emit_clicked();
+    assert!(!menu.reader.active());
+    assert_eq!(saved(), "仅对 b 的批注\n第二行");
+    assert_eq!(text(&input()), "retained");
+    assert_eq!(save().label().as_deref(), Some("确认并保存"));
+    assert!(menu
+        .notes
+        .borrow()
+        .get("src/b.rs")
+        .unwrap()
+        .version
+        .is_none());
+    cancel().emit_clicked();
+    menu.reset();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn review_notes_follow_one_path_in_one_revision_of_a_multi_file_change() {
+        let target = Target {
+            path: "src/a.rs".into(),
+            version: (7, [1; 32]),
+        };
+        assert!(target.matches_note("src/a.rs", Some(target.version)));
+        assert!(!target.matches_note("src/b.rs", Some(target.version)));
+        assert!(!target.matches_note("src/a.rs", Some((7, [2; 32]))));
+        assert!(!target.matches_note("src/a.rs", Some((8, [1; 32]))));
+        assert!(!target.matches_note("src/a.rs", None));
+    }
 
     #[test]
     fn cycle_covers_hidden_paths_even_when_a_change_has_multiple_files() {
