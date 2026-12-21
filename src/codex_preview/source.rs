@@ -1,0 +1,597 @@
+//! Recover logical source lines from a single painted Codex file preview.
+//! Numbers establish boundaries in wide panes. In narrow panes require a
+//! unique source match. Never put a guessed range or terminal text on the clipboard.
+use super::{cached_char_width, gutter, reference, Action, Body, Lines, Path, Preview, Target};
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
+
+const MAX_ROWS: usize = 256;
+const MAX_FILE: u64 = 1024 * 1024;
+const MAX_COPY: usize = 64 * 1024;
+
+// Codex paints a dim line number only on the first visual row and reverses
+// one cell on the first highlighted source line for a column target.
+type Style = (bool, bool, bool); // dim, background, inverse
+
+#[derive(Clone, Debug)]
+struct Row {
+    text: String,
+    line: Option<u32>,
+    marker: Option<usize>, // byte in painted text
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct Location {
+    rows: Vec<Row>,
+    clipped: bool,
+}
+
+impl Preview {
+    pub(crate) fn notice(&self) -> Option<&'static str> {
+        match self.action {
+            Action::Help => Some("e Edit · o Open · f Folder · y Link · x Quote · r Code · v Actions · t Tree · s Files · b Blame · d Diff"),
+            Action::Quote | Action::Raw if self.location.is_none() =>
+                Some("Show highlighted code or widen the preview to show line numbers."),
+            _ => None,
+        }
+    }
+
+    /// Read styles before the reversible path toggle replaces the source.
+    pub(crate) fn capture(&mut self, style: impl Fn(usize, usize) -> Option<Style>) -> bool {
+        let Some(Body { rows, highlight }) = self.body.take() else {
+            return false;
+        };
+        if self.action == Action::Help {
+            return true;
+        }
+        let left = self.divider.map_or(1, |x| x + 2);
+        let number = |row, text: &str| {
+            gutter(text).filter(|(digits, _)| style(row, left + digits.start).is_some_and(|s| s.0))
+        };
+        if let Some((row, col)) = self.gutter_click {
+            let Some((digits, line)) = rows.get(row - 1).and_then(|s| number(row, s)) else {
+                return false;
+            };
+            if !col.checked_sub(left).is_some_and(|x| digits.contains(&x)) {
+                return false;
+            }
+            self.location = Some(Location::single(line));
+            return true;
+        }
+        let copy = matches!(self.action, Action::Quote | Action::Raw);
+        let mut selected = Location::default();
+        let mut first_number = None;
+        let mut top_fragment = None;
+        let mut indent = 0;
+        for (index, text) in rows.into_iter().enumerate() {
+            let row = index + 1;
+            let line = number(row, &text).map(|(digits, n)| {
+                indent = digits.end + 1;
+                n
+            });
+            let source = text.get(indent..).unwrap_or_default();
+            // The rail is one column beyond the hide button. A literal
+            // arrow elsewhere (for example in a comment) belongs to the source.
+            let rail = source.ends_with(['↑', '↓'])
+                && self.header.ends_with('›')
+                && super::width(&text) == super::width(&self.header) + 1;
+            // The first painted row may be a continuation. Prefer the
+            // next complete numbered line to a guess from that fragment.
+            first_number = first_number.or(line);
+            if index == 0 && line.is_none() && rail && source.ends_with('↑') {
+                top_fragment = Some(Location::fragment(
+                    source.trim_end_matches('↑').trim_end_matches(' '),
+                ));
+            }
+            let marked = highlight && style(row, left + indent).is_some_and(|s| s.1);
+            if !marked && (highlight || !copy) {
+                if !selected.rows.is_empty() || (!highlight && first_number.is_some()) {
+                    break;
+                }
+                continue;
+            }
+            // Without a highlight, quote only a numbered viewport. Ignore
+            // the partial leading wrap and empty space below the last line.
+            if !highlight && line.is_none() && (selected.rows.is_empty() || source.is_empty()) {
+                continue;
+            }
+            if selected.rows.len() == MAX_ROWS {
+                selected.clipped = true;
+                break;
+            }
+            let source = if rail {
+                source
+                    .strip_suffix(['↑', '↓'])
+                    .unwrap_or(source)
+                    .trim_end_matches(' ')
+            } else {
+                source
+            };
+            let marker = if marked {
+                marker(source, left + indent, |x| style(row, x))
+            } else {
+                None
+            };
+            selected.rows.push(Row {
+                text: source.to_owned(),
+                line,
+                marker,
+            });
+        }
+        self.location = if !selected.rows.is_empty() {
+            Some(selected)
+        } else if copy {
+            None
+        } else {
+            // Without a highlight at the top of a file let Vim restore its mark.
+            match first_number {
+                Some(1) => None,
+                Some(n) => Some(Location::single(n)),
+                None => top_fragment,
+            }
+        };
+        true
+    }
+}
+
+fn marker(text: &str, mut x: usize, style: impl Fn(usize) -> Option<Style>) -> Option<usize> {
+    let mut found = None;
+    for (byte, ch) in text.char_indices() {
+        let cells = cached_char_width(ch);
+        if cells != 0 && style(x)?.2 && found.replace(byte).is_some() {
+            return None;
+        }
+        x += cells;
+    }
+    found
+}
+
+fn read_source(path: &Path) -> Option<String> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || !(1..=MAX_FILE).contains(&metadata.len()) {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(MAX_FILE + 1).read_to_string(&mut text).ok()?;
+    (text.len() as u64 == metadata.len()).then_some(text)
+}
+
+struct Match {
+    lines: Lines,
+    column: Option<usize>, // one-based UTF-8 byte column for Vim's cursor()
+}
+
+impl Location {
+    fn single(line: u32) -> Self {
+        Self {
+            rows: vec![Row {
+                line: Some(line),
+                text: String::new(),
+                marker: None,
+            }],
+            clipped: false,
+        }
+    }
+
+    fn fragment(text: &str) -> Self {
+        Self {
+            rows: vec![Row {
+                line: None,
+                text: text.to_owned(),
+                marker: None,
+            }],
+            clipped: false,
+        }
+    }
+
+    pub(super) fn numbers(&self) -> Option<Lines> {
+        let first = self.rows.first()?.line?;
+        let mut last = first;
+        for n in self.rows.iter().skip(1).filter_map(|row| row.line) {
+            if n != last + 1 {
+                break;
+            }
+            last = n;
+        }
+        Some(Lines { first, last })
+    }
+
+    pub(super) fn position(&self, path: &Path) -> (Option<Lines>, Option<usize>) {
+        let fallback = self.numbers();
+        if fallback.is_some() && !self.rows.iter().any(|row| row.marker.is_some()) {
+            return (fallback, None);
+        }
+        let Some(source) = read_source(path) else {
+            return (fallback, None);
+        };
+        if let Some(hit) = self.verify(&source) {
+            return (Some(hit.lines), hit.column);
+        }
+        // A clipped first line is still a useful scroll anchor. Do not infer
+        // an end line, column or clipboard payload from a prefix.
+        let anchor = || {
+            let start = self.rows.first()?.text.trim();
+            if start.len() < 8 {
+                return None;
+            }
+            let mut hits = source
+                .lines()
+                .enumerate()
+                .filter(|(_, s)| s.trim_start().starts_with(start));
+            let (i, _) = hits.next()?;
+            hits.next().is_none().then_some(Lines::single(i as u32 + 1))
+        };
+        (fallback.or_else(anchor), None)
+    }
+
+    fn verify(&self, source: &str) -> Option<Match> {
+        if self.clipped || self.rows.iter().all(|row| row.text.trim().is_empty()) {
+            return None;
+        }
+        let first = self.rows.first()?;
+        if let Some(n) = first.line {
+            return self.match_at(source.lines().skip(n as usize - 1), n);
+        }
+        if self.rows.iter().any(|row| row.line.is_some()) {
+            return None;
+        }
+        // Anchor narrow panes at the first nonblank row. Bound work for
+        // repetitive sources, including many identical whitespace lines.
+        let pivot = self
+            .rows
+            .iter()
+            .position(|row| !row.text.trim().is_empty())?;
+        let needle = self.rows[pivot].text.trim_start();
+        let mut starts = source.lines();
+        let mut hit = None;
+        let mut candidates = 0;
+        for (i, line) in source.lines().skip(pivot).enumerate() {
+            let candidate = line.trim_start();
+            if candidate.starts_with(needle)
+                || candidate
+                    .split_once('\t')
+                    .is_some_and(|(prefix, _)| needle.starts_with(prefix))
+            {
+                candidates += 1;
+                if candidates > 256 {
+                    return None;
+                }
+                if let Some(found) = self.match_at(starts.clone(), i as u32 + 1) {
+                    if hit.replace(found).is_some() {
+                        return None;
+                    }
+                }
+            }
+            starts.next();
+        }
+        hit
+    }
+
+    fn match_at<'a>(&self, mut lines: impl Iterator<Item = &'a str>, first: u32) -> Option<Match> {
+        let numbered = self.rows.first()?.line.is_some();
+        let mut last = first;
+        let mut line = lines.next()?;
+        let mut rest = line;
+        let mut column = None;
+        for (i, row) in self.rows.iter().enumerate() {
+            let new_line = if numbered {
+                row.line.is_some()
+            } else {
+                rest.is_empty()
+            };
+            if i > 0 && new_line {
+                if !rest.is_empty() {
+                    return None;
+                }
+                last += 1;
+                line = lines.next()?;
+                rest = line;
+            }
+            if (i > 0 && !new_line && rest.is_empty()) || row.line.is_some_and(|n| n != last) {
+                return None;
+            }
+            let offset = line.len() - rest.len();
+            let (tail, cursor) = consume(rest, row)?;
+            if last == first {
+                if let Some(byte) = cursor {
+                    column = Some(offset + byte + 1);
+                }
+            }
+            rest = tail;
+        }
+        rest.is_empty().then_some(Match {
+            lines: Lines { first, last },
+            column,
+        })
+    }
+
+    pub(super) fn copy(&self, path: &Path, action: Action) -> Option<Target> {
+        self.payload(&read_source(path)?, path, action)
+    }
+
+    fn payload(&self, source: &str, path: &Path, action: Action) -> Option<Target> {
+        let Lines { first, last } = self.verify(source)?.lines;
+        let mut code = String::new();
+        for line in source
+            .lines()
+            .skip(first as usize - 1)
+            .take((last - first + 1) as usize)
+        {
+            if code.len() + line.len() + 1 > MAX_COPY
+                || line.chars().any(|c| {
+                    c != '\t'
+                        && (c.is_control()
+                            || jterm_core::review_input::is_terminal_visual_spoofing_character(c))
+                })
+            {
+                return None;
+            }
+            code.push_str(line);
+            code.push('\n');
+        }
+        if action == Action::Raw {
+            code.pop();
+            return Some(Target::Copy {
+                text: code,
+                message: "Source code copied",
+            });
+        }
+        let link = reference(path, Some(Lines { first, last }))?;
+        let language = language(path);
+        let ticks = code.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
+        let fence = "`".repeat(3.max(ticks + 1));
+        Some(Target::Copy {
+            text: format!("{link}\n\n{fence}{language}\n{code}{fence}"),
+            message: "Markdown code quote copied",
+        })
+    }
+}
+
+// Compare a visual row, accounting for tab expansion, trimmed padding and
+// whitespace dropped at a wrap. Never compare just a substring of the last line.
+fn consume<'a>(source: &'a str, row: &Row) -> Option<(&'a str, Option<usize>)> {
+    let mut rest = source;
+    let mut painted = row.text.as_str();
+    let mut x = 0;
+    let mut cursor = None;
+    while !painted.is_empty() {
+        let ch = rest.chars().next()?;
+        if row.marker == Some(row.text.len() - painted.len()) {
+            cursor = Some(source.len() - rest.len());
+        }
+        if ch == '\t' {
+            let count = 8 - x % 8;
+            painted = painted.strip_prefix(&"        "[..count])?;
+            x += count;
+        } else {
+            painted = painted.strip_prefix(ch)?;
+            x += cached_char_width(ch);
+        }
+        rest = &rest[ch.len_utf8()..];
+    }
+    Some((rest.trim_start_matches([' ', '\t']), cursor))
+}
+
+fn language(path: &Path) -> String {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    if ext.len() > 16 || !ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return String::new();
+    }
+    let ext = ext.to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" => "rust",
+        "js" | "mjs" | "cjs" => "javascript",
+        "ts" => "typescript",
+        "py" => "python",
+        "sh" => "bash",
+        "md" => "markdown",
+        _ => return ext,
+    }
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{position_vim, VimStart};
+    use super::*;
+    use std::time::Instant;
+
+    // Use the physical layout of the Codex 0.179 reader, with a full-width
+    // sidebar, one cell of padding and an optional two-digit gutter.
+    fn preview(action: Action, rows: &[&str], highlight: bool) -> Preview {
+        Preview {
+            started: Instant::now(),
+            child: -1,
+            foreground: -1,
+            header: "main.rs ×         +  ›".into(),
+            divider: None,
+            clicked_tab: None,
+            action,
+            gutter_click: None,
+            location: None,
+            body: Some(Body {
+                rows: rows.iter().map(|s| s.to_string()).collect(),
+                highlight,
+            }),
+        }
+    }
+
+    fn narrow(rows: &[&str]) -> Location {
+        let mut p = preview(Action::Quote, rows, true);
+        assert!(p.capture(|_, _| Some((false, true, false))));
+        p.location.unwrap()
+    }
+
+    #[test]
+    fn narrow_ranges_disambiguate_repeated_and_blank_rows() {
+        let source = "    return\n}\n\n    return\n    // done\n}\n";
+        let span = narrow(&["    return", "    // done"]);
+        assert_eq!(
+            span.verify(source).unwrap().lines,
+            Lines { first: 4, last: 5 }
+        );
+        assert!(narrow(&["    return"]).verify(source).is_none());
+        assert!(span.verify(&source.repeat(2)).is_none());
+        assert_eq!(
+            narrow(&["", "    return"]).verify(source).unwrap().lines,
+            Lines { first: 3, last: 4 }
+        );
+        assert!(narrow(&[""]).verify(source).is_none());
+        assert_eq!(
+            narrow(&["long wrapped", "row"])
+                .verify("long wrapped row")
+                .unwrap()
+                .lines,
+            Lines::single(1)
+        );
+        let tabbed = "\tother\n".repeat(512) + "\ttarget";
+        assert_eq!(
+            narrow(&["        target"]).verify(&tabbed).unwrap().lines,
+            Lines::single(513)
+        );
+    }
+
+    #[test]
+    fn quotes_restore_wrapped_code_and_keep_fences_literal() {
+        let rows = [
+            " 1 before",
+            " 2         let s =",
+            "   \"界面```↑\";",
+            " 3",
+            " 4 end",
+            " 5 after",
+        ];
+        let mut p = preview(Action::Quote, &rows, true);
+        assert!(p.capture(|r, c| Some((c == 2, (2..=5).contains(&r) && c >= 4, false))));
+        let selected = p.location.unwrap();
+        let source = "before\r\n\tlet s = \"界面```↑\";\r\n\r\nend\r\nafter";
+        let path = Path::new("/a b/main.rs");
+        let code = "\tlet s = \"界面```↑\";\n\nend";
+        let text = |action| {
+            let Target::Copy { text, .. } = selected.payload(source, path, action).unwrap() else {
+                panic!()
+            };
+            text
+        };
+        assert_eq!(text(Action::Raw), code);
+        assert_eq!(
+            text(Action::Quote),
+            format!("[main.rs:2-4](/a%20b/main.rs#L2-L4)\n\n````rust\n{code}\n````")
+        );
+        assert!(selected
+            .payload(&source.replace("end", "changed"), path, Action::Quote)
+            .is_none());
+        assert!(selected
+            .payload(&source.replace("end", "end unseen"), path, Action::Raw)
+            .is_none());
+    }
+
+    #[test]
+    fn column_after_wide_text_is_a_vim_byte_offset_not_a_cell_number() {
+        let mut p = preview(Action::Edit, &[" 2 fn 界main() {"], true);
+        assert!(p.capture(|_, c| Some((c == 2, c >= 4, c == 9))));
+        let hit = p.location.unwrap().verify("one\nfn 界main() {").unwrap();
+        assert_eq!(hit.column, Some(7));
+        let mut args = ["vim", "-N", "--", "/a b/main.rs"]
+            .map(str::to_owned)
+            .to_vec();
+        position_vim(
+            &mut args,
+            Some(VimStart {
+                lines: Some(hit.lines),
+                column: hit.column,
+                tool: None,
+            }),
+        );
+        assert!(args.iter().any(|arg| arg.contains("call cursor(2,7)")));
+        assert_eq!(&args[args.len() - 2..], ["--", "/a b/main.rs"]);
+        let mut wrapped = narrow(&["        abc", "xyz"]);
+        wrapped.rows[1].marker = Some(1);
+        assert_eq!(wrapped.verify("\tabc xyz").unwrap().column, Some(7));
+    }
+
+    #[test]
+    fn help_and_unavailable_selections_stop_before_the_path_toggle() {
+        for (key, action) in [
+            ('h', Action::Help),
+            ('x', Action::Quote),
+            ('r', Action::Raw),
+        ] {
+            assert_eq!(Action::key(key), Some(action));
+            assert_eq!(Action::key(key.to_ascii_uppercase()), None);
+            let mut p = preview(action, &["no line numbers"], false);
+            assert!(p.capture(|_, _| Some((false, false, false))));
+            assert!(p.notice().is_some());
+        }
+        for ch in "pcjkqm/".chars() {
+            assert_eq!(Action::key(ch), None);
+        }
+        let mut p = preview(Action::Raw, &[" 1 one", " 2 two"], true);
+        assert!(p.capture(|_, c| Some((c == 2, false, false))));
+        assert!(p.notice().is_some()); // highlight scrolled out of view
+    }
+
+    #[test]
+    fn unhighlighted_viewport_starts_at_first_complete_numbered_line() {
+        let mut p = preview(
+            Action::Raw,
+            &["   clipped", " 2 two", " 3 three↑", "", ""],
+            false,
+        );
+        assert!(p.capture(|_, c| Some((c == 2, false, false))));
+        assert!(p.notice().is_none());
+        let loc = p.location.unwrap();
+        assert_eq!(
+            loc.verify("clipped\ntwo\nthree↑\nfour").unwrap().lines,
+            Lines { first: 2, last: 3 }
+        );
+        assert!(loc.verify("clipped\ntwo\nthree↑ unseen").is_none());
+    }
+
+    #[test]
+    fn scrolled_wrap_does_not_hide_the_first_real_number_or_column_one() {
+        let mut p = preview(
+            Action::Edit,
+            &["   tail               ↑", " 7     indented"],
+            false,
+        );
+        assert!(p.capture(|r, c| Some((r == 2 && c == 2, false, false))));
+        assert_eq!(p.location.unwrap().numbers(), Some(Lines::single(7)));
+        let mut args = ["vim", "-N", "--", "/tmp/a.rs"].map(str::to_owned).to_vec();
+        position_vim(
+            &mut args,
+            Some(VimStart {
+                lines: Some(Lines::single(7)),
+                column: Some(1),
+                tool: None,
+            }),
+        );
+        assert!(args.iter().any(|arg| arg.contains("call cursor(7,1)")));
+    }
+
+    #[test]
+    fn unsafe_or_excessive_text_never_becomes_a_clipboard_payload() {
+        let path = Path::new("/file.rs");
+        for text in [
+            "a\u{202e}b",
+            "zero\0byte",
+            "\x1b[0m",
+            &"a".repeat(MAX_COPY + 1),
+        ] {
+            assert!(narrow(&[text]).payload(text, path, Action::Quote).is_none());
+        }
+        let overflow = narrow(&vec!["s"; MAX_ROWS + 1]);
+        assert!(overflow
+            .payload(&"s\n".repeat(MAX_ROWS + 1), path, Action::Raw)
+            .is_none());
+        assert_eq!(language(Path::new("/a.rs```")), "");
+    }
+}

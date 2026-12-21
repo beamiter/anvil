@@ -14,6 +14,9 @@ pub(crate) enum Action {
     Edit,
     Folder,
     Reference,
+    Quote,
+    Raw,
+    Help,
     Tool(Tool),
     Click {
         row: usize,
@@ -29,6 +32,9 @@ impl Action {
             'e' => Some(Self::Edit),
             'f' => Some(Self::Folder),
             'y' => Some(Self::Reference),
+            'x' => Some(Self::Quote),
+            'r' => Some(Self::Raw),
+            'h' => Some(Self::Help),
             'v' => Some(Self::Tool(Tool::Actions)),
             't' => Some(Self::Tool(Tool::Tree)),
             's' => Some(Self::Tool(Tool::Files)),
@@ -81,6 +87,7 @@ impl Lines {
 pub(crate) struct VimStart {
     lines: Option<Lines>,
     tool: Option<Tool>,
+    column: Option<usize>,
 }
 
 // Only the workbench's literal file grammar is eligible. Keep the path after
@@ -142,7 +149,12 @@ pub(crate) fn position_vim(args: &mut Vec<String>, start: Option<VimStart>) {
         }
         let mut commands = Vec::new();
         if let Some(Lines { first, .. }) = lines {
-            commands.push(format!("execute 'keepjumps normal! {first}Gzvzz'"));
+            if let Some(col) = start.column.filter(|col| *col > 0) {
+                commands.push(format!("keepjumps call cursor({first},{col})"));
+                commands.push("execute 'keepjumps normal! zvzz'".into());
+            } else {
+                commands.push(format!("execute 'keepjumps normal! {first}Gzvzz'"));
+            }
         }
         if let Some(tool) = start.tool {
             commands.push(tool.command().to_owned());
@@ -188,82 +200,9 @@ fn reference(path: &Path, lines: Option<Lines>) -> Option<String> {
     Some(format!("[{label}]({href})"))
 }
 
-#[derive(Clone, Debug)]
-enum Location {
-    Number(Lines),
-    // A narrow Codex pane suppresses the entire line-number gutter.
-    Text(Vec<String>),
-}
-
-impl Location {
-    fn resolve(self, path: &Path) -> Option<Lines> {
-        let fragments = match self {
-            Self::Number(lines) => return Some(lines),
-            Self::Text(fragments) => fragments,
-        };
-        use std::io::Read;
-        const LIMIT: u64 = 512 * 1024;
-        if std::fs::metadata(path).ok()?.len() > LIMIT {
-            return None;
-        }
-        let mut source = String::new();
-        std::fs::File::open(path)
-            .ok()?
-            .take(LIMIT + 1)
-            .read_to_string(&mut source)
-            .ok()?;
-        if source.len() as u64 > LIMIT {
-            return None;
-        }
-        resolve_text(&source, &fragments)
-    }
-}
-
-// Multiple highlighted rows disambiguate common lines like "}" or "return".
-// Wrapped visual rows are not source lines. If the full span cannot be
-// confirmed, fall back to a unique first line or Vim's normal restoration.
-fn resolve_text(source: &str, fragments: &[String]) -> Option<Lines> {
-    let first = fragments.first()?;
-    if fragments.iter().all(String::is_empty) {
-        return None;
-    }
-    let rows: Vec<_> = source.lines().map(str::trim).collect();
-    if fragments.len() > 1 {
-        let pivot = fragments.iter().position(|f| !f.is_empty())?;
-        let candidates = rows
-            .windows(fragments.len())
-            .enumerate()
-            .filter(|(_, group)| group[pivot] == fragments[pivot]);
-        let mut hit = None;
-        for (i, (index, group)) in candidates.enumerate() {
-            if i >= 256 {
-                return None;
-            }
-            if group == fragments {
-                if hit.is_some() {
-                    return None;
-                }
-                hit = Some(Lines {
-                    first: index as u32 + 1,
-                    last: (index + fragments.len()) as u32,
-                });
-            }
-        }
-        if hit.is_some() {
-            return hit;
-        }
-    }
-    if first.is_empty() {
-        return None;
-    }
-    let mut hits = rows.iter().enumerate().filter(|(_, line)| {
-        **line == first.as_str() || (first.len() >= 8 && line.starts_with(first))
-    });
-    let (index, _) = hits.next()?;
-    hits.next()
-        .is_none()
-        .then_some(Lines::single(index as u32 + 1))
-}
+#[path = "codex_preview/source.rs"]
+mod source;
+use source::Location;
 
 // Number cells are dim, right justified, and followed by a space. Never
 // interpret a number in the source itself or a wrapped continuation as a hit.
@@ -283,80 +222,6 @@ fn gutter(text: &str) -> Option<(std::ops::Range<usize>, u32)> {
 struct Body {
     rows: Vec<String>,
     highlight: bool,
-}
-
-impl Preview {
-    /// Capture the line before 'p' replaces the source. Use the actual frame
-    /// that owns the input. Theme colors vary with OSC 11 and truecolor.
-    pub(crate) fn capture(&mut self, style: impl Fn(usize, usize) -> Option<(bool, bool)>) -> bool {
-        let Some(body) = self.body.take() else {
-            return false;
-        };
-        let left = self.divider.map_or(1, |x| x + 2);
-        let mut first = None;
-        for (index, text) in body.rows.iter().enumerate() {
-            let row = index + 1;
-            let number = gutter(text)
-                .filter(|(range, _)| style(row, left + range.start).is_some_and(|(dim, _)| dim));
-            if let Some((clicked, col)) = self.gutter_click {
-                if clicked != row {
-                    continue;
-                }
-                if let Some((digits, line)) = number {
-                    if col.checked_sub(left).is_some_and(|x| digits.contains(&x)) {
-                        self.location = Some(Location::Number(Lines::single(line)));
-                        return true;
-                    }
-                }
-                return false;
-            }
-            let start = number.as_ref().map_or(0, |(digits, _)| digits.end + 1);
-            let marked = body.highlight && style(row, left + start).is_some_and(|(_, bg)| bg);
-            if marked {
-                if let Some((_, line)) = number {
-                    match self.location.as_mut() {
-                        Some(Location::Number(span)) if line == span.last + 1 => span.last = line,
-                        None => self.location = Some(Location::Number(Lines::single(line))),
-                        _ => break,
-                    }
-                } else {
-                    let fragment = text
-                        .strip_suffix(['↑', '↓'])
-                        .unwrap_or(text)
-                        .trim()
-                        .to_owned();
-                    match self.location.as_mut() {
-                        Some(Location::Text(rows)) if rows.len() < 256 => rows.push(fragment),
-                        None => self.location = Some(Location::Text(vec![fragment])),
-                        Some(Location::Number(_)) => continue, // wrapped row
-                        _ => break,
-                    }
-                }
-            } else if self.location.is_some() {
-                if number.is_some() || matches!(self.location, Some(Location::Text(_))) {
-                    break;
-                }
-            } else if first.is_none() {
-                if let Some((_, line)) = number {
-                    first = Some(Location::Number(Lines::single(line)));
-                } else if row == 1 && text.ends_with('↑') {
-                    first = Some(Location::Text(vec![text
-                        .trim_end_matches('↑')
-                        .trim()
-                        .to_owned()]));
-                }
-            }
-            if !body.highlight && first.is_some() {
-                break;
-            }
-        }
-        if self.location.is_none() {
-            // On unscrolled files let Vim restore its last edit position.
-            self.location =
-                first.filter(|pos| !matches!(pos, Location::Number(Lines { first: 1, .. })));
-        }
-        self.gutter_click.is_none()
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -384,7 +249,8 @@ pub(crate) enum Poll {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Target {
     Vim(PathBuf, Option<VimStart>),
-    Reference(String),
+    Copy { text: String, message: &'static str },
+    Notice(&'static str),
     System(PathBuf),
 }
 
@@ -440,7 +306,13 @@ fn panel(row: &str, divider: Option<usize>) -> Option<&str> {
 // title inside a closable tab. The first click may have selected a different
 // tab, so verify its displayed name against the path before dispatch.
 fn tab_at(header: &str, mut col: usize) -> Option<&str> {
-    let mut rest = header;
+    // The overflow button takes two cells before the first visible tab.
+    let mut rest = if let Some(tabs) = header.strip_prefix("‹ ") {
+        col = col.checked_sub(2)?;
+        tabs
+    } else {
+        header
+    };
     while let Some((tab, next)) = rest.split_once('×') {
         let start = width(tab) - width(tab.trim_start());
         let title = tab.trim();
@@ -454,12 +326,46 @@ fn tab_at(header: &str, mut col: usize) -> Option<&str> {
 }
 
 fn matches_name(label: &str, path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+    fn component(label: &str, name: &str) -> bool {
+        name == label
+            || label.split_once('…').is_some_and(|(start, end)| {
+                !start.is_empty()
+                    && name.len() > start.len() + end.len()
+                    && name.starts_with(start)
+                    && name.ends_with(end)
+            })
+    }
+
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
         return false;
     };
-    name == label
-        || label.split_once('…').is_some_and(|(start, end)| {
-            !start.is_empty() && name.starts_with(start) && name.ends_with(end)
+    let matches = |label: &str| {
+        let Some((dir, file)) = label.rsplit_once('/') else {
+            return component(label, name);
+        };
+        // For duplicate names Codex keeps the distinguishing ancestor
+        // and filename, dropping shared intermediate directories first.
+        if dir.is_empty() || !component(file, name) {
+            return false;
+        }
+        if dir.contains('/') {
+            return parent.ends_with(dir);
+        }
+        parent
+            .ancestors()
+            .filter_map(|p| p.file_name()?.to_str())
+            .any(|part| component(dir, part))
+    };
+    // A numeric ordinal disambiguates labels that still collide after
+    // truncation. Check the literal name first (':' is legal on Linux).
+    matches(label)
+        || label.split_once(':').is_some_and(|(index, title)| {
+            !index.is_empty()
+                && !index.starts_with('0')
+                && index.bytes().all(|b| b.is_ascii_digit())
+                && title.contains(['/', '…'])
+                && matches(title)
         })
 }
 
@@ -467,7 +373,9 @@ fn focused_panel(
     rows: &[&str],
     click: Option<(usize, usize)>,
 ) -> Option<(Option<usize>, String, Option<String>)> {
-    let first = rows.len().saturating_sub(8);
+    // The CLI uses at most four hint rows. Don't treat a shortcut
+    // mentioned in the document above an active search as a footer.
+    let first = rows.len().saturating_sub(4);
     let footer = &rows[first..];
     let row = footer
         .iter()
@@ -483,6 +391,7 @@ fn focused_panel(
         || !hints.contains("p show path")
         || hints.contains("focus sidebar")
         || hints.contains("hide path")
+        || hints.contains("File changed. Reopen preview.")
         || !(hints.contains("esc close")
             || hints.contains("esc clear highlight")
             || hints.contains("f show in folder"))
@@ -540,16 +449,16 @@ impl Preview {
         let (divider, header, clicked_tab) = focused_panel(&rows, click)?;
         let mut highlight = false;
         let mut end = rows.len();
-        for row in (rows.len().saturating_sub(8)..rows.len()).rev() {
+        for row in (rows.len().saturating_sub(4)..rows.len()).rev() {
             let Some(hint) = panel(rows[row], divider) else {
                 continue;
             };
             if action == Action::Folder && hint.contains("f show in folder") {
                 return None; // Keep Codex's own desktop portal when advertised.
             }
-            if hint.contains("esc close")
-                || hint.contains("esc clear highlight")
-                || hint.contains("c copy path")
+            if hint.starts_with("esc close")
+                || hint.starts_with("esc clear highlight")
+                || hint.starts_with("c copy path")
             {
                 highlight |= hint.contains("esc clear highlight");
                 end = row;
@@ -611,7 +520,7 @@ impl Preview {
                 .as_deref()
                 .is_none_or(|tab| matches_name(tab, path))
         });
-        Poll::Restore(path.and_then(|path| target(path, self.action, self.location.clone())))
+        Poll::Restore(path.and_then(|path| target(path, self.action, self.location.as_ref())))
     }
 }
 
@@ -638,16 +547,28 @@ fn path_view(rows: &[&str], divider: Option<usize>) -> Option<PathBuf> {
     None
 }
 
-fn target(path: PathBuf, action: Action, location: Option<Location>) -> Option<Target> {
-    if !path.is_absolute() || !path.is_file() {
+fn target(path: PathBuf, action: Action, location: Option<&Location>) -> Option<Target> {
+    if action == Action::Help || !path.is_absolute() || !path.is_file() {
         return None;
     }
     if action == Action::Folder {
         return Some(Target::System(path.parent()?.to_owned()));
     }
+    if matches!(action, Action::Quote | Action::Raw) {
+        return Some(
+            location
+                .and_then(|loc| loc.copy(&path, action))
+                .unwrap_or(Target::Notice(
+                    "Could not verify complete visible lines. Clipboard unchanged.",
+                )),
+        );
+    }
     if action == Action::Reference {
-        let span = location.and_then(|pos| pos.resolve(&path));
-        return reference(&path, span).map(Target::Reference);
+        let span = location.and_then(|pos| pos.numbers().or_else(|| pos.position(&path).0));
+        return Some(Target::Copy {
+            text: reference(&path, span)?,
+            message: "Markdown reference copied",
+        });
     }
     let tool = if let Action::Tool(tool) = action {
         Some(tool)
@@ -667,8 +588,15 @@ fn target(path: PathBuf, action: Action, location: Option<Location>) -> Option<T
     if desktop_file(&path, edit_source) {
         return Some(Target::System(path));
     }
-    let lines = location.and_then(|pos| pos.resolve(&path));
-    Some(Target::Vim(path, Some(VimStart { lines, tool })))
+    let (lines, column) = location.map(|pos| pos.position(&path)).unwrap_or_default();
+    Some(Target::Vim(
+        path,
+        Some(VimStart {
+            lines,
+            tool,
+            column,
+        }),
+    ))
 }
 
 fn desktop_file(path: &Path, edit_source: bool) -> bool {
@@ -778,6 +706,22 @@ mod tests {
     }
 
     #[test]
+    fn search_and_stale_file_errors_never_activate_shortcuts() {
+        let mut rows = [
+            " app.rs ×",
+            " esc close · c copy path · p show path",
+            " more text",
+            " another row",
+            "",
+            " f3 next · esc cancel",
+        ];
+        assert!(focused_panel(&rows, None).is_none());
+        rows[4] = " File changed. Reopen preview.";
+        rows[5] = " f show in folder · c copy path · p show path";
+        assert!(focused_panel(&rows, None).is_none());
+    }
+
+    #[test]
     fn paths_must_be_complete_and_preserve_cell_boundaries() {
         let mut rows = [
             "",
@@ -821,6 +765,7 @@ mod tests {
                 &mut argv,
                 line.map(|n| VimStart {
                     lines: Some(Lines::single(n)),
+                    column: None,
                     tool: None,
                 }),
             );
@@ -830,6 +775,7 @@ mod tests {
         position_vim(
             &mut argv,
             Some(VimStart {
+                column: None,
                 lines: Some(Lines::single(42)),
                 tool: None,
             }),
@@ -859,28 +805,30 @@ mod tests {
                 highlight: true,
             }),
         };
-        let style = |row, col| Some((col == 23, row == 3 && col >= 26));
+        let style = |row, col| Some((col == 23, row == 3 && col >= 26, false));
         let capture = |mut p: Preview| {
             assert!(p.capture(style));
             p.location
-                .and_then(|pos| pos.resolve(Path::new("/")))
+                .and_then(|pos| pos.position(Path::new("/")).0)
                 .map(|s| s.first)
         };
         assert_eq!(capture(preview.clone()), Some(40));
         let mut range = preview.clone();
-        assert!(range.capture(|row, col| Some((col == 23, row >= 3 && col >= 26))));
+        assert!(range.capture(|row, col| Some((col == 23, row >= 3 && col >= 26, false))));
         assert!(matches!(
-            range.location,
-            Some(Location::Number(Lines {
+            range
+                .location
+                .and_then(|loc| loc.position(Path::new("/")).0),
+            Some(Lines {
                 first: 40,
                 last: 41
-            }))
+            })
         ));
         preview.body.as_mut().unwrap().highlight = false;
         assert_eq!(capture(preview.clone()), Some(39));
         preview.gutter_click = Some((4, 24));
         assert_eq!(capture(preview.clone()), Some(41));
-        assert!(!preview.capture(|_, _| Some((false, false))));
+        assert!(!preview.capture(|_, _| Some((false, false, false))));
     }
 
     #[test]
@@ -900,6 +848,7 @@ mod tests {
                     first: 42,
                     last: 45,
                 }),
+                column: None,
                 tool: Some(tool),
             });
             let mut args = ["vim", "-N", "--", path].map(str::to_owned).to_vec();
@@ -948,23 +897,41 @@ mod tests {
     }
 
     #[test]
-    fn narrow_ranges_disambiguate_repeated_and_blank_rows() {
-        let source = "    return\n}\n\n    return\n    // done\n}\n";
-        let span = ["return", "// done"].map(str::to_owned);
-        assert_eq!(
-            resolve_text(source, &span),
-            Some(Lines { first: 4, last: 5 })
-        );
-        assert_eq!(resolve_text(source, &span[..1]), None);
-        assert_eq!(resolve_text(&source.repeat(2), &span), None);
-        assert_eq!(
-            resolve_text(source, &["".into(), "return".into()]),
-            Some(Lines { first: 3, last: 4 })
-        );
-        assert_eq!(resolve_text(source, &["".into()]), None);
-        assert_eq!(
-            resolve_text("long wrapped row", &["long wrapped".into(), "row".into()]),
-            Some(Lines::single(1))
-        );
+    fn overflow_and_duplicate_tabs_keep_their_directory_identity() {
+        let header = "‹  1:f…ld/g…d ×   2:f…ld/g…d ×    +  ›";
+        for col in [0, 1, 2, 13, 14, 15, 34, 37] {
+            assert_eq!(tab_at(header, col), None, "col {col}");
+        }
+        assert_eq!(tab_at(header, 3), Some("1:f…ld/g…d"));
+        let second = tab_at(header, 25).unwrap();
+        assert_eq!(second, "2:f…ld/g…d");
+        assert!(matches_name(
+            second,
+            Path::new("/w/feature-beta-build/guide.md")
+        ));
+        assert!(!matches_name(second, Path::new("/w/other/guide.md")));
+        assert!(!matches_name(
+            second,
+            Path::new("/w/feature-beta-build/main.rs")
+        ));
+
+        let path = Path::new("/w/featureB/shared/guide.md");
+        for title in [
+            "featureB/shared/guide.md",
+            "featureB/guide.md",
+            "fe…eB/g…md",
+        ] {
+            assert!(matches_name(title, path), "{title}");
+        }
+        for title in [
+            "featureA/guide.md",
+            "fe…eA/g…md",
+            "x:fe…eB/g…md",
+            "1:guide.md",
+            "…",
+        ] {
+            assert!(!matches_name(title, path), "{title}");
+        }
+        assert!(matches_name("1:guide.md", Path::new("/w/1:guide.md")));
     }
 }

@@ -198,6 +198,22 @@ fn install<P: Pty>(
     screen.add_controller(events);
 }
 
+fn notice(root: &gtk::Box, message: &str) {
+    if let Some(overlay) = root
+        .ancestor(adw::ToastOverlay::static_type())
+        .and_downcast::<adw::ToastOverlay>()
+    {
+        let toast = adw::Toast::new(message);
+        // A standard toast title is ellipsized. Keep all shortcuts readable.
+        let label = gtk::Label::new(Some(message));
+        label.set_wrap(true);
+        label.set_max_width_chars(46);
+        toast.set_custom_title(Some(&label));
+        toast.set_timeout(if message.len() > 80 { 8 } else { 3 });
+        overlay.add_toast(toast);
+    }
+}
+
 fn start<P: Pty>(
     pane: &Rc<TerminalPane<P>>,
     root: glib::WeakRef<gtk::Box>,
@@ -261,8 +277,16 @@ fn start<P: Pty>(
                 preview = Preview::begin(&text, pid, action)?;
                 if !preview.capture(|row, col| {
                     let cell = frame.rows().get(row)?.cells.get(col)?;
-                    Some((cell.flags.dim(), cell.background != Color::Default))
+                    Some((
+                        cell.flags.dim(),
+                        cell.background != Color::Default,
+                        cell.flags.inverse(),
+                    ))
                 }) {
+                    return None;
+                }
+                if let Some(message) = preview.notice() {
+                    notice(&root, message);
                     return None;
                 }
                 pane.write_input(vec![b'p']).ok()?;
@@ -273,23 +297,19 @@ fn start<P: Pty>(
             Poll::Waiting => Some(()),
             Poll::Restore(target) if requested => {
                 pane.write_input(vec![b'p']).ok()?;
-                match target? {
+                let Some(target) = target else {
+                    notice(&root, "Could not read the full Codex file path");
+                    return None;
+                };
+                match target {
                     Target::Vim(path, start) => {
                         crate::vim9_ide::open_codex_file(&root, pane.screen(), path, start)
                     }
-                    Target::Reference(text) => {
-                        // Only the explicit copy action writes to the local
-                        // clipboard. The PTY never receives clipboard access.
+                    Target::Copy { text, message } => {
                         pane.screen().clipboard().set_text(&text);
-                        if let Some(overlay) = root
-                            .ancestor(adw::ToastOverlay::static_type())
-                            .and_downcast::<adw::ToastOverlay>()
-                        {
-                            let toast = adw::Toast::new("Markdown reference copied");
-                            toast.set_timeout(2);
-                            overlay.add_toast(toast);
-                        }
+                        notice(&root, message);
                     }
+                    Target::Notice(message) => notice(&root, message),
                     Target::System(path) => {
                         if let Err(error) = open_system(&path) {
                             log::warn!("Failed to launch the desktop file viewer: {error}");
