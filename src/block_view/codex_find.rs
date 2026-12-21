@@ -130,14 +130,15 @@ fn cursor(ids: &[u64], selected: Option<u64>, step: i32) -> Option<usize> {
     Some((index as i32 + step).rem_euclid(ids.len() as i32) as usize)
 }
 
-const SCOPES: [&str; 4] = ["全部", "提问", "回复", "操作"];
+const SCOPES: [&str; 5] = ["全部", "提问", "回复", "操作", "变更"];
 
-fn in_scope(scope: u32, kind: &str, id: u64) -> bool {
+fn in_scope(scope: u32, kind: &str, id: u64, item_type: &str) -> bool {
     match scope {
         0 => true,
         1 => kind == "user" && id != 0,
         2 => kind == "assistant",
         3 => kind == "activity",
+        4 => kind == "activity" && item_type == "fileChange",
         _ => false,
     }
 }
@@ -190,7 +191,7 @@ impl MessageFind {
         entry.update_property(&[gtk::accessible::Property::Label("查找消息内容")]);
         let scope = gtk::DropDown::from_strings(&SCOPES);
         scope.add_css_class("codex-scope");
-        scope.set_tooltip_text(Some("限定查找范围，提问只含已确认的消息"));
+        scope.set_tooltip_text(Some("提问只含已确认的消息，变更只查找文件变更记录及其差异"));
         scope.update_property(&[gtk::accessible::Property::Label("查找范围")]);
         let count = gtk::Label::new(None);
         count.set_accessible_role(gtk::AccessibleRole::Status);
@@ -386,7 +387,7 @@ impl MessageFind {
             .query
             .borrow()
             .as_ref()
-            .filter(|_| in_scope(self.scope.selected(), &row.kind, row.id))
+            .filter(|_| in_scope(self.scope.selected(), &row.kind, row.id, &row.item_type))
             .and_then(|query| Hit::in_row(row, query));
     }
 
@@ -579,13 +580,16 @@ mod tests {
 
     #[test]
     fn narrow_search_excludes_pending_questions_and_unrelated_status() {
-        assert!(in_scope(0, "user", 0));
-        assert!(!in_scope(1, "user", 0));
+        assert!(in_scope(0, "user", 0, ""));
+        assert!(in_scope(4, "activity", 42, "fileChange"));
+        assert!(!in_scope(4, "activity", 42, "commandExecution"));
+        assert!(!in_scope(4, "assistant", 42, "fileChange"));
+        assert!(!in_scope(1, "user", 0, ""));
         for (index, kind) in [(1, "user"), (2, "assistant"), (3, "activity")] {
-            assert!(in_scope(0, kind, 42));
+            assert!(in_scope(0, kind, 42, ""));
             for scope in 1..=3 {
-                assert_eq!(in_scope(scope, kind, 42), scope == index);
-                assert!(!in_scope(scope, "status", 42));
+                assert_eq!(in_scope(scope, kind, 42, ""), scope == index);
+                assert!(!in_scope(scope, "status", 42, ""));
             }
         }
     }
@@ -820,6 +824,17 @@ mod tests {
         assert!(!find.next.is_sensitive() && !find.previous.is_sensitive());
         find.entry.set_text("completed");
         assert!(open(1));
+        find.scope.set_selected(4);
+        assert!(selected().is_none());
+        {
+            let mut rows = find.rows.borrow_mut();
+            rows[1].item_type = "fileChange".into();
+            find.index(&mut rows[1]);
+        }
+        find.reconcile(true, None);
+        assert_eq!(selected(), Some(2));
+        assert!(open(1));
+        find.scope.set_selected(0);
         find.entry.set_text("");
         assert!(!open(1) && open(2));
         assert!(find.active.borrow().is_none());
