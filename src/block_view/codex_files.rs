@@ -318,6 +318,98 @@ const CHANGES: u32 = 1;
 const LAST_TURN: u32 = 2;
 const PICKED: u32 = 3;
 const PENDING: u32 = 4;
+const NOTED: u32 = 5;
+const MAX_NOTES: usize = 32;
+const MAX_NOTE_CHARS: usize = 2_000;
+const FOLLOW_UP: &str =
+    "请逐项核对以下审查批注，说明相关代码依据和建议的处理方式。请先回复，不要修改文件。";
+
+type Version = (u64, [u8; 32]);
+
+impl Index {
+    fn version(&self, path: &str) -> Option<Version> {
+        let id = self.files.iter().find(|f| f.path == path)?.newest_change?;
+        Some((id, *self.versions.get(&id)?))
+    }
+}
+
+struct Note {
+    path: String,
+    text: String,
+    // Losing the source retires this note even if an identical row reappears.
+    // Keep the user's words available for copying or explicit revalidation.
+    version: Option<Version>,
+}
+
+#[derive(Default)]
+struct Notes(Vec<Note>);
+
+impl Notes {
+    fn get(&self, path: &str) -> Option<&Note> {
+        self.0.iter().find(|n| n.path == path)
+    }
+
+    fn reconcile(&mut self, index: &Index) {
+        for note in &mut self.0 {
+            if note.version != index.version(&note.path) {
+                note.version = None;
+            }
+        }
+    }
+
+    fn save(&mut self, index: &Index, path: &str, version: Version, text: &str) -> bool {
+        if index.version(path) != Some(version)
+            || text.trim().is_empty()
+            || text.chars().count() > MAX_NOTE_CHARS
+        {
+            return false;
+        }
+        let note = Note {
+            path: path.into(),
+            version: Some(version),
+            text: text.into(),
+        };
+        if let Some(old) = self.0.iter_mut().find(|n| n.path == path) {
+            *old = note;
+        } else if self.0.len() < MAX_NOTES {
+            self.0.push(note);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn draft(&self, index: &Index) -> String {
+        let mut text = String::new();
+        for note in &self.0 {
+            if note.version.is_none() || note.version != index.version(&note.path) {
+                continue;
+            }
+            if text.is_empty() {
+                text.push_str(FOLLOW_UP);
+            }
+            text.push_str("\n\n- ");
+            text.push_str(&note.path);
+            for line in note.text.lines() {
+                text.push_str("\n  ");
+                text.push_str(line);
+            }
+        }
+        text
+    }
+}
+
+// The editor lives outside the dynamic list. Streaming or reordering the
+// transcript must not replace an IME preedit, selection or unsaved text.
+struct NoteEdit {
+    path: String,
+    version: Option<Version>,
+    input: gtk::TextView,
+    notice: gtk::Label,
+    buttons: gtk::Box,
+    back: gtk::glib::WeakRef<gtk::Button>,
+    changed: Option<gtk::glib::SignalHandlerId>,
+}
 
 pub(super) struct FileMenu {
     project: PathBuf,
@@ -329,6 +421,11 @@ pub(super) struct FileMenu {
     filter: gtk::SearchEntry,
     summary: gtk::Label,
     progress: gtk::Label,
+    browser: gtk::Box,
+    note_panel: gtk::Box,
+    note_bar: gtk::Box,
+    editing: RefCell<Option<NoteEdit>>,
+    notes: RefCell<Notes>,
     list: gtk::Box,
     scope: gtk::DropDown,
     actions: gtk::Box,
@@ -358,8 +455,14 @@ impl FileMenu {
         filter.update_property(&[gtk::accessible::Property::Label("筛选会话文件")]);
         let search = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         filter.set_hexpand(true);
-        let scope =
-            gtk::DropDown::from_strings(&["全部", "变更记录", "本轮变更", "已选位置", "待审查"]);
+        let scope = gtk::DropDown::from_strings(&[
+            "全部",
+            "变更记录",
+            "本轮变更",
+            "已选位置",
+            "待审查",
+            "已批注",
+        ]);
         scope.update_property(&[gtk::accessible::Property::Label("会话文件范围")]);
         search.append(&filter);
         search.append(&scope);
@@ -374,6 +477,9 @@ impl FileMenu {
         status.append(&summary);
         status.append(&progress);
         body.append(&status);
+        let note_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        note_bar.set_visible(false);
+        body.append(&note_bar);
         let list = gtk::Box::new(gtk::Orientation::Vertical, 4);
         let scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
@@ -384,7 +490,13 @@ impl FileMenu {
         body.append(&scroll);
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         body.append(&actions);
-        popup.set_child(Some(&body));
+        let note_panel = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        note_panel.set_width_request(400);
+        note_panel.set_visible(false);
+        let panels = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        panels.append(&body);
+        panels.append(&note_panel);
+        popup.set_child(Some(&panels));
         button.set_popover(Some(&popup));
         super::restore_input_after_popup(&button, &popup);
         header.append(&button);
@@ -398,6 +510,11 @@ impl FileMenu {
             filter,
             summary,
             progress,
+            browser: body,
+            note_panel,
+            note_bar,
+            editing: RefCell::default(),
+            notes: RefCell::default(),
             list,
             scope,
             actions,
@@ -408,11 +525,13 @@ impl FileMenu {
         popup.connect_show(move |_| {
             let Some(files) = weak.upgrade() else { return };
             files.update(true);
-            if files.scope.selected() == PICKED {
+            if let Some(edit) = files.editing.borrow().as_ref() {
+                edit.input.grab_focus();
+            } else if matches!(files.scope.selected(), PICKED | NOTED) {
                 files.scope.grab_focus();
             } else {
                 files.filter.grab_focus();
-            }
+            };
         });
         let close = files.button.downgrade();
         files.filter.connect_stop_search(move |_| {
@@ -431,7 +550,9 @@ impl FileMenu {
         let weak = Rc::downgrade(&files);
         files.scope.connect_selected_notify(move |scope| {
             if let Some(files) = weak.upgrade() {
-                files.filter.set_sensitive(scope.selected() != PICKED);
+                files
+                    .filter
+                    .set_sensitive(!matches!(scope.selected(), PICKED | NOTED));
                 if files.button.is_active() {
                     files.populate();
                 }
@@ -443,6 +564,13 @@ impl FileMenu {
     pub(super) fn reset(&self) {
         self.button.popdown();
         self.index.take();
+        self.editing.take();
+        self.notes.take();
+        self.clear_note_panel();
+        self.note_bar.set_visible(false);
+        while let Some(child) = self.note_bar.first_child() {
+            self.note_bar.remove(&child);
+        }
         self.selection.take();
         self.scope.set_selected(0);
         self.clear_actions();
@@ -454,7 +582,11 @@ impl FileMenu {
         // Do not resurrect a reviewed version that was evicted or
         // temporarily superseded while the menu was closed.
         let active = self.button.is_active();
-        if active || self.index.borrow().files.iter().any(|f| f.reviewed) {
+        if active
+            || self.editing.borrow().is_some()
+            || !self.notes.borrow().0.is_empty()
+            || self.index.borrow().files.iter().any(|f| f.reviewed)
+        {
             self.update(active);
         }
     }
@@ -464,6 +596,14 @@ impl FileMenu {
         index.restore_choices(&self.index.borrow());
         if *self.index.borrow() != index || self.summary.text().is_empty() {
             self.selection.borrow_mut().reconcile(&index);
+            self.notes.borrow_mut().reconcile(&index);
+            if let Some(edit) = self.editing.borrow_mut().as_mut() {
+                let current = index.version(&edit.path);
+                if edit.version != current {
+                    edit.version = current;
+                    self.edit_buttons(edit, true);
+                }
+            }
             *self.index.borrow_mut() = index;
             if visible {
                 self.populate();
@@ -525,7 +665,7 @@ impl FileMenu {
             let show = show.clone();
             button.connect_clicked(move |button| {
                 let Some(files) = weak.upgrade() else { return };
-                if !files.button.is_active() || !button.is_ancestor(&files.list) {
+                if !files.browsing() || !button.is_ancestor(&files.list) {
                     return;
                 }
                 if !button.is_sensitive() {
@@ -557,10 +697,13 @@ impl FileMenu {
                     .newest_change
                     .is_some_and(|id| index.last_turn_changes.contains(&id)),
                 PICKED => selection.position(&file.path).is_some(),
+                NOTED => {
+                    self.notes.borrow().get(&file.path).is_some() && file.newest_change.is_some()
+                }
                 _ => true,
             };
             if in_scope
-                && (scope == PICKED
+                && (matches!(scope, PICKED | NOTED)
                     || query.is_empty()
                     || file.path.to_lowercase().contains(&query))
             {
@@ -630,7 +773,7 @@ impl FileMenu {
             let weak = Rc::downgrade(self);
             button.connect_clicked(move |button| {
                 let Some(files) = weak.upgrade() else { return };
-                if !files.button.is_active()
+                if !files.browsing()
                     || !button.is_ancestor(&files.actions)
                     || !button.is_sensitive()
                 {
@@ -668,6 +811,250 @@ impl FileMenu {
         }
     }
 
+    fn browsing(&self) -> bool {
+        self.button.is_active() && self.browser.is_visible()
+    }
+
+    fn note_button(self: &Rc<Self>, path: &str) -> gtk::Button {
+        let notes = self.notes.borrow();
+        let note = notes.get(path);
+        let label = match note {
+            Some(n) if n.version.is_none() => "待核对",
+            Some(_) => "已批注",
+            None => "批注",
+        };
+        let button = gtk::Button::with_label(label);
+        button.add_css_class("codex-chip");
+        button.update_property(&[gtk::accessible::Property::Label(&format!(
+            "{label} · {path}"
+        ))]);
+        if note.is_none() && notes.0.len() >= MAX_NOTES {
+            button.set_sensitive(false);
+            button.set_tooltip_text(Some("已达到 32 个文件的批注上限，请先删除一条批注"));
+        } else {
+            button.set_tooltip_text(Some(
+                note.map_or("给此变更写一条本地批注", |n| n.text.as_str()),
+            ));
+        }
+        if let Some(edit) = self
+            .editing
+            .borrow()
+            .as_ref()
+            .filter(|edit| edit.path == path)
+        {
+            edit.back.set(Some(&button));
+        }
+        let weak = Rc::downgrade(self);
+        let path = path.to_owned();
+        button.connect_clicked(move |button| {
+            let Some(files) = weak.upgrade() else { return };
+            if files.browsing() && button.is_sensitive() && button.is_ancestor(&files.list) {
+                files.open_note(&path);
+            }
+        });
+        button
+    }
+
+    fn open_note(self: &Rc<Self>, path: &str) {
+        let version = self.index.borrow().version(path);
+        let notes = self.notes.borrow();
+        let note = notes.get(path);
+        if note.is_none() && (version.is_none() || notes.0.len() >= MAX_NOTES) {
+            return;
+        }
+        let name = chrome_label(&format!("批注 · {path}"));
+        name.set_wrap(false);
+        name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        name.set_tooltip_text(Some(path));
+        let notice = chrome_label("");
+        let input = gtk::TextView::builder()
+            .wrap_mode(gtk::WrapMode::WordChar)
+            .accepts_tab(false)
+            .build();
+        input.update_property(&[gtk::accessible::Property::Label(&format!(
+            "审查批注 · {path}"
+        ))]);
+        let scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .min_content_height(110)
+            .child(&input)
+            .build();
+        if let Some(note) = note {
+            input.buffer().set_text(&note.text);
+        }
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        self.note_panel.append(&name);
+        self.note_panel.append(&notice);
+        self.note_panel.append(&scroll);
+        self.note_panel.append(&buttons);
+        let mut edit = NoteEdit {
+            path: path.to_owned(),
+            version,
+            input,
+            notice,
+            buttons,
+            back: gtk::glib::WeakRef::new(),
+            changed: None,
+        };
+        self.edit_buttons(&mut edit, note.is_some_and(|n| n.version.is_none()));
+        self.browser.set_visible(false);
+        self.note_panel.set_visible(true);
+        edit.input.grab_focus();
+        *self.editing.borrow_mut() = Some(edit);
+    }
+
+    fn edit_buttons(self: &Rc<Self>, edit: &mut NoteEdit, stale: bool) {
+        // A queued click must never confirm a different revision. Detach
+        // controls on each revision, keeping the original text buffer alive.
+        while let Some(child) = edit.buttons.first_child() {
+            edit.buttons.remove(&child);
+        }
+        edit.notice.set_text(if edit.version.is_none() {
+            "变更已移出记录。可复制批注，不会加入追问。"
+        } else if stale {
+            "变更已更新。请核对批注是否仍适用，再确认保存。"
+        } else {
+            "仅保存在本会话，生成追问前可随时修改。"
+        });
+        let count = chrome_label("");
+        count.set_wrap(false);
+        count.set_width_chars(9);
+        edit.buttons.append(&count);
+        let buffer = edit.input.buffer();
+        let save = gtk::Button::with_label(if stale { "确认并保存" } else { "保存" });
+        let live = edit.version.is_some();
+        edit.input.set_editable(live);
+        let update_count = {
+            let count = count.downgrade();
+            let save = save.downgrade();
+            move |buffer: &gtk::TextBuffer| {
+                let (Some(count), Some(save)) = (count.upgrade(), save.upgrade()) else {
+                    return;
+                };
+                let len = buffer.char_count() as usize;
+                count.set_text(&format!("{len}/{MAX_NOTE_CHARS}"));
+                save.set_sensitive(
+                    live && len <= MAX_NOTE_CHARS
+                        && !buffer
+                            .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                            .trim()
+                            .is_empty(),
+                );
+            }
+        };
+        update_count(&buffer);
+        if let Some(previous) = edit.changed.replace(buffer.connect_changed(update_count)) {
+            buffer.disconnect(previous);
+        }
+        let delete = gtk::Button::with_label("删除批注");
+        delete.set_visible(self.notes.borrow().get(&edit.path).is_some());
+        let cancel = gtk::Button::with_label("取消");
+        enum Action {
+            Delete,
+            Cancel,
+            Save,
+        }
+        for (button, action) in [
+            (delete, Action::Delete),
+            (cancel, Action::Cancel),
+            (save, Action::Save),
+        ] {
+            button.add_css_class("codex-chip");
+            let weak = Rc::downgrade(self);
+            button.connect_clicked(move |button| {
+                let Some(files) = weak.upgrade() else { return };
+                if !files.button.is_active()
+                    || !button.is_ancestor(&files.note_panel)
+                    || !button.is_sensitive()
+                    || !button.is_visible()
+                {
+                    return;
+                }
+                let current = files.editing.borrow();
+                let Some(edit) = current.as_ref() else { return };
+                match action {
+                    Action::Cancel => {}
+                    Action::Delete => files.notes.borrow_mut().0.retain(|n| n.path != edit.path),
+                    Action::Save => {
+                        let Some(version) = edit.version else { return };
+                        let buffer = edit.input.buffer();
+                        let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+                        if !files.notes.borrow_mut().save(
+                            &files.index.borrow(),
+                            &edit.path,
+                            version,
+                            &text,
+                        ) {
+                            return;
+                        }
+                    }
+                }
+                drop(current);
+                files.browser.set_visible(true);
+                files.populate();
+                let back = files.editing.take().and_then(|edit| edit.back.upgrade());
+                files.clear_note_panel();
+                if !back.is_some_and(|button| button.grab_focus()) {
+                    files.scope.grab_focus();
+                }
+            });
+            edit.buttons.append(&button);
+        }
+    }
+
+    fn clear_note_panel(&self) {
+        self.note_panel.set_visible(false);
+        self.browser.set_visible(true);
+        while let Some(child) = self.note_panel.first_child() {
+            self.note_panel.remove(&child);
+        }
+    }
+
+    fn update_notes(self: &Rc<Self>) {
+        while let Some(child) = self.note_bar.first_child() {
+            self.note_bar.remove(&child);
+        }
+        let notes = self.notes.borrow();
+        let total = notes.0.len();
+        self.note_bar.set_visible(total != 0);
+        if total == 0 {
+            return;
+        }
+        let pending = notes.0.iter().filter(|note| note.version.is_none()).count();
+        let ready = total - pending;
+        let mut count = format!("批注 {total}/{MAX_NOTES}");
+        if pending != 0 {
+            count.push_str(&format!(" · 待核对 {pending}"));
+        }
+        self.note_bar.append(&chrome_label(&count));
+        let button = gtk::Button::with_label(&format!("批注追问 ({ready})"));
+        button.add_css_class("codex-chip");
+        button.set_tooltip_text(Some(
+            "追加全部有效批注到草稿，包括筛选外的文件。不自动发送。",
+        ));
+        if ready == 0 {
+            button.set_sensitive(false);
+        } else {
+            self.editor
+                .bind_property("editable", &button, "sensitive")
+                .sync_create()
+                .build();
+        }
+        let weak = Rc::downgrade(self);
+        button.connect_clicked(move |button| {
+            let Some(files) = weak.upgrade() else { return };
+            if !files.browsing() || !button.is_ancestor(&files.note_bar) || !button.is_sensitive() {
+                return;
+            }
+            let text = files.notes.borrow().draft(&files.index.borrow());
+            if !text.is_empty() {
+                files.button.popdown();
+                append_draft_text(&files.editor, &files.overflow, &text, false);
+            }
+        });
+        self.note_bar.append(&button);
+    }
+
     fn update_progress(&self) {
         let (reviewed, total) = self.index.borrow().progress();
         self.progress.set_text(&format!("已阅 {reviewed}/{total}"));
@@ -686,13 +1073,14 @@ impl FileMenu {
         let weak = Rc::downgrade(self);
         jump.connect_clicked(move |button| {
             let Some(files) = weak.upgrade() else { return };
-            if !files.button.is_active() || !button.is_ancestor(&files.list) {
+            if !files.browsing() || !button.is_ancestor(&files.list) {
                 return;
             }
             files.button.popdown();
             files.find.locate_reference(change);
         });
         controls.append(&jump);
+        controls.append(&self.note_button(&file.path));
 
         let mark = gtk::ToggleButton::new();
         mark.add_css_class("codex-chip");
@@ -706,7 +1094,7 @@ impl FileMenu {
         let weak = Rc::downgrade(self);
         mark.connect_toggled(move |button| {
             let Some(files) = weak.upgrade() else { return };
-            if !files.button.is_active() || !button.is_ancestor(&files.list) {
+            if !files.browsing() || !button.is_ancestor(&files.list) {
                 return;
             }
             let reviewed = button.is_active();
@@ -730,7 +1118,24 @@ impl FileMenu {
         self.clear();
         let index = self.index.borrow();
         let matches = self.matches(&index);
-        let count = matches.len();
+        let mut count = matches.len();
+        if self.scope.selected() == NOTED {
+            // Retain detached notes for copying/deletion, without reusing
+            // an unrelated mention or offering a preview of a missing row.
+            for note in &self.notes.borrow().0 {
+                if index.version(&note.path).is_none() {
+                    let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+                    let name = chrome_label(&format!("记录已移出 · {}", note.path));
+                    name.set_wrap(false);
+                    name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+                    name.set_tooltip_text(Some(&note.path));
+                    row.append(&name);
+                    row.append(&self.note_button(&note.path));
+                    self.list.append(&row);
+                    count += 1;
+                }
+            }
+        }
         for i in matches.into_iter().take(PAGE) {
             let file = &index.files[i];
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
@@ -765,7 +1170,7 @@ impl FileMenu {
             let weak = Rc::downgrade(self);
             check.connect_toggled(move |check| {
                 let Some(files) = weak.upgrade() else { return };
-                if !files.button.is_active() || !check.is_ancestor(&files.list) {
+                if !files.browsing() || !check.is_ancestor(&files.list) {
                     return;
                 }
                 let mut index = files.index.borrow_mut();
@@ -810,7 +1215,7 @@ impl FileMenu {
                     let Some(files) = weak.upgrade() else { return };
                     // A queued activation cannot target a recycled index after
                     // filtering, changing threads or replacing a streamed link.
-                    if !files.button.is_active() || !button.is_ancestor(&files.list) {
+                    if !files.browsing() || !button.is_ancestor(&files.list) {
                         return;
                     }
                     let index = files.index.borrow();
@@ -839,7 +1244,13 @@ impl FileMenu {
             }
             self.list.append(&row);
         }
-        let mut status = if index.files.is_empty() {
+        let mut status = if self.scope.selected() == NOTED {
+            if count == 0 {
+                "尚无批注。请在变更记录里选择批注。".to_owned()
+            } else {
+                format!("已批注 {count} 个文件")
+            }
+        } else if index.files.is_empty() {
             "已加载的消息中还没有项目文件引用".to_owned()
         } else if self.scope.selected() == PICKED && self.selection.borrow().0.is_empty() {
             "勾选文件即可锁定当前行列位置".to_owned()
@@ -864,6 +1275,7 @@ impl FileMenu {
         }
         self.summary.set_text(&status);
         self.update_progress();
+        self.update_notes();
         self.update_actions();
     }
 }
@@ -1099,6 +1511,44 @@ mod tests {
         assert_eq!(failed.progress(), (0, 2));
         entry.item_type = "activityGroup".into();
         assert!(Change::from_entry(&entry).is_none());
+    }
+
+    #[test]
+    fn notes_are_ordered_bounded_and_cannot_silently_follow_a_replaced_patch() {
+        let paths: Vec<_> = (0..=MAX_NOTES).map(|i| format!("src/文件{i}.rs")).collect();
+        let mut index = Index::from_mentions(
+            Path::new(ROOT),
+            paths
+                .iter()
+                .map(|p| (8, p.as_str(), true))
+                .chain([(12, "plain.rs", false)]),
+        );
+        index.versions.insert(8, [1; 32]);
+        let mut notes = Notes::default();
+        let version = index.version(&paths[0]).unwrap();
+        assert!(!notes.save(&index, "plain.rs", version, "plain"));
+        assert!(!notes.save(&index, &paths[0], version, "   \n"));
+        assert!(!notes.save(&index, &paths[0], version, &"字".repeat(MAX_NOTE_CHARS + 1)));
+        for path in paths.iter().take(MAX_NOTES).rev() {
+            assert!(notes.save(&index, path, version, "检查\n多行"));
+        }
+        assert!(!notes.save(&index, &paths[MAX_NOTES], version, "overflow"));
+        assert!(notes.save(&index, &paths[0], version, &"字".repeat(MAX_NOTE_CHARS)));
+        let text = notes.draft(&index);
+        assert!(text.starts_with(&format!("{FOLLOW_UP}\n\n- src/文件31.rs\n  检查\n  多行")));
+        assert!(text.ends_with(&"字".repeat(MAX_NOTE_CHARS)));
+        index.versions.insert(8, [2; 32]);
+        assert!(notes.draft(&index).is_empty());
+        assert!(!notes.save(&index, &paths[0], version, "new"));
+        notes.reconcile(&index);
+        index.versions.insert(8, [1; 32]);
+        notes.reconcile(&index);
+        assert!(notes.draft(&index).is_empty());
+        assert!(notes.save(&index, &paths[0], version, "已核对"));
+        assert_eq!(
+            notes.draft(&index),
+            format!("{FOLLOW_UP}\n\n- src/文件0.rs\n  已核对")
+        );
     }
 
     #[test]
@@ -1423,6 +1873,134 @@ mod tests {
         menu.button.popup();
         assert_eq!(menu.progress.text(), "已阅 0/2");
         assert_eq!(text(), "draft\n\n- a.rs:6:2");
+        assert_eq!(opened.borrow().len(), 2);
+        // Notes follow the change, independently of an older or later pick.
+        menu.filter.set_text("a.rs");
+        menu.scope.set_selected(CHANGES);
+        picker().2.emit_clicked();
+        check().set_active(true);
+        let picked = menu.selection.borrow().draft(false);
+        let annotate = || {
+            review()
+                .0
+                .next_sibling()
+                .and_downcast::<gtk::Button>()
+                .unwrap()
+        };
+        let save = || {
+            menu.editing
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .buttons
+                .last_child()
+                .and_downcast::<gtk::Button>()
+                .unwrap()
+        };
+        let input = || menu.editing.borrow().as_ref().unwrap().input.buffer();
+        let follow = || {
+            menu.note_bar
+                .last_child()
+                .and_downcast::<gtk::Button>()
+                .unwrap()
+        };
+        let inactive = action(2);
+        annotate().emit_clicked();
+        inactive.emit_clicked();
+        assert!(!save().is_sensitive());
+        input().set_text(&"测".repeat(MAX_NOTE_CHARS + 1));
+        assert!(!save().is_sensitive());
+        input().set_text("第一行\n第二行");
+        assert!(save().is_sensitive());
+        save().emit_clicked();
+        assert!(menu.editing.borrow().is_none());
+        let base = text().to_string();
+        let old_follow = follow();
+        menu.filter.set_text("other");
+        menu.scope.set_selected(NOTED);
+        assert_eq!(annotate().label().as_deref(), Some("已批注"));
+        assert!(!menu.filter.is_sensitive());
+        old_follow.emit_clicked();
+        assert_eq!(text(), base);
+        editor.set_editable(false);
+        assert!(!follow().is_sensitive());
+        editor.set_editable(true);
+        follow().emit_clicked();
+        assert_eq!(
+            text(),
+            format!("{base}\n\n{FOLLOW_UP}\n\n- a.rs\n  第一行\n  第二行")
+        );
+        assert_eq!(menu.selection.borrow().draft(false), picked);
+        buffer.undo();
+        assert_eq!(text(), base);
+        menu.button.popup();
+        annotate().emit_clicked();
+        let old_input = input();
+        old_input.set_text("重新编辑");
+        let stale_save = save();
+        entries[2].details.push_str("\n+ new");
+        apply(&entries);
+        assert_eq!(input(), old_input);
+        stale_save.emit_clicked();
+        assert!(menu.editing.borrow().is_some());
+        assert!(!follow().is_sensitive());
+        save().emit_clicked();
+        assert_eq!(menu.notes.borrow().get("a.rs").unwrap().text, "重新编辑");
+        assert!(follow().is_sensitive());
+        buffer.set_text(&"x".repeat(128 * 1024));
+        follow().emit_clicked();
+        assert_eq!(text().len(), 128 * 1024);
+        assert!(overflow.is_visible());
+        assert_eq!(menu.notes.borrow().0.len(), 1);
+        buffer.set_text(&base);
+        menu.button.popdown();
+        let removed = entries.remove(2);
+        apply(&entries);
+        menu.button.popup();
+        assert!(!follow().is_sensitive());
+        menu.list
+            .first_child()
+            .unwrap()
+            .last_child()
+            .and_downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
+        assert!(!save().is_sensitive());
+        assert_eq!(
+            input().text(&input().start_iter(), &input().end_iter(), true),
+            "重新编辑"
+        );
+        entries.insert(2, removed);
+        apply(&entries);
+        assert!(save().is_sensitive());
+        let remove = menu
+            .editing
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .buttons
+            .first_child()
+            .unwrap()
+            .next_sibling()
+            .and_downcast::<gtk::Button>()
+            .unwrap();
+        remove.emit_clicked();
+        assert!(menu.notes.borrow().0.is_empty());
+        assert!(menu.list.first_child().is_none());
+        menu.filter.set_text("a.rs");
+        menu.scope.set_selected(CHANGES);
+        annotate().emit_clicked();
+        input().set_text("private");
+        save().emit_clicked();
+        let detached = follow();
+        annotate().emit_clicked();
+        let stale_save = save();
+        menu.reset();
+        menu.button.popup();
+        detached.emit_clicked();
+        stale_save.emit_clicked();
+        assert!(menu.notes.borrow().0.is_empty() && menu.editing.borrow().is_none());
+        assert_eq!(text(), base);
         assert_eq!(opened.borrow().len(), 2);
         window.close();
     }
