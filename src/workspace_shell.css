@@ -491,6 +491,9 @@ button.eva-expression-close:focus-visible { outline:2px solid #e2eeff; outline-o
 .agent-workspace-navigation searchentry, .agent-workspace-navigation searchentry text { font-family: "DejaVu Sans", sans-serif; font-size: 12px; min-width: 0; }
 .agent-workspace-navigation button, .agent-workspace-navigation menubutton > button { min-width: 0; min-height: 24px; padding: 2px 5px; }
 .agent-workspace-navigation button label, .agent-workspace-navigation label { font-family: "DejaVu Sans", sans-serif; font-size: 10px; }
+.agent-workspace-navigation button.codex-scope { border-radius: 6px; }
+.agent-workspace-navigation button.codex-scope:checked { background: #283d6f; color: #e3ecff; box-shadow: inset 0 -2px #80a7ff; }
+.agent-workspace-navigation button.codex-scope:checked:hover { background: #304982; }
 .agent-workspace-navigation .navigation-sidebar { background: transparent; }
 .agent-workspace-navigation .navigation-sidebar row { border-radius: 7px; margin: 2px 0; padding: 0; }
 .agent-workspace-navigation .navigation-sidebar row.active-conversation { background: #263c63; }

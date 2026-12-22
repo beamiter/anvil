@@ -456,7 +456,7 @@ fn notice(root: &gtk::Box, state: &State, message: &str) {
         label.set_wrap(true);
         label.set_max_width_chars(46);
         toast.set_custom_title(Some(&label));
-        toast.set_timeout(if message.len() > 80 { 8 } else { 3 });
+        toast.set_timeout(if message.len() > 60 { 8 } else { 3 });
         state.notice.set(Some(&toast));
         overlay.add_toast(toast);
     }

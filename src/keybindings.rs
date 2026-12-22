@@ -150,6 +150,8 @@ pub(crate) enum Action {
     OpenAgent,
     /// Browse and resume provider-owned Codex and Claude conversations.
     OpenAgentSessions,
+    /// Focus the Codex CLI conversation list without resuming a session.
+    OpenCodexSessions,
     /// Show or hide the native Codex agent Tasks panel (isolated-worktree
     /// tasks). Ctrl+Alt+Shift+T by default; requires `agent_tasks_enabled`.
     ToggleTasksPanel,
@@ -282,6 +284,7 @@ impl Action {
             Action::AskAiAboutSelectedBlock => "Ask AI about selected block",
             Action::OpenWorkflows => "Open workflows",
             Action::OpenAgentSessions => "Agent Sessions: browse and resume Codex / Claude",
+            Action::OpenCodexSessions => "Show Codex CLI conversations",
             Action::OpenAgent => "Toggle Shell Agent",
             Action::ToggleTasksPanel => "Toggle agent Tasks panel",
             Action::CrossBlockSearch => "Search across blocks (ripgrep)",
@@ -399,6 +402,7 @@ impl Action {
             Action::AskAiAboutSelectedBlock => Some("ask_ai_about_selected_block"),
             Action::OpenWorkflows => Some("open_workflows"),
             Action::OpenAgentSessions => Some("open_agent_sessions"),
+            Action::OpenCodexSessions => Some("open_codex_sessions"),
             Action::OpenAgent => Some("open_agent"),
             Action::ToggleTasksPanel => Some("toggle_tasks_panel"),
             Action::CrossBlockSearch => Some("cross_block_search"),
@@ -523,6 +527,7 @@ impl Action {
             Action::AskAiAboutSelectedBlock,
             Action::OpenWorkflows,
             Action::OpenAgent,
+            Action::OpenCodexSessions,
             Action::OpenAgentSessions,
             Action::ToggleTasksPanel,
             Action::CrossBlockSearch,

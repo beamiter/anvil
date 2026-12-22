@@ -30,6 +30,11 @@ Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取�
 
 ## Agent Workspace
 
+展开左侧 **Agent Workspace**，点带终端图标的 **Codex CLI**，即可只看 Codex CLI 会话。
+也可按 `Ctrl+Shift+P`，输入 `codex cli`，选择 **Show Codex CLI conversations**，直接定位到侧栏搜索框。
+项目、搜索词、置顶和活动筛选会保留。再点一次 **Codex CLI**，恢复之前的会话类型和提供方。
+筛选不会启动或恢复会话。要自定义快捷键，绑定 `open_codex_sessions`。
+
 默认左侧会话导航统一列出本地 Codex / Claude CLI、共享 API 对话和 Agent 任务；单击在中央打开真实会话。支持项目/搜索筛选、置顶、共享草稿、托管 CLI 的 Ctrl+] 断开与跨端重连，API / 原生 Agent 使用 Enter 换行、Ctrl+Enter 发送。API / 原生任务由共享 host 托管，关闭视图不重发请求；会话详情提供精确历史搜索、版本化 Context、审阅后新建 handoff、Changes / Run 证据和显式依赖队列。详见 [Agent Workspace 使用与架构](docs/AGENT_WORKSPACE.md)。 交付组合入口 **Missions** 使用共享 host 保存五仓计划、候选版本与验证证据，并接入已有 Needs-you；详见 [Mission 交付组合与验证边界](docs/AGENT_WORKSPACE_V3.md)。
 
 在会话侧栏打开远端工作区，连接已验证的 SSH 主机后，在 **Project working set** 输入
@@ -1911,6 +1916,8 @@ Node installations managed by NVM when a desktop launcher supplies a minimal
 在 Block 和 Chat 中，全屏 Codex 仍决定每格滚轮移动多少行。终端比对滚动前后的文字，确认行高和位移后，只平滑移动对应的正文区域。中英文混排触发行高调整时，会短暂保留上一帧，避免输入栏跟着上下跳。
 无法确认连续文字、正在选择文本或系统关闭 GTK 动画时，直接显示原生画面。要单独关闭这项效果，可在终端的 config.toml 顶层设置 `codex_smooth_scroll = false`，然后打开新终端。无需改动 Codex 配置。
 
+在 Codex CLI 0.179.0 的输入框中执行 `/agents` 可打开 Command Center。聚焦文件预览时，按 `Ctrl+X` 再按 `c` 可回到输入框。
+
 本地全屏 Codex 支持 Command Center、对话和文件预览分别滚动。将鼠标移到要阅读的栏上滚动，分隔线和其他栏保持原位。连续滚动和反向滚动会缩短过渡时间，避免画面落后于滚轮。每格滚动的距离仍由 Codex 决定。切换文件、调整窗口或多栏同时变化时，如果无法确认哪个区域在滚动，终端直接显示最新画面。
 
 在本地全屏 Codex CLI 会话中，可以直接操作回复和侧栏里的图片。
@@ -1935,7 +1942,7 @@ Node installations managed by NVM when a desktop launcher supplies a minimal
 
 | 操作 | 效果 |
 | --- | --- |
-| `h` | 临时显示侧栏快捷键，不切换视图。 |
+| `h` | 按页查看文件、摘录、工具和导航快捷键。8 秒内再按一次翻页，停顿 8 秒后从第一页开始。 |
 | `o` 或双击标签上的文件名 | 源码、Markdown 和配置文件用 Vim9 打开。HTML、TSX、图片、音视频、PDF 和办公文档交给系统默认应用。 |
 | `e` | 用 Vim9 编辑源码，包括 HTML、TSX 和 SVG。其他媒体仍用系统应用打开。 |
 | 双击可见行号 | 用 Vim9 直接编辑该行。单击保留原本的预览操作。 |

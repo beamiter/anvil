@@ -37,8 +37,22 @@ impl Columns {
 // A divider may also occur inside a message or source file. Check its
 // physical column, using grapheme-aware width for GTK and cells for grids.
 pub(super) fn divider(row: &str, col: usize, width: impl Fn(&str) -> usize) -> Option<usize> {
-    row.match_indices('│')
-        .find_map(|(i, _)| (width(&row[..i]) == col).then_some(i))
+    // Most rows are padded ASCII. Check that physical cell directly. On
+    // mixed rows measure each run once, even for dense box-drawing tables.
+    if row.as_bytes().get(..col)?.is_ascii() {
+        return row[col..].starts_with('│').then_some(col);
+    }
+    let mut start = 0;
+    let mut x = 0;
+    for (i, _) in row.match_indices('│') {
+        x += width(&row[start..i]);
+        if x >= col {
+            return (x == col).then_some(i);
+        }
+        x += 1;
+        start = i + '│'.len_utf8();
+    }
+    None
 }
 
 pub(super) fn detect_columns(
@@ -47,34 +61,38 @@ pub(super) fn detect_columns(
     direction: i32,
     width: impl Fn(&str) -> usize + Copy,
 ) -> Option<(Shift, Columns)> {
-    let header = |text: &str| {
-        let first = text.split('\n').next()?;
+    // A new tab can share the previous tab's divider and much of its
+    // source. Only compare fixed headers, never the scrolling chat title.
+    fn header(first: &str, width: impl Fn(&str) -> usize) -> Option<(Columns, &str, &str)> {
         let Some((left, rest)) = first.split_once('│') else {
-            return Some(Columns::All);
+            return Some((Columns::All, "", ""));
         };
         let center = left.trim_start().starts_with("Command Center");
         let file = rest.contains('×');
         if !center && !file {
-            return Some(Columns::All);
+            return Some((Columns::All, "", ""));
         }
         let a = width(left);
         if a < 8 {
             return None;
         }
         match rest.split_once('│') {
-            None => Some(Columns::Left(a)),
+            None if center => Some((Columns::Left(a), left, "")),
+            None => Some((Columns::Left(a), "", rest)),
             Some((middle, right)) if center && right.contains('×') && !right.contains('│') => {
                 let b = a + 1 + width(middle);
-                (b > a + 1).then_some(Columns::Between(a, b))
+                (b > a + 1).then_some((Columns::Between(a, b), left, right))
             }
             _ => None,
         }
-    };
-    let layout = header(old)?;
-    if header(new)? != layout {
+    }
+    let old_header = old.split_once('\n')?.0;
+    let new_header = new.split_once('\n')?.0;
+    let layout = header(old_header, width)?;
+    if old_header != new_header && header(new_header, width)? != layout {
         return None;
     }
-    let (a, b) = match layout {
+    let (a, b) = match layout.0 {
         Columns::All => return detect(old, new, direction).map(|s| (s, Columns::All)),
         Columns::Left(a) => (a, None),
         Columns::Between(a, b) => (a, Some(b)),
@@ -86,7 +104,14 @@ pub(super) fn detect_columns(
         b: Option<usize>,
         width: impl Fn(&str) -> usize + Copy,
     ) -> Option<[Vec<&str>; 3]> {
-        let mut panes = [Vec::new(), Vec::new(), Vec::new()];
+        // Estimate from the last divider without making a second grid pass.
+        // Padding and multi-byte characters can only raise this estimate.
+        let rows = (text.len() / (b.unwrap_or(a) + 1)).min(512);
+        let mut panes = [
+            Vec::with_capacity(rows),
+            Vec::with_capacity(rows),
+            Vec::with_capacity(if b.is_some() { rows } else { 0 }),
+        ];
         for row in text.split('\n') {
             if panes[0].len() == 512 {
                 return None;
@@ -141,6 +166,11 @@ fn match_rows(old: &[&str], new: &[&str], direction: i32) -> Option<Shift> {
     let mut best = None;
     let mut score = 2;
     for distance in 1..=(n / 3).min(12) {
+        // A longer shift cannot even tie the current overlap. Equal scores
+        // must still be evaluated because they can cancel ambiguous motion.
+        if end - top < distance + score {
+            break;
+        }
         let mut start = top;
         let mut weight = 0;
         let mut first = None;
@@ -236,6 +266,22 @@ mod tests {
     const B: &str = "prompt\nx\na\nb\nc\nd\ne\n\n› draft\nstatus";
 
     #[test]
+    fn divider_skips_ascii_measurement_and_bounds_work_on_tables() {
+        assert_eq!(divider("abc     │ chat", 8, |_| panic!()), Some(8));
+        let table = "│a".repeat(100);
+        let scanned = std::cell::Cell::new(0);
+        assert_eq!(
+            divider(&table, 160, |s| {
+                scanned.set(scanned.get() + s.len());
+                s.chars().count()
+            }),
+            Some(320)
+        );
+        assert!(scanned.get() <= table.len());
+        assert_eq!(divider("│a│b", 1, str::len), None);
+    }
+
+    #[test]
     fn only_one_pane_can_move_with_command_center_open() {
         let screen = |left: &str, chat: &str, file: &str| {
             let mut lines = vec!["Command Center│chat    │ 文件.rs ×".to_owned()];
@@ -258,6 +304,8 @@ mod tests {
         let b = screen("abcdef", "012345", "ABCDEF");
         let moving = |x: &str, y: &str| detect_columns(x, y, 1, width).map(|(_, c)| c.range(48));
         assert_eq!(moving(&a, &b), Some(15..23));
+        assert!(moving(&a, &b.replace("文件.rs", "别名.rs")).is_none());
+        assert!(moving(&a, &b.replace("Command Center", "Command Picker")).is_none());
         assert_eq!(
             moving(&a, &screen("zabcde", "123456", "ABCDEF")),
             Some(0..14)
@@ -305,6 +353,7 @@ mod tests {
         let a = screen("123456", "abcdef");
         let b = screen("123456", "xabcde");
         let c = screen("234567", "xabcde");
+        assert!(detect_columns(&a, &b.replace("文件.rs", "别名.rs"), 1, w).is_none());
         let (s, cols) = detect_columns(&a, &b, 1, w).unwrap();
         assert_eq!(cols.range(25), 9..25);
         assert_eq!(s.band, 1..7);

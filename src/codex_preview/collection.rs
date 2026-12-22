@@ -1,7 +1,21 @@
 //! An in-memory collection owned by one terminal. New excerpts are staged
 //! by the path transaction and admitted only after its restore was accepted.
 use super::{reference, source, Action, Feedback, Lines, Preview, Target};
-use std::{collections::HashMap, fmt, path::PathBuf};
+use std::{
+    collections::HashMap,
+    fmt,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+// Keep each page short enough for a status bar. No modal keyboard mode:
+// only another explicit h advances the guide on this terminal.
+const GUIDE: [&str; 4] = [
+    "1/4  h More · x Quote · r Code · y Link · e Edit · o Open · f Folder",
+    "2/4  h More · a Add · i Check · w Copy all · l Links only · u Undo · z Clear",
+    "3/4  h More · n Relocate · g Drop stale · v Actions · t Tree · s Files · b Blame · d Diff",
+    "4/4  h Restart · Ctrl+X c Back to chat, then /agents for Command Center",
+];
 
 const MAX_ITEMS: usize = 8;
 const MAX_BYTES: usize = 64 * 1024;
@@ -107,6 +121,7 @@ pub(super) fn capture(preview: &Preview, path: PathBuf) -> Target {
 #[derive(Debug, Default)]
 pub(crate) struct Collection {
     items: Vec<Excerpt>,
+    guide: Option<(i32, Instant, usize)>,
 }
 
 // Pad both ends so only whole lines match, including an unterminated last
@@ -198,6 +213,17 @@ impl Collection {
             if Some(first.job) != Job::current(preview.foreground) {
                 self.items.clear();
             }
+        }
+        let previous = self.guide.take();
+        if preview.action == Action::Help {
+            let page = previous
+                .filter(|(pid, at, _)| {
+                    *pid == preview.foreground
+                        && preview.started.saturating_duration_since(*at) < Duration::from_secs(8)
+                })
+                .map_or(0, |(_, _, i)| (i + 1) % GUIDE.len());
+            self.guide = Some((preview.foreground, preview.started, page));
+            return Some(Feedback::Notice(GUIDE[page]));
         }
         match preview.action {
             Action::Bundle | Action::Links | Action::Check | Action::Prune => {

@@ -285,6 +285,11 @@ impl Sidebar {
         self.manager.resume.set_visible(active && selected);
     }
 
+    pub fn show_codex_sessions(&self) {
+        // Opening from the palette repeatedly should never switch the scope off.
+        self.manager.codex_scope.set_active(true);
+    }
+
     pub fn focus_search(&self) {
         self.manager.search.grab_focus();
         self.manager.search.select_region(0, -1);
@@ -408,6 +413,9 @@ impl SessionQuickView {
     }
 }
 
+// Positions in ConversationScope::ALL and the provider dropdown, respectively.
+const CODEX_CLI_SCOPE: (u32, u32) = (1, 1);
+
 struct Manager {
     embedded: bool,
     terminal_active: Cell<bool>,
@@ -425,6 +433,8 @@ struct Manager {
     saved_view: gtk::DropDown,
     archive_view: gtk::DropDown,
     kind_scope: gtk::DropDown,
+    codex_scope: gtk::ToggleButton,
+    previous_scope: Cell<Option<(u32, u32)>>,
     quick_views: Vec<(SessionQuickView, gtk::Button)>,
     project: gtk::DropDown,
     project_paths: RefCell<Vec<PathBuf>>,
@@ -772,6 +782,25 @@ impl Manager {
         }
     }
 
+    fn toggle_codex_scope(&self, active: bool) {
+        if self.updating.replace(true) {
+            return;
+        }
+        // Set both controls as one change. The catalog and indexed search
+        // always read the same pair, with no intermediate provider-only query.
+        let (kind, provider) = if active {
+            self.previous_scope
+                .set(Some((self.kind_scope.selected(), self.provider.selected())));
+            CODEX_CLI_SCOPE
+        } else {
+            self.previous_scope.take().unwrap_or_default()
+        };
+        self.kind_scope.set_selected(kind);
+        self.provider.set_selected(provider);
+        self.updating.set(false);
+        self.filters_changed();
+    }
+
     fn clear_filters(&self) {
         self.updating.set(true);
         self.search.set_text("");
@@ -1101,6 +1130,12 @@ impl Manager {
         self.clear.set_sensitive(can_clear);
         if self.embedded {
             self.clear.set_visible(can_clear);
+            // A manual type/provider change supersedes a previous shortcut.
+            let active = (self.kind_scope.selected(), self.provider.selected()) == CODEX_CLI_SCOPE;
+            if !active {
+                self.previous_scope.take();
+            }
+            self.codex_scope.set_active(active);
         }
         self.notice.set_text(if self.embedded {
             catalog.warnings.first().map(String::as_str).unwrap_or("")
@@ -2549,6 +2584,7 @@ fn build(
     actions.append(&resume);
     root.append(&actions);
     let supplemental = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let codex_scope = gtk::ToggleButton::new();
     if embedded {
         // Keep one permanent navigation column. Advanced organization lives in
         // a native popover, while activation stays in the main workspace.
@@ -2606,6 +2642,18 @@ fn build(
         search.set_placeholder_text(Some("Search…"));
         root.append(&search);
         project_row.remove(&project_label);
+        let codex_label = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        codex_label.append(&gtk::Image::from_icon_name("utilities-terminal-symbolic"));
+        codex_label.append(&gtk::Label::new(Some("Codex CLI")));
+        codex_scope.set_child(Some(&codex_label));
+        codex_scope.add_css_class("codex-scope");
+        codex_scope.update_property(&[gtk::accessible::Property::Label(
+            "Show Codex CLI conversations",
+        )]);
+        codex_scope.set_tooltip_text(Some(
+            "Show Codex CLI conversations in this project and search. Toggle again to restore the previous type and provider.",
+        ));
+        project_row.append(&codex_scope);
         root.append(&project_row);
         let scope_row = gtk::FlowBox::builder()
             .min_children_per_line(1)
@@ -2680,6 +2728,8 @@ fn build(
         saved_view,
         archive_view,
         kind_scope,
+        codex_scope,
+        previous_scope: Cell::new(None),
         quick_views,
         project,
         project_paths: RefCell::new(Vec::new()),
@@ -2774,6 +2824,12 @@ fn build(
     manager.archive_view.connect_selected_notify(move |_| {
         if let Some(manager) = weak.upgrade() {
             manager.filters_changed();
+        }
+    });
+    let weak = Rc::downgrade(&manager);
+    manager.codex_scope.connect_toggled(move |button| {
+        if let Some(manager) = weak.upgrade() {
+            manager.toggle_codex_scope(button.is_active());
         }
     });
     let weak = Rc::downgrade(&manager);
@@ -3382,7 +3438,31 @@ mod native_tests {
         assert_eq!(filtered.archive, 1);
         assert_eq!(filtered.kind, ConversationScope::Api);
 
+        sidebar.manager.search.set_text("renderer");
+        sidebar.manager.project_only.set_active(true);
+        sidebar.manager.provider.set_selected(2);
+        let previous = sidebar.filter();
+        sidebar.show_codex_sessions();
+        sidebar.show_codex_sessions();
+        let codex = sidebar.filter();
+        assert_eq!(codex.kind, ConversationScope::Cli);
+        assert_eq!(codex.provider.as_deref(), Some("Codex"));
+        assert_eq!(codex.query, "renderer");
+        assert_eq!(codex.project.as_ref(), Some(&directory));
+        assert!(codex.needs_attention && codex.pinned);
+        assert_eq!(codex.archive, 1);
+        sidebar.manager.codex_scope.emit_clicked();
+        assert!(sidebar.filter() == previous);
+        sidebar.manager.codex_scope.emit_clicked();
+        sidebar.manager.provider.set_selected(2);
+        assert!(!sidebar.manager.codex_scope.is_active());
+        assert_eq!(sidebar.filter().provider.as_deref(), Some("Claude"));
+        assert!(activated.borrow().is_empty());
+
+        sidebar.show_codex_sessions();
         sidebar.manager.clear_filters();
+        assert!(!sidebar.manager.codex_scope.is_active());
+        assert!(sidebar.filter().provider.is_none());
         navigation.sync(sidebar.cli_rows(), &sidebar.filter());
         assert_eq!(sidebar.filter().kind, ConversationScope::All);
         assert!(navigation.navigate(gtk::gdk::Key::Down));

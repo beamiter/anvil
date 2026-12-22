@@ -77,6 +77,14 @@ pub(crate) struct Filter {
 }
 
 impl Filter {
+    fn codex_cli(&self) -> bool {
+        self.kind == ConversationScope::Cli
+            && self
+                .provider
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case("Codex"))
+    }
+
     fn history_query(&self) -> String {
         if self.query.trim().is_empty() {
             return String::new();
@@ -228,6 +236,54 @@ enum RowIdentity {
     Local(Action),
 }
 
+impl RowIdentity {
+    fn borrowed(&self) -> BorrowedIdentity<'_> {
+        match self {
+            Self::Shared(id) => BorrowedIdentity::Shared(id),
+            Self::Local(action) => BorrowedIdentity::Local(action),
+        }
+    }
+}
+
+// A jump can cross the visible page. Keep only its exact targets to avoid
+// duplicating the whole catalog of transcripts and runtime snapshots.
+struct AttentionTarget {
+    index: usize,
+    action: Action,
+    identity: RowIdentity,
+}
+
+impl AttentionTarget {
+    fn matches(&self, row: &Row) -> bool {
+        self.action == row.action && self.identity.borrowed() == row.borrowed_identity()
+    }
+
+    fn sync(targets: &mut Vec<Self>, rows: &[Row]) {
+        let mut count = 0;
+        for (index, row) in rows.iter().enumerate().filter(|(_, row)| row.attention) {
+            if let Some(target) = targets.get_mut(count).filter(|target| target.matches(row)) {
+                target.index = index;
+            } else {
+                targets.truncate(count);
+                targets.push(Self {
+                    index,
+                    action: row.action.clone(),
+                    identity: row.identity(),
+                });
+            }
+            count += 1;
+        }
+        targets.truncate(count);
+    }
+
+    fn next(targets: &[Self], current: Option<usize>) -> Option<&Self> {
+        targets
+            .iter()
+            .find(|target| current.is_none_or(|index| target.index > index))
+            .or_else(|| targets.first())
+    }
+}
+
 #[derive(Default)]
 struct Interaction {
     pointer_inside: bool,
@@ -264,7 +320,7 @@ pub(crate) struct Navigation {
     rows: Rc<RefCell<Vec<Row>>>,
     retired_cli:
         Rc<RefCell<std::collections::HashSet<jterm_core::agent_workspace::ConversationId>>>,
-    all_rows: Rc<RefCell<Vec<Row>>>,
+    attention_targets: Rc<RefCell<Vec<AttentionTarget>>>,
     widgets: Rc<RefCell<Vec<RowWidgets>>>,
     scroll: gtk::ScrolledWindow,
     summary: gtk::Label,
@@ -372,10 +428,11 @@ impl Navigation {
         root.append(&mission_button);
         root.append(&scroll);
         let rows = Rc::new(RefCell::new(Vec::<Row>::new()));
-        let all_rows = Rc::new(RefCell::new(Vec::<Row>::new()));
+        let attention_targets = Rc::new(RefCell::new(Vec::<AttentionTarget>::new()));
         let interaction = Rc::new(RefCell::new(Interaction::default()));
         let visible_limit = Rc::new(Cell::new(120usize));
         let force_reorder = Rc::new(Cell::new(false));
+        let last_filter = Rc::new(RefCell::new(None::<Filter>));
         let requested_selection = Rc::new(RefCell::new(None));
         let footer = gtk::Box::new(gtk::Orientation::Vertical, 2);
         let reorder = gtk::Button::with_label("Update conversation order");
@@ -395,7 +452,7 @@ impl Navigation {
         footer.append(&more);
         root.append(&footer);
         {
-            let all_rows = all_rows.clone();
+            let attention_targets = attention_targets.clone();
             let visible_rows = rows.clone();
             let list = list.clone();
             let callback = callback.clone();
@@ -403,41 +460,36 @@ impl Navigation {
             let requested = requested_selection.clone();
             let missions = missions.clone();
             let last_was_mission = Cell::new(false);
+            let scope = last_filter.clone();
             next_attention.connect_clicked(move |_| {
-                let current = list.selected_row().and_then(|row| {
-                    visible_rows
-                        .borrow()
-                        .get(row.index() as usize)
-                        .map(|row| row.action.clone())
-                });
-                let rows = all_rows.borrow();
-                let current =
-                    current.and_then(|action| rows.iter().position(|row| row.action == action));
-                let start = current.map_or(0, |index| index + 1);
-                let next = (start..rows.len())
-                    .chain(0..start.min(rows.len()))
-                    .find(|&index| rows[index].attention);
+                let current = list.selected_row().map(|row| row.index() as usize);
+                let targets = attention_targets.borrow();
+                let next = AttentionTarget::next(&targets, current);
                 let after_mission = last_was_mission.replace(false);
-                let wrapped =
-                    next.is_none_or(|index| current.is_some_and(|current| index <= current));
-                if missions.needs_attention() > 0 && wrapped && (next.is_none() || !after_mission) {
+                let wrapped = next
+                    .is_none_or(|target| current.is_some_and(|current| target.index <= current));
+                if !scope.borrow().as_ref().is_some_and(Filter::codex_cli)
+                    && missions.needs_attention() > 0
+                    && wrapped
+                    && (next.is_none() || !after_mission)
+                {
                     last_was_mission.set(true);
-                    drop(rows);
+                    drop(targets);
                     callback(Action::Missions);
                     return;
                 }
-                if let Some(index) = next {
-                    let action = rows[index].action.clone();
-                    *requested.borrow_mut() = Some(rows[index].identity());
-                    limit.set(limit.get().max(index + 1));
-                    if let Some(visible) = visible_rows
+                if let Some(target) = next {
+                    let action = target.action.clone();
+                    *requested.borrow_mut() = Some(target.identity.clone());
+                    limit.set(limit.get().max(target.index + 1));
+                    let visible = visible_rows
                         .borrow()
                         .iter()
-                        .position(|row| row.action == action)
-                    {
+                        .position(|row| target.matches(row));
+                    drop(targets);
+                    if let Some(visible) = visible {
                         list.select_row(list.row_at_index(visible as i32).as_ref());
                     }
-                    drop(rows);
                     callback(action);
                 }
             });
@@ -518,7 +570,7 @@ impl Navigation {
             list,
             rows,
             retired_cli: Default::default(),
-            all_rows,
+            attention_targets,
             widgets: Rc::new(RefCell::new(Vec::new())),
             scroll,
             summary,
@@ -529,7 +581,7 @@ impl Navigation {
             visible_limit,
             force_reorder,
             interaction,
-            last_filter: Rc::new(RefCell::new(None)),
+            last_filter,
             requested_selection,
             search,
             scoped_search: Rc::new(RefCell::new(None)),
@@ -640,8 +692,10 @@ impl Navigation {
         }
         let query = jterm_core::agent_workspace::WorkspaceQuery::parse(&filter.query);
         let error = query.as_ref().err().cloned();
-        self.notice.set_text(error.as_deref().unwrap_or_default());
-        self.notice.set_visible(error.is_some());
+        if filter_changed {
+            self.notice.set_text(error.as_deref().unwrap_or_default());
+            self.notice.set_visible(error.is_some());
+        }
         let mut visible: Vec<Row> = if error.is_some() {
             Vec::new()
         } else {
@@ -652,7 +706,6 @@ impl Navigation {
         };
         sort_workspace_rows(&mut visible);
         let total = visible.len();
-        let all_attention = visible.iter().filter(|row| row.attention).count();
         let menu_open = self.widgets.borrow().iter().any(|row| {
             row.popover
                 .as_ref()
@@ -666,35 +719,56 @@ impl Navigation {
                 || self.scroll.vadjustment().value() > 1.0);
         let order_changed = stable_reading_order(&mut visible, &self.rows.borrow(), freeze);
         self.reorder.set_visible(order_changed);
-        {
-            let mut all_rows = self.all_rows.borrow_mut();
-            if all_rows.as_slice() != visible.as_slice() {
-                all_rows.clone_from(&visible);
-            }
-        }
+        AttentionTarget::sync(&mut self.attention_targets.borrow_mut(), &visible);
+        let all_attention = self.attention_targets.borrow().len();
+        let running = (filter.codex_cli() && total > 0)
+            .then(|| visible.iter().filter(|row| row.busy).count());
         if let Some(requested) = self.requested_selection.borrow().as_ref() {
-            if let Some(index) = visible.iter().position(|row| &row.identity() == requested) {
+            if let Some(index) = visible
+                .iter()
+                .position(|row| row.borrowed_identity() == requested.borrowed())
+            {
                 self.visible_limit
                     .set(self.visible_limit.get().max(index + 1));
             }
         }
         visible.truncate(self.visible_limit.get());
         self.summary.set_visible(error.is_none());
-        self.summary.set_text(&if total > visible.len() {
+        let summary = if let Some(running) = running {
+            if total > visible.len() {
+                format!("{} of {total} · {running} running", visible.len())
+            } else {
+                format!("{total} Codex CLI · {running} running")
+            }
+        } else if total > visible.len() {
             format!("{} of {total} conversations", visible.len())
         } else {
             conversation_summary(total, filter != &Filter::default(), false)
-        });
-        let attention_total = all_attention + self.missions.needs_attention();
-        self.next_attention
-            .set_label(&format!("Needs you · {attention_total}"));
+        };
+        if self.summary.text().as_str() != summary {
+            self.summary.set_text(&summary);
+        }
+        // Keep the dedicated Missions button available, but never jump out
+        // of Codex CLI when reviewing a scoped queue.
+        let attention_total = if filter.codex_cli() {
+            all_attention
+        } else {
+            all_attention + attention
+        };
+        let attention_label = format!("Needs you · {attention_total}");
+        if self.next_attention.label().as_deref() != Some(attention_label.as_str()) {
+            self.next_attention.set_label(&attention_label);
+        }
         self.next_attention.set_visible(attention_total > 0);
         self.next_attention.set_sensitive(attention_total > 0);
         self.more.set_visible(total > visible.len());
-        self.more.set_label(&format!(
+        let more_label = format!(
             "Show more · {} remaining",
             total.saturating_sub(visible.len())
-        ));
+        );
+        if self.more.label().as_deref() != Some(more_label.as_str()) {
+            self.more.set_label(&more_label);
+        }
 
         let requested = self.requested_selection.borrow_mut().take();
         if requested.is_none() && self.rows.borrow().as_slice() == visible.as_slice() {
@@ -1105,7 +1179,21 @@ impl RowWidgets {
         detail.set_ellipsize(gtk::pango::EllipsizeMode::End);
         detail.add_css_class("dim-label");
         content.append(&title);
-        content.append(&detail);
+        if row.kind() == jterm_core::agent_workspace::ConversationKind::Cli
+            && row.provider.eq_ignore_ascii_case("Codex")
+        {
+            // CLI identity includes its provider. Build the glyph once, even
+            // while running sessions update their detail text.
+            let metadata = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            let icon = gtk::Image::from_icon_name("utilities-terminal-symbolic");
+            icon.set_pixel_size(12);
+            icon.add_css_class("accent");
+            metadata.append(&icon);
+            metadata.append(&detail);
+            content.append(&metadata);
+        } else {
+            content.append(&detail);
+        }
         let mut result = Self {
             key: row.identity(),
             widget,
@@ -1447,6 +1535,67 @@ mod tests {
             provider: "API".into(),
             updated: 1,
             source: None,
+        }
+    }
+
+    #[test]
+    fn attention_targets_follow_reordered_and_removed_sessions_across_pages() {
+        let mut rows: Vec<_> = (0..180)
+            .map(|i| Row {
+                action: Action::Api(i),
+                attention: i == 3 || i == 170,
+                ..row()
+            })
+            .collect();
+        let mut targets = Vec::new();
+        AttentionTarget::sync(&mut targets, &rows);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(AttentionTarget::next(&targets, None).unwrap().index, 3);
+        assert_eq!(AttentionTarget::next(&targets, Some(3)).unwrap().index, 170);
+        assert_eq!(AttentionTarget::next(&targets, Some(170)).unwrap().index, 3);
+        rows.swap(3, 8);
+        rows[8].detail.push_str(" · new output");
+        AttentionTarget::sync(&mut targets, &rows);
+        assert_eq!(targets[0].index, 8);
+        assert_eq!(targets[0].action, Action::Api(3));
+        rows[8].attention = false;
+        AttentionTarget::sync(&mut targets, &rows);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].action, Action::Api(170));
+        AttentionTarget::sync(&mut targets, &[]);
+        assert!(AttentionTarget::next(&targets, None).is_none());
+    }
+
+    #[test]
+    fn codex_scope_requires_both_cli_and_exact_provider_in_catalog_and_history() {
+        use jterm_core::agent_workspace::{ConversationId, WorkspaceQuery};
+        let filter = Filter {
+            kind: ConversationScope::Cli,
+            provider: Some("Codex".into()),
+            query: "renderer".into(),
+            project: Some("/work/project".into()),
+            ..Default::default()
+        };
+        assert!(filter.codex_cli());
+        let query = WorkspaceQuery::parse(&filter.history_query()).unwrap();
+        let id = ConversationId("test".into());
+        for (action, provider, expected) in [
+            (Action::Cli(id.clone()), "codex", true),
+            (Action::Cli(id.clone()), "Codex Cloud", false),
+            (Action::Cli(id.clone()), "Claude", false),
+            (Action::Api(1), "Codex", false),
+            (Action::ExternalTask(id), "Codex", false),
+        ] {
+            let candidate = Row {
+                action,
+                provider: provider.into(),
+                ..row()
+            };
+            assert_eq!(filter.matches(&candidate), expected);
+            assert_eq!(
+                query.matches_document(&candidate.search_row(), "renderer"),
+                expected
+            );
         }
     }
 

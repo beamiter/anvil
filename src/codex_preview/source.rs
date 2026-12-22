@@ -29,13 +29,9 @@ pub(super) struct Location {
 impl Preview {
     pub(crate) fn notice(&self) -> Option<&'static str> {
         match self.action {
-            Action::Help => Some(concat!(
-                "a Add · i Check · n Relocate · w Copy all · l Links only · g Drop stale · u Remove last · z Clear\n",
-                "x Quote · r Code · y Link · e Edit · o Open · f Folder\n",
-                "v Actions · t Tree · s Files · b Blame · d Diff",
-            )),
-            Action::Quote | Action::Raw | Action::Add if self.location.is_none() =>
-                Some("Show highlighted code or widen the preview to show line numbers."),
+            Action::Quote | Action::Raw | Action::Add if self.location.is_none() => {
+                Some("Show highlighted code or widen the preview to show line numbers.")
+            }
             _ => None,
         }
     }
@@ -596,6 +592,25 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_guide_cycles_without_taking_over_other_keys() {
+        use super::super::{Collection, Feedback};
+        let mut items = Collection::default();
+        let mut p = preview(Action::Help, &[], false);
+        let first = items.local(&p);
+        assert!(matches!(first, Some(Feedback::Notice(s)) if s.contains("1/4")));
+        for page in ["2/4", "3/4", "4/4"] {
+            assert!(matches!(items.local(&p), Some(Feedback::Notice(s)) if s.contains(page)));
+        }
+        assert_eq!(items.local(&p), first);
+        p.foreground = 42;
+        assert_eq!(items.local(&p), first);
+        p.started += std::time::Duration::from_secs(8);
+        assert_eq!(items.local(&p), first);
+        assert!(items.local(&preview(Action::Open, &[], false)).is_none());
+        assert_eq!(items.local(&p), first);
+    }
+
+    #[test]
     fn help_and_unavailable_selections_stop_before_the_path_toggle() {
         for (key, action) in [
             ('h', Action::Help),
@@ -606,7 +621,10 @@ mod tests {
             assert_eq!(Action::key(key.to_ascii_uppercase()), None);
             let mut p = preview(action, &["no line numbers"], false);
             assert!(p.capture(|_, _| Some((false, false, false))));
-            assert!(p.notice().is_some());
+            assert!(matches!(
+                super::super::Collection::default().local(&p),
+                Some(super::super::Feedback::Notice(_))
+            ));
         }
         for ch in "pcjkqm/".chars() {
             assert_eq!(Action::key(ch), None);

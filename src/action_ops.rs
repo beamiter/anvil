@@ -689,6 +689,10 @@ impl AppModel {
                 );
             }
             Action::OpenAgentSessions => self.open_agent_sessions(),
+            Action::OpenCodexSessions => {
+                self.session_sidebar.show_codex_sessions();
+                self.open_agent_sessions();
+            }
             Action::OpenAgent => {
                 self.open_agent_panel(sender);
             }

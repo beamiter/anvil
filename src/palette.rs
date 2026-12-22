@@ -311,7 +311,8 @@ pub(crate) fn gather(
                 tier: 0,
                 score: 0,
                 label,
-                sublabel: None,
+                sublabel: (action == Action::OpenCodexSessions)
+                    .then(|| "Codex sidebar · Search without starting a session".into()),
                 right: if binding.is_empty() {
                     None
                 } else {
@@ -488,6 +489,25 @@ fn shorten_path(p: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_cli_command_filters_without_launching() {
+        let action = Action::OpenCodexSessions;
+        assert_eq!(Action::from_config_key("open_codex_sessions"), Some(action));
+        for text in ["codex", "codex cli", "codex sidebar", ">Codex CLI", "Codex"] {
+            let results = gather(
+                &Query::parse(text, PaletteMode::All),
+                &KeybindingMap::from_defaults(),
+                &[],
+                &[],
+                12,
+            );
+            assert_eq!(
+                results.first().map(|entry| &entry.accept),
+                Some(&Accept::Action(action))
+            );
+        }
+    }
 
     #[test]
     fn new_tab_mode_palette_contract() {
