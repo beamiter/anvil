@@ -1672,6 +1672,29 @@ fn exercise_embedded_vim9_capture(font_only: bool) {
     wait_for(widget, "embedded Vim bridge and focus", || {
         named_button(widget, "Save (Ctrl+S)").is_sensitive() && editor.has_focus()
     });
+    assert!(
+        descendants::<adw::HeaderBar>(pane.upcast_ref())
+            .iter()
+            .all(|bar| !bar.is_mapped()),
+        "the workspace already has a title bar"
+    );
+    let surface = descendants::<native_buffer::BufferSurface>(pane.upcast_ref())
+        .into_iter()
+        .next()
+        .unwrap();
+    wait_for(widget, "editor fills the pane from its first row", || {
+        surface
+            .compute_bounds(&pane)
+            .is_some_and(|rect| rect.y() <= 2.0 && rect.height() > 100.0)
+    });
+    if let Some(path) = std::env::var_os("JTERM_VIM9_TEST_SCREENSHOT") {
+        assert!(std::process::Command::new("import")
+            .args(["-window", "root"])
+            .arg(PathBuf::from(path).with_extension("embedded.png"))
+            .status()
+            .unwrap()
+            .success());
+    }
     let ctrl_shift = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK;
     assert!(embedded_owns_quick_open_key(
         &window,
@@ -1839,6 +1862,13 @@ fn exercise_embedded_vim9_capture(font_only: bool) {
     });
     assert_eq!(terminal_palette_count.get(), 0);
     let picker = window.visible_dialog().unwrap();
+    let font_menu = descendants::<gtk::MenuButton>(picker.upcast_ref())
+        .into_iter()
+        .find(|menu| {
+            menu.tooltip_text().as_deref() == Some("Editor rendering, font and line spacing")
+        })
+        .expect("font controls in Quick Open");
+    assert!(font_menu.popover().is_some());
     let query = descendants::<gtk::SearchEntry>(picker.upcast_ref())
         .into_iter()
         .next()
@@ -1944,6 +1974,10 @@ fn exercise_embedded_vim9_capture(font_only: bool) {
         || window.visible_dialog().is_some(),
     );
     let picker = window.visible_dialog().unwrap();
+    assert!(
+        font_menu.is_ancestor(&picker),
+        "reopen with the same editor settings"
+    );
     descendants::<gtk::SearchEntry>(picker.upcast_ref())
         .into_iter()
         .next()

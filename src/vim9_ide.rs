@@ -508,7 +508,7 @@ impl EmbeddedHost {
     }
 }
 
-fn has_embedded_editor(root: &impl IsA<gtk::Widget>) -> bool {
+pub(crate) fn has_embedded_editor(root: &impl IsA<gtk::Widget>) -> bool {
     EMBEDDED_EDITORS.with_borrow(|editors| {
         editors.iter().any(|(container, _)| {
             container.upgrade().is_some_and(|container| {
@@ -972,9 +972,26 @@ fn open_with_config_and_exit(
     status.set_visible(config.status_bar);
 
     let header = adw::HeaderBar::new();
-    let title = adw::WindowTitle::new("Vim9 IDE", &visible(&session.root().display().to_string()));
-    header.set_title_widget(Some(&title));
-    header.pack_end(&native.menu);
+    // The surrounding pane already owns the workspace title. Keep the
+    // toolbar's actions wired for shortcuts even when it takes no space.
+    let title = if embedded.is_some() {
+        header.set_show_start_title_buttons(false);
+        header.set_show_end_title_buttons(false);
+        header.set_title_widget(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
+        header.set_visible(config.toolbar);
+        None
+    } else {
+        let title = adw::WindowTitle::new("Vim", "");
+        title.set_tooltip_text(Some(&visible(&session.root().display().to_string())));
+        header.set_title_widget(Some(&title));
+        Some(title)
+    };
+    let picker_settings = if embedded.is_some() && !config.toolbar {
+        Some(native.menu.clone())
+    } else {
+        header.pack_end(&native.menu);
+        None
+    };
     header.pack_end(&native.badge);
     native.badge.set_visible(config.status_bar);
     let navigate_back = command_button(
@@ -1025,7 +1042,14 @@ fn open_with_config_and_exit(
                     )))
                 })
                 .clone();
-            navigation::QuickOpen::show(&window, index, &session, &editor, &message);
+            navigation::QuickOpen::show(
+                &window,
+                index,
+                &session,
+                &editor,
+                &message,
+                picker_settings.as_ref(),
+            );
         });
     }
     let save = command_button(
@@ -1596,10 +1620,6 @@ fn open_with_config_and_exit(
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
     content.add_controller(interaction);
-    if embedded.is_some() {
-        header.set_show_start_title_buttons(false);
-        header.set_show_end_title_buttons(false);
-    }
     content.append(&header);
     tools.set_visible(config.tool_panel);
     build_bar.set_visible(config.tool_panel);
@@ -2222,17 +2242,17 @@ fn open_with_config_and_exit(
             },
             workbench
         ));
-        title.set_title(&format!(
-            "{}{} — Vim9 IDE",
-            visible(
-                Path::new(file)
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or(file)
-            ),
-            modified
-        ));
-        if embedded_poll.is_none() {
+        if let Some(title) = &title {
+            title.set_title(&format!(
+                "{}{}",
+                visible(
+                    Path::new(file)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or(file)
+                ),
+                modified
+            ));
             let window_title = format!("{}{} — Vim9 IDE", visible(file), modified);
             // GTK's X11 backend republishes even an unchanged window title.
             if window.title().as_deref() != Some(window_title.as_str()) {

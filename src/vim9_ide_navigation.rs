@@ -355,6 +355,7 @@ impl QuickOpen {
         session: &Vim9Session,
         editor: &super::EditorTerminal,
         message: &gtk::Label,
+        editor_settings: Option<&gtk::MenuButton>,
     ) {
         let dialog = adw::Dialog::new();
         dialog.set_widget_name(EDITOR_DIALOG_NAME);
@@ -367,6 +368,17 @@ impl QuickOpen {
         header.set_title_widget(Some(&title));
         let refresh = button("view-refresh-symbolic", "Refresh project file index");
         header.pack_start(&refresh);
+        if let Some(menu) = editor_settings {
+            // The editor owns this menu and its settings across dialog lifetimes.
+            header.pack_end(menu);
+            let menu = menu.clone();
+            let header = header.downgrade();
+            dialog.connect_closed(move |_| {
+                if let Some(header) = header.upgrade() {
+                    header.remove(&menu);
+                }
+            });
+        }
         content.append(&header);
         let query = gtk::SearchEntry::new();
         query.set_search_delay(60);
@@ -443,6 +455,29 @@ impl QuickOpen {
                 this.sync();
             }
         });
+        let preview_keys = gtk::EventControllerKey::new();
+        preview_keys.set_name(Some("vim9-preview-selection"));
+        preview_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(&this);
+        preview_keys.connect_key_pressed(move |_, key, _, modifiers| {
+            let Some(this) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            if !matches!(key, gdk::Key::Return | gdk::Key::KP_Enter)
+                || !modifiers.contains(gdk::ModifierType::CONTROL_MASK)
+                || !plain_key(modifiers - gdk::ModifierType::CONTROL_MASK)
+                || !this.query.text().starts_with(['[', '@'])
+            {
+                return glib::Propagation::Proceed;
+            }
+            this.sync();
+            if let Some(QuickOpenTarget::Simple(item)) = this.selected_target() {
+                this.preview(&item);
+            }
+            // A missing or stale preview must not turn Ctrl+Enter into a jump.
+            glib::Propagation::Stop
+        });
+        this.query.add_controller(preview_keys);
         let weak = Rc::downgrade(&this);
         this.query.connect_activate(move |_| {
             if let Some(this) = weak.upgrade() {
@@ -539,7 +574,7 @@ impl QuickOpen {
             self.sync_commands(&query, command_query, &editor);
             "Commands"
         } else if self.sync_simple(&query, &editor) {
-            "Simple"
+            "Vim"
         } else {
             self.sync_files(&query, &editor);
             "Project files"
@@ -640,13 +675,14 @@ impl QuickOpen {
                 button.remove_css_class("suggested-action");
             }
         }
-        self.section_filters.set_visible(!sections.is_empty());
+        self.section_filters
+            .set_visible(!sections.is_empty() && !query.starts_with(['[', '@']));
         self.section_detail.set_visible(detail.is_some());
         self.section_detail
             .set_label(detail.as_deref().unwrap_or(""));
     }
 
-    fn sync_commands(&self, query: &str, command_query: &str, editor: &Vim9Snapshot) {
+    fn sync_commands(self: &Rc<Self>, query: &str, command_query: &str, editor: &Vim9Snapshot) {
         // Availability refreshes, including Enter's synchronous refresh, must
         // not bind the same query to a different source.
         let query_changed = *self.last_query.borrow() != query;
@@ -687,7 +723,7 @@ impl QuickOpen {
         );
     }
 
-    fn sync_simple(&self, query: &str, editor: &Vim9Snapshot) -> bool {
+    fn sync_simple(self: &Rc<Self>, query: &str, editor: &Vim9Snapshot) -> bool {
         // Polls and Enter both call sync(). Only a change in the user's input
         // may bind a new source or turn a Simple query into a filename.
         if *self.last_query.borrow() != query {
@@ -701,6 +737,8 @@ impl QuickOpen {
             if rows.len() > 1 {
                 let scope = match query.as_bytes().first() {
                     Some(b'&') => "Quickfix results",
+                    Some(b'[') => "File inspector",
+                    Some(b'@') => "Document symbols",
                     Some(b'=') => "Problems in this file",
                     Some(b'%') => "Open buffers",
                     _ => "Quick Open",
@@ -733,7 +771,9 @@ impl QuickOpen {
     }
 
     fn simple_feedback(&self, item: &Vim9SimpleQuery, editor: &Vim9Snapshot) {
-        let hint = if item.is_direct() {
+        let hint = if item.peek(editor).is_some() {
+            "Enter to jump · Ctrl+Enter for source preview and actions"
+        } else if item.is_direct() {
             "Enter to jump · Last row opens the full picker in Vim"
         } else {
             "Continue this search in Vim"
@@ -742,7 +782,7 @@ impl QuickOpen {
         self.set_feedback(reason.unwrap_or(hint).into(), reason.is_some());
     }
 
-    fn sync_files(&self, query: &str, editor: &Vim9Snapshot) {
+    fn sync_files(self: &Rc<Self>, query: &str, editor: &Vim9Snapshot) {
         let snapshot = self.index.borrow().snapshot();
         let changed = self
             .last_files
@@ -817,7 +857,7 @@ impl QuickOpen {
         self.targets.borrow().get(index).cloned()
     }
 
-    fn replace_rows(&self, targets: Vec<QuickOpenTarget>, editor: &Vim9Snapshot) {
+    fn replace_rows(self: &Rc<Self>, targets: Vec<QuickOpenTarget>, editor: &Vim9Snapshot) {
         let selected = self.selected_target();
         // Availability refreshes replace GTK rows without changing user intent.
         // Preserve a rejected action's feedback until the query or selection changes.
@@ -854,6 +894,23 @@ impl QuickOpen {
                     let name = label(&text);
                     name.set_hexpand(true);
                     title.append(&name);
+                    if item.peek(editor).is_some() {
+                        let preview = gtk::Button::with_label("Preview");
+                        preview.add_css_class("flat");
+                        preview.add_css_class("caption");
+                        preview.set_tooltip_text(Some("Preview source and actions (Ctrl+Enter)"));
+                        preview.set_focus_on_click(false);
+                        let weak = Rc::downgrade(self);
+                        let item = item.clone();
+                        preview.connect_clicked(move |button| {
+                            if let Some(this) = weak.upgrade() {
+                                if button.is_ancestor(&this.list) {
+                                    this.preview(&item);
+                                }
+                            }
+                        });
+                        title.append(&preview);
+                    }
                     if !item.is_direct() && targets.len() > 1 {
                         let picker = label("Search in Vim");
                         picker.add_css_class("dim-label");
@@ -924,6 +981,26 @@ impl QuickOpen {
         }
     }
 
+    fn preview(&self, item: &Vim9SimpleQuery) {
+        if self.closed.get()
+            || self.dismissing.get()
+            || *self.last_query.borrow() != self.query.text().as_str()
+            || !self
+                .targets
+                .borrow()
+                .iter()
+                .any(|row| matches!(row, QuickOpenTarget::Simple(shown) if shown == item))
+        {
+            return;
+        }
+        let state = self.session.snapshot();
+        self.dispatch(
+            item.peek(&state)
+                .ok_or("This preview is unavailable. Edit the search or choose a file item.")
+                .and_then(|preview| preview.command(&state)),
+        );
+    }
+
     fn activate(&self, target: &QuickOpenTarget) {
         if self.dismissing.get() || !self.targets.borrow().contains(target) {
             return;
@@ -952,7 +1029,9 @@ impl QuickOpen {
 }
 
 fn quick_open_prompt(editor: &Vim9Snapshot) -> &'static str {
-    if Vim9SimpleQuery::quickfix_results(editor) {
+    if Vim9SimpleQuery::parse("[", editor).is_some() {
+        "File:line, >command, [test, [git, [error, @symbol…"
+    } else if Vim9SimpleQuery::quickfix_results(editor) {
         "File:line, >command, @symbol, %buffer, =problem, &error…"
     } else if Vim9SimpleQuery::extended(editor) {
         "File:line, :line, >command, @symbol, !text, $commit, &quickfix…"
@@ -987,12 +1066,18 @@ fn quick_open_help(editor: &Vim9Snapshot) -> Option<String> {
     } else {
         ""
     };
+    let file = if Vim9SimpleQuery::parse("[", editor).is_some() {
+        "[ This file · try [test login, [git or [error\n\
+         >inspector Show or hide the file sidebar\n"
+    } else {
+        ""
+    };
     Some(format!(
         "@ Document symbols · # Workspace symbols · ! Search text\n\
          = Problems · ~ Windows · % Buffers · ^ TODOs\n\
          Try {examples} to jump to a native match\n\
          , Recent edits · ; Task output · * Related files\n\
-         {extra}{tests}Use ./ for a literal filename"
+         {extra}{file}{tests}Use ./ for a literal filename"
     ))
 }
 
@@ -1006,6 +1091,40 @@ fn destination(query: &Vim9QuickOpenQuery) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn source_preview_is_bound_to_the_displayed_item_and_optional_protocol() {
+        let mut state: Vim9Snapshot = serde_json::from_value(serde_json::json!({
+            "connected": true, "mode":"n", "file":"/src/test.py", "root":"/src",
+            "window":1001, "buffer":4, "line":1, "column":2, "changedtick":5, "line_count":24,
+            "capabilities":["simple_quick_query","simple_quick_query_v3","simple_inspector",
+                "simple_file_results","simple_file_items","simple_file_peek"],
+            "file_items":[{"label":"test_login","detail":"test failed","kind":"test",
+                "line":14,"column":5,"fingerprint":"a".repeat(64)}]
+        }))
+        .unwrap();
+        let query = Vim9SimpleQuery::parse("[test", &state).unwrap();
+        let rows = query.rows(&state, 9);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[1].peek(&state).is_none());
+        let preview = rows[0].peek(&state).unwrap();
+        let wire = serde_json::to_value(preview.command(&state).unwrap()).unwrap();
+        assert_eq!(wire["action"], "workbench_peek");
+        assert_eq!(wire["file_item"]["fingerprint"], "a".repeat(64));
+        state.capabilities.retain(|id| id != "simple_file_peek");
+        assert!(preview.command(&state).is_err());
+        assert!(rows[0].peek(&state).is_none());
+        assert!(rows[0].command(&state).is_ok());
+    }
+
+    #[test]
+    fn file_inspector_help_requires_a_negotiated_query() {
+        let editor = Vim9Snapshot::default();
+        assert!(!quick_open_help(&editor)
+            .unwrap_or_default()
+            .contains("[ This file"));
+        assert!(!quick_open_prompt(&editor).contains("[test"));
+    }
+
     use super::*;
 
     #[test]
@@ -1102,7 +1221,10 @@ mod tests {
         let mut editor = simple_editor();
         let query = vim9_palette_query(">tests").unwrap();
         let commands = vim9_palette_matches(query, usize::MAX);
-        assert_eq!(commands.len(), 7);
+        let has_setup = Vim9WorkbenchAction::ALL
+            .iter()
+            .any(|action| action.capability() == "simple_test_setup");
+        assert_eq!(commands.len(), if has_setup { 8 } else { 7 });
         for command in commands {
             let Vim9PaletteCommand::Workbench(action) = command else {
                 panic!("unexpected command in the tests group")

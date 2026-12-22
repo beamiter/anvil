@@ -17988,7 +17988,11 @@ impl TermView {
             }
             // `RawFallback` is the engine's own verdict that no marks are
             // coming; anything else is still deciding.
-            if view.bstate.get() != BlockState::RawFallback {
+            // The grace period can end after this shell has handed the pane
+            // to Vim. Retry on return instead of showing shell setup over code.
+            if view.bstate.get() != BlockState::RawFallback
+                || crate::vim9_ide::has_embedded_editor(&view.root)
+            {
                 return glib::ControlFlow::Continue;
             }
             let widget = view.build_shell_integration_notice(hint);

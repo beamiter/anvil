@@ -120,7 +120,10 @@ authenticated local connection.
 
 ## Buffer-first defaults and optional workbench
 
-The default editor opens with a native buffer and a small title/font header.
+Embedded Vim starts immediately below the workspace bar. Press **Ctrl+Shift+P**
+to open Quick Open, then use the font button for rendering and spacing settings.
+An explicit `toolbar = true` shows actions without repeating the filename or
+project path. Standalone `--ide` windows keep their own window controls.
 Project browsing, open-buffer controls, tool rows, diagnostics/output and the
 extra status bar are opt-in. Put this section in the terminal's `config.toml`;
 the same keys apply to Anvil, Forge, Ember and Frost:
@@ -193,7 +196,7 @@ and IME preedit are separate native layers. Text runs and preedit share a row
 baseline, so CJK fallback fonts align with Latin text. Text commits still go to
 the actual Vim process, so editing, undo and mappings have a single owner.
 
-Use the header's **Editor rendering, font and line spacing** menu to choose a
+Use the **Editor rendering, font and line spacing** menu to choose a
 monospace editor font, enable or disable ligatures, adjust line spacing, or
 select the compatibility display. These controls affect this editor window;
 the terminal workspace and sidebar keep their own font settings. The current
@@ -765,3 +768,23 @@ Vim owns their lifetime and commands; use `:SimpleCCCodeLensRun` to execute a
 lens supplied by the language server. Inline inlay hints, above/below/right
 alignment and unsupported wrapping or clipping keep the explicit compatibility
 view. No user display option is rewritten to force native rendering.
+
+## File inspector navigation
+
+With the matching JVide runtime and shared core, Quick Open accepts `[` to
+search the current file's cached diagnostics, tests, Git hunks and symbols.
+Try `[test login`, `[git`, `[symbol` or `[error`. Native matches navigate to
+source positions. The final row opens the full picker in Vim. Tests run through
+the existing test actions.
+
+With the matching JVide preview capability, press **Ctrl+Enter** on a
+current-file or symbol result to inspect the exact item without moving the
+source cursor. **Space vf** in Vim opens the same picker. **Esc** returns,
+**Ctrl+V** splits, and **Ctrl+D** previews a selected Git hunk. For a trusted
+project, **Ctrl+T** selects a session runner. **Ctrl+R** runs only the selected
+test, **Ctrl+E** visits its failure and **Ctrl+L** opens that run's log.
+
+Use `>inspector` in the command palette to show or hide the file sidebar.
+The picker retains the source and selected target until its query changes.
+If the source or target changes, reopen the picker or edit its query.
+These entries appear when the connected runtime advertises their capabilities.
