@@ -4,8 +4,8 @@
 use super::*;
 use jterm_core::vim9::{
     parse_vim9_location as parse_position, vim9_palette_matches, vim9_palette_query,
-    Vim9PaletteCommand, Vim9ProjectFile, Vim9ProjectIndex, Vim9QuickOpenQuery, Vim9SimpleQuery,
-    Vim9Snapshot, Vim9WorkbenchAction,
+    Vim9FileAction, Vim9PaletteCommand, Vim9ProjectFile, Vim9ProjectIndex, Vim9QuickOpenQuery,
+    Vim9SimpleQuery, Vim9Snapshot, Vim9WorkbenchAction,
 };
 use std::sync::Arc;
 
@@ -137,6 +137,14 @@ fn paged_list_index(current: Option<i32>, count: i32, delta: i32) -> i32 {
     current.map_or(0, |index| {
         index.saturating_add(delta).clamp(0, (count - 1).max(0))
     })
+}
+
+// GTK 4.14 remove_all() can leave a detached row in the selection
+// bookkeeping if an activation callback still holds a reference to it.
+fn clear_results(list: &gtk::ListBox) {
+    while let Some(child) = list.first_child() {
+        list.remove(&child);
+    }
 }
 
 /// Keep typing in the search entry while navigating the selected native row.
@@ -468,6 +476,23 @@ impl QuickOpen {
             let Some(this) = weak.upgrade() else {
                 return glib::Propagation::Proceed;
             };
+            if modifiers.contains(gdk::ModifierType::CONTROL_MASK)
+                && plain_key(modifiers - gdk::ModifierType::CONTROL_MASK)
+                && this.query.text().starts_with('[')
+            {
+                if let Some(action) = key.to_unicode().and_then(Vim9FileAction::from_key) {
+                    // Keep the displayed row. Refreshing here could retarget a stale action.
+                    if let Some(QuickOpenTarget::Simple(item)) = this.selected_target() {
+                        if item
+                            .file_actions(&this.session.snapshot())
+                            .contains(&action)
+                        {
+                            this.file_action(&item, action);
+                            return glib::Propagation::Stop;
+                        }
+                    }
+                }
+            }
             if !matches!(key, gdk::Key::Return | gdk::Key::KP_Enter)
                 || !modifiers.contains(gdk::ModifierType::CONTROL_MASK)
                 || !plain_key(modifiers - gdk::ModifierType::CONTROL_MASK)
@@ -869,7 +894,7 @@ impl QuickOpen {
         // Availability refreshes replace GTK rows without changing user intent.
         // Preserve a rejected action's feedback until the query or selection changes.
         self.refreshing_rows.set(true);
-        self.list.remove_all();
+        clear_results(&self.list);
         let mut selected_index = 0;
         for (index, target) in targets.iter().enumerate() {
             let row = gtk::Box::new(gtk::Orientation::Vertical, 3);
@@ -925,6 +950,36 @@ impl QuickOpen {
                     }
                     row.set_tooltip_text(Some(&text));
                     row.append(&title);
+                    let actions = item.file_actions(editor);
+                    if !actions.is_empty() {
+                        let buttons = gtk::FlowBox::new();
+                        buttons.set_selection_mode(gtk::SelectionMode::None);
+                        buttons.set_column_spacing(4);
+                        buttons.set_row_spacing(2);
+                        buttons.set_max_children_per_line(4);
+                        for action in actions {
+                            let caption = format!(
+                                "{} · Ctrl+{}",
+                                action.label(),
+                                action.key().to_ascii_uppercase()
+                            );
+                            let button = gtk::Button::with_label(&caption);
+                            button.add_css_class("flat");
+                            button.add_css_class("caption");
+                            button.set_focus_on_click(false);
+                            let weak = Rc::downgrade(self);
+                            let item = item.clone();
+                            button.connect_clicked(move |button| {
+                                if let Some(this) = weak.upgrade() {
+                                    if button.is_ancestor(&this.list) {
+                                        this.file_action(&item, action);
+                                    }
+                                }
+                            });
+                            buttons.insert(&button, -1);
+                        }
+                        row.append(&buttons);
+                    }
                 }
                 QuickOpenTarget::Command(command, source) => {
                     let title = gtk::Box::new(gtk::Orientation::Horizontal, 12);
@@ -1005,6 +1060,26 @@ impl QuickOpen {
             item.peek(&state)
                 .ok_or("This preview is unavailable. Edit the search or choose a file item.")
                 .and_then(|preview| preview.command(&state)),
+        );
+    }
+
+    fn file_action(&self, item: &Vim9SimpleQuery, action: Vim9FileAction) {
+        if self.closed.get()
+            || self.dismissing.get()
+            || *self.last_query.borrow() != self.query.text().as_str()
+            || !self
+                .targets
+                .borrow()
+                .iter()
+                .any(|row| matches!(row, QuickOpenTarget::Simple(shown) if shown == item))
+        {
+            return;
+        }
+        let state = self.session.snapshot();
+        self.dispatch(
+            item.file_action(action, &state)
+                .ok_or("This file action is no longer available. Reopen Quick Open.")
+                .and_then(|item| item.command(&state)),
         );
     }
 
@@ -1103,6 +1178,33 @@ fn destination(query: &Vim9QuickOpenQuery) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn selected_test_actions_preserve_identity_and_reject_removed_results() {
+        let mut state: Vim9Snapshot = serde_json::from_value(serde_json::json!({
+            "connected": true, "mode":"n", "file":"/src/test.py", "root":"/src",
+            "window":1001, "buffer":4, "line":1, "column":2, "changedtick":5, "line_count":24,
+            "capabilities":["simple_quick_query","simple_quick_query_v3","simple_inspector",
+                "simple_file_results","simple_file_items","simple_file_peek","simple_file_actions"],
+            "file_items":[{"label":"test_login","detail":"test failed","kind":"test",
+                "line":14,"column":5,"fingerprint":"a".repeat(64), "actions":["run","debug","failure","log"]}]
+        })).unwrap();
+        let rows = Vim9SimpleQuery::parse("[test", &state)
+            .unwrap()
+            .rows(&state, 9);
+        assert!(rows[1].file_actions(&state).is_empty());
+        for action in rows[0].file_actions(&state) {
+            let bound = rows[0].file_action(action, &state).unwrap();
+            let wire = serde_json::to_value(bound.command(&state).unwrap()).unwrap();
+            assert_eq!(wire["action"], "workbench_file_action");
+            let mut changed = state.clone();
+            changed.file_items = Default::default();
+            assert!(bound.command(&changed).is_err());
+        }
+        assert!(rows[0].file_actions(&state).contains(&Vim9FileAction::Run));
+        state.capabilities.retain(|id| id != "simple_file_actions");
+        assert!(rows[0].file_action(Vim9FileAction::Run, &state).is_none());
+    }
+
     #[test]
     fn source_preview_is_bound_to_the_displayed_item_and_optional_protocol() {
         let mut state: Vim9Snapshot = serde_json::from_value(serde_json::json!({
@@ -1465,6 +1567,19 @@ mod paging_tests {
             &[&gdk::Key::Page_Up, &0u32, &gdk::ModifierType::empty()]
         ));
         assert_eq!(list.selected_row().unwrap().index(), 0);
+
+        // Keep a reference alive across repeated refreshes as a pending
+        // row-activated callback would. Index zero must now own a new row.
+        for _ in 0..3 {
+            let retained = list.selected_row().unwrap();
+            clear_results(&list);
+            assert!(list.selected_row().is_none());
+            list.append(&gtk::Label::new(Some("New result")));
+            list.select_row(list.row_at_index(0).as_ref());
+            assert_eq!(retained.index(), -1);
+            assert!(retained.parent().is_none());
+            assert_ne!(list.selected_row().unwrap(), retained);
+        }
         window.close();
     }
 }

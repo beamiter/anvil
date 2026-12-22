@@ -777,6 +777,16 @@ Try `[test login`, `[git`, `[symbol` or `[error`. Native matches navigate to
 source positions. The final row opens the full picker in Vim. Tests run through
 the existing test actions.
 
+Quick Open also shows actions for the selected result. In a trusted
+project with a test runner configured, type `[test discount` and press
+**Ctrl+R** to run just that test while keeping your cursor in place.
+Reopen Quick Open with `[failed` and press **Ctrl+B** to debug that pytest
+case, **Ctrl+E** to visit its failure or **Ctrl+L** to open its log.
+Use **Ctrl+D** on a Git hunk to inspect the diff. On a diagnostic,
+**Ctrl+F** previews a fix and **Ctrl+K** requests code actions.
+Only available actions have buttons. **Enter** still jumps to the result.
+Set `g:vimrc_native_file_actions = 0` in Vim to keep only jumps and previews.
+
 With the matching JVide preview capability, press **Ctrl+Enter** on a
 current-file or symbol result to inspect the exact item without moving the
 source cursor. **Space vf** in Vim opens the same picker. **Esc** returns,
