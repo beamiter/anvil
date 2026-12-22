@@ -141,6 +141,14 @@ fn paged_list_index(current: Option<i32>, count: i32, delta: i32) -> i32 {
 
 /// Keep typing in the search entry while navigating the selected native row.
 pub(super) fn list_navigation(entry: &gtk::SearchEntry, list: &gtk::ListBox) {
+    list_navigation_with_sync(entry, list, || {});
+}
+
+fn list_navigation_with_sync(
+    entry: &gtk::SearchEntry,
+    list: &gtk::ListBox,
+    before_move: impl Fn() + 'static,
+) {
     let keys = gtk::EventControllerKey::new();
     keys.set_name(Some("vim9-native-list-navigation"));
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -149,6 +157,14 @@ pub(super) fn list_navigation(entry: &gtk::SearchEntry, list: &gtk::ListBox) {
         if !plain_key(modifiers) {
             return glib::Propagation::Proceed;
         }
+        let (direction, by_page) = match key {
+            gdk::Key::Down => (1, false),
+            gdk::Key::Up => (-1, false),
+            gdk::Key::Page_Down => (1, true),
+            gdk::Key::Page_Up => (-1, true),
+            _ => return glib::Propagation::Proceed,
+        };
+        before_move();
         let scroll = list
             .ancestor(gtk::ScrolledWindow::static_type())
             .and_then(|widget| widget.downcast::<gtk::ScrolledWindow>().ok());
@@ -159,13 +175,7 @@ pub(super) fn list_navigation(entry: &gtk::SearchEntry, list: &gtk::ListBox) {
             .map(|scroll| (scroll.vadjustment().page_size() / f64::from(height)).floor() as i32)
             .unwrap_or(1)
             .max(1);
-        let delta = match key {
-            gdk::Key::Down => 1,
-            gdk::Key::Up => -1,
-            gdk::Key::Page_Down => page,
-            gdk::Key::Page_Up => -page,
-            _ => return glib::Propagation::Proceed,
-        };
+        let delta = if by_page { direction * page } else { direction };
         let mut count = 0;
         while list.row_at_index(count).is_some() {
             count += 1;
@@ -173,10 +183,7 @@ pub(super) fn list_navigation(entry: &gtk::SearchEntry, list: &gtk::ListBox) {
         let next = paged_list_index(current.as_ref().map(|row| row.index()), count, delta);
         if let Some(row) = list.row_at_index(next) {
             list.select_row(Some(&row));
-            if let Some(scroll) = list
-                .ancestor(gtk::ScrolledWindow::static_type())
-                .and_then(|widget| widget.downcast::<gtk::ScrolledWindow>().ok())
-            {
+            if let Some(scroll) = scroll {
                 if let Some(bounds) = row.compute_bounds(&list) {
                     let adjustment = scroll.vadjustment();
                     let top = f64::from(bounds.y());
@@ -366,7 +373,6 @@ impl QuickOpen {
         help.set_margin_bottom(12);
         content.append(&help);
         dialog.set_child(Some(&content));
-        list_navigation(&query, &list);
         let this = Rc::new(Self {
             index,
             dialog,
@@ -395,6 +401,16 @@ impl QuickOpen {
             message: message.clone(),
         });
         let weak = Rc::downgrade(&this);
+        list_navigation_with_sync(&this.query, &this.list, move || {
+            // An arrow can arrive before SearchEntry's debounced update.
+            // Move within the new results, just as Enter would activate them.
+            if let Some(this) = weak.upgrade() {
+                if this.last_query.borrow().as_str() != this.query.text().as_str() {
+                    this.sync();
+                }
+            }
+        });
+        let weak = Rc::downgrade(&this);
         this.query.connect_search_changed(move |_| {
             if let Some(this) = weak.upgrade() {
                 this.sync();
@@ -405,12 +421,7 @@ impl QuickOpen {
             if let Some(this) = weak.upgrade() {
                 // Enter can precede SearchEntry's debounced change signal.
                 this.sync();
-                let target = this.list.selected_row().and_then(|row| {
-                    usize::try_from(row.index())
-                        .ok()
-                        .and_then(|index| this.targets.borrow().get(index).cloned())
-                });
-                if let Some(target) = target {
+                if let Some(target) = this.selected_target() {
                     this.activate(&target);
                 }
             }
@@ -426,6 +437,9 @@ impl QuickOpen {
             if let Some(this) = weak.upgrade() {
                 if !this.refreshing_rows.get() {
                     this.activation_error.borrow_mut().take();
+                    if let Some(QuickOpenTarget::Simple(item)) = this.selected_target() {
+                        this.simple_feedback(&item, &this.session.snapshot());
+                    }
                 }
             }
         });
@@ -520,6 +534,7 @@ impl QuickOpen {
                 Some(
                     "@ Document symbols · # Workspace symbols · ! Search text\n\
                      = Problems · ~ Windows · % Buffers · ^ TODOs\n\
+                     Try %lib or =unused to jump to a native match\n\
                      , Recent edits · ; Task output · * Related files\n\
                      Use ./ for a literal filename",
                 ),
@@ -656,23 +671,43 @@ impl QuickOpen {
             let Some(item) = Vim9SimpleQuery::parse(query, editor) else {
                 return false;
             };
-            self.replace_rows(vec![QuickOpenTarget::Simple(item)], editor);
+            // Keep these rows, including their original Vim destinations,
+            // until the user edits the query. Re-ranking on a poll could turn
+            // Enter on a removed result into a jump to a different buffer.
+            let rows = item.rows(editor, 9);
+            self.help.set_label(if rows.len() > 1 {
+                "↑ ↓ select · Enter open · Escape return to Vim"
+            } else {
+                "Enter open · Escape return to Vim · ./ for a literal filename"
+            });
+            self.replace_rows(
+                rows.into_iter().map(QuickOpenTarget::Simple).collect(),
+                editor,
+            );
             *self.last_query.borrow_mut() = query.to_owned();
             self.dialog.set_title("Quick open in Vim");
             self.refresh.set_visible(false);
-            self.help
-                .set_label("Enter open · Escape return to Vim · ./ for a literal filename");
         }
         let targets = self.targets.borrow();
-        let [QuickOpenTarget::Simple(item)] = targets.as_slice() else {
+        let index = self
+            .list
+            .selected_row()
+            .map_or(0, |row| row.index() as usize);
+        let Some(QuickOpenTarget::Simple(item)) = targets.get(index) else {
             return false;
         };
-        let reason = item.unavailable_reason(editor);
-        self.set_feedback(
-            reason.unwrap_or("Continue this search in Vim").into(),
-            reason.is_some(),
-        );
+        self.simple_feedback(item, editor);
         true
+    }
+
+    fn simple_feedback(&self, item: &Vim9SimpleQuery, editor: &Vim9Snapshot) {
+        let hint = if item.is_direct() {
+            "Enter to jump · Last row opens the full picker in Vim"
+        } else {
+            "Continue this search in Vim"
+        };
+        let reason = item.unavailable_reason(editor);
+        self.set_feedback(reason.unwrap_or(hint).into(), reason.is_some());
     }
 
     fn sync_files(&self, query: &str, editor: &Vim9Snapshot) {
@@ -745,12 +780,13 @@ impl QuickOpen {
         self.set_feedback(feedback, parsed.is_err());
     }
 
+    fn selected_target(&self) -> Option<QuickOpenTarget> {
+        let index = usize::try_from(self.list.selected_row()?.index()).ok()?;
+        self.targets.borrow().get(index).cloned()
+    }
+
     fn replace_rows(&self, targets: Vec<QuickOpenTarget>, editor: &Vim9Snapshot) {
-        let selected = self.list.selected_row().and_then(|row| {
-            usize::try_from(row.index())
-                .ok()
-                .and_then(|index| self.targets.borrow().get(index).cloned())
-        });
+        let selected = self.selected_target();
         // Availability refreshes replace GTK rows without changing user intent.
         // Preserve a rejected action's feedback until the query or selection changes.
         self.refreshing_rows.set(true);
@@ -777,8 +813,21 @@ impl QuickOpen {
                 }
                 QuickOpenTarget::Simple(item) => {
                     let title = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-                    title.append(&gtk::Image::from_icon_name("system-search-symbolic"));
-                    title.append(&label(&visible(&item.title())));
+                    title.append(&gtk::Image::from_icon_name(if item.is_direct() {
+                        "go-jump-symbolic"
+                    } else {
+                        "system-search-symbolic"
+                    }));
+                    let text = visible(&item.title());
+                    let name = label(&text);
+                    name.set_hexpand(true);
+                    title.append(&name);
+                    if !item.is_direct() && targets.len() > 1 {
+                        let picker = label("Search in Vim");
+                        picker.add_css_class("dim-label");
+                        title.append(&picker);
+                    }
+                    row.set_tooltip_text(Some(&text));
                     row.append(&title);
                 }
                 QuickOpenTarget::Command(command) => {

@@ -1121,6 +1121,7 @@ fn native_vim9_command_palette_modes_and_live_availability() {
     });
     // Exercise the optional provider through a real Vim process. The cached
     // context must refresh even when neither the query nor file index changes.
+    std::fs::write(root.join("palette-target.txt"), "palette target\n").unwrap();
     let provider = root.join("simple-provider.vim");
     let action_output = root.join("simple-action.txt");
     let query_output = root.join("simple-query.txt");
@@ -1128,8 +1129,10 @@ fn native_vim9_command_palette_modes_and_live_availability() {
         &provider,
         format!(
             "let g:vim9_simple_branch = 'palette-main'\n\
+             badd palette-target.txt\n\
+             call setqflist([{{'bufnr':bufnr('%'),'lnum':1,'col':3,'text':'palette first','type':'W'}}])\n\
              function! VimrcWorkbenchCapabilities()\n\
-               return ['simple_git_status', 'simple_workbench', 'simple_quick_open', 'simple_treesitter_pick', 'simple_grep']\n\
+               return ['simple_git_status', 'simple_workbench', 'simple_quick_open', 'simple_treesitter_pick', 'simple_grep', 'simple_buffers', 'simple_problems']\n\
              endfunction\n\
              function! VimrcWorkbenchState()\n\
                return {{'provider':'simple', 'git':{{'head':g:vim9_simple_branch,'ahead':1}}, 'diagnostics':{{'warning':2}}}}\n\
@@ -1382,6 +1385,80 @@ fn native_vim9_command_palette_modes_and_live_availability() {
     wait_for(widget, "catalog dismissal", || {
         native_window.visible_dialog().is_none()
     });
+    stage(b"anvil-palette-stage: native-results\n");
+    let (picker, query, list) = open_picker();
+    query.set_text("=palette");
+    // Move before the debounced change signal can run.
+    let keys = named_key_controller(&query, "vim9-native-list-navigation");
+    for (key, expected) in [(gdk::Key::Down, 1), (gdk::Key::Up, 0)] {
+        assert!(
+            keys.emit_by_name::<bool>("key-pressed", &[&key, &0u32, &gdk::ModifierType::empty()])
+        );
+        assert!(contains(&picker, "palette first"));
+        assert_eq!(list.selected_row().unwrap().index(), expected);
+    }
+    wait_for(widget, "native problem and Vim picker", || {
+        contains(&picker, "palette first") && contains(&picker, "Search in Vim")
+    });
+    assert_eq!(list.selected_row().unwrap().index(), 0);
+    assert!(list.row_at_index(2).is_none());
+    let stale = list.row_at_index(0).unwrap();
+    // Replace the diagnostic at the same position in the list. Neither
+    // Enter nor clicking the old row may run its replacement or the picker.
+    editor.write_test_input(b":call setqflist([{'bufnr':bufnr('%'),'lnum':1,'col':4,'text':'palette second','type':'W'}])\r");
+    wait_for(widget, "diagnostic removed while selected", || {
+        contains(&picker, "target changed")
+    });
+    assert_eq!(list.row_at_index(0).as_ref(), Some(&stale));
+    assert!(!contains(&picker, "palette second"));
+    list.emit_by_name::<()>("row-activated", &[&stale]);
+    query.emit_activate();
+    assert!(native_window.visible_dialog().is_some());
+    assert_eq!(std::fs::read_to_string(&query_output).unwrap(), "@main\n");
+    assert!(keys.emit_by_name::<bool>(
+        "key-pressed",
+        &[&gdk::Key::Down, &0u32, &gdk::ModifierType::empty()]
+    ));
+    assert_eq!(list.selected_row().unwrap().index(), 1);
+    assert!(contains(&picker, "Continue this search in Vim"));
+    assert!(navigation::native_text_has_focus(&native_window));
+    query.emit_activate();
+    wait_for(widget, "last row forwards the original search", || {
+        native_window.visible_dialog().is_none()
+            && std::fs::read_to_string(&query_output).is_ok_and(|s| s == "=palette\n")
+    });
+    let (picker, query, list) = open_picker();
+    query.set_text("=palette");
+    wait_for(widget, "fresh diagnostic result", || {
+        contains(&picker, "palette second")
+    });
+    list.emit_by_name::<()>("row-activated", &[&stale]);
+    assert!(native_window.visible_dialog().is_some());
+    query.emit_activate();
+    wait_for(widget, "Enter jumps to the selected byte column", || {
+        native_window.visible_dialog().is_none()
+            && editor.has_focus()
+            && buffer
+                .painted_frame()
+                .is_some_and(|frame| frame.cursor.line == 1 && frame.cursor.byte_column == 3)
+    });
+    let (picker, query, list) = open_picker();
+    query.set_text("%palette-target");
+    wait_for(widget, "direct buffer and Vim picker", || {
+        contains(&picker, "palette-target.txt") && contains(&picker, "Search in Vim")
+    });
+    list.emit_by_name::<()>("row-activated", &[&list.row_at_index(0).unwrap()]);
+    wait_for(widget, "clicked result switches Vim buffers", || {
+        native_window.visible_dialog().is_none()
+            && editor.has_focus()
+            && window
+                .title()
+                .is_some_and(|title| title.contains("palette-target.txt"))
+    });
+    assert_eq!(
+        std::fs::read_to_string(&query_output).unwrap(),
+        "=palette\n"
+    );
     let (picker, query, _) = open_picker();
     query.set_text("@notes");
     wait_for(widget, "Simple row before provider removal", || {

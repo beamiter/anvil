@@ -16,10 +16,19 @@ buffer. Typing hides the buttons and clearing the field restores them. Each
 click checks the window, buffer, edit revision and cursor again. File search,
 Enter and Vim's **Ctrl+P** keep their usual behavior.
 
-With Vimrc v14, type **`@main`** in **Ctrl+Shift+P** and press **Enter** or
-click the result. Vim opens the document symbol picker with `main` already
-entered. Hover over the native search field to see every prefix. The single
-result identifies the destination before you send any text to Vim.
+In **Ctrl+Shift+P**, type **`%lib`** to switch to another open buffer or
+**`=unused`** to jump to a problem in the current file. With the corresponding
+Simple actions available, Quick Open shows up to eight matches from Vim’s
+local buffer or diagnostic list. Press **Enter** for the first match, use
+**↑ / ↓** or **Page Up / Page Down** to select another, or click a row.
+The last row, **Search in Vim**, opens the full picker with your query.
+Typing **`%`** or **`=`** alone, or entering a query without a native match,
+leaves just the Vim picker. If the selected buffer or problem disappears,
+edit the query to refresh the results.
+
+Other prefixes also open a prefilled picker. For example, **`@main`** opens
+document symbols with `main` already entered. Hover over the native search
+field to see every prefix.
 
 | Query | Search in Vim | Query | Search in Vim |
 | --- | --- | --- | --- |
