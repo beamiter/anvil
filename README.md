@@ -334,6 +334,12 @@ It keeps the original shell running and leaves the saved default unchanged.
 The configuration key `terminal_mode` and `--mode` both accept `shell`, `block`,
 `unified` and `chat`. The older `vte` spelling still selects Shell.
 
+Run `anvil --terminal ~/project` for a fresh Shell window. Interactive
+`vim` stays in the terminal with your vimrc and Simple plugins. This window
+skips session restore and snapshot saves. Your saved settings and explicit
+`anvil --ide` launches stay unchanged. For the equivalent persistent settings,
+see [Terminal Vim](docs/VIM9_IDE.md#terminal-vim).
+
 Session restore keeps the mode of each local pane, including split panes.
 Changing the new-tab default leaves saved panes in their original modes.
 An explicit `anvil --mode shell` overrides the mode for this window, including

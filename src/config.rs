@@ -924,6 +924,14 @@ impl Config {
         self.bottom_bar = false;
     }
 
+    /// Apply --terminal after backend normalization, including on reload.
+    /// Settings save the original mode and leave the file-only vim9 table intact.
+    pub(crate) fn apply_terminal_launch(&mut self) {
+        self.terminal_mode_preference = Some(self.terminal_mode_for_save());
+        self.terminal_mode = TerminalMode::Vte;
+        self.vim9.auto_gui = false;
+    }
+
     pub(crate) fn terminal_mode_for_save(&self) -> TerminalMode {
         self.terminal_mode_preference.unwrap_or(self.terminal_mode)
     }

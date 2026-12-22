@@ -538,6 +538,7 @@ struct AppModel {
     block_history_notice: gtk::Box,
     block_history_notice_label: gtk::Label,
     safe_mode: bool,
+    terminal_launch: bool,
     startup_welcome_pending: bool,
     dyn_css: gtk::CssProvider,
     search: Controller<search::SearchModel>,
@@ -1241,6 +1242,9 @@ impl SimpleComponent for AppModel {
         if init.mode.is_some() {
             config.terminal_mode_preference = Some(saved_mode);
         }
+        if init.terminal {
+            config.apply_terminal_launch();
+        }
         let override_saved_mode = init.mode.is_some()
             || std::env::var("ANVIL_MODE")
                 .ok()
@@ -1256,7 +1260,7 @@ impl SimpleComponent for AppModel {
             && !init.no_restore
             && init.working_directory.is_none()
             && init.execute.is_none();
-        let session_persistence = init.execute.is_none() && !init.safe_mode;
+        let session_persistence = init.execute.is_none() && !init.safe_mode && !init.terminal;
         let window_opacity = config.window_opacity;
         let font_scale = config.default_font_scale;
         crate::eva_companion::configure(config.eva_companion_enabled);
@@ -1936,6 +1940,7 @@ impl SimpleComponent for AppModel {
             block_history_notice: history_notice.bar,
             block_history_notice_label: history_notice.label,
             safe_mode: init.safe_mode,
+            terminal_launch: init.terminal,
             startup_welcome_pending,
             dyn_css,
             search,
@@ -3769,7 +3774,9 @@ fn main() {
                 .application_id(host::APP_ID)
                 .flags(gio::ApplicationFlags::NON_UNIQUE)
                 .build();
-            vim9_ide::install_shell_host(application.upcast_ref());
+            if !options.terminal {
+                vim9_ide::install_shell_host(application.upcast_ref());
+            }
             let app = RelmApp::from_app(application)
                 // anvil has already parsed its command line. Passing only argv[0]
                 // prevents GApplication from rejecting our launch options as

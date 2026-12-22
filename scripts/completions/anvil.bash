@@ -6,6 +6,12 @@ _anvil()
     current="${COMP_WORDS[COMP_CWORD]}"
     previous="${COMP_WORDS[COMP_CWORD-1]}"
 
+    if [[ "${COMP_WORDS[1]}" == --terminal && COMP_CWORD -gt 1 ]]; then
+        mapfile -t COMPREPLY < <(compgen -d -- "${current}")
+        compopt -o filenames
+        return
+    fi
+
     case "${previous}" in
         -c|--config|--check-config)
             COMPREPLY=($(compgen -f -- "${current}"))
@@ -55,7 +61,7 @@ _anvil()
     local options="
         -h --help -V --version
         -c --config -d --working-directory -e --execute
-        --mode --no-restore --safe-mode --ide
+        --mode --no-restore --safe-mode --ide --terminal
         --doctor --json --check-config --restore-config-backup
         --config-path --init-config --print-default-config
         --shell-integration --generate-completion --completion

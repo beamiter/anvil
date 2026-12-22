@@ -37,10 +37,14 @@ field to see every prefix.
 | `~readme` | Windows across tabs | `%lib` | Open buffers |
 | `^review` | Project TODOs | `,config` | Recent edits |
 | `;failed` | Task output | `*test` | Related files |
+| `]main` | Compare Git ref | `$fix` | Git commits |
+| `+retry` | Search changed files | `&error` | Quickfix |
+| `'config` | Recent files | `?split` | Key bindings |
 
-Use **`./@notes`** for a literal filename. Home paths such as `~/src` and
-`>command` keep their usual interpretation. Older Vim configurations keep
-file search for these ten prefixes. A Simple query accepts up to 256
+The last six prefixes require a Vimrc that advertises extended queries.
+Earlier versions keep treating them as filenames. For a literal filename
+use **`./@notes`** or **`./+retry`**. Home paths such as `~/src` and
+`>command` keep their usual interpretation. A Simple query accepts up to 256
 characters including the prefix. If you move the Vim cursor, edit the buffer
 or lose the provider while a result is visible, edit the query to refresh
 it. Vim checks the requested plugin again before opening its picker.
@@ -227,6 +231,29 @@ file or user Vim configuration is rewritten. Bash login shells retain the
 launcher after a startup file resets PATH, and the owned Bash-to-jsh wrapper
 restores its child-local PATH prefix after sourcing the user's rc.
 
+## Terminal Vim
+
+Run `anvil --terminal ~/project` to start a fresh Shell window with your
+configured shell. Omit the directory to start in the current directory.
+For a directory named `-project`, use `anvil --terminal -- -project`.
+This launch skips session restore and snapshot saves. It keeps interactive
+Vim in local shells even after a configuration reload. Your vimrc and Simple
+plugins still load. Try `:VimrcGo` to open a picker or `:VimrcWorkbench` to
+check provider availability. Explicit IDE entry remains available.
+
+To use Shell and terminal Vim by default, set the top-level `terminal_mode`
+and the existing `[vim9]` entry in your configuration.
+
+```toml
+terminal_mode = "shell"
+
+[vim9]
+auto_gui = false
+```
+
+Regular launches keep normal session restore and persistence. Use the one-time
+`--terminal` option on its own, without other flags.
+
 ## Scrolling and presentation
 
 Native scroll events target the buffer split under the pointer, including an
@@ -279,7 +306,8 @@ cache automatically.
 
 `--ide` accepts a project directory, an existing file, or a new filename whose
 parent directory already exists. Pass the target positionally or with
-`--working-directory PATH`. A new file becomes a named Vim buffer and is written
+`--working-directory PATH`. For a filename that begins with a dash, use
+`anvil --ide -- -file`. A new file becomes a named Vim buffer and is written
 only when saved. Normal terminal launches still require a directory. `--ide` cannot be combined with
 `--execute`, `--mode`, or `--safe-mode`. Managed SSH panes are not local IDE
 project roots; select a local pane or launch a local checkout explicitly.

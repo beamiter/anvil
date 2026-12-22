@@ -528,23 +528,11 @@ impl QuickOpen {
     }
 
     fn sync_hints(&self, editor: &Vim9Snapshot) {
-        let (prompt, help) = if Vim9SimpleQuery::supported(editor) {
-            (
-                "File:line, :line, >command, @symbol, #workspace, !text…",
-                Some(
-                    "@ Document symbols · # Workspace symbols · ! Search text\n\
-                     = Problems · ~ Windows · % Buffers · ^ TODOs\n\
-                     Try %lib or =unused to jump to a native match\n\
-                     , Recent edits · ; Task output · * Related files\n\
-                     Use ./ for a literal filename",
-                ),
-            )
-        } else {
-            ("File[:line[:column]], :line[:column], or >command…", None)
-        };
+        let prompt = quick_open_prompt(editor);
         if self.query.placeholder_text().as_deref() != Some(prompt) {
             self.query.set_placeholder_text(Some(prompt));
-            self.query.set_tooltip_text(help);
+            self.query
+                .set_tooltip_text(quick_open_help(editor).as_deref());
         }
     }
 
@@ -919,6 +907,36 @@ impl QuickOpen {
     }
 }
 
+// A change in the advertised prefix set also invalidates the tooltip.
+fn quick_open_prompt(editor: &Vim9Snapshot) -> &'static str {
+    if Vim9SimpleQuery::extended(editor) {
+        "File:line, :line, >command, @symbol, !text, $commit, &quickfix…"
+    } else if Vim9SimpleQuery::supported(editor) {
+        "File:line, :line, >command, @symbol, #workspace, !text…"
+    } else {
+        "File[:line[:column]], :line[:column], or >command…"
+    }
+}
+
+fn quick_open_help(editor: &Vim9Snapshot) -> Option<String> {
+    if !Vim9SimpleQuery::supported(editor) {
+        return None;
+    }
+    let extra = if Vim9SimpleQuery::extended(editor) {
+        "] Compare ref · $ Commits · + Search changes\n\
+         & Quickfix · ' Recent files · ? Key bindings\n"
+    } else {
+        ""
+    };
+    Some(format!(
+        "@ Document symbols · # Workspace symbols · ! Search text\n\
+         = Problems · ~ Windows · % Buffers · ^ TODOs\n\
+         Try %lib or =unused to jump to a native match\n\
+         , Recent edits · ; Task output · * Related files\n\
+         {extra}Use ./ for a literal filename"
+    ))
+}
+
 fn destination(query: &Vim9QuickOpenQuery) -> String {
     match query.location {
         Some((line, Some(column))) => format!("line {line}, byte column {column}"),
@@ -930,6 +948,25 @@ fn destination(query: &Vim9QuickOpenQuery) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_open_hints_track_the_advertised_picker_set() {
+        let mut editor = Vim9Snapshot::default();
+        assert!(quick_open_help(&editor).is_none());
+        editor.capabilities.push("simple_quick_query".into());
+        let basic = quick_open_prompt(&editor);
+        let help = quick_open_help(&editor).unwrap();
+        assert!(help.contains("% Buffers"));
+        assert!(!help.contains("$ Commits"));
+
+        editor.capabilities.push("simple_quick_query_v2".into());
+        assert_ne!(quick_open_prompt(&editor), basic);
+        let help = quick_open_help(&editor).unwrap();
+        for prefix in ["]", "$", "+", "&", "'", "?"] {
+            assert!(help.contains(&format!("{prefix} ")));
+            assert!(Vim9SimpleQuery::parse(prefix, &editor).is_some());
+        }
+    }
 
     #[test]
     fn quick_actions_follow_query_capabilities_and_displayed_source() {

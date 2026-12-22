@@ -2243,6 +2243,26 @@ mod tests {
     }
 
     #[test]
+    fn terminal_launch_keeps_both_preferences_when_saving_settings() {
+        use crate::config::TerminalMode;
+
+        let mut config = config::load_safe_config().0;
+        config.set_terminal_mode(TerminalMode::Chat);
+        config.vim9.auto_gui = true;
+        config.apply_terminal_launch();
+        assert_eq!(config.terminal_mode, TerminalMode::Vte);
+        assert!(!config.vim9.auto_gui);
+        assert_eq!(
+            crate::vim9_ide::shell_environment(&["bash".into()], config.vim9.auto_gui),
+            [("JTERM_VIM9_AUTO_GUI".into(), "0".into())]
+        );
+        let mut table: toml::Table = "[vim9]\nauto_gui = true".parse().unwrap();
+        apply_config_to_table(&config, &mut table);
+        assert_eq!(table["terminal_mode"].as_str(), Some("chat"));
+        assert_eq!(table["vim9"]["auto_gui"].as_bool(), Some(true));
+    }
+
+    #[test]
     fn runtime_fallback_keeps_the_configured_terminal_preference() {
         use config::TerminalMode;
 

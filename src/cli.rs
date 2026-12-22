@@ -28,6 +28,8 @@ pub(crate) struct LaunchOptions {
     pub(crate) mode: Option<Mode>,
     /// Open the native Vim9 workbench instead of restoring terminal tabs.
     pub(crate) ide: bool,
+    /// Launch a fresh Shell window with ordinary in-terminal Vim.
+    pub(crate) terminal: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +98,34 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<ParsedAr
     let mut config_path = None;
     let mut utility = None;
     let mut launch = LaunchOptions::default();
+    // Only standalone --ide and --terminal launches can quote a literal
+    // path with --. Elsewhere -- still starts the child command.
+    if let [flag, separator, path] = args.as_slice() {
+        if flag == "--ide" && separator == "--" && !path.is_empty() {
+            launch.ide = true;
+            launch.working_directory = Some(path.into());
+            return Ok(ParsedArgs {
+                config_path,
+                command: Command::Run(launch),
+            });
+        }
+    }
+    if args.first().is_some_and(|flag| flag == "--terminal") {
+        let directory = match &args[1..] {
+            [] => PathBuf::from("."),
+            [path] if !path.is_empty() && !path.as_encoded_bytes().starts_with(b"-") => path.into(),
+            [separator, path] if separator == "--" && !path.is_empty() => path.into(),
+            _ => return Err("Use --terminal [--] [DIRECTORY] without other options.".into()),
+        };
+        launch.working_directory = Some(directory);
+        launch.terminal = true;
+        launch.mode = Some(Mode::Vte);
+        launch.no_restore = true;
+        return Ok(ParsedArgs {
+            config_path,
+            command: Command::Run(launch),
+        });
+    }
     let mut report_json = false;
     let mut index = 0;
     while index < args.len() {
@@ -308,7 +338,8 @@ pub(crate) const HELP: &str = r#"anvil — a Block-first terminal workspace
 
 Usage:
   anvil [OPTIONS] [DIRECTORY]
-  anvil --ide [DIRECTORY|FILE]
+  anvil --ide [--] [DIRECTORY|FILE]
+  anvil --terminal [--] [DIRECTORY]
   anvil [OPTIONS] --execute COMMAND [ARG...]
 
 Global options:
@@ -318,6 +349,7 @@ Launch options:
   -d, --working-directory PATH Start in PATH (directory, or file with --ide)
   -e, --execute COMMAND ...    Run a command instead of the configured shell
       --ide                   Open the native Vim9 IDE for a directory or file
+      --terminal              Start a fresh Shell with Vim in the terminal
       --mode shell|block|unified|chat
                                Override the terminal backend for this window
       --no-restore             Start a fresh workspace
@@ -339,6 +371,7 @@ Utilities:
 Examples:
   anvil ~/project
   anvil --ide ~/project
+  anvil --terminal ~/project
   anvil --ide ~/project/src/main.rs
   anvil --mode block --no-restore
   anvil --safe-mode
@@ -394,6 +427,7 @@ mod tests {
                 safe_mode: false,
                 mode: Some(Mode::Block),
                 ide: false,
+                terminal: false,
             })
         );
     }
@@ -417,6 +451,54 @@ mod tests {
     }
 
     #[test]
+    fn terminal_launch_is_fresh_and_treats_the_target_as_a_directory() {
+        for (args, directory) in [
+            (vec!["--terminal"], Some(".")),
+            (vec!["--terminal", "my project"], Some("my project")),
+            (vec!["--terminal", "--", "-mydir"], Some("-mydir")),
+        ] {
+            let Command::Run(launch) = parse_command(&args).unwrap() else {
+                panic!("expected terminal launch");
+            };
+            assert!(launch.terminal && launch.no_restore);
+            assert!(!launch.ide && !launch.safe_mode && launch.execute.is_none());
+            assert_eq!(launch.mode, Some(Mode::Vte));
+            assert_eq!(launch.working_directory, directory.map(PathBuf::from));
+        }
+        for args in [
+            vec!["--terminal", "--ide"],
+            vec!["--terminal", "--no-restore"],
+            vec!["--terminal", "--terminal"],
+            vec!["--terminal", ""],
+            vec!["--mode=shell", "--terminal"],
+            vec!["--terminal", "--safe-mode"],
+            vec!["--terminal", "--doctor"],
+            vec!["--terminal", "-e", "bash"],
+            vec!["--terminal", "one", "two"],
+            vec!["--terminal", "--"],
+            vec!["--terminal", "--", "one", "two"],
+        ] {
+            assert!(parse_command(&args).is_err(), "accepted {args:?}");
+        }
+        // The ordinary command boundary still passes subsequent flags through.
+        let Command::Run(launch) = parse_command(&["--", "echo", "--terminal"]).unwrap() else {
+            panic!("expected command launch");
+        };
+        assert!(!launch.terminal);
+        assert_eq!(launch.execute.unwrap(), ["echo", "--terminal"]);
+    }
+
+    #[test]
+    fn ide_can_open_a_filename_that_matches_a_launch_flag() {
+        let Command::Run(launch) = parse_command(&["--ide", "--", "--terminal"]).unwrap() else {
+            panic!("expected IDE launch");
+        };
+        assert!(launch.ide && !launch.terminal);
+        assert_eq!(launch.working_directory, Some("--terminal".into()));
+        assert!(launch.execute.is_none());
+    }
+
+    #[test]
     fn vim9_ide_launch_preserves_project_path_and_rejects_shell_modes() {
         let Command::Run(options) = parse_command(&["--ide", "project with spaces"]).unwrap()
         else {
@@ -429,6 +511,8 @@ mod tests {
         );
         assert!(options.execute.is_none());
         for args in [
+            vec!["--ide", "--"],
+            vec!["--ide", "--", "a", "b"],
             vec!["--ide", "--execute", "bash"],
             vec!["--ide", "--mode", "unified"],
             vec!["--ide", "--safe-mode"],
@@ -479,6 +563,7 @@ mod tests {
         ] {
             assert!(script.contains("anvil"));
             assert!(script.contains("generate-completion"));
+            assert!(script.contains("--terminal") || script.contains("-l terminal"));
             assert!(script.contains("shell-integration"));
             assert!(script.contains("working-directory"));
             assert!(script.contains("safe-mode"));

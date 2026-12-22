@@ -10,6 +10,7 @@ _anvil()
     '(-e --execute)'{-e,--execute}'[run a command instead of the configured shell]:command:_command_names:*::arguments:_normal' \
     '--mode=[override terminal backend]:backend:(shell block unified chat)' \
     '--ide[open the native Vim9 IDE for a project directory or file]' \
+    '(-)--terminal[start a fresh Shell with Vim in the terminal]' \
     '--no-restore[start a fresh persistable workspace]' \
     '--safe-mode[use isolated VTE defaults without persistence]' \
     '--doctor[run headless environment diagnostics]' \

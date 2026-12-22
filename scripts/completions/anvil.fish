@@ -19,3 +19,4 @@ complete -c anvil -l shell-integration -r -a 'bash zsh fish pwsh' -d 'Print shel
 complete -c anvil -l generate-completion -r -a 'bash zsh fish pwsh' -d 'Print command completion'
 complete -c anvil -l completion -r -a 'bash zsh fish pwsh' -d 'Alias for --generate-completion'
 complete -c anvil -l ide -d 'Open the native Vim9 IDE for a project directory or file'
+complete -c anvil -l terminal -r -a '(__fish_complete_directories)' -d 'Start a fresh Shell with Vim in the terminal'

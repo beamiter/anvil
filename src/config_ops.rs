@@ -70,7 +70,11 @@ impl AppModel {
             log::debug!("configuration reload skipped: file matches the last save");
             return;
         }
-        let (new_config, themes, new_kb) = config::load_config_from_table(snapshot.table.as_ref());
+        let (mut new_config, themes, new_kb) =
+            config::load_config_from_table(snapshot.table.as_ref());
+        if self.terminal_launch {
+            new_config.apply_terminal_launch();
+        }
         let new_shell_argv = Rc::new(choose_shell_argv(new_config.shell.as_deref()));
         let backend_changed = std::mem::discriminant(&self.config.borrow().terminal_mode)
             != std::mem::discriminant(&new_config.terminal_mode);

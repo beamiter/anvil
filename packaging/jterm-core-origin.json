@@ -1,12 +1,12 @@
 {
-  "published_core_commit": "5806e98cd621198deade14c967ca4dcb16010531",
-  "published_core_tree": "3c634f55530a21aeeb66e8608a4372f5e812f1bb",
-  "archive_sha256": "95ac2cf45ece51334b7e923b4eb7152ab08e9ae8e5b2942d6b5434c5b93a1d04",
-  "archive_members": 816,
-  "archive_files": 740,
+  "published_core_commit": "a14e35d19d8206bed588a1bae4b080cd493e6a41",
+  "published_core_tree": "16fe2dbc252924575481781a5daa67eb0b33b2e7",
+  "archive_sha256": "8e12e1ab7714fccc66abc3c81cb6bf935725a3101f728b6acc2319394696154e",
+  "archive_members": 1012,
+  "archive_files": 920,
   "scope": "Cargo files, README.md, src/, runtime/, scripts/, tests/, assets/ and crates/ when present, exported from immutable committed blobs; docs and CI excluded.",
   "verification": "git archive exports committed blobs and executable modes; archive timestamps and owner IDs normalized.",
   "usage": "Audit export only; production Cargo, Nix and Flatpak use the published Git pin.",
-  "source_nar_sha256": "sha256-QlTft1K9HSMWPGoI6nhRla6pAUE3NWdv5ooeksbKDgg=",
-  "publication_boundary": "Public source verified at 2026-12-03T22:43:59Z; no native acceptance implied."
+  "source_nar_sha256": "sha256-QkMttN2T9wvR7Ys58oEm+f2mQTbJ7ADGmLOAHI8puoc=",
+  "publication_boundary": "Public source verified at 2026-12-22T03:05:48Z; no native acceptance implied."
 }
