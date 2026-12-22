@@ -16,15 +16,33 @@ buffer. Typing hides the buttons and clearing the field restores them. Each
 click checks the window, buffer, edit revision and cursor again. File search,
 Enter and Vim's **Ctrl+P** keep their usual behavior.
 
-In **Ctrl+Shift+P**, type **`%lib`** to switch to another open buffer or
-**`=unused`** to jump to a problem in the current file. With the corresponding
-Simple actions available, Quick Open shows up to eight matches from Vim’s
-local buffer or diagnostic list. Press **Enter** for the first match, use
-**↑ / ↓** or **Page Up / Page Down** to select another, or click a row.
-The last row, **Search in Vim**, opens the full picker with your query.
-Typing **`%`** or **`=`** alone, or entering a query without a native match,
-leaves just the Vim picker. If the selected buffer or problem disappears,
-edit the query to refresh the results.
+In **Ctrl+Shift+P**, use these queries to jump directly to a result.
+
+| Query | Native matches |
+| --- | --- |
+| `%lib` | Other open buffers matching `lib` |
+| `=unused` | Problems in the current file matching `unused` |
+| `&error` | Entries in Vim's current quickfix list matching `error`, including other files in this local project |
+
+When Vim supplies the corresponding results, Quick Open shows up to eight
+matches. Press **Enter** for the first match, use **↑ / ↓** or
+**Page Up / Page Down** to select another, or click a row. The last row,
+**Search in Vim**, opens the full picker with your query. Typing a prefix
+alone, such as **`&`**, or entering a query without a native match leaves
+just the Vim picker. Sessions supporting **`&`** without native quickfix
+results still open that picker. If a build or search replaces the quickfix
+list, edit the query to refresh the results before jumping. To keep quickfix
+search entirely in Vim, set `let g:vimrc_native_quickfix = 0` in
+`~/.vimrc.local`.
+
+After [configuring a test runner for a trusted project](https://github.com/beamiter/jterm_core/blob/master/docs/vim9-ide.md#run-a-focused-test),
+save the file and put the cursor inside a test. Type **`>tests`** to run
+that test, the file or the project, rerun the last selection, show results,
+or jump to the next or previous failure. Choose an available command and
+press **Enter**. Use **`>tasks`** to stop a running test. **Show test results**
+publishes failures with source locations to quickfix for **`&`** searches.
+If the Vim buffer, window, cursor or edit revision changes while a Simple
+command is visible, edit the query to use the new source.
 
 Other prefixes also open a prefilled picker. For example, **`@main`** opens
 document symbols with `main` already entered. Hover over the native search

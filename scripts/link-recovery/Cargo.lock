@@ -462,7 +462,7 @@ dependencies = [
 [[package]]
 name = "jterm_core"
 version = "0.2.0"
-source = "git+https://github.com/beamiter/jterm_core.git?rev=a14e35d19d8206bed588a1bae4b080cd493e6a41#a14e35d19d8206bed588a1bae4b080cd493e6a41"
+source = "git+https://github.com/beamiter/jterm_core.git?rev=7f107a58efa288da208be5bbed1b0cb6d09112ce#7f107a58efa288da208be5bbed1b0cb6d09112ce"
 dependencies = [
  "base64",
  "companion-client",
@@ -500,7 +500,7 @@ dependencies = [
 [[package]]
 name = "jterm_engine"
 version = "0.1.0"
-source = "git+https://github.com/beamiter/jterm_core.git?rev=a14e35d19d8206bed588a1bae4b080cd493e6a41#a14e35d19d8206bed588a1bae4b080cd493e6a41"
+source = "git+https://github.com/beamiter/jterm_core.git?rev=7f107a58efa288da208be5bbed1b0cb6d09112ce#7f107a58efa288da208be5bbed1b0cb6d09112ce"
 dependencies = [
  "miniz_oxide",
  "simdutf8",
@@ -513,7 +513,7 @@ dependencies = [
 [[package]]
 name = "jterm_protocol"
 version = "0.1.0"
-source = "git+https://github.com/beamiter/jterm_core.git?rev=a14e35d19d8206bed588a1bae4b080cd493e6a41#a14e35d19d8206bed588a1bae4b080cd493e6a41"
+source = "git+https://github.com/beamiter/jterm_core.git?rev=7f107a58efa288da208be5bbed1b0cb6d09112ce#7f107a58efa288da208be5bbed1b0cb6d09112ce"
 dependencies = [
  "jterm_engine",
  "serde",
@@ -522,7 +522,7 @@ dependencies = [
 [[package]]
 name = "jterm_remote_client"
 version = "0.1.0"
-source = "git+https://github.com/beamiter/jterm_core.git?rev=a14e35d19d8206bed588a1bae4b080cd493e6a41#a14e35d19d8206bed588a1bae4b080cd493e6a41"
+source = "git+https://github.com/beamiter/jterm_core.git?rev=7f107a58efa288da208be5bbed1b0cb6d09112ce#7f107a58efa288da208be5bbed1b0cb6d09112ce"
 dependencies = [
  "serde",
  "serde_json",
@@ -531,7 +531,7 @@ dependencies = [
 [[package]]
 name = "jterm_runtime"
 version = "0.1.0"
-source = "git+https://github.com/beamiter/jterm_core.git?rev=a14e35d19d8206bed588a1bae4b080cd493e6a41#a14e35d19d8206bed588a1bae4b080cd493e6a41"
+source = "git+https://github.com/beamiter/jterm_core.git?rev=7f107a58efa288da208be5bbed1b0cb6d09112ce#7f107a58efa288da208be5bbed1b0cb6d09112ce"
 dependencies = [
  "crossbeam-channel",
  "libc",
@@ -619,7 +619,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 [[package]]
 name = "organism_contracts"
 version = "0.1.0"
-source = "git+https://github.com/beamiter/jterm_core.git?rev=a14e35d19d8206bed588a1bae4b080cd493e6a41#a14e35d19d8206bed588a1bae4b080cd493e6a41"
+source = "git+https://github.com/beamiter/jterm_core.git?rev=7f107a58efa288da208be5bbed1b0cb6d09112ce#7f107a58efa288da208be5bbed1b0cb6d09112ce"
 dependencies = [
  "serde",
  "serde_json",

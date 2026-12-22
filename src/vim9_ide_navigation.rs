@@ -207,14 +207,14 @@ enum QuickOpenTarget {
         file: Option<Vim9ProjectFile>,
         query: Vim9QuickOpenQuery,
     },
-    Command(Vim9PaletteCommand),
+    Command(Vim9PaletteCommand, QuickSource),
     Simple(Vim9SimpleQuery),
 }
 
 impl QuickOpenTarget {
     fn same_item(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Command(a), Self::Command(b)) => a == b,
+            (Self::Command(a, _), Self::Command(b, _)) => a == b,
             (Self::Simple(a), Self::Simple(b)) => a == b,
             (Self::File { file: a, .. }, Self::File { file: b, .. }) => {
                 a.as_ref().map(|file| &file.path) == b.as_ref().map(|file| &file.path)
@@ -226,17 +226,16 @@ impl QuickOpenTarget {
     fn command(&self, snapshot: &Vim9Snapshot) -> Result<Vim9Command, &'static str> {
         match self {
             Self::File { file, query } => query.command(file.as_ref()),
-            Self::Command(command) => command.command(snapshot),
+            Self::Command(command, source) => source.command(*command, snapshot),
             Self::Simple(query) => query.command(snapshot),
         }
     }
 }
 
-// A button belongs to the source shown when it was rendered. A cursor move
-// or edit between refreshes must never retarget the click to another source.
+// Bind Simple buttons and palette rows to the source the user saw. In
+// particular, moving the cursor must not run a different nearest test.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct QuickAction {
-    action: Vim9WorkbenchAction,
+struct QuickSource {
     window: i64,
     buffer: i64,
     changedtick: u64,
@@ -244,10 +243,9 @@ struct QuickAction {
     column: u64,
 }
 
-impl QuickAction {
-    fn at(action: Vim9WorkbenchAction, editor: &Vim9Snapshot) -> Self {
+impl QuickSource {
+    fn at(editor: &Vim9Snapshot) -> Self {
         Self {
-            action,
             window: editor.window,
             buffer: editor.buffer,
             changedtick: editor.changedtick,
@@ -256,10 +254,41 @@ impl QuickAction {
         }
     }
 
+    fn unavailable_reason(
+        self,
+        command: Vim9PaletteCommand,
+        editor: &Vim9Snapshot,
+    ) -> Option<&'static str> {
+        if matches!(command, Vim9PaletteCommand::Workbench(_)) && self != Self::at(editor) {
+            return Some("Vim source changed. Edit the query or reopen Quick Open.");
+        }
+        command.unavailable_reason(editor)
+    }
+
+    fn command(
+        self,
+        command: Vim9PaletteCommand,
+        editor: &Vim9Snapshot,
+    ) -> Result<Vim9Command, &'static str> {
+        if let Some(reason) = self.unavailable_reason(command, editor) {
+            return Err(reason);
+        }
+        command.command(editor)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QuickAction {
+    action: Vim9WorkbenchAction,
+    source: QuickSource,
+}
+
+impl QuickAction {
     fn available(query: &str, editor: &Vim9Snapshot) -> Vec<(Self, &'static str)> {
         if !query.is_empty() {
             return Vec::new();
         }
+        let source = QuickSource::at(editor);
         Vim9WorkbenchAction::QUICK_ACTIONS
             .into_iter()
             .filter(|(action, _)| {
@@ -267,15 +296,13 @@ impl QuickAction {
                     .unavailable_reason(editor)
                     .is_none()
             })
-            .map(|(action, label)| (Self::at(action, editor), label))
+            .map(|(action, label)| (Self { action, source }, label))
             .collect()
     }
 
     fn command(self, editor: &Vim9Snapshot) -> Result<Vim9Command, &'static str> {
-        if self != Self::at(self.action, editor) {
-            return Err("Vim source changed. Choose the action again.");
-        }
-        Vim9PaletteCommand::Workbench(self.action).command(editor)
+        self.source
+            .command(Vim9PaletteCommand::Workbench(self.action), editor)
     }
 }
 
@@ -531,8 +558,11 @@ impl QuickOpen {
         let prompt = quick_open_prompt(editor);
         if self.query.placeholder_text().as_deref() != Some(prompt) {
             self.query.set_placeholder_text(Some(prompt));
-            self.query
-                .set_tooltip_text(quick_open_help(editor).as_deref());
+        }
+        // Test actions can appear and disappear independently of the prefixes.
+        let help = quick_open_help(editor);
+        if self.query.tooltip_text().as_deref() != help.as_deref() {
+            self.query.set_tooltip_text(help.as_deref());
         }
     }
 
@@ -617,20 +647,25 @@ impl QuickOpen {
     }
 
     fn sync_commands(&self, query: &str, command_query: &str, editor: &Vim9Snapshot) {
+        // Availability refreshes, including Enter's synchronous refresh, must
+        // not bind the same query to a different source.
+        let query_changed = *self.last_query.borrow() != query;
+        let source = match self.targets.borrow().first() {
+            Some(QuickOpenTarget::Command(_, source)) if !query_changed => *source,
+            _ => QuickSource::at(editor),
+        };
         // The bounded command catalog already exceeds the file result limit.
         let commands = vim9_palette_matches(command_query, usize::MAX)
             .into_iter()
-            .map(|command| (command, command.unavailable_reason(editor)))
+            .map(|command| (command, source.unavailable_reason(command, editor)))
             .collect::<Vec<_>>();
         // Availability can change while the query and file-index Arc stay
         // fixed: the bridge, jobs, jump history and language server are live.
-        let changed =
-            *self.last_query.borrow() != query || *self.last_commands.borrow() != commands;
-        if changed {
+        if query_changed || *self.last_commands.borrow() != commands {
             self.replace_rows(
                 commands
                     .iter()
-                    .map(|(command, _)| QuickOpenTarget::Command(*command))
+                    .map(|(command, _)| QuickOpenTarget::Command(*command, source))
                     .collect(),
                 editor,
             );
@@ -663,11 +698,20 @@ impl QuickOpen {
             // until the user edits the query. Re-ranking on a poll could turn
             // Enter on a removed result into a jump to a different buffer.
             let rows = item.rows(editor, 9);
-            self.help.set_label(if rows.len() > 1 {
-                "↑ ↓ select · Enter open · Escape return to Vim"
+            if rows.len() > 1 {
+                let scope = match query.as_bytes().first() {
+                    Some(b'&') => "Quickfix results",
+                    Some(b'=') => "Problems in this file",
+                    Some(b'%') => "Open buffers",
+                    _ => "Quick Open",
+                };
+                self.help.set_label(&format!(
+                    "{scope} · ↑ ↓ select · Enter open · Escape return to Vim"
+                ));
             } else {
-                "Enter open · Escape return to Vim · ./ for a literal filename"
-            });
+                self.help
+                    .set_label("Enter open · Escape return to Vim · ./ for a literal filename");
+            }
             self.replace_rows(
                 rows.into_iter().map(QuickOpenTarget::Simple).collect(),
                 editor,
@@ -818,7 +862,7 @@ impl QuickOpen {
                     row.set_tooltip_text(Some(&text));
                     row.append(&title);
                 }
-                QuickOpenTarget::Command(command) => {
+                QuickOpenTarget::Command(command, source) => {
                     let title = gtk::Box::new(gtk::Orientation::Horizontal, 12);
                     let name = label(command.title());
                     name.set_hexpand(true);
@@ -829,7 +873,7 @@ impl QuickOpen {
                         title.append(&shortcut);
                     }
                     row.append(&title);
-                    if let Some(reason) = command.unavailable_reason(editor) {
+                    if let Some(reason) = source.unavailable_reason(*command, editor) {
                         // Keep this row selectable so Enter can explain why
                         // it cannot run, without closing the picker.
                         name.add_css_class("dim-label");
@@ -907,9 +951,10 @@ impl QuickOpen {
     }
 }
 
-// A change in the advertised prefix set also invalidates the tooltip.
 fn quick_open_prompt(editor: &Vim9Snapshot) -> &'static str {
-    if Vim9SimpleQuery::extended(editor) {
+    if Vim9SimpleQuery::quickfix_results(editor) {
+        "File:line, >command, @symbol, %buffer, =problem, &error…"
+    } else if Vim9SimpleQuery::extended(editor) {
         "File:line, :line, >command, @symbol, !text, $commit, &quickfix…"
     } else if Vim9SimpleQuery::supported(editor) {
         "File:line, :line, >command, @symbol, #workspace, !text…"
@@ -922,6 +967,20 @@ fn quick_open_help(editor: &Vim9Snapshot) -> Option<String> {
     if !Vim9SimpleQuery::supported(editor) {
         return None;
     }
+    let examples = if Vim9SimpleQuery::quickfix_results(editor) {
+        "%lib, =unused or &error"
+    } else {
+        "%lib or =unused"
+    };
+    let tests = if editor
+        .capabilities
+        .iter()
+        .any(|id| id.starts_with("simple_test_"))
+    {
+        ">tests Run tests, see results or jump to failures\n"
+    } else {
+        ""
+    };
     let extra = if Vim9SimpleQuery::extended(editor) {
         "] Compare ref · $ Commits · + Search changes\n\
          & Quickfix · ' Recent files · ? Key bindings\n"
@@ -931,9 +990,9 @@ fn quick_open_help(editor: &Vim9Snapshot) -> Option<String> {
     Some(format!(
         "@ Document symbols · # Workspace symbols · ! Search text\n\
          = Problems · ~ Windows · % Buffers · ^ TODOs\n\
-         Try %lib or =unused to jump to a native match\n\
+         Try {examples} to jump to a native match\n\
          , Recent edits · ; Task output · * Related files\n\
-         {extra}Use ./ for a literal filename"
+         {extra}{tests}Use ./ for a literal filename"
     ))
 }
 
@@ -968,18 +1027,107 @@ mod tests {
         }
     }
 
-    #[test]
-    fn quick_actions_follow_query_capabilities_and_displayed_source() {
-        let mut editor = Vim9Snapshot {
+    fn simple_editor() -> Vim9Snapshot {
+        Vim9Snapshot {
             connected: true,
             mode: "n".into(),
+            root: "/src".into(),
+            file: "/src/main.rs".into(),
             window: 1003,
             buffer: 7,
             changedtick: 18,
             line: 42,
             column: 9,
             ..Default::default()
-        };
+        }
+    }
+
+    #[test]
+    fn quickfix_rows_keep_the_original_list_and_vim_picker() {
+        let mut editor = simple_editor();
+        editor.capabilities = vec![
+            "simple_quick_query".into(),
+            "simple_quick_query_v2".into(),
+            "simple_finder_quickfix".into(),
+        ];
+        editor.quickfix.count = 1;
+        editor.quickfix.list_id = 27;
+        editor.quickfix.changedtick = 4;
+        editor
+            .quickfix
+            .items
+            .push(jterm_core::vim9::Vim9QuickfixItem {
+                index: 1,
+                file: "/src/lib.rs".into(),
+                line: 14,
+                column: 7,
+                kind: "E".into(),
+                text: "error in lib".into(),
+                fingerprint: "f".repeat(64),
+            });
+        let query = Vim9SimpleQuery::parse("&error", &editor).unwrap();
+        let fallback = quick_open_prompt(&editor);
+        assert!(!quick_open_help(&editor).unwrap().contains("&error"));
+        assert_eq!(query.rows(&editor, 9), std::slice::from_ref(&query));
+
+        editor.capabilities.push("simple_quickfix_results".into());
+        assert_ne!(quick_open_prompt(&editor), fallback);
+        assert!(quick_open_help(&editor).unwrap().contains("&error"));
+        let rows = query.rows(&editor, 9);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].is_direct());
+        assert_eq!(rows[1], query);
+        let result = QuickOpenTarget::Simple(rows[0].clone());
+        assert!(matches!(
+            result.command(&editor),
+            Ok(Vim9Command::WorkbenchPick { .. })
+        ));
+
+        editor.quickfix.changedtick += 1;
+        assert!(result.command(&editor).is_err());
+        assert!(!result.same_item(&QuickOpenTarget::Simple(query.rows(&editor, 9)[0].clone())));
+        editor.quickfix.changedtick -= 1;
+        editor.quickfix.list_id += 1;
+        assert!(result.command(&editor).is_err());
+        assert!(QuickOpenTarget::Simple(query.clone())
+            .command(&editor)
+            .is_ok());
+        editor.workbench.remote.connected = true;
+        assert_eq!(quick_open_prompt(&editor), fallback);
+        assert_eq!(query.rows(&editor, 9), std::slice::from_ref(&query));
+    }
+
+    #[test]
+    fn tests_filter_uses_live_capabilities_and_the_displayed_source() {
+        let mut editor = simple_editor();
+        let query = vim9_palette_query(">tests").unwrap();
+        let commands = vim9_palette_matches(query, usize::MAX);
+        assert_eq!(commands.len(), 7);
+        for command in commands {
+            let Vim9PaletteCommand::Workbench(action) = command else {
+                panic!("unexpected command in the tests group")
+            };
+            assert!(action.capability().starts_with("simple_test_"));
+            let target = QuickOpenTarget::Command(command, QuickSource::at(&editor));
+            editor.capabilities = vec!["simple_quick_query".into(), action.capability().into()];
+            assert!(quick_open_help(&editor).unwrap().contains(">tests"));
+            assert!(
+                matches!(target.command(&editor), Ok(Vim9Command::Workbench {
+                command: actual, line: 42, ..
+            }) if actual == action)
+            );
+            editor.line += 1;
+            assert!(target.command(&editor).is_err());
+            editor.line -= 1;
+            editor.capabilities.pop();
+            assert!(!quick_open_help(&editor).unwrap().contains(">tests"));
+            assert!(target.command(&editor).is_err());
+        }
+    }
+
+    #[test]
+    fn quick_actions_follow_query_capabilities_and_displayed_source() {
+        let mut editor = simple_editor();
         assert!(QuickAction::available("", &editor).is_empty());
         editor.capabilities = vec!["simple_changes".into(), "simple_quick_open".into()];
         for query in ["src", ">", " "] {
@@ -1046,10 +1194,14 @@ mod tests {
             before, after,
             "a delayed row must retain its original location identity"
         );
-        let command = QuickOpenTarget::Command(Vim9PaletteCommand::Save);
+        let source = QuickSource::at(&Vim9Snapshot::default());
+        let command = QuickOpenTarget::Command(Vim9PaletteCommand::Save, source);
         assert!(!before.same_item(&command));
-        assert!(command.same_item(&QuickOpenTarget::Command(Vim9PaletteCommand::Save)));
-        assert!(!command.same_item(&QuickOpenTarget::Command(Vim9PaletteCommand::SaveAll)));
+        assert!(command.same_item(&QuickOpenTarget::Command(Vim9PaletteCommand::Save, source)));
+        assert!(!command.same_item(&QuickOpenTarget::Command(
+            Vim9PaletteCommand::SaveAll,
+            source
+        )));
     }
 
     #[test]
