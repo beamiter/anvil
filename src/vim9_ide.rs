@@ -992,7 +992,10 @@ fn open_with_config_and_exit(
         header.pack_end(&native.menu);
         None
     };
-    header.pack_end(&native.badge);
+    let inline_render_status = embedded.is_some() && !config.toolbar;
+    if !inline_render_status {
+        header.pack_end(&native.badge);
+    }
     native.badge.set_visible(config.status_bar);
     let navigate_back = command_button(
         &session,
@@ -1655,7 +1658,19 @@ fn open_with_config_and_exit(
     search_feedback.set_visible(false);
     content.append(&search_feedback);
     content.append(&message);
-    content.append(&status);
+    if inline_render_status {
+        // If the user opted into the status bar, keep its rendering mode
+        // accessible there even when the embedded header takes no space.
+        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        bar.set_visible(config.status_bar);
+        status.set_hexpand(true);
+        native.badge.set_margin_end(10);
+        bar.append(&status);
+        bar.append(&native.badge);
+        content.append(&bar);
+    } else {
+        content.append(&status);
+    }
     if let Some(host) = &embedded {
         host.attach(&content, &session);
     } else {

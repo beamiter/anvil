@@ -236,6 +236,7 @@ impl QuickOpenTarget {
 // particular, moving the cursor must not run a different nearest test.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct QuickSource {
+    debug_epoch: u64,
     window: i64,
     buffer: i64,
     changedtick: u64,
@@ -246,6 +247,7 @@ struct QuickSource {
 impl QuickSource {
     fn at(editor: &Vim9Snapshot) -> Self {
         Self {
+            debug_epoch: editor.workbench.debug_epoch,
             window: editor.window,
             buffer: editor.buffer,
             changedtick: editor.changedtick,
@@ -306,17 +308,22 @@ impl QuickAction {
     }
 }
 
-fn picker_button_bar() -> gtk::FlowBox {
-    let bar = gtk::FlowBox::new();
-    bar.set_selection_mode(gtk::SelectionMode::None);
-    bar.set_homogeneous(true);
-    bar.set_min_children_per_line(1);
-    bar.set_max_children_per_line(5);
-    bar.set_row_spacing(4);
-    bar.set_column_spacing(4);
-    bar.set_margin_start(12);
-    bar.set_margin_end(12);
+// A wrapping FlowBox can report a minimum height larger than the
+// dialog while its rows disappear during search. Give each button row one
+// line, with horizontal scrolling for narrow windows and large UI fonts.
+fn picker_button_bar(content: &gtk::Box) -> gtk::Box {
+    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     bar.set_visible(false);
+    let viewport = gtk::ScrolledWindow::new();
+    viewport.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
+    viewport.set_propagate_natural_height(true);
+    viewport.set_margin_start(12);
+    viewport.set_margin_end(12);
+    viewport.set_child(Some(&bar));
+    bar.bind_property("visible", &viewport, "visible")
+        .sync_create()
+        .build();
+    content.append(&viewport);
     bar
 }
 
@@ -327,9 +334,9 @@ pub(super) struct QuickOpen {
     refresh: gtk::Button,
     help: gtk::Label,
     query: gtk::SearchEntry,
-    action_bar: gtk::FlowBox,
+    action_bar: gtk::Box,
     quick_actions: RefCell<Vec<(QuickAction, &'static str)>>,
-    section_filters: gtk::FlowBox,
+    section_filters: gtk::Box,
     section_buttons: RefCell<Vec<(String, gtk::Button)>>,
     section_detail: gtk::Label,
     list: gtk::ListBox,
@@ -385,10 +392,8 @@ impl QuickOpen {
         query.set_margin_start(12);
         query.set_margin_end(12);
         content.append(&query);
-        let action_bar = picker_button_bar();
-        content.append(&action_bar);
-        let section_filters = picker_button_bar();
-        content.append(&section_filters);
+        let action_bar = picker_button_bar(&content);
+        let section_filters = picker_button_bar(&content);
         let section_detail = label("");
         section_detail.set_wrap(true);
         section_detail.add_css_class("caption");
@@ -627,7 +632,8 @@ impl QuickOpen {
                 }
                 this.dispatch(item.command(&this.session.snapshot()));
             });
-            self.action_bar.insert(&button, -1);
+            button.set_hexpand(true);
+            self.action_bar.append(&button);
         }
         self.action_bar.set_visible(!actions.is_empty());
         *self.quick_actions.borrow_mut() = actions;
@@ -660,7 +666,8 @@ impl QuickOpen {
                     query.set_text(&filter);
                     query.grab_focus();
                 });
-                self.section_filters.insert(&button, -1);
+                button.set_hexpand(true);
+                self.section_filters.append(&button);
                 buttons.push((section.query.to_owned(), button));
             }
         }
@@ -1051,6 +1058,11 @@ fn quick_open_help(editor: &Vim9Snapshot) -> Option<String> {
     } else {
         "%lib or =unused"
     };
+    let debug = if editor.workbench.debug_epoch != 0 {
+        ">debug Breakpoints, Python, pytest, variables and stepping\n"
+    } else {
+        ""
+    };
     let tests = if editor
         .capabilities
         .iter()
@@ -1077,7 +1089,7 @@ fn quick_open_help(editor: &Vim9Snapshot) -> Option<String> {
          = Problems · ~ Windows · % Buffers · ^ TODOs\n\
          Try {examples} to jump to a native match\n\
          , Recent edits · ; Task output · * Related files\n\
-         {extra}{file}{tests}Use ./ for a literal filename"
+         {extra}{file}{tests}{debug}Use ./ for a literal filename"
     ))
 }
 
@@ -1214,6 +1226,26 @@ mod tests {
         editor.workbench.remote.connected = true;
         assert_eq!(quick_open_prompt(&editor), fallback);
         assert_eq!(query.rows(&editor, 9), std::slice::from_ref(&query));
+    }
+
+    #[test]
+    fn debug_menu_does_not_retarget_a_new_stop_on_the_same_source_line() {
+        let mut source = simple_editor();
+        source.capabilities.push("simple_quick_query".into());
+        source.capabilities.push("simple_debug_next".into());
+        source.workbench.debug_epoch = 17;
+        assert!(quick_open_help(&source).unwrap().contains(">debug"));
+        let action = Vim9PaletteCommand::Workbench(Vim9WorkbenchAction::SimpleDebugNext);
+        let target = QuickOpenTarget::Command(action, QuickSource::at(&source));
+        assert!(matches!(
+            target.command(&source),
+            Ok(Vim9Command::WorkbenchDebug {
+                debug_epoch: 17,
+                ..
+            })
+        ));
+        source.workbench.debug_epoch += 1;
+        assert!(target.command(&source).is_err());
     }
 
     #[test]
