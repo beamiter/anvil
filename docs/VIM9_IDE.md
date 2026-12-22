@@ -16,6 +16,26 @@ buffer. Typing hides the buttons and clearing the field restores them. Each
 click checks the window, buffer, edit revision and cursor again. File search,
 Enter and Vim's **Ctrl+P** keep their usual behavior.
 
+With Vimrc v14, type **`@main`** in **Ctrl+Shift+P** and press **Enter** or
+click the result. Vim opens the document symbol picker with `main` already
+entered. Hover over the native search field to see every prefix. The single
+result identifies the destination before you send any text to Vim.
+
+| Query | Search in Vim | Query | Search in Vim |
+| --- | --- | --- | --- |
+| `@main` | Document symbols | `#client` | Workspace symbols |
+| `!timeout` | Project text | `=unused` | Problems |
+| `~readme` | Windows across tabs | `%lib` | Open buffers |
+| `^review` | Project TODOs | `,config` | Recent edits |
+| `;failed` | Task output | `*test` | Related files |
+
+Use **`./@notes`** for a literal filename. Home paths such as `~/src` and
+`>command` keep their usual interpretation. Older Vim configurations keep
+file search for these ten prefixes. A Simple query accepts up to 256
+characters including the prefix. If you move the Vim cursor, edit the buffer
+or lose the provider while a result is visible, edit the query to refresh
+it. Vim checks the requested plugin again before opening its picker.
+
 The picker also shows the Simple configuration's cached Git branch/change
 counts, diagnostic counts, remote workspace label and large-file mode when
 available. The same context appears in the optional native status bar. No

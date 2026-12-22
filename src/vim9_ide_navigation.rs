@@ -4,8 +4,8 @@
 use super::*;
 use jterm_core::vim9::{
     parse_vim9_location as parse_position, vim9_palette_matches, vim9_palette_query,
-    Vim9PaletteCommand, Vim9ProjectFile, Vim9ProjectIndex, Vim9QuickOpenQuery, Vim9Snapshot,
-    Vim9WorkbenchAction,
+    Vim9PaletteCommand, Vim9ProjectFile, Vim9ProjectIndex, Vim9QuickOpenQuery, Vim9SimpleQuery,
+    Vim9Snapshot, Vim9WorkbenchAction,
 };
 use std::sync::Arc;
 
@@ -201,12 +201,14 @@ enum QuickOpenTarget {
         query: Vim9QuickOpenQuery,
     },
     Command(Vim9PaletteCommand),
+    Simple(Vim9SimpleQuery),
 }
 
 impl QuickOpenTarget {
     fn same_item(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Command(a), Self::Command(b)) => a == b,
+            (Self::Simple(a), Self::Simple(b)) => a == b,
             (Self::File { file: a, .. }, Self::File { file: b, .. }) => {
                 a.as_ref().map(|file| &file.path) == b.as_ref().map(|file| &file.path)
             }
@@ -218,6 +220,7 @@ impl QuickOpenTarget {
         match self {
             Self::File { file, query } => query.command(file.as_ref()),
             Self::Command(command) => command.command(snapshot),
+            Self::Simple(query) => query.command(snapshot),
         }
     }
 }
@@ -302,7 +305,6 @@ pub(super) struct QuickOpen {
     last_files: RefCell<Option<Arc<Vec<Vim9ProjectFile>>>>,
     last_commands: RefCell<Vec<(Vim9PaletteCommand, Option<&'static str>)>>,
     last_query: RefCell<String>,
-    command_mode: Cell<bool>,
     activation_error: RefCell<Option<(String, String)>>,
     refreshing_rows: Cell<bool>,
     dismissing: Cell<bool>,
@@ -333,7 +335,6 @@ impl QuickOpen {
         header.pack_start(&refresh);
         content.append(&header);
         let query = gtk::SearchEntry::new();
-        query.set_placeholder_text(Some("File[:line[:column]], :line[:column], or >command…"));
         query.set_search_delay(60);
         query.set_margin_start(12);
         query.set_margin_end(12);
@@ -385,7 +386,6 @@ impl QuickOpen {
             last_files: RefCell::new(None),
             last_commands: RefCell::new(Vec::new()),
             last_query: RefCell::new(String::new()),
-            command_mode: Cell::new(false),
             activation_error: RefCell::new(None),
             refreshing_rows: Cell::new(false),
             dismissing: Cell::new(false),
@@ -491,26 +491,46 @@ impl QuickOpen {
             self.activation_error.borrow_mut().take();
         }
         let editor = self.session.snapshot();
+        self.sync_hints(&editor);
         self.sync_quick_actions(&query, &editor);
         self.sync_sections(&query, &editor);
-        if let Some(command_query) = vim9_palette_query(&query) {
+        let kind = if let Some(command_query) = vim9_palette_query(&query) {
             self.sync_commands(&query, command_query, &editor);
+            "Commands"
+        } else if self.sync_simple(&query, &editor) {
+            "Simple"
         } else {
             self.sync_files(&query, &editor);
-        }
-        // Plugin context refreshes independently of the query and file index.
-        // Keep it inside the transient picker when persistent chrome is off.
-        let kind = if self.command_mode.get() {
-            "Commands"
-        } else {
             "Project files"
         };
+        // Plugin context refreshes independently of the query and file index.
+        // Keep it inside the transient picker when persistent chrome is off.
         let context = editor.workbench.status_text();
         self.title.set_subtitle(&if context.is_empty() {
             kind.to_owned()
         } else {
             format!("{kind} · {}", visible(&context))
         });
+    }
+
+    fn sync_hints(&self, editor: &Vim9Snapshot) {
+        let (prompt, help) = if Vim9SimpleQuery::supported(editor) {
+            (
+                "File:line, :line, >command, @symbol, #workspace, !text…",
+                Some(
+                    "@ Document symbols · # Workspace symbols · ! Search text\n\
+                     = Problems · ~ Windows · % Buffers · ^ TODOs\n\
+                     , Recent edits · ; Task output · * Related files\n\
+                     Use ./ for a literal filename",
+                ),
+            )
+        } else {
+            ("File[:line[:column]], :line[:column], or >command…", None)
+        };
+        if self.query.placeholder_text().as_deref() != Some(prompt) {
+            self.query.set_placeholder_text(Some(prompt));
+            self.query.set_tooltip_text(help);
+        }
     }
 
     fn sync_quick_actions(self: &Rc<Self>, query: &str, editor: &Vim9Snapshot) {
@@ -601,9 +621,8 @@ impl QuickOpen {
             .collect::<Vec<_>>();
         // Availability can change while the query and file-index Arc stay
         // fixed: the bridge, jobs, jump history and language server are live.
-        let changed = !self.command_mode.replace(true)
-            || *self.last_query.borrow() != query
-            || *self.last_commands.borrow() != commands;
+        let changed =
+            *self.last_query.borrow() != query || *self.last_commands.borrow() != commands;
         if changed {
             self.replace_rows(
                 commands
@@ -615,7 +634,6 @@ impl QuickOpen {
             *self.last_commands.borrow_mut() = commands;
             *self.last_query.borrow_mut() = query.to_owned();
             self.dialog.set_title("Quick open command");
-            self.title.set_subtitle("Commands");
             self.refresh.set_visible(false);
             self.help
                 .set_label("↑ ↓ select · Enter run · Escape return to Vim");
@@ -631,14 +649,39 @@ impl QuickOpen {
         );
     }
 
+    fn sync_simple(&self, query: &str, editor: &Vim9Snapshot) -> bool {
+        // Polls and Enter both call sync(). Only a change in the user's input
+        // may bind a new source or turn a Simple query into a filename.
+        if *self.last_query.borrow() != query {
+            let Some(item) = Vim9SimpleQuery::parse(query, editor) else {
+                return false;
+            };
+            self.replace_rows(vec![QuickOpenTarget::Simple(item)], editor);
+            *self.last_query.borrow_mut() = query.to_owned();
+            self.dialog.set_title("Quick open in Vim");
+            self.refresh.set_visible(false);
+            self.help
+                .set_label("Enter open · Escape return to Vim · ./ for a literal filename");
+        }
+        let targets = self.targets.borrow();
+        let [QuickOpenTarget::Simple(item)] = targets.as_slice() else {
+            return false;
+        };
+        let reason = item.unavailable_reason(editor);
+        self.set_feedback(
+            reason.unwrap_or("Continue this search in Vim").into(),
+            reason.is_some(),
+        );
+        true
+    }
+
     fn sync_files(&self, query: &str, editor: &Vim9Snapshot) {
         let snapshot = self.index.borrow().snapshot();
-        let changed = self.command_mode.replace(false)
-            || self
-                .last_files
-                .borrow()
-                .as_ref()
-                .is_none_or(|old| !Arc::ptr_eq(old, &snapshot.files))
+        let changed = self
+            .last_files
+            .borrow()
+            .as_ref()
+            .is_none_or(|old| !Arc::ptr_eq(old, &snapshot.files))
             || *self.last_query.borrow() != query;
         if changed {
             let parsed = snapshot.quick_open_query(query);
@@ -667,7 +710,6 @@ impl QuickOpen {
             *self.last_query.borrow_mut() = query.to_owned();
             *self.parsed_query.borrow_mut() = parsed;
             self.dialog.set_title("Quick open project file");
-            self.title.set_subtitle("Project files");
             self.refresh.set_visible(true);
             self.help
                 .set_label("↑ ↓ select · Enter open · Escape return to Vim · > commands");
@@ -732,6 +774,12 @@ impl QuickOpen {
                         "Go to {} · Current buffer",
                         destination(query)
                     )));
+                }
+                QuickOpenTarget::Simple(item) => {
+                    let title = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                    title.append(&gtk::Image::from_icon_name("system-search-symbolic"));
+                    title.append(&label(&visible(&item.title())));
+                    row.append(&title);
                 }
                 QuickOpenTarget::Command(command) => {
                     let title = gtk::Box::new(gtk::Orientation::Horizontal, 12);

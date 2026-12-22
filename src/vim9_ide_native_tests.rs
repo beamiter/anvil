@@ -928,6 +928,7 @@ fn native_vim9_command_palette_modes_and_live_availability() {
     let file = root.join("sample.txt");
     std::fs::write(&file, "before\n").unwrap();
     std::fs::write(root.join(">notes"), "literal prefix filename\n").unwrap();
+    std::fs::write(root.join("@notes"), "literal symbol filename\n").unwrap();
     open_with_config(
         app.upcast_ref(),
         None,
@@ -987,7 +988,13 @@ fn native_vim9_command_palette_modes_and_live_availability() {
             .iter()
             .any(|label| label.text().contains(text))
     };
-    let (picker, query, _) = open_picker();
+    let (picker, query, list) = open_picker();
+    query.set_text("@notes");
+    wait_for(
+        widget,
+        "literal @ filename without a Simple provider",
+        || contains(&picker, "@notes") && list.row_at_index(1).is_none(),
+    );
     assert_eq!(picker.title(), "Quick open project file");
     query.set_text(">save current buffer");
     query.emit_activate();
@@ -1116,20 +1123,26 @@ fn native_vim9_command_palette_modes_and_live_availability() {
     // context must refresh even when neither the query nor file index changes.
     let provider = root.join("simple-provider.vim");
     let action_output = root.join("simple-action.txt");
+    let query_output = root.join("simple-query.txt");
     std::fs::write(
         &provider,
         format!(
             "let g:vim9_simple_branch = 'palette-main'\n\
              function! VimrcWorkbenchCapabilities()\n\
-               return ['simple_git_status', 'simple_workbench', 'simple_quick_open']\n\
+               return ['simple_git_status', 'simple_workbench', 'simple_quick_open', 'simple_treesitter_pick', 'simple_grep']\n\
              endfunction\n\
              function! VimrcWorkbenchState()\n\
                return {{'provider':'simple', 'git':{{'head':g:vim9_simple_branch,'ahead':1}}, 'diagnostics':{{'warning':2}}}}\n\
              endfunction\n\
              function! VimrcWorkbenchAction(action)\n\
                call writefile([a:action], '{}')\n\
+             endfunction\n\
+             function! VimrcWorkbenchQuery(query)\n\
+               call writefile([a:query], '{}')\n\
+               return v:true\n\
              endfunction\n",
-            action_output.display()
+            action_output.display(),
+            query_output.display()
         ),
     )
     .unwrap();
@@ -1236,6 +1249,62 @@ fn native_vim9_command_palette_modes_and_live_availability() {
             && std::fs::read_to_string(&action_output)
                 .is_ok_and(|text| text == "simple_quick_open\n")
     });
+    stage(b"anvil-palette-stage: simple-query\n");
+    let (picker, query, list) = open_picker();
+    assert!(query
+        .placeholder_text()
+        .is_some_and(|s| s.contains("@symbol")));
+    query.set_text("@notes");
+    wait_for(widget, "Simple wins over the exact filename", || {
+        contains(&picker, "Document symbols") && list.row_at_index(1).is_none()
+    });
+    assert!(!named_button(picker.upcast_ref(), "Refresh project file index").is_visible());
+    let stale = list.row_at_index(0).unwrap();
+    query.set_text("./@notes");
+    list.emit_by_name::<()>("row-activated", &[&stale]);
+    assert_eq!(picker.title(), "Quick open project file");
+    assert!(contains(&picker, "@notes"));
+    query.set_text("@notes");
+    wait_for(widget, "Simple query restored", || {
+        contains(&picker, "Document symbols")
+    });
+    list.emit_by_name::<()>("row-activated", &[&stale]);
+    // A periodic refresh must not silently bind either Enter or a click to
+    // the new cursor position, even if the query matches a real project file.
+    let shown = list.row_at_index(0).unwrap();
+    editor.write_test_input(b":call cursor(1, col('.') == 1 ? 2 : 1)\r");
+    wait_for(widget, "stale query feedback before activation", || {
+        contains(&picker, "source changed")
+    });
+    list.emit_by_name::<()>("row-activated", &[&shown]);
+    query.emit_activate();
+    assert!(native_window.visible_dialog().is_some());
+    assert_eq!(picker.title(), "Quick open in Vim");
+    assert!(!query_output.exists());
+    query.set_text(&format!("@{}", "界".repeat(256)));
+    query.emit_activate();
+    assert!(contains(&picker, "256"));
+    assert!(!query_output.exists());
+    // Immediate Enter must send the complete, unescaped text as data.
+    let search = "!查找 λ | quit! \"quote\" \\path";
+    query.set_text(search);
+    query.emit_activate();
+    wait_for(widget, "typed text search reaches Vim", || {
+        native_window.visible_dialog().is_none()
+            && editor.has_focus()
+            && std::fs::read_to_string(&query_output).is_ok_and(|s| s == format!("{search}\n"))
+    });
+    let (picker, query, list) = open_picker();
+    query.set_text("@main");
+    wait_for(widget, "clickable symbol result", || {
+        contains(&picker, "Document symbols")
+    });
+    list.emit_by_name::<()>("row-activated", &[&list.row_at_index(0).unwrap()]);
+    wait_for(widget, "clicked symbol query reaches Vim", || {
+        native_window.visible_dialog().is_none()
+            && editor.has_focus()
+            && std::fs::read_to_string(&query_output).is_ok_and(|s| s == "@main\n")
+    });
     let (picker, query, list) = open_picker();
     query.set_text(">format");
     stage(b"anvil-palette-stage: wait-19\n");
@@ -1313,7 +1382,25 @@ fn native_vim9_command_palette_modes_and_live_availability() {
     wait_for(widget, "catalog dismissal", || {
         native_window.visible_dialog().is_none()
     });
-    let (_, query, _) = open_picker();
+    let (picker, query, _) = open_picker();
+    query.set_text("@notes");
+    wait_for(widget, "Simple row before provider removal", || {
+        contains(&picker, "Document symbols")
+    });
+    editor.write_test_input(b":delfunction VimrcWorkbenchQuery\r");
+    wait_for(
+        widget,
+        "provider removed while the picker stays open",
+        || {
+            query
+                .placeholder_text()
+                .is_some_and(|s| !s.contains("@symbol"))
+        },
+    );
+    query.emit_activate();
+    assert_eq!(picker.title(), "Quick open in Vim");
+    assert!(contains(&picker, "Document symbols"));
+    assert!(native_window.visible_dialog().is_some());
     query.set_text("./>notes");
     query.emit_activate();
     stage(b"anvil-palette-stage: wait-26\n");
