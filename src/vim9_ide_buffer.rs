@@ -5,10 +5,10 @@
 use super::{gtk, EditorTerminal};
 use gtk::{gdk, glib, pango, prelude::*, subclass::prelude::*};
 use jterm_core::vim9::{
-    Vim9BufferPosition, Vim9Command, Vim9CursorBlink, Vim9InputSnapshot, Vim9PixelRect,
-    Vim9PixelScroll, Vim9PointerPhase, Vim9RenderCursor, Vim9RenderFrame, Vim9RenderMetrics,
-    Vim9RenderPopup, Vim9RenderRect, Vim9RenderRun, Vim9RenderStyle, Vim9RenderWindow,
-    Vim9ScrollAccumulator, Vim9ScrollAnimation, Vim9Session, Vim9Viewport,
+    Vim9BufferPosition, Vim9Command, Vim9CompletionAction, Vim9CursorBlink, Vim9InputSnapshot,
+    Vim9PixelRect, Vim9PixelScroll, Vim9PointerPhase, Vim9RenderCursor, Vim9RenderFrame,
+    Vim9RenderMetrics, Vim9RenderPopup, Vim9RenderRect, Vim9RenderRun, Vim9RenderStyle,
+    Vim9RenderWindow, Vim9ScrollAccumulator, Vim9ScrollAnimation, Vim9Session, Vim9Viewport,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -35,12 +35,91 @@ struct PresentedFrame {
     cursor: Option<Vim9PixelRect>,
 }
 
+#[derive(Clone, Copy)]
+enum CompletionGesture {
+    Click(i32),
+    Wheel(f64),
+}
+
 struct SourceGesture {
     gesture: u64,
     request: u64,
     last: Vim9BufferPosition,
     pending: Option<(Vim9BufferPosition, Vim9PointerPhase)>,
     released: bool,
+    edge: Option<DragEdge>,
+}
+
+/// A held drag samples the original split, even over its neighbour. Delay
+/// the first step to avoid scrolling on a quick excursion across the border.
+#[derive(Clone, Copy)]
+struct DragEdge {
+    x: f32,
+    y: f32,
+    down: bool,
+    due: f64,
+}
+
+impl DragEdge {
+    fn at(point: (f32, f32), clip: Vim9PixelRect, old: Option<Self>, now: f64) -> Option<Self> {
+        let (x, y) = point;
+        if !x.is_finite() || !y.is_finite() || (y >= clip.y && y < clip.y + clip.height) {
+            return None;
+        }
+        let down = y >= clip.y + clip.height;
+        let due = old
+            .filter(|e| e.down == down)
+            .map_or(now + 0.090, |e| e.due);
+        Some(Self { x, y, down, due })
+    }
+
+    fn step(
+        &mut self,
+        shown: &PresentedFrame,
+        last: Vim9BufferPosition,
+        now: f64,
+    ) -> Option<Vim9BufferPosition> {
+        if now < self.due {
+            return None;
+        }
+        let window = shown
+            .frame
+            .windows
+            .iter()
+            .find(|w| w.window == last.window)?;
+        if !window.native_pointer
+            || window.buffer != last.buffer
+            || window.changedtick != last.changedtick
+        {
+            return None;
+        }
+        let metrics = shown.metrics;
+        let clip = metrics.rect(&window.view)?;
+        let edge_y = if self.down {
+            clip.y + clip.height
+        } else {
+            clip.y
+        };
+        let distance = (self.y - edge_y).abs() / metrics.line_height;
+        self.due = now + (0.100 - f64::from(distance) * 0.013).max(0.035);
+        // Expose only the next *sampled* display row. A wrap can leave
+        // topline unchanged. Never derive a Vim line or a byte from pixels.
+        let direction = if self.down { -1.0 } else { 1.0 };
+        let offset = shown
+            .offsets
+            .get(&window.window)
+            .copied()
+            .unwrap_or_default();
+        let rows = (direction * offset / metrics.line_height).max(0.0).ceil();
+        let view = Vim9Viewport::new(
+            &shown.frame,
+            window.window,
+            metrics,
+            direction * (rows + 1.0) * metrics.line_height,
+        )?;
+        let target = view.drag_anchor_at(self.x, self.y)?.position;
+        (target != last).then_some(target)
+    }
 }
 
 struct PaintState {
@@ -279,10 +358,18 @@ impl Navigation {
         let elapsed = (now - self.started).max(0.0);
         let ease = |seconds: f64| (1.0 - elapsed / seconds).max(0.0).powi(3) as f32;
         let cursor = ease(0.060);
+        let scroll = ease(0.100);
         (
             self.dx * cursor,
-            self.dy * cursor,
-            self.scroll * ease(0.100),
+            // Ctrl-E / Ctrl-Y and touchpad handoffs move the cursor with
+            // its glyph. Independent motion still uses the shorter easing.
+            self.dy
+                * if self.dy == self.scroll {
+                    scroll
+                } else {
+                    cursor
+                },
+            self.scroll * scroll,
         )
     }
 
@@ -433,6 +520,8 @@ mod imp {
         pub(super) keyboard_at: Cell<Option<f64>>,
         pub(super) navigation: Cell<Option<Navigation>>,
         pub(super) wheel_animation: Cell<bool>,
+        pub(super) completion_scroll: Cell<(u64, f64)>,
+        pub(super) completion_press: Cell<Option<(u64, usize)>>,
         pub(super) source_gesture: RefCell<Option<SourceGesture>>,
         pub(super) gesture_sequence: Cell<u64>,
         pub(super) presented: RefCell<Option<PresentedFrame>>,
@@ -482,7 +571,14 @@ mod imp {
                 .navigation
                 .get()
                 .is_some_and(|m| m.sample(state.time).2 != 0.0);
-            if keyboard_scroll || !self.pixels.borrow().is_empty() {
+            // An acknowledged integer position can keep a live controller
+            // for the next tiny input without reshaping text on every blink.
+            let fractional = self
+                .pixels
+                .borrow()
+                .values()
+                .any(|s| s.offset(frame, metrics) != 0.0);
+            if keyboard_scroll || fractional {
                 paint_pixel_scene(
                     &surface,
                     snapshot,
@@ -1668,6 +1764,65 @@ impl BufferSurface {
         }
     }
 
+    fn begin_keyboard(&self, key: gdk::Key, modifiers: gdk::ModifierType, now: f64) {
+        self.cancel_wheel();
+        let imp = self.imp();
+        imp.keyboard_at.set(Some(now));
+        self.restart_cursor_blink();
+        let navigation = !modifiers.intersects(
+            gdk::ModifierType::ALT_MASK
+                | gdk::ModifierType::SUPER_MASK
+                | gdk::ModifierType::SHIFT_MASK,
+        ) && if modifiers.contains(gdk::ModifierType::CONTROL_MASK) {
+            matches!(key, gdk::Key::e | gdk::Key::y)
+        } else {
+            matches!(
+                key,
+                gdk::Key::Up
+                    | gdk::Key::Down
+                    | gdk::Key::Left
+                    | gdk::Key::Right
+                    | gdk::Key::h
+                    | gdk::Key::j
+                    | gdk::Key::k
+                    | gdk::Key::l
+            )
+        };
+        if !navigation || !imp.wheel_animation.get() || imp.navigation.get().is_some() {
+            return;
+        }
+        // The outer window controller has already discarded unsent wheel
+        // impulses. Start the glide at the last pixels actually displayed.
+        let state = imp.state.borrow();
+        let shown = imp.presented.borrow();
+        let (Some(frame), Some(shown)) = (&state.frame, shown.as_ref()) else {
+            return;
+        };
+        if state.metrics != shown.metrics
+            || !Arc::ptr_eq(frame, &shown.frame)
+            || frame.mode != "n"
+            || frame.has_overlays()
+            || !state.focused
+            || state.preedit.is_some()
+            || !shown.precision_windows.contains(&frame.window)
+        {
+            return;
+        }
+        let offset = shown
+            .offsets
+            .get(&frame.window)
+            .copied()
+            .unwrap_or_default();
+        if offset.abs() > 0.0 && offset.abs() < state.metrics.line_height {
+            imp.navigation.set(Some(Navigation {
+                started: now,
+                dx: 0.0,
+                dy: offset,
+                scroll: offset,
+            }));
+        }
+    }
+
     fn update_navigation(
         &self,
         next: Option<&Arc<Vim9RenderFrame>>,
@@ -1961,7 +2116,8 @@ impl BufferSurface {
             }
             input.fractions.discard(window.window);
             self.imp().motions.borrow_mut().clear();
-            self.queue_draw();
+            drop(state);
+            self.restart_cursor_blink();
             return true;
         }
         // Unsupported native pointer/input semantics keep Vim's compatibility
@@ -2042,6 +2198,89 @@ impl BufferSurface {
                 .borrow()
                 .as_ref()
                 .is_some_and(|shown| shown.frame.has_overlays())
+    }
+
+    /// Route only the topmost authenticated menu. A pending GTK redraw may
+    /// already have a different page or no menu at all. Consume that click
+    /// rather than forwarding its old coordinates to a new row or the PTY.
+    fn completion_event(
+        &self,
+        x: f64,
+        y: f64,
+        gesture: CompletionGesture,
+        mut send: impl FnMut(Vim9Command),
+    ) -> bool {
+        use Vim9CompletionAction::{Accept, Next, Previous, Select};
+        let imp = self.imp();
+        let presented = imp.presented.borrow();
+        let Some(shown) = presented.as_ref() else {
+            return false;
+        };
+        let Some((row, col)) = shown.metrics.cell_at(x as f32, y as f32) else {
+            return false;
+        };
+        let hit = |frame: &Vim9RenderFrame| {
+            frame.completion.as_ref().is_some_and(|menu| {
+                menu.menu_id != 0
+                    && menu.view.contains(row, col)
+                    && !frame
+                        .popups
+                        .iter()
+                        .any(|p| p.zindex >= 100 && p.view.contains(row, col))
+            })
+        };
+        let state = imp.state.borrow();
+        if !hit(&shown.frame) {
+            return state.frame.as_deref().is_some_and(hit);
+        }
+        let Some(menu) = &shown.frame.completion else {
+            return false;
+        };
+        let Some(current) = state.frame.as_ref().filter(|f| hit(f)) else {
+            return true;
+        };
+        if shown.metrics != state.metrics
+            || state.preedit.is_some()
+            || !current.completion.as_ref().is_some_and(|live| {
+                live.menu_id == menu.menu_id && live.first == menu.first && live.view == menu.view
+            })
+        {
+            return true;
+        }
+        let (motion, steps) = match gesture {
+            CompletionGesture::Click(count) => {
+                let target = (menu.menu_id, menu.first + row - menu.view.row);
+                if menu.scrollbar && col - menu.view.column == menu.view.columns - 1 {
+                    imp.completion_press.set(None);
+                    return true;
+                }
+                let same = imp.completion_press.replace(Some(target)) == Some(target);
+                (if count == 2 && same { Accept } else { Select }, 1)
+            }
+            CompletionGesture::Wheel(delta) => {
+                imp.completion_press.set(None);
+                if !delta.is_finite() || delta == 0.0 {
+                    return true;
+                }
+                let (id, previous) = imp.completion_scroll.get();
+                let carry = if id == menu.menu_id && previous * delta > 0.0 {
+                    previous
+                } else {
+                    0.0
+                };
+                let total = carry + delta.clamp(-4.0, 4.0);
+                let steps = (total.abs() + 1e-9).floor();
+                let remainder = (total.abs() - steps).max(0.0).copysign(total);
+                imp.completion_scroll.set((menu.menu_id, remainder));
+                (if delta < 0.0 { Previous } else { Next }, steps as usize)
+            }
+        };
+        for _ in 0..steps {
+            if let Some(command) = shown.frame.completion_input(row, col, motion) {
+                send(command);
+            }
+        }
+        true
     }
 
     /// Hit the last submitted native image, not a newer frame received between
@@ -2188,6 +2427,42 @@ impl BufferSurface {
         (offset != 0.0).then_some(position)
     }
 
+    fn freeze_drag_offset(&self, id: i64) {
+        let mut pixels = self.imp().pixels.borrow_mut();
+        for scroll in pixels.values_mut() {
+            scroll.stop_animation();
+        }
+        // Button capture at the workbench root may already have retired
+        // pending input. Preserve a presented sub-row offset as the visual
+        // origin of selection, without submitting any new scroll operation.
+        if pixels.contains_key(&id) {
+            return;
+        }
+        let state = self.imp().state.borrow();
+        let shown = self.imp().presented.borrow();
+        let (Some(frame), Some(shown)) = (&state.frame, shown.as_ref()) else {
+            return;
+        };
+        let Some(window) = frame.windows.iter().find(|w| w.window == id) else {
+            return;
+        };
+        let offset = shown.offsets.get(&id).copied().unwrap_or_default();
+        if offset == 0.0
+            || offset.abs() >= state.metrics.line_height
+            || !shown
+                .frame
+                .windows
+                .iter()
+                .any(|old| old.window == id && old.same_first_row(window))
+        {
+            return;
+        }
+        if let Some(mut pixel) = Vim9PixelScroll::new(window, state.metrics) {
+            pixel.push(-f64::from(offset) / f64::from(state.metrics.line_height));
+            pixels.insert(id, pixel);
+        }
+    }
+
     fn press_source(&self, session: &Vim9Session, x: f64, y: f64) -> bool {
         let Some(position) = self.direct_source_at(x, y) else {
             return false;
@@ -2205,15 +2480,14 @@ impl BufferSurface {
             return true;
         };
         self.imp().gesture_sequence.set(gesture);
-        for scroll in self.imp().pixels.borrow_mut().values_mut() {
-            scroll.stop_animation();
-        }
+        self.freeze_drag_offset(position.window);
         *self.imp().source_gesture.borrow_mut() = Some(SourceGesture {
             gesture,
             request,
             last: position,
             pending: None,
             released: false,
+            edge: None,
         });
         // Drop unsent legacy wheel impulses; an already accepted source-bound
         // scroll stays ordered ahead of the click on the same bridge channel.
@@ -2230,7 +2504,6 @@ impl BufferSurface {
             self.cancel_scroll();
             return false;
         }
-        let target = self.source_at(x, y);
         let mut gesture = self.imp().source_gesture.borrow_mut();
         let Some(gesture) = gesture.as_mut() else {
             return false;
@@ -2238,16 +2511,42 @@ impl BufferSurface {
         if gesture.released {
             return true;
         }
-        let position = target.filter(|p| {
-            p.window == gesture.last.window
-                && p.buffer == gesture.last.buffer
-                && p.changedtick == gesture.last.changedtick
-        });
+        let state = self.imp().state.borrow();
+        let presented = self.imp().presented.borrow();
+        let position = (|| {
+            let shown = presented.as_ref()?;
+            let live = state.frame.as_ref()?;
+            let id = gesture.last.window;
+            let previous = shown.frame.windows.iter().find(|w| w.window == id)?;
+            let current = live.windows.iter().find(|w| w.window == id)?;
+            if state.metrics != shown.metrics
+                || state.preedit.is_some()
+                || !matches!(live.mode.as_str(), "n" | "v")
+                || !previous.native_pointer
+                || !current.native_pointer
+                || previous.buffer != gesture.last.buffer
+                || previous.changedtick != gesture.last.changedtick
+                || !same_scroll_window(&shown.frame, live, previous, current)
+            {
+                return None;
+            }
+            let offset = shown.offsets.get(&id).copied().unwrap_or_default();
+            let view = Vim9Viewport::new(&shown.frame, id, shown.metrics, offset)?;
+            let point = (x as f32, y as f32);
+            let edge = DragEdge::at(point, view.clip(), gesture.edge, state.time);
+            if phase == Vim9PointerPhase::Drag {
+                gesture.edge = edge;
+            } else if edge.is_some() {
+                return None;
+            }
+            Some(view.drag_anchor_at(point.0, point.1)?.position)
+        })();
         if phase == Vim9PointerPhase::Release {
             // Releasing outside the split completes at the last admitted
             // source target, never at another split or fabricated source row.
             gesture.pending = Some((position.unwrap_or(gesture.last), phase));
             gesture.released = true;
+            gesture.edge = None;
         } else if let Some(position) = position {
             if position != gesture.last {
                 gesture.pending = Some((position, phase));
@@ -2271,6 +2570,7 @@ impl BufferSurface {
             if !gesture.released {
                 gesture.pending = Some((gesture.last, Vim9PointerPhase::Release));
                 gesture.released = true;
+                gesture.edge = None;
             }
         }
     }
@@ -2292,8 +2592,7 @@ impl BufferSurface {
             return;
         };
         if frame.has_overlays() {
-            // Keep popup and completion navigation on Vim's original input
-            // path, with no queued source-bound wheel or pointer transaction.
+            // Menu input is separate from buffer wheel and pointer requests.
             self.imp().pixel_enabled.set(false);
             if self
                 .imp()
@@ -2307,6 +2606,8 @@ impl BufferSurface {
             }
             return;
         }
+        self.imp().completion_press.set(None);
+        self.imp().completion_scroll.set((0, 0.0));
         self.imp()
             .scroll_input
             .borrow_mut()
@@ -2384,6 +2685,18 @@ impl BufferSurface {
         }
         if let Some(gesture) = pointer.as_mut() {
             if !input.command_pending(gesture.request) {
+                if !gesture.released && gesture.pending.is_none() {
+                    if let Some(edge) = &mut gesture.edge {
+                        let shown = self.imp().presented.borrow();
+                        if let Some(shown) = shown.as_ref().filter(|p| Arc::ptr_eq(frame, &p.frame))
+                        {
+                            let now = glib::monotonic_time() as f64 / 1_000_000.0;
+                            if let Some(position) = edge.step(shown, gesture.last, now) {
+                                gesture.pending = Some((position, Vim9PointerPhase::Drag));
+                            }
+                        }
+                    }
+                }
                 if let Some((position, phase)) = gesture.pending.take() {
                     match session.send(Self::pointer_command(position, gesture.gesture, phase)) {
                         Ok(id) => {
@@ -2653,6 +2966,9 @@ impl NativeBuffer {
             });
         }
 
+        // Capture on the overlay, before the pane's scrolling container
+        // and PTY mouse-reporting controller. GTK runs legacy handlers on
+        // the same widget even when a sibling gesture claims the press.
         let motion = gtk::EventControllerMotion::new();
         motion.set_name(Some("vim9-buffer-pointer"));
         motion.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -2689,18 +3005,41 @@ impl NativeBuffer {
                 }
             });
         }
-        terminal.add_controller(motion);
+        widget.add_controller(motion);
         let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
         scroll.set_name(Some("vim9-buffer-smooth-scroll"));
         scroll.set_propagation_phase(gtk::PropagationPhase::Capture);
         {
             let surface = surface.downgrade();
+            let session = session.clone();
             scroll.connect_scroll(move |controller, dx, dy| {
                 let Some(surface) = surface.upgrade() else {
                     return glib::Propagation::Proceed;
                 };
+                let modifiers = controller.current_event_state();
+                let modified = modifiers.intersects(
+                    gdk::ModifierType::CONTROL_MASK
+                        | gdk::ModifierType::ALT_MASK
+                        | gdk::ModifierType::SUPER_MASK
+                        | gdk::ModifierType::SHIFT_MASK,
+                );
                 if surface.overlays_visible() {
                     surface.cancel_scroll();
+                    if let Some((x, y)) = surface.imp().pointer.get().filter(|_| !modified) {
+                        let delta = if dx.abs() > dy.abs() {
+                            0.0
+                        } else if controller.unit() == gdk::ScrollUnit::Surface {
+                            dy / f64::from(surface.imp().state.borrow().metrics.line_height)
+                        } else {
+                            dy
+                        };
+                        if surface.completion_event(x, y, CompletionGesture::Wheel(delta), |cmd| {
+                            let _ = session.send(cmd);
+                        }) {
+                            surface.restart_cursor_blink();
+                            return glib::Propagation::Stop;
+                        }
+                    }
                     return glib::Propagation::Proceed;
                 }
                 let Some((x, y)) = surface.imp().pointer.get() else {
@@ -2710,22 +3049,19 @@ impl NativeBuffer {
                     surface.cancel_scroll();
                     return glib::Propagation::Stop;
                 }
-                let modifiers = controller.current_event_state();
                 if owns_scroll_zoom(modifiers, surface.is_preediting()) {
                     // The zoom controller owns this gesture and invalidates
                     // old viewport geometry through the font-change handler.
                     return glib::Propagation::Proceed;
                 }
-                if modifiers.intersects(
-                    gdk::ModifierType::CONTROL_MASK
-                        | gdk::ModifierType::ALT_MASK
-                        | gdk::ModifierType::SUPER_MASK
-                        | gdk::ModifierType::SHIFT_MASK,
-                ) || dy == 0.0
-                    || dx.abs() > dy.abs()
-                {
+                if modified || dy == 0.0 || dx.abs() > dy.abs() {
+                    // GDK can end a precision gesture with a zero-delta
+                    // event. Small transverse jitter also should not discard
+                    // the fraction between two vertical samples.
                     if surface.precision_image_at(x, y) {
-                        surface.cancel_scroll();
+                        if modified {
+                            surface.cancel_scroll();
+                        }
                         return glib::Propagation::Stop;
                     }
                     return glib::Propagation::Proceed;
@@ -2747,23 +3083,22 @@ impl NativeBuffer {
                 }
             });
         }
-        terminal.add_controller(scroll);
+        widget.add_controller(scroll);
         // Keyboard/preedit cancels unsent native gestures before PTY input.
         let editing = gtk::EventControllerKey::new();
         editing.set_name(Some("vim9-buffer-scroll-stop"));
         editing.set_propagation_phase(gtk::PropagationPhase::Capture);
         {
             let surface = surface.downgrade();
-            editing.connect_key_pressed(move |_, _, _, _| {
+            editing.connect_key_pressed(move |_, key, _, modifiers| {
                 if let Some(surface) = surface.upgrade() {
                     // Retarget a held navigation key from the current visual
                     // position, but never carry a pending wheel into an edit.
-                    surface.cancel_wheel();
-                    surface
-                        .imp()
-                        .keyboard_at
-                        .set(Some(glib::monotonic_time() as f64 / 1_000_000.0));
-                    surface.imp().state.borrow_mut().cursor_blink.reset();
+                    surface.begin_keyboard(
+                        key,
+                        modifiers,
+                        glib::monotonic_time() as f64 / 1_000_000.0,
+                    );
                 }
                 glib::Propagation::Proceed
             });
@@ -2789,16 +3124,24 @@ impl NativeBuffer {
                     // the clock. Show it now and retain Vim's next wait period.
                     surface.restart_cursor_blink();
                 }
-                if surface.overlays_visible() {
-                    surface.cancel_scroll();
-                    return;
-                }
                 let modified = gesture.current_event_state().intersects(
                     gdk::ModifierType::CONTROL_MASK
                         | gdk::ModifierType::SHIFT_MASK
                         | gdk::ModifierType::ALT_MASK
                         | gdk::ModifierType::SUPER_MASK,
                 );
+                if surface.overlays_visible() {
+                    surface.cancel_scroll();
+                    if gesture.current_button() == 1
+                        && !modified
+                        && surface.completion_event(x, y, CompletionGesture::Click(count), |cmd| {
+                            let _ = session.send(cmd);
+                        })
+                    {
+                        gesture.set_state(gtk::EventSequenceState::Claimed);
+                    }
+                    return;
+                }
                 if surface.should_settle_press(x, y, gesture.current_button(), count, modified) {
                     // Consume unsupported clicks and stale images until the
                     // fractional view settles. Their integer terminal cells
@@ -2849,7 +3192,7 @@ impl NativeBuffer {
                 }
             });
         }
-        terminal.add_controller(clicking);
+        widget.add_controller(clicking);
 
         // Zoom belongs to the buffer even when the workbench chrome is off.
         // Updating the font control uses the same frame invalidation and real
@@ -3021,6 +3364,9 @@ impl NativeBuffer {
                 _ => true,
             } || state.metrics != metrics;
             let focused = terminal.has_focus();
+            if navigating || poll_surface.imp().source_gesture.borrow().is_some() {
+                state.cursor_blink.reset();
+            }
             let cursor_on =
                 if let Some(frame) = next.as_ref().filter(|f| f.cursor.appearance.is_some()) {
                     state
@@ -3299,6 +3645,217 @@ mod tests {
             invalidate(&mut unrelated);
             assert!(Navigation::between(&end, &unrelated, metrics, Some(motion), 0.030).is_none());
         }
+    }
+
+    #[test]
+    fn drag_edges_follow_real_rows_and_stop_at_unavailable_margins() {
+        let (mut frame, metrics) = navigation_frame();
+        let clip = metrics.rect(&frame.view).unwrap();
+        let window = &mut frame.windows[0];
+        window.line_lengths = vec![0; 8];
+        window.line_count = 64;
+        for (row, line) in [(-1, 10), (8, 19), (9, 20)] {
+            window.overscan.push(jterm_core::vim9::Vim9RenderMarginRow {
+                row,
+                line,
+                ..Default::default()
+            });
+        }
+        let mut shown = PresentedFrame {
+            frame: Arc::new(frame),
+            metrics,
+            offsets: HashMap::new(),
+            precision_windows: vec![2],
+            cursor: None,
+        };
+        let last = Vim9BufferPosition {
+            window: 2,
+            buffer: 1,
+            changedtick: 3,
+            line: 18,
+            byte_column: 0,
+        };
+        let mut edge = DragEdge::at((4.0, 172.0), clip, None, 0.0).unwrap();
+        assert!(edge.step(&shown, last, 0.015).is_none());
+        assert_eq!(edge.step(&shown, last, 0.095).unwrap().line, 19);
+        assert!(edge.step(&shown, last, 0.105).is_none());
+        // The first extra row is already partly visible. Advance past it.
+        shown.offsets.insert(2, -3.25);
+        assert_eq!(edge.step(&shown, last, 0.20).unwrap().line, 20);
+        shown.offsets.insert(2, -28.0);
+        assert!(edge.step(&shown, last, 0.30).is_none());
+        let mut reverse = DragEdge::at((4.0, -20.0), clip, Some(edge), 0.31).unwrap();
+        assert!(reverse.step(&shown, last, 0.35).is_none());
+        assert_eq!(reverse.step(&shown, last, 0.42).unwrap().line, 10);
+        assert!(DragEdge::at((2.0, 50.0), clip, Some(reverse), 0.44).is_none());
+        assert!(DragEdge::at((f32::NAN, -1.0), clip, None, 0.45).is_none());
+        Arc::make_mut(&mut shown.frame).windows[0].changedtick += 1;
+        assert!(reverse.step(&shown, last, 0.6).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires GTK display and Vim 9 with the native bridge"]
+    fn native_held_drag_extends_after_vim_scrolls_the_view() {
+        use std::time::{Duration, Instant};
+        fn wait(label: &str, ready: impl Fn() -> bool) {
+            let context = glib::MainContext::default();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !ready() {
+                assert!(Instant::now() < deadline, "{label}");
+                context.iteration(false);
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        }
+        if !jterm_core::child_env::inherited_environment_is_captured() {
+            jterm_core::child_env::capture_inherited_environment().unwrap();
+        }
+        gtk::init().unwrap();
+        let session = Vim9Session::start(jterm_core::vim9::Vim9EntryRequest::user_action(
+            std::env::temp_dir(),
+        ))
+        .unwrap();
+        let editor = EditorTerminal::start(session.launch()).unwrap();
+        let native = NativeBuffer::new(&session, &editor, true, true);
+        let surface = &native.surface;
+        let window = gtk::Window::builder()
+            .default_width(950)
+            .default_height(600)
+            .child(&native.widget)
+            .build();
+        window.present();
+        editor.grab_focus();
+        let frame = || {
+            surface
+                .imp()
+                .presented
+                .borrow()
+                .as_ref()
+                .map(|p| p.frame.clone())
+        };
+        wait("native frame", || frame().is_some());
+        editor.write_test_input(b":enew | set mouse=a scrolloff=2 | call setline(1, repeat(['0123456789'], 150)) | normal! 50Gzz\r");
+        wait("centered fixture", || {
+            frame().is_some_and(|f| {
+                f.cursor.line == 50
+                    && f.mode == "n"
+                    && f.windows.first().is_some_and(|w| w.native_pointer)
+            })
+        });
+        let initial = frame().unwrap();
+        let view = &initial.windows[0];
+        let metrics = surface.imp().state.borrow().metrics;
+        let rect = metrics.rect(&view.view).unwrap();
+        let x = f64::from(rect.x + metrics.cell_width * (4.2 + view.textoff as f32));
+        let y = f64::from(rect.y + metrics.line_height * 8.9);
+        let before = surface.source_at(x, y).unwrap();
+        assert!(surface.enqueue_scroll(
+            x,
+            y,
+            f64::from(metrics.line_height) * 0.25,
+            gdk::ScrollUnit::Surface
+        ));
+        wait("quarter row submitted", || surface.precision_image_at(x, y));
+        surface.cancel_scroll(); // Workbench press capture precedes the editor.
+        assert!(surface.press_source(&session, x, y));
+        wait("press tracks the newly visible row", || {
+            frame().is_some_and(|f| {
+                f.cursor.line == before.line + 1 && f.cursor.byte_column == before.byte_column
+            })
+        });
+        let below = f64::from(rect.y + rect.height + 3.0 * metrics.line_height);
+        surface.source_motion(x, below, true);
+        // One motion must survive multiple scroll acknowledgements.
+        wait("held drag crosses the old viewport", || {
+            frame().is_some_and(|f| {
+                f.mode == "v"
+                    && f.cursor.line >= view.botline + 3
+                    && f.windows.first().is_some_and(|w| w.topline > view.topline)
+            })
+        });
+        assert!(surface.queue_source_pointer(x, below, Vim9PointerPhase::Release));
+        wait("release acknowledged", || {
+            surface.imp().source_gesture.borrow().is_none()
+        });
+        assert_eq!(frame().unwrap().mode, "v");
+        editor.write_test_input(b"\x1b:qa!\r");
+        window.close();
+    }
+
+    #[test]
+    #[ignore = "requires GTK display; checks completion click and touchpad input"]
+    fn native_completion_targets_only_the_submitted_page() {
+        use Vim9CompletionAction::{Accept, Next, Previous, Select};
+        gtk::init().unwrap();
+        let surface = BufferSurface::new();
+        let (mut frame, metrics) = navigation_frame();
+        frame.mode = "ic".into();
+        frame.completion = Some(jterm_core::vim9::Vim9RenderCompletion {
+            menu_id: 27,
+            first: 8,
+            scrollbar: true,
+            view: Vim9RenderRect {
+                row: 1,
+                column: 2,
+                rows: 3,
+                columns: 6,
+            },
+            ..Default::default()
+        });
+        let imp = surface.imp();
+        let show = |frame: &Vim9RenderFrame| {
+            let frame = Arc::new(frame.clone());
+            let mut state = imp.state.borrow_mut();
+            state.metrics = metrics;
+            state.frame = Some(frame.clone());
+            *imp.presented.borrow_mut() = Some(PresentedFrame {
+                frame,
+                metrics,
+                offsets: HashMap::new(),
+                precision_windows: Vec::new(),
+                cursor: None,
+            });
+        };
+        show(&frame);
+        let input = |x, gesture| {
+            let mut actions = Vec::new();
+            let consumed = surface.completion_event(x, 52.0, gesture, |cmd| {
+                let Vim9Command::CompletionInput {
+                    menu_id: 27,
+                    index: 9,
+                    motion,
+                } = cmd
+                else {
+                    panic!("wrong completion target")
+                };
+                actions.push(motion);
+            });
+            consumed.then_some(actions)
+        };
+        use CompletionGesture::{Click, Wheel};
+        assert_eq!(input(5.0, Click(1)), None);
+        assert_eq!(input(19.0, Click(1)), Some(vec![Select]));
+        assert_eq!(input(19.0, Click(2)), Some(vec![Accept]));
+        assert_eq!(input(59.0, Click(1)), Some(vec![])); // scrollbar
+        assert_eq!(input(59.0, Wheel(0.4)), Some(vec![]));
+        assert_eq!(input(59.0, Wheel(0.6)), Some(vec![Next]));
+        assert_eq!(input(19.0, Wheel(-1.0)), Some(vec![Previous]));
+        let mut different = frame.clone();
+        different.completion.as_mut().unwrap().first += 1;
+        imp.state.borrow_mut().frame = Some(Arc::new(different));
+        assert_eq!(input(19.0, Click(2)), Some(vec![]));
+        imp.state.borrow_mut().frame = None;
+        assert_eq!(input(19.0, Wheel(1.0)), Some(vec![]));
+        frame.popups.push(Vim9RenderPopup {
+            zindex: 101,
+            view: frame.view.clone(),
+            ..Default::default()
+        });
+        show(&frame);
+        assert_eq!(input(19.0, Click(1)), None);
+        frame.popups.clear();
+        frame.completion.as_mut().unwrap().menu_id = 0;
+        show(&frame);
+        assert_eq!(input(19.0, Click(1)), None);
     }
 
     #[test]
@@ -3962,7 +4519,7 @@ mod tests {
         let snapshot = gtk::Snapshot::new();
         native.surface.imp().snapshot(&snapshot);
         assert!(snapshot.to_node().is_some());
-        let controllers = terminal.observe_controllers();
+        let controllers = native.widget.observe_controllers();
         let click = (0..controllers.n_items())
             .find_map(|index| {
                 controllers
@@ -4942,6 +5499,7 @@ mod tests {
                     style: selected,
                     ..Default::default()
                 }],
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -5709,6 +6267,7 @@ mod tests {
             last: source,
             pending: Some((source, Vim9PointerPhase::Drag)),
             released: false,
+            edge: None,
         });
         surface
             .imp()
@@ -5865,6 +6424,54 @@ mod tests {
         assert_eq!(surface.presented_cursor().unwrap().y, 13.75);
         assert_eq!(surface.source_at(9.0, 75.0).unwrap().line, 14);
         assert_eq!(surface.source_at(9.0, 75.0).unwrap().byte_column, 1);
+        // Key capture clears the old wheel controller first. Starting j
+        // from the submitted offset must not jump back to a whole row.
+        surface.imp().wheel_animation.set(true);
+        surface.imp().state.borrow_mut().focused = true;
+        surface.cancel_wheel();
+        surface.begin_keyboard(gdk::Key::j, gdk::ModifierType::empty(), 0.0);
+        assert_eq!(surface.projected_cursor().unwrap().y, 13.75);
+        surface.imp().state.borrow_mut().time = 0.05;
+        assert_eq!(surface.scroll_offset(10), -0.78125);
+        assert_eq!(surface.projected_cursor().unwrap().y, 20.0 - 0.78125);
+        surface.cancel_scroll();
+        surface.freeze_drag_offset(10);
+        assert_eq!(surface.scroll_offset(10), -6.25);
+        assert!(surface.imp().pixels.borrow()[&10].command().is_none());
+        let origin = surface.source_at(9.0, 10.0).unwrap();
+        *surface.imp().source_gesture.borrow_mut() = Some(SourceGesture {
+            gesture: 1,
+            request: 1,
+            last: origin,
+            pending: None,
+            released: false,
+            edge: None,
+        });
+        surface.source_motion(9.0, 100.0, true);
+        {
+            let gesture = surface.imp().source_gesture.borrow();
+            let gesture = gesture.as_ref().unwrap();
+            assert_eq!(gesture.last.line, 14);
+            assert!(gesture.edge.is_some());
+        }
+        surface.source_motion(9.0, 22.0, true);
+        assert!(surface
+            .imp()
+            .source_gesture
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .edge
+            .is_none());
+        surface.source_motion(-40.0, 22.0, true);
+        surface.queue_source_pointer(300.0, 120.0, Vim9PointerPhase::Release);
+        let gesture = surface.imp().source_gesture.borrow_mut().take().unwrap();
+        assert!(gesture.released);
+        assert_eq!(gesture.last.byte_column, 0);
+        assert_eq!(
+            gesture.pending,
+            Some((gesture.last, Vim9PointerPhase::Release))
+        );
         assert_eq!(
             surface.direct_source_at(9.0, 75.0),
             surface.source_at(9.0, 75.0)
@@ -5936,6 +6543,7 @@ mod tests {
             last,
             pending: None,
             released: false,
+            edge: None,
         });
         surface.source_motion(9.0, 10.0, false);
         {
@@ -6140,6 +6748,7 @@ mod tests {
             last,
             pending: None,
             released: false,
+            edge: None,
         });
         let mut render_only = (*frame).clone();
         render_only.windows[0].native_pointer = false;

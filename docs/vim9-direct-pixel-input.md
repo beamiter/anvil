@@ -18,23 +18,35 @@ discrete wheel input retains the bounded acknowledged-row animation.
 
 A snapshot records its immutable source frame, geometry and applied offsets.
 When Vim permits native pointer handling, a primary click during a nonzero
-precision offset resolves against that
-submitted image, not a newer frame merely received by the polling loop. The
-current source generation and geometry are checked again before dispatch.
+precision offset resolves against that submitted image. The current source
+generation and geometry are checked again before dispatch. A press keeps the
+visible sub-row displacement even if the outer workbench has already canceled
+queued wheel input.
+
 Plain primary dragging sends coalesced source-byte targets into real Vim
-characterwise Visual selection. Release outside the split finishes at the last
-admitted target. It does not switch the drag to a peer split. Keyboard input,
-preedit, zoom, focus loss and incompatible geometry/source changes cancel old
-unsent gestures. Caret paint and the native IM candidate rectangle share the
-same projection offset.
+characterwise Visual selection. Dragging into a gutter, a long blank area or
+a neighbouring split uses the nearest real text in the original split. Hold
+the pointer above or below that split for 90 ms to extend the selection one
+sampled display row at a time. Moving farther from the edge shortens the
+interval between steps. No step is sent while Vim still owes a response to
+the previous pointer command. Releasing outside ends at the last admitted
+target. Keyboard input, preedit, zoom, focus loss and incompatible geometry
+or source changes cancel unsent gestures. Caret paint and the native IM
+candidate rectangle share the same projection offset.
 
 Scroll eligibility is independent of mouse mappings, `mouse`, and `virtualedit`.
 When Vim retains pointer ownership, a click on a fractional image settles that
 image and is consumed before subsequent clicks use the stationary Vim grid.
-Stationary mouse events are not taken over. Custom mouse mappings, Select-mode,
-virtual columns, modifier clicks and multi-click handling remain on the Vim
-compatibility path. Complete multi-click equivalence during a fractional
-scroll gesture and drag-edge auto-scrolling remain future acceptance items.
+Stationary buffer clicks, custom mouse mappings, Select-mode, virtual columns,
+modifier clicks and multi-click handling keep the Vim compatibility path.
+Multi-click equivalence during a fractional gesture remains a limitation.
+
+A zero-delta stop event or brief horizontal jitter during a vertical touchpad
+gesture preserves its fractional position. After a partial row, a short
+Normal-mode movement with the arrow keys, h/j/k/l or Ctrl-E/Ctrl-Y starts at
+the last displayed pixel. The caret and text settle together when Vim keeps
+the caret on the same glyph. The caret stays visible during motion and
+active dragging.
 
 Small, confirmed Normal-mode keyboard movements in the same split interpolate
 the caret for about 60 ms and the text for about 100 ms. Key repeats continue
@@ -46,6 +58,26 @@ applies wheel steps directly. Precision devices retain their pixel offsets.
 
 Unsupported native states keep the compatibility renderer and input path.
 No optional IDE chrome is enabled by this change.
+
+## Completion input
+
+In a native completion menu, click a candidate to select it, or double-click
+the same candidate to accept it. Scroll over the menu to move the selection.
+Surface-unit motion accumulates by the editor's line height, and reversing
+direction drops the old remainder. A scrollbar accepts wheel movement and
+ignores clicks. Input targets the painted page and its Vim menu identity.
+GTK captures these events above the terminal so accepted gestures cannot
+also move the cursor underneath the menu. Higher popups retain priority.
+If the menu closes, moves or changes page before the next GTK snapshot,
+the old menu consumes the intervening click.
+Vim keeps its own input path for menus without native input support.
+
+Under a graphical session with Vim 9, run `cargo test
+native_held_drag_extends_after_vim_scrolls_the_view -- --ignored --test-threads=1`
+to verify that a single drag survives successive viewport updates. The test
+moves the pointer after a quarter-row scroll and checks the resulting Visual
+selection in Vim. The separate `native_completion_targets_only_the_submitted_page`
+test covers wheel fractions, double-clicks, overlapping popups and stale pages.
 
 ## Fractional input and delayed acknowledgements
 
@@ -96,8 +128,8 @@ and other mouse buttons also settle a fractional image before normal Vim mouse
 handling resumes. Failed native pointer submission follows the same rule.
 Wheel admission checks the submitted buffer generation and geometry as well;
 a pending buffer switch cannot scroll a different source. A valid acknowledged
-topline change still accepts continued scrolling. Unsupported horizontal or
-modified scrolling settles a fractional image. The submitted image is retired
+topline change still accepts continued scrolling. Modified scrolling settles
+a fractional image. A horizontal sample alone leaves that position intact. The submitted image is retired
 by the replacement GTK snapshot, not merely by receipt of a new frame.
 
 ## Follow-up validation — 2026-10-21
