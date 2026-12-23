@@ -17,6 +17,7 @@ pub(super) struct WeakEditorTerminal(Weak<Backend>);
 struct Backend {
     root: gtk::Widget,
     pane: Rc<jterm_gtk_view::TerminalPane<crate::pty::OwnedPty>>,
+    space: pango::Layout,
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -40,8 +41,9 @@ impl EditorTerminal {
             )
             .map_err(|error| error.to_string())?;
             let runtime = jterm_gtk_view::RuntimeShell::spawn_program(&argv, &launch.cwd, env)?;
+            let font = pango::FontDescription::from_string("Monospace 12");
             let theme = jterm_gtk_view::Theme {
-                font: pango::FontDescription::from_string("Monospace 12"),
+                font: font.clone(),
                 foreground: foreground(),
                 background: background(),
                 palette: jterm_gtk_view::default_ansi_palette(),
@@ -58,7 +60,9 @@ impl EditorTerminal {
                 },
             )?;
             pane.set_history_row_limit(5000);
-            Backend { root, pane }
+            let space = pane.screen().create_pango_layout(Some(" "));
+            space.set_font_description(Some(&font));
+            Backend { root, pane, space }
         };
         #[cfg(not(target_os = "linux"))]
         let backend = {
@@ -155,7 +159,10 @@ impl EditorTerminal {
 
     pub(super) fn set_font(&self, font: &pango::FontDescription) {
         #[cfg(target_os = "linux")]
-        self.0.pane.set_font(font);
+        {
+            self.0.space.set_font_description(Some(font));
+            self.0.pane.set_font(font);
+        }
         #[cfg(not(target_os = "linux"))]
         self.0.set_font(Some(font));
     }
@@ -197,7 +204,16 @@ impl EditorTerminal {
         #[cfg(target_os = "linux")]
         {
             let (left, top, width, height) = self.0.pane.cell_metrics();
-            (left as f32, top as f32, width as f32, height as f32)
+            // GtkTextView lays out the tabline, separators and status rows at
+            // fractional advances. Rounding each column shifts both the native
+            // overlay and its hit targets by several cells in a wide editor.
+            let advance = self.0.space.size().0;
+            let stride = if advance > 0 {
+                advance as f32 / pango::SCALE as f32
+            } else {
+                width as f32
+            };
+            (left as f32, top as f32, stride, height as f32)
         }
         #[cfg(not(target_os = "linux"))]
         {

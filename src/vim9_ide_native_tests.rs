@@ -2222,6 +2222,17 @@ fn native_vim9_split_unicode_visual_and_font_scaling() {
         .into_iter()
         .next()
         .unwrap();
+    #[cfg(target_os = "linux")]
+    let check_columns = || {
+        // Measure the full GTK row independently: a subpixel discrepancy in
+        // one cell can expose several backing columns at the right edge.
+        let row = editor.create_pango_layout(Some(&" ".repeat(96)));
+        row.set_font_description(font.font_desc().as_ref());
+        let width = row.size().0 as f32 / gtk::pango::SCALE as f32;
+        assert!((editor.cell_metrics().2 * 96.0 - width).abs() < 1.0);
+    };
+    #[cfg(target_os = "linux")]
+    check_columns();
     let previous_metrics = (editor.cell_metrics().2, editor.cell_metrics().3);
     let previous_frame = buffer.painted_frame().unwrap();
     font.set_font_desc(&gtk::pango::FontDescription::from_string("Monospace 18"));
@@ -2241,6 +2252,8 @@ fn native_vim9_split_unicode_visual_and_font_scaling() {
                 })
         },
     );
+    #[cfg(target_os = "linux")]
+    check_columns();
     let larger_frame = buffer.painted_frame().unwrap();
     eprintln!(
         "Native font scaling at GTK scale {}: cell {:?} -> {:?}, Vim grid {}x{} -> {}x{}, revision {} -> {}",
