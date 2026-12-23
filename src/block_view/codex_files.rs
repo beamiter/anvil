@@ -6,7 +6,7 @@ use super::{
 use crate::local_reference;
 use gtk::prelude::*;
 use jterm_core::codex_ide::Entry;
-use std::cell::RefCell;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -17,6 +17,10 @@ mod note_keys;
 mod review;
 #[path = "codex_review_cache.rs"]
 mod review_cache;
+#[path = "codex_timeline.rs"]
+mod timeline;
+#[path = "codex_timeline_view.rs"]
+mod timeline_view;
 
 const MAX_FILES: usize = 256;
 const PAGE: usize = 48;
@@ -170,6 +174,7 @@ pub(super) fn relative(project: &Path, raw: &str) -> Option<(String, String)> {
 #[derive(Default, PartialEq, Eq)]
 struct Index {
     files: Vec<File>,
+    timeline: OnceCell<timeline::Timeline>,
     truncated: bool,
     last_turn_changes: HashSet<u64>,
     versions: HashMap<u64, [u8; 32]>,
@@ -216,6 +221,27 @@ impl Index {
             );
         }
         index
+    }
+
+    // Keep prompt normalization and the second lexical path pass off the
+    // ordinary review/streaming path. Search and paging reuse the result.
+    fn timeline(&self, project: &Path, rows: &[RenderedEntry]) -> &timeline::Timeline {
+        self.timeline.get_or_init(|| {
+            let indexed: HashSet<_> = self.files.iter().map(|file| file.path.as_str()).collect();
+            timeline::Timeline::collect(
+                rows.iter().map(|row| timeline::Row {
+                    id: row.id,
+                    kind: &row.kind,
+                    item_type: &row.item_type,
+                    text: &row.text,
+                    paths: &row.source_paths,
+                }),
+                |raw| {
+                    let (path, _) = relative(project, raw)?;
+                    indexed.contains(path.as_str()).then_some(path)
+                },
+            )
+        })
     }
 
     fn from_mentions<'a>(
@@ -360,6 +386,7 @@ const LAST_TURN: u32 = 2;
 const PICKED: u32 = 3;
 const PENDING: u32 = 4;
 const NOTED: u32 = 5;
+const TIMELINE: u32 = 6;
 const MAX_NOTES: usize = 32;
 const MAX_NOTE_CHARS: usize = 2_000;
 const FOLLOW_UP: &str =
@@ -518,6 +545,9 @@ struct NoteEdit {
 // identity of each control separate from the callbacks on its widgets.
 struct FileRow {
     path: String,
+    // One path can occur in many prompts. Do not restore keyboard focus
+    // to another prompt or a new revision after a history refresh.
+    source: Option<(u64, Version)>,
     root: gtk::Box,
     controls: Vec<(&'static str, gtk::Widget)>,
 }
@@ -526,6 +556,7 @@ impl FileRow {
     fn new(path: &str) -> Self {
         Self {
             path: path.to_owned(),
+            source: None,
             root: gtk::Box::new(gtk::Orientation::Horizontal, 4),
             controls: Vec::new(),
         }
@@ -538,6 +569,7 @@ impl FileRow {
 
 struct Anchor {
     path: String,
+    source: Option<(u64, Version)>,
     action: Option<&'static str>,
     offset: f64,
     scroll: f64,
@@ -553,6 +585,9 @@ pub(super) struct FileMenu {
     button: gtk::MenuButton,
     filter: gtk::SearchEntry,
     note_filter: gtk::SearchEntry,
+    timeline_filter: gtk::SearchEntry,
+    timeline_page: Cell<usize>,
+    timeline_jump_active: Cell<bool>,
     reader: review::Reader,
     checklist: gtk::Box,
     summary: gtk::Label,
@@ -592,13 +627,17 @@ impl FileMenu {
         let filter = gtk::SearchEntry::new();
         filter.set_placeholder_text(Some("按项目相对路径筛选…"));
         filter.update_property(&[gtk::accessible::Property::Label("筛选会话文件")]);
-        // Keep the two queries separate so searching private note text
-        // never hides files when returning to an ordinary path scope.
+        // Keep prompt, note and ordinary path queries independent.
         let note_filter = gtk::SearchEntry::new();
         note_filter.set_placeholder_text(Some("按批注正文或路径筛选…"));
         note_filter.update_property(&[gtk::accessible::Property::Label("筛选批注正文或路径")]);
         note_filter.set_visible(false);
         note_filter.set_hexpand(true);
+        let timeline_filter = gtk::SearchEntry::new();
+        timeline_filter.set_placeholder_text(Some("按提问正文或路径筛选…"));
+        timeline_filter.update_property(&[gtk::accessible::Property::Label("筛选提问正文或路径")]);
+        timeline_filter.set_visible(false);
+        timeline_filter.set_hexpand(true);
         let search = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         filter.set_hexpand(true);
         let scope = gtk::DropDown::from_strings(&[
@@ -608,10 +647,12 @@ impl FileMenu {
             "已选位置",
             "待审查",
             "已批注",
+            "按提问",
         ]);
         scope.update_property(&[gtk::accessible::Property::Label("会话文件范围")]);
         search.append(&filter);
         search.append(&note_filter);
+        search.append(&timeline_filter);
         search.append(&scope);
         body.append(&search);
         let summary = chrome_label("");
@@ -661,6 +702,9 @@ impl FileMenu {
             button,
             filter,
             note_filter,
+            timeline_filter,
+            timeline_page: Cell::new(0),
+            timeline_jump_active: Cell::new(false),
             reader,
             checklist,
             summary,
@@ -696,17 +740,14 @@ impl FileMenu {
         let weak = Rc::downgrade(&files);
         popup.connect_show(move |_| {
             let Some(files) = weak.upgrade() else { return };
+            files.reset_return_label();
             if let Some(edit) = files.editing.borrow().as_ref() {
                 edit.input.grab_focus();
-            } else if files.scope.selected() == PICKED {
-                files.scope.grab_focus();
-            } else if files.scope.selected() == NOTED {
-                files.note_filter.grab_focus();
             } else {
-                files.filter.grab_focus();
+                files.focus_filter();
             };
         });
-        for field in [&files.filter, &files.note_filter] {
+        for field in [&files.filter, &files.note_filter, &files.timeline_filter] {
             let close = files.button.downgrade();
             field.connect_stop_search(move |_| {
                 if let Some(button) = close.upgrade() {
@@ -714,8 +755,12 @@ impl FileMenu {
                 }
             });
             let weak = Rc::downgrade(&files);
-            field.connect_notify_local(Some("text"), move |_, _| {
+            field.connect_notify_local(Some("text"), move |field, _| {
                 if let Some(files) = weak.upgrade().filter(|m| m.browsing()) {
+                    if field == &files.timeline_filter {
+                        files.timeline_page.set(0);
+                        files.scroll.vadjustment().set_value(0.0);
+                    }
                     files.populate();
                 }
             });
@@ -723,17 +768,47 @@ impl FileMenu {
         let weak = Rc::downgrade(&files);
         files.scope.connect_selected_notify(move |scope| {
             if let Some(files) = weak.upgrade() {
+                // A programmatic scope change can hide GtkText before it
+                // receives focus-out. Leave it while it is still mapped.
+                let editing_filter = files.browsing()
+                    && [&files.filter, &files.note_filter, &files.timeline_filter]
+                        .iter()
+                        .any(|entry| entry.focus_child().is_some());
+                if editing_filter {
+                    scope.grab_focus();
+                }
                 files
                     .filter
-                    .set_sensitive(!matches!(scope.selected(), PICKED | NOTED));
-                files.filter.set_visible(scope.selected() != NOTED);
+                    .set_sensitive(!matches!(scope.selected(), PICKED | NOTED | TIMELINE));
+                files
+                    .filter
+                    .set_visible(!matches!(scope.selected(), NOTED | TIMELINE));
                 files.note_filter.set_visible(scope.selected() == NOTED);
+                files
+                    .timeline_filter
+                    .set_visible(scope.selected() == TIMELINE);
+                if scope.selected() != TIMELINE {
+                    files.index.borrow_mut().timeline.take();
+                }
                 if files.button.is_active() {
+                    files.scroll.vadjustment().set_value(0.0);
                     files.populate();
+                    if editing_filter {
+                        files.focus_filter();
+                    }
                 }
             }
         });
         files
+    }
+
+    fn focus_filter(&self) {
+        match self.scope.selected() {
+            PICKED => self.scope.grab_focus(),
+            NOTED => self.note_filter.grab_focus(),
+            TIMELINE => self.timeline_filter.grab_focus(),
+            _ => self.filter.grab_focus(),
+        };
     }
 
     pub(super) fn has_notes(&self) -> bool {
@@ -762,6 +837,8 @@ impl FileMenu {
         self.clear_actions();
         self.filter.set_text("");
         self.note_filter.set_text("");
+        self.timeline_filter.set_text("");
+        self.timeline_page.set(0);
         self.clear();
     }
 
@@ -781,6 +858,9 @@ impl FileMenu {
 
     fn update(self: &Rc<Self>, visible: bool) {
         let mut index = Index::collect(&self.project, &self.find.rows.borrow());
+        if visible && self.scope.selected() == TIMELINE {
+            index.timeline(&self.project, &self.find.rows.borrow());
+        }
         index.restore_choices(&self.index.borrow());
         if *self.index.borrow() != index || (visible && self.summary.text().is_empty()) {
             self.selection.borrow_mut().reconcile(&index);
@@ -860,6 +940,7 @@ impl FileMenu {
         })?;
         Some(Anchor {
             path: row.path.clone(),
+            source: row.source,
             action,
             offset: f64::from(row.root.compute_bounds(&self.scroll)?.y()),
             scroll,
@@ -869,7 +950,10 @@ impl FileMenu {
 
     fn restore_anchor(&self, anchor: Anchor) {
         let rows = self.rendered.borrow();
-        let Some(row) = rows.iter().find(|row| row.path == anchor.path) else {
+        let Some(row) = rows
+            .iter()
+            .find(|row| row.path == anchor.path && row.source == anchor.source)
+        else {
             return;
         };
         let action = row
@@ -1507,6 +1591,10 @@ impl FileMenu {
 
     fn populate(self: &Rc<Self>) {
         self.clear();
+        if self.scope.selected() == TIMELINE {
+            self.populate_timeline();
+            return;
+        }
         let index = self.index.borrow();
         let matches = self.matches(&index);
         let mut count = matches.len();
@@ -2587,6 +2675,9 @@ mod tests {
         review::check_review(&menu, apply);
         review::check_review_note(&menu, apply);
         review_cache::tests::check_switch(&menu, apply);
+        timeline_view::check_timeline(&menu, apply, &expanded);
+        assert_eq!(text(), base);
+        assert_eq!(opened.borrow().len(), 2);
         window.close();
     }
 }

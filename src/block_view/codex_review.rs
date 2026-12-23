@@ -18,6 +18,26 @@ impl Target {
 }
 
 impl Index {
+    fn mark_and_advance(&mut self, at: &Target, next: &Target) -> bool {
+        // Resolve both endpoints before touching a mark. The normal "next"
+        // action can wrap onto the only unread file, but this action cannot.
+        if at.path == next.path
+            || self.version(&at.path) != Some(at.version)
+            || self.next_unread(Some(at)).as_ref() != Some(next)
+        {
+            return false;
+        }
+        let Some(file) = self
+            .files
+            .iter_mut()
+            .find(|file| file.path == at.path && !file.reviewed)
+        else {
+            return false;
+        };
+        file.reviewed = true;
+        true
+    }
+
     fn next_unread(&self, after: Option<&Target>) -> Option<Target> {
         let offset = after
             .and_then(|cursor| self.files.iter().position(|file| file.path == cursor.path))
@@ -237,6 +257,7 @@ impl FileMenu {
     }
 
     pub(super) fn end_review(&self) {
+        self.reset_return_label();
         if self.reader.row.focus_child().is_some() {
             self.button.grab_focus();
         }
@@ -293,6 +314,37 @@ impl FileMenu {
         progress.set_tooltip_text(Some(&format!("全部已索引变更 · 已阅 {done}/{total}")));
         row.append(&progress);
         row.append(&self.review_note_button(target));
+        if let Some(next) = state
+            .next
+            .as_ref()
+            .filter(|n| !state.marked && n.path != target.path)
+        {
+            let advance = gtk::Button::with_label("已阅并下一项");
+            advance.add_css_class("codex-chip");
+            advance.set_focus_on_click(false);
+            let hint = format!(
+                "仅标记 {} 为已阅，并展开下一未阅文件 {}，不影响审批",
+                target.path, next.path
+            );
+            advance.set_tooltip_text(Some(&hint));
+            advance.update_property(&[gtk::accessible::Property::Label(&hint)]);
+            let weak = Rc::downgrade(self);
+            let at = target.clone();
+            let next = next.clone();
+            advance.connect_clicked(move |button| {
+                let Some(files) = weak.upgrade() else { return };
+                if !files.live_review_button(button)
+                    || !files.index.borrow_mut().mark_and_advance(&at, &next)
+                {
+                    return;
+                }
+                files.clear();
+                files.clear_actions();
+                files.show_review(&next);
+                files.find.locate_reference(next.version.0);
+            });
+            row.append(&advance);
+        }
         let mark = gtk::Button::with_label(if state.marked {
             "撤销已阅"
         } else {
@@ -376,6 +428,7 @@ pub(super) fn check_review(menu: &Rc<FileMenu>, apply: impl Fn(&[super::Entry]))
     };
     let next = || exit().prev_sibling().and_downcast::<gtk::Button>().unwrap();
     let mark = || next().prev_sibling().and_downcast::<gtk::Button>().unwrap();
+    let advance = || mark().prev_sibling().and_downcast::<gtk::Button>().unwrap();
     menu.filter.set_text("a.rs");
     let check = menu
         .list
@@ -417,10 +470,12 @@ pub(super) fn check_review(menu: &Rc<FileMenu>, apply: impl Fn(&[super::Entry]))
     menu.button.popup();
     start();
     let stale = mark();
+    let stale_advance = advance();
     change.details.push_str("\n+ revised");
     apply(std::slice::from_ref(&change));
     assert!(!menu.review_row().is_visible());
     stale.emit_clicked();
+    stale_advance.emit_clicked();
     assert_eq!(menu.index.borrow().progress(), (0, 2));
     menu.button.popup();
     start();
@@ -439,6 +494,23 @@ pub(super) fn check_review(menu: &Rc<FileMenu>, apply: impl Fn(&[super::Entry]))
     assert!(!menu.review_row().is_visible());
     stale.emit_clicked();
     assert_eq!(menu.index.borrow().progress(), (0, 2));
+
+    menu.button.popup();
+    start();
+    let first = advance();
+    assert_eq!(first.label().as_deref(), Some("已阅并下一项"));
+    first.emit_clicked();
+    assert!(label().contains("src/a.rs"));
+    first.emit_clicked();
+    assert_eq!(menu.index.borrow().progress(), (1, 2));
+    assert_eq!(advance().label().as_deref(), Some("批注"));
+    mark().emit_clicked();
+    assert_eq!(menu.index.borrow().progress(), (2, 2));
+    assert!(!next().is_sensitive() && label().contains("src/a.rs"));
+    assert_eq!(menu.selection.borrow().draft(false), selection);
+    assert_eq!(menu.filter.text(), "a.rs");
+    mark().emit_clicked();
+    assert_eq!(menu.index.borrow().progress(), (1, 2));
 }
 
 // Run on the display fixture's GTK thread, independently of earlier notes.
@@ -564,6 +636,28 @@ pub(super) fn check_review_note(menu: &Rc<FileMenu>, apply: impl Fn(&[super::Ent
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn advance_requires_both_live_versions_and_never_wraps_to_itself() {
+        let mut index = Index::from_mentions(
+            Path::new("/test"),
+            [(9, "a.rs", true), (4, "b.rs", true)].into_iter(),
+        );
+        index.versions.extend([(9, [1; 32]), (4, [2; 32])]);
+        let at = index.next_unread(None).unwrap();
+        let next = index.next_unread(Some(&at)).unwrap();
+        index.versions.insert(9, [3; 32]);
+        assert!(!index.mark_and_advance(&at, &next));
+        let current = index.next_unread(None).unwrap();
+        index.versions.insert(4, [4; 32]);
+        assert!(!index.mark_and_advance(&current, &next));
+        assert_eq!(index.progress(), (0, 2));
+        let live = index.next_unread(Some(&current)).unwrap();
+        assert!(index.mark_and_advance(&current, &live));
+        assert!(!index.mark_and_advance(&current, &live));
+        assert!(!index.mark_and_advance(&live, &live));
+        assert_eq!(index.progress(), (1, 2));
+    }
 
     #[test]
     fn review_notes_follow_one_path_in_one_revision_of_a_multi_file_change() {
