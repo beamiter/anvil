@@ -210,7 +210,8 @@ and command area remain live in the compatibility display. Every pane uses its
 own buffer text, syntax and viewport; the active Vim window alone owns the
 native cursor and IME preedit. The bridge explicitly falls back for display
 features it cannot yet reproduce faithfully, including blockwise selections
-over closed folds, virtual text on wrapped lines, diff, general popup windows and complex/scrolling completion menus,
+over closed folds, virtual text on wrapped lines, diff, unregistered popup
+windows, unsupported completion styles,
 complex signs or fold columns, virtual text, complex match patterns, concealment,
 and complex bidirectional text. The default single sign column, ordinary
 diagnostic text-property highlights and simple search matches use their GUI
@@ -277,27 +278,31 @@ Regular launches keep normal session restore and persistence. Use the one-time
 
 ## Scrolling and presentation
 
-Native scroll events target the buffer split under the pointer, including an
-inactive split, without moving editing focus. Trackpad pixel deltas accumulate
-at the actual line height; three wheel lines are used per discrete notch.
-Events are coalesced once per GTK frame, bounded and sent as typed viewport
-requests. Vim remains the source of truth for which rows became visible.
+Scroll over any supported Vim split without moving editing focus. A trackpad
+moves the text and caret together by the supplied pixel distance. Lift your
+fingers between lines and the text stays there. Reverse direction to move back
+from that position. A discrete wheel notch travels three screen rows.
 
-After Vim acknowledges a viewport movement, the GTK renderer eases the
-per-window text and cursor over 100 ms. Retained outgoing scenes fill exposed
-edge rows, and clips preserve split dividers and status lines. Text/layout
-changes, zoom, input-method composition and editing/click input stop the short
-presentation tail before the next interaction. `smooth_scroll = false` or the
-system reduced-motion setting disables this easing; the precise fractional
-input path remains available. The font menu also has a per-window toggle.
+Press the left mouse button on the displayed text to start a Visual selection.
+The anchor stays on that character, even on a partially visible line. Hold the
+pointer beyond the top or bottom edge to extend the selection as the original
+split scrolls. Moving across another split keeps the original anchor.
 
-The renderer now follows GTK's frame clock instead of a fixed 16 ms timer, so
-high-refresh monitors determine presentation timing and unmapped surfaces do
-no polling. Pango keeps fractional glyph positions; text shaping and shared
-baselines continue to preserve Unicode, font fallback, GUI RGB colors and
-buffer-only font zoom. This implementation has not established a performance
-lead over VS Code, and physical high-refresh/Wayland/IME device validation is
-still required.
+Small Normal mode moves glide to Vim's confirmed cursor position. When you
+scroll immediately after **Ctrl-E** or **Ctrl-Y**, GTK keeps the wheel movement
+on screen while Vim updates the first visible row. A change of buffer, edit or
+resize discards any unsent input tied to the old view. Set `smooth_scroll = false`
+or enable reduced motion to skip animations and keep direct trackpad input.
+
+In an interactive completion menu, click once to select, scroll over the list
+to browse and double-click a candidate to accept it. Scrolling a long list
+updates the selection and scrollbar while the code stays in place. **Ctrl-E**
+cancels completion. **Ctrl-N** and **Ctrl-P** keep Vim's usual insertion
+behavior. Unsupported menus and custom mappings use Vim's own input path.
+
+GTK's frame clock drives presentation. Pango keeps fractional glyph positions
+and aligns Unicode text on a shared baseline. Physical high-refresh displays,
+Wayland and hardware input methods still need separate validation.
 
 ## Start a project
 
