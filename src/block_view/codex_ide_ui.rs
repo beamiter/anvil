@@ -1240,7 +1240,7 @@ fn update_entries(
     if questions_changed {
         find.refresh_directory();
     }
-    files_changed
+    files_changed || questions_changed
 }
 
 fn bind_image_paste(
@@ -1332,6 +1332,8 @@ fn filtered_threads(
         All,
         Draft,
         Review,
+        Work,
+        Both,
     }
     let query = query.trim().to_lowercase();
     let (first, tail) = query
@@ -1340,7 +1342,9 @@ fn filtered_threads(
     let (scope, text) = match first {
         "@review" => (Scope::Review, tail.trim_start()),
         "@draft" => (Scope::Draft, tail.trim_start()),
-        "@@review" | "@@draft" => (Scope::All, &query[1..]),
+        "@work" => (Scope::Work, tail.trim_start()),
+        "@both" => (Scope::Both, tail.trim_start()),
+        "@@review" | "@@draft" | "@@work" | "@@both" => (Scope::All, &query[1..]),
         _ => (Scope::All, query.as_str()),
     };
     rows.iter()
@@ -1355,6 +1359,8 @@ fn filtered_threads(
             match scope {
                 Scope::Review if !review => return None,
                 Scope::Draft if !draft => return None,
+                Scope::Work if !draft && !review => return None,
+                Scope::Both if !draft || !review => return None,
                 _ => {}
             }
             let label = match (draft, review) {
@@ -1483,7 +1489,7 @@ fn open(project: PathBuf) {
     let thread_filter = gtk::SearchEntry::new();
     thread_filter.set_placeholder_text(Some("筛选历史…"));
     thread_filter.set_tooltip_text(Some(
-        "按标题或 ID 筛选。用 @review 找审查记录，@draft 找草稿，后面可加空格和关键词。\n用 @@review 或 @@draft 搜索字面内容。不会搜索批注或草稿正文。"
+        "按标题或 ID 筛选。@draft 找草稿，@review 找审查记录，@work 找任一标记，@both 找同时带两种标记的会话。\n可加空格和关键词。用双 @ 搜索字面内容。不会搜索批注或草稿正文。"
     ));
     thread_filter.set_width_chars(10);
     let threads = gtk::DropDown::from_strings(&["新对话"]);
@@ -2225,8 +2231,23 @@ fn open(project: PathBuf) {
             }
         }
     };
+    let expanded = Rc::new(RefCell::new(HashSet::new()));
+    let find = find::MessageFind::install(
+        &header_row,
+        &outer,
+        &scroll,
+        &document,
+        &editor,
+        &preview_stack,
+        expanded.clone(),
+    );
+    install_draft_action(&document, &find, &editor, &overflow);
+    let files =
+        files::FileMenu::install(&header_row, &find, &editor, &overflow, &preview, &project);
+    outer.insert_child_after(files.review_row(), Some(&load_older));
     {
         let stop_turn = stop_turn.clone();
+        let files = Rc::downgrade(&files);
         let client = client.clone();
         let preview_stack = preview_stack.clone();
         let switch_thread = switch_thread.clone();
@@ -2241,6 +2262,12 @@ fn open(project: PathBuf) {
             if key == gtk::gdk::Key::Escape && held.is_empty() {
                 if preview_stack.visible_child_name().as_deref() != Some("idle") {
                     preview_stack.set_visible_child_name("idle");
+                    return glib::Propagation::Stop;
+                }
+                if files
+                    .upgrade()
+                    .is_some_and(|files| files.return_to_timeline())
+                {
                     return glib::Propagation::Stop;
                 }
                 if let Some(client) = client.borrow().as_ref() {
@@ -2465,20 +2492,6 @@ fn open(project: PathBuf) {
             }
         });
     }
-    let expanded = Rc::new(RefCell::new(HashSet::new()));
-    let find = find::MessageFind::install(
-        &header_row,
-        &outer,
-        &scroll,
-        &document,
-        &editor,
-        &preview_stack,
-        expanded.clone(),
-    );
-    install_draft_action(&document, &find, &editor, &overflow);
-    let files =
-        files::FileMenu::install(&header_row, &find, &editor, &overflow, &preview, &project);
-    outer.insert_child_after(files.review_row(), Some(&load_older));
     {
         let client = client.clone();
         let closed = closed.clone();
@@ -3223,6 +3236,10 @@ mod composer_tests {
         assert_eq!(ids("  "), ["Job-A", "Job-B", "Job-C", "Job-D"]);
         assert_eq!(ids("  @ReView  "), ["Job-A", "Job-C"]);
         assert_eq!(ids("@DRAFT"), ["Job-B", "Job-C"]);
+        assert_eq!(ids("@WORK"), ["Job-A", "Job-B", "Job-C"]);
+        assert_eq!(ids("@work 支付"), ["Job-A", "Job-B"]);
+        assert_eq!(ids(" @BoTh  JOB-c "), ["Job-C"]);
+        assert!(ids("@both 支付").is_empty());
         let reviews = search("@review");
         assert_eq!(selected_thread(None, &reviews), Some(0));
         assert_eq!(selected_thread(Some("Job-B"), &reviews), None);
@@ -3243,10 +3260,15 @@ mod composer_tests {
             ("b".into(), "@reviewed".into(), false),
             ("c".into(), "prefix @drafted".into(), false),
             ("d".into(), "@draft".into(), false),
+            ("e".into(), "@work @both".into(), false),
         ];
         let search = |q| filtered_threads(&rows, q, |_| false);
         assert!(search("@review").is_empty());
         assert!(search("@draft").is_empty());
+        assert!(search("@work").is_empty());
+        assert!(search("@both").is_empty());
+        assert_eq!(search("@@WORK")[0].0, "e");
+        assert_eq!(search("@@both")[0].0, "e");
         assert_eq!(search(" @reviewed "), [("b".into(), "@reviewed".into())]);
         assert_eq!(search("@@review").len(), 2);
         assert_eq!(search("@@review NOTES")[0].0, "a");
