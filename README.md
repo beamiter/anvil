@@ -60,6 +60,8 @@ Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取�
   typing `vim` in a local interactive pane; `anvil --ide ~/project` and
   `Ctrl+Alt+I` remain available. Native scrolling preserves trackpad fractions,
   targets individual Vim splits and follows the monitor frame clock.
+  Wayland touchpad flicks coast until interrupted. The IME candidate window
+  follows the insertion bar inside Chinese preedit text.
 - VTE and block-aware terminal modes
 - Tabs, backend-inheriting nested split panes, pane zoom, directional focus,
   and session restore

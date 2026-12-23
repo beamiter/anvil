@@ -5,6 +5,11 @@ versioning for tagged releases while it remains experimental.
 
 ## Unreleased
 
+- In the native Vim editor, coast after a Wayland touchpad flick, keep drag
+  selection on the displayed rows and follow the preedit caret for Chinese
+  input. Cursor strokes respect fractional scaling and the Normal mode block
+  follows wide glyphs during keyboard navigation.
+
 - Validate packaging compiler metadata before staging; record unavailable tools
   explicitly and clarify that BUILDINFO is not prebuilt binary provenance.
 

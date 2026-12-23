@@ -279,9 +279,10 @@ Regular launches keep normal session restore and persistence. Use the one-time
 ## Scrolling and presentation
 
 Scroll over any supported Vim split without moving editing focus. A trackpad
-moves the text and caret together by the supplied pixel distance. Lift your
-fingers between lines and the text stays there. Reverse direction to move back
-from that position. A discrete wheel notch travels three screen rows.
+moves the text and caret together by the supplied pixel distance. Slow
+movement can stop between lines. On Wayland, a quick two-finger flick keeps
+moving briefly after lift-off. Touch again, press a key or start a selection
+to interrupt it. A discrete wheel notch travels three screen rows.
 
 Press the left mouse button on the displayed text to start a Visual selection.
 The anchor stays on that character, even on a partially visible line. Hold the
@@ -301,7 +302,10 @@ cancels completion. **Ctrl-N** and **Ctrl-P** keep Vim's usual insertion
 behavior. Unsupported menus and custom mappings use Vim's own input path.
 
 GTK's frame clock drives presentation. Pango keeps fractional glyph positions
-and aligns Unicode text on a shared baseline. Physical high-refresh displays,
+and aligns Unicode text on a shared baseline. The Normal mode block cursor
+changes width smoothly between Latin and Chinese text. During composition,
+the candidate window follows the insertion bar within the preedit, including
+when a long pinyin string reaches the edge of a split. Physical high-refresh displays,
 Wayland and hardware input methods still need separate validation.
 
 ## Start a project
