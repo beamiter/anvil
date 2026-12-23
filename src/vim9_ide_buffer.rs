@@ -263,6 +263,103 @@ struct WindowMotion {
     history: Vec<ScrollScene>,
 }
 
+/// Short, screen-space travel between *acknowledged* Normal-mode positions.
+/// The cursor and text have separate offsets. For example, holding j at
+/// 'scrolloff' moves the text while the caret stays on the same screen row.
+#[derive(Clone, Copy, Debug)]
+struct Navigation {
+    started: f64,
+    dx: f32,
+    dy: f32,
+    scroll: f32,
+}
+
+impl Navigation {
+    fn sample(self, now: f64) -> (f32, f32, f32) {
+        let elapsed = (now - self.started).max(0.0);
+        let ease = |seconds: f64| (1.0 - elapsed / seconds).max(0.0).powi(3) as f32;
+        let cursor = ease(0.060);
+        (
+            self.dx * cursor,
+            self.dy * cursor,
+            self.scroll * ease(0.100),
+        )
+    }
+
+    fn active(self, now: f64) -> bool {
+        let (x, y, scroll) = self.sample(now);
+        x.abs().max(y.abs()).max(scroll.abs()) >= 0.05
+    }
+
+    fn between(
+        previous: &Vim9RenderFrame,
+        next: &Vim9RenderFrame,
+        metrics: Metrics,
+        motion: Option<Self>,
+        now: f64,
+    ) -> Option<Self> {
+        if !previous.supported
+            || !next.supported
+            || previous.mode != "n"
+            || next.mode != "n"
+            || previous.has_overlays()
+            || next.has_overlays()
+            || previous.window != next.window
+            || previous.buffer != next.buffer
+            || previous.changedtick != next.changedtick
+            || previous.view != next.view
+            || previous.rows != next.rows
+            || previous.columns != next.columns
+            || previous.default_style != next.default_style
+            || previous.cursor.appearance != next.cursor.appearance
+            || previous.cursor.width != next.cursor.width
+            || previous.cursor.row.abs_diff(next.cursor.row) > 3
+            || previous.cursor.column.abs_diff(next.cursor.column) > 12
+            || !previous
+                .windows
+                .iter()
+                .map(|w| (w.window, &w.view))
+                .eq(next.windows.iter().map(|w| (w.window, &w.view)))
+        {
+            return None;
+        }
+        let old = previous
+            .windows
+            .iter()
+            .find(|w| w.window == previous.window)?;
+        let new = next.windows.iter().find(|w| w.window == next.window)?;
+        if !same_scroll_window(previous, next, old, new) {
+            return None;
+        }
+        let shift = old.topline_shift(new)?;
+        if shift.unsigned_abs() > 3
+            || (shift != 0
+                && !(old.native_pointer
+                    && new.native_pointer
+                    && old.native_scroll
+                    && new.native_scroll))
+        {
+            return None;
+        }
+        let start = metrics.cursor_rect(&previous.cursor)?;
+        let end = metrics.cursor_rect(&next.cursor)?;
+        let (x, y, scroll) = motion.map_or((0.0, 0.0, 0.0), |m| m.sample(now));
+        let travel = Self {
+            started: now,
+            dx: x + start.x - end.x,
+            dy: y + start.y - end.y,
+            scroll: scroll + shift as f32 * metrics.line_height,
+        };
+        // A missing margin must snap. Never expose a blank edge or accept a
+        // click on pixels whose Vim source is unknown.
+        Vim9Viewport::new(next, new.window, metrics, travel.scroll)?;
+        if shift == 0 && start == end {
+            return motion.filter(|m| m.active(now));
+        }
+        travel.active(now).then_some(travel)
+    }
+}
+
 #[derive(Default)]
 struct ScrollInput {
     fractions: Vim9ScrollAccumulator,
@@ -333,6 +430,8 @@ mod imp {
         pub(super) pointer: Cell<Option<(f64, f64)>>,
         pub(super) pixels: RefCell<HashMap<i64, Vim9PixelScroll>>,
         pub(super) pixel_enabled: Cell<bool>,
+        pub(super) keyboard_at: Cell<Option<f64>>,
+        pub(super) navigation: Cell<Option<Navigation>>,
         pub(super) wheel_animation: Cell<bool>,
         pub(super) source_gesture: RefCell<Option<SourceGesture>>,
         pub(super) gesture_sequence: Cell<u64>,
@@ -366,6 +465,7 @@ mod imp {
                 self.text_scene.borrow_mut().take();
                 self.overlay_scene.borrow_mut().take();
                 self.motions.borrow_mut().clear();
+                self.navigation.set(None);
             }
             let state = self.state.borrow();
             let Some(frame) = state.frame.as_ref() else {
@@ -378,7 +478,11 @@ mod imp {
                 self.presented.borrow_mut().take();
                 return;
             }
-            if !self.pixels.borrow().is_empty() {
+            let keyboard_scroll = self
+                .navigation
+                .get()
+                .is_some_and(|m| m.sample(state.time).2 != 0.0);
+            if keyboard_scroll || !self.pixels.borrow().is_empty() {
                 paint_pixel_scene(
                     &surface,
                     snapshot,
@@ -467,7 +571,13 @@ mod imp {
                         )
                     })
                     .collect(),
-                precision_windows: self.pixels.borrow().keys().copied().collect(),
+                precision_windows: self
+                    .pixels
+                    .borrow()
+                    .keys()
+                    .copied()
+                    .chain(keyboard_scroll.then_some(frame.window))
+                    .collect(),
                 cursor,
             });
             // Cursor and composition are transient layers over the retained
@@ -807,6 +917,16 @@ fn paint_text_run(
             // descent from the Latin font. Centering every run's
             // logical box independently makes their baselines drift.
             let text_y = y + baseline - shaped.baseline;
+            // A non-ASCII glyph substituting for one source byte is a
+            // display marker (for example listchars), not an editable
+            // multibyte character. Keep its ink within its single cell
+            // when a fallback font has wider bearings.
+            let marker = run.cells == 1
+                && !run.text.is_ascii()
+                && run.byte_end.checked_sub(run.byte_start) == Some(1);
+            if marker {
+                snapshot.push_clip(&graphene_rect(rect));
+            }
             snapshot.save();
             snapshot.translate(&gtk::graphene::Point::new(x, text_y));
             // VTE rounds its input grid to whole logical pixels. Match
@@ -817,6 +937,9 @@ fn paint_text_run(
             }
             snapshot.append_layout(&shaped.layout, &rgb(foreground));
             snapshot.restore();
+            if marker {
+                snapshot.pop();
+            }
         }
         if let Some(visible) = clip_run_rect(rect, clip) {
             decorations(
@@ -998,38 +1121,48 @@ fn paint_completion(
         surface.width() as f32,
         surface.height() as f32,
     ));
-    // Keep elevation outside Vim's rectangle; menu rows and input targets
-    // retain their original geometry, including at the widget edges.
-    for (extent, alpha) in [
-        (4.0, 4.0 / 255.0),
-        (3.0, 5.0 / 255.0),
-        (2.0, 7.0 / 255.0),
-        (1.0, 10.0 / 255.0),
-    ] {
-        snapshot.append_color(
-            &gdk::RGBA::new(0.0, 0.0, 0.0, alpha),
-            &gtk::graphene::Rect::new(
-                view.x() - extent,
-                view.y() - extent,
-                view.width() + extent * 2.0,
-                view.height() + extent * 2.0,
-            ),
-        );
-    }
-    snapshot.push_clip(&view);
+    // Match the documentation card. Keep the clip inside the exact Vim
+    // bounds, including when the menu opens above the caret near an edge.
+    let radius = 5.0_f32
+        .min(metrics.cell_width * 0.6)
+        .min(metrics.line_height * 0.3);
+    let rounded = gtk::gsk::RoundedRect::from_rect(view, radius);
+    snapshot.append_outset_shadow(
+        &rounded,
+        &gdk::RGBA::new(0.0, 0.0, 0.0, 0.20),
+        0.0,
+        1.5,
+        0.0,
+        4.5,
+    );
+    snapshot.push_rounded_clip(&rounded);
     let (foreground, background, _) = colors(&completion.default_style, &frame.default_style);
     snapshot.append_color(&rgb(background), &view);
+    // Vim publishes a row backdrop followed by optional kind/menu runs and
+    // a separate scrollbar. Shape only the backdrop, never the text cells.
+    let mut row_fill = None;
     for run in &completion.runs {
-        let (_, background, _) = colors(&run.style, &completion.default_style);
-        snapshot.append_color(
-            &rgb(background),
-            &gtk::graphene::Rect::new(
-                metrics.origin_x + run.column as f32 * metrics.cell_width,
-                metrics.origin_y + run.row as f32 * metrics.line_height,
-                run.cells as f32 * metrics.cell_width,
-                metrics.line_height,
-            ),
+        let (_, color, _) = colors(&run.style, &completion.default_style);
+        let rect = gtk::graphene::Rect::new(
+            metrics.origin_x + run.column as f32 * metrics.cell_width,
+            metrics.origin_y + run.row as f32 * metrics.line_height,
+            run.cells as f32 * metrics.cell_width,
+            metrics.line_height,
         );
+        if run.column == completion.view.column
+            && run.cells == completion.view.columns
+            && run.text.trim().is_empty()
+        {
+            row_fill = Some((run.row, color));
+            if color != background {
+                let row = gtk::gsk::RoundedRect::from_rect(rect, radius);
+                snapshot.push_rounded_clip(&row);
+                snapshot.append_color(&rgb(color), &rect);
+                snapshot.pop();
+            }
+        } else if row_fill != Some((run.row, color)) {
+            snapshot.append_color(&rgb(color), &rect);
+        }
     }
     for run in &completion.runs {
         paint_text_run(
@@ -1055,24 +1188,7 @@ fn paint_completion(
         .min(view.height() * 0.5);
     let mut border = rgb(foreground);
     border.set_alpha(0.20);
-    for rect in [
-        gtk::graphene::Rect::new(view.x(), view.y(), view.width(), edge),
-        gtk::graphene::Rect::new(
-            view.x(),
-            view.y() + view.height() - edge,
-            view.width(),
-            edge,
-        ),
-        gtk::graphene::Rect::new(view.x(), view.y() + edge, edge, view.height() - edge * 2.0),
-        gtk::graphene::Rect::new(
-            view.x() + view.width() - edge,
-            view.y() + edge,
-            edge,
-            view.height() - edge * 2.0,
-        ),
-    ] {
-        snapshot.append_color(&border, &rect);
-    }
+    snapshot.append_border(&rounded, &[edge; 4], &[border; 4]);
     snapshot.pop();
     snapshot.pop();
 }
@@ -1293,19 +1409,20 @@ fn paint_native_cursor(
     let Some(appearance) = &frame.cursor.appearance else {
         return;
     };
-    let runs = || frame.runs.iter().filter(|run| run_under_cursor(frame, run));
     let under = cursor_under_style(frame);
     let (fg, bg) = appearance.colors(under, &frame.default_style);
     // `cell` is already clipped by Vim9Viewport. Shape against the complete
     // source row, otherwise a partially hidden block caret moves its glyph
     // baseline to the split edge and rescales horizontal/vertical carets.
-    let Some(full_cell) = cursor_paint_cell(
-        state.metrics,
-        &frame.cursor,
-        surface.presentation_offset(state, frame, frame.window),
-    ) else {
+    let offset = surface.presentation_offset(state, frame, frame.window);
+    let Some(mut full_cell) = cursor_paint_cell(state.metrics, &frame.cursor, offset) else {
         return;
     };
+    let moving = surface.imp().navigation.get().is_some();
+    if moving {
+        full_cell.x = cell.x();
+        full_cell.y = cell.y();
+    }
     snapshot.push_clip(cell);
     if !state.focused {
         paint_cursor(snapshot, &graphene_rect(full_cell), bg, &frame.mode, false);
@@ -1320,11 +1437,14 @@ fn paint_native_cursor(
     snapshot.append_color(&rgb(bg), &caret);
     snapshot.push_clip(&caret);
     let baseline = row_baseline(surface, state);
-    for run in runs() {
+    let invert = |run: &Vim9RenderRun, rect: Vim9PixelRect| {
+        let Some(visible) = clip_run_rect(rect, &caret) else {
+            return;
+        };
         if let Some(shaped) = layouts.get(&run.text, run.style.bold, run.style.italic) {
-            let width = run.cells as f32 * state.metrics.cell_width;
-            let x = state.metrics.origin_x + run.column as f32 * state.metrics.cell_width;
-            let y = full_cell.y + baseline - shaped.baseline;
+            let width = rect.width;
+            let x = rect.x;
+            let y = rect.y + baseline - shaped.baseline;
             snapshot.save();
             snapshot.translate(&gtk::graphene::Point::new(x, y));
             if shaped.width > 0.0 {
@@ -1332,23 +1452,34 @@ fn paint_native_cursor(
             }
             snapshot.append_layout(&shaped.layout, &rgb(fg));
             snapshot.restore();
-            if let Some(visible) = clip_run_rect(
+            decorations(
+                snapshot,
+                &run.style,
+                fg,
+                visible,
+                decoration_phase_x(frame, run, state.metrics) + visible.x - x,
+            );
+        }
+    };
+    if moving {
+        // Invert the real glyphs as the block crosses them, including a
+        // partially visible neighbour. Never carry the target glyph with it.
+        if let Some(view) = Vim9Viewport::new(frame, frame.window, state.metrics, offset) {
+            for projected in view.runs() {
+                invert(projected.run, projected.rect);
+            }
+        }
+    } else {
+        for run in frame.runs.iter().filter(|run| run_under_cursor(frame, run)) {
+            invert(
+                run,
                 Vim9PixelRect {
-                    x,
+                    x: state.metrics.origin_x + run.column as f32 * state.metrics.cell_width,
                     y: full_cell.y,
-                    width,
+                    width: run.cells as f32 * state.metrics.cell_width,
                     height: state.metrics.line_height,
                 },
-                &caret,
-            ) {
-                decorations(
-                    snapshot,
-                    &run.style,
-                    fg,
-                    visible,
-                    decoration_phase_x(frame, run, state.metrics) + visible.x - x,
-                );
-            }
+            );
         }
     }
     snapshot.pop();
@@ -1530,7 +1661,62 @@ impl BufferSurface {
         self.imp().state.borrow().preedit.is_some()
     }
 
+    fn cancel_navigation(&self) {
+        self.imp().keyboard_at.set(None);
+        if self.imp().navigation.take().is_some() {
+            self.queue_draw();
+        }
+    }
+
+    fn update_navigation(
+        &self,
+        next: Option<&Arc<Vim9RenderFrame>>,
+        metrics: Metrics,
+        now: f64,
+        enabled: bool,
+    ) -> bool {
+        let state = self.imp().state.borrow();
+        let imp = self.imp();
+        let Some((previous, next)) = state.frame.as_ref().zip(next).filter(|_| {
+            enabled
+                && state.focused
+                && state.preedit.is_none()
+                && state.metrics == metrics
+                && imp.source_gesture.borrow().is_none()
+                && imp.pixels.borrow().is_empty()
+                && imp.motions.borrow().is_empty()
+        }) else {
+            self.cancel_navigation();
+            return false;
+        };
+        let old = imp.navigation.get();
+        // A tick timestamp can precede dispatch of the just-handled key
+        // by part of one refresh interval.
+        let motion = if Arc::ptr_eq(previous, next) {
+            old.filter(|m| m.active(now))
+        } else if imp
+            .keyboard_at
+            .get()
+            .is_some_and(|at| (-0.040..0.250).contains(&(now - at)))
+        {
+            Navigation::between(previous, next, metrics, old, now)
+        } else {
+            None
+        };
+        imp.navigation.set(motion);
+        // The last tick paints the exact Vim cell before the clock stops.
+        if motion.is_some() || old.is_some() {
+            self.queue_draw();
+        }
+        motion.is_some()
+    }
+
     pub(super) fn cancel_scroll(&self) {
+        self.cancel_navigation();
+        self.cancel_wheel();
+    }
+
+    pub(super) fn cancel_wheel(&self) {
         self.imp().pixels.borrow_mut().clear();
         self.imp().source_gesture.borrow_mut().take();
         self.imp().motions.borrow_mut().clear();
@@ -1700,6 +1886,7 @@ impl BufferSurface {
         unit: gdk::ScrollUnit,
         smooth_event: bool,
     ) -> bool {
+        self.cancel_navigation();
         if self.overlays_visible() {
             self.cancel_scroll();
             return false;
@@ -1789,6 +1976,14 @@ impl BufferSurface {
     }
 
     fn presentation_offset(&self, state: &PaintState, frame: &Vim9RenderFrame, window: i64) -> f32 {
+        if let Some(travel) = self
+            .imp()
+            .navigation
+            .get()
+            .filter(|_| frame.window == window)
+        {
+            return travel.sample(state.time).2;
+        }
         if let Some(scroll) = self.imp().pixels.borrow().get(&window) {
             return scroll.offset(frame, state.metrics);
         }
@@ -1807,6 +2002,12 @@ impl BufferSurface {
             return Vim9Viewport::new(frame, frame.window, state.metrics, offset)?.cursor_rect();
         }
         let mut cursor = state.metrics.cursor_rect(&frame.cursor)?;
+        if let Some(travel) = self.imp().navigation.get() {
+            let (dx, dy, _) = travel.sample(state.time);
+            cursor.x += dx;
+            cursor.y += dy;
+            return Some(cursor);
+        }
         cursor.y += offset;
         Some(cursor)
     }
@@ -1991,6 +2192,7 @@ impl BufferSurface {
         let Some(position) = self.direct_source_at(x, y) else {
             return false;
         };
+        self.cancel_navigation();
         let gesture = self.imp().gesture_sequence.get() % i32::MAX as u64 + 1;
         let Ok(request) = session.send(Self::pointer_command(
             position,
@@ -2342,7 +2544,7 @@ impl NativeBuffer {
         let smooth = gtk::CheckButton::with_label("Smooth scrolling");
         smooth.set_active(smooth_enabled);
         smooth.set_tooltip_text(Some(
-            "Animate discrete wheel movement. Precision devices always follow their supplied pixels; wheel animation obeys reduced-motion settings.",
+            "Smooth wheel steps and short Normal-mode cursor moves. Precision devices follow your fingers. System reduced motion takes priority.",
         ));
         settings.append(&smooth);
         {
@@ -2554,7 +2756,13 @@ impl NativeBuffer {
             let surface = surface.downgrade();
             editing.connect_key_pressed(move |_, _, _, _| {
                 if let Some(surface) = surface.upgrade() {
-                    surface.cancel_scroll();
+                    // Retarget a held navigation key from the current visual
+                    // position, but never carry a pending wheel into an edit.
+                    surface.cancel_wheel();
+                    surface
+                        .imp()
+                        .keyboard_at
+                        .set(Some(glib::monotonic_time() as f64 / 1_000_000.0));
                     surface.imp().state.borrow_mut().cursor_blink.reset();
                 }
                 glib::Propagation::Proceed
@@ -2800,6 +3008,12 @@ impl NativeBuffer {
                     input.requested.clear();
                 }
             }
+            let navigating = poll_surface.update_navigation(
+                next.as_ref(),
+                metrics,
+                now,
+                animations && terminal.has_focus(),
+            );
             let mut state = poll_surface.imp().state.borrow_mut();
             let mut changed = match (&state.frame, &next) {
                 (Some(previous), Some(next)) => !Arc::ptr_eq(previous, next),
@@ -2876,7 +3090,8 @@ impl NativeBuffer {
                 *old_status = status;
             }
             Some(
-                !poll_surface.imp().motions.borrow().is_empty()
+                navigating
+                    || !poll_surface.imp().motions.borrow().is_empty()
                     || poll_surface
                         .imp()
                         .pixels
@@ -2897,7 +3112,7 @@ impl NativeBuffer {
 
 // An X11 frame-clock tick can keep the display server busy even when the
 // editor never queues a paint. Reconcile mapped editor state independently;
-// use real frame ticks only while scroll animation needs them.
+// use real frame ticks only while scroll or cursor motion needs them.
 fn install_update_driver(widget: &gtk::Overlay, update: impl Fn(f64) -> Option<bool> + 'static) {
     if widget.display().type_().name() != "GdkX11Display" {
         widget.add_tick_callback(move |_, clock| {
@@ -3005,6 +3220,149 @@ fn terminal_metrics(terminal: &EditorTerminal) -> Metrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn navigation_frame() -> (Vim9RenderFrame, Metrics) {
+        let view = Vim9RenderRect {
+            rows: 8,
+            columns: 28,
+            ..Default::default()
+        };
+        let cursor = Vim9RenderCursor {
+            row: 2,
+            column: 1,
+            width: 1,
+            visible: true,
+            appearance: Some(jterm_core::vim9::Vim9CursorAppearance::default()),
+            ..Default::default()
+        };
+        let window = Vim9RenderWindow {
+            window: 2,
+            buffer: 1,
+            changedtick: 3,
+            topline: 11,
+            botline: 18,
+            view: view.clone(),
+            cursor: cursor.clone(),
+            native_scroll: true,
+            native_pointer: true,
+            ..Default::default()
+        };
+        (
+            Vim9RenderFrame {
+                supported: true,
+                rows: 9,
+                columns: 28,
+                window: 2,
+                buffer: 1,
+                changedtick: 3,
+                mode: "n".into(),
+                view,
+                cursor,
+                windows: vec![window],
+                ..Default::default()
+            },
+            Metrics {
+                origin_x: 1.0,
+                origin_y: 2.0,
+                cell_width: 8.0,
+                line_height: 20.0,
+            },
+        )
+    }
+
+    #[test]
+    fn keyboard_travel_retargets_in_place_and_rejects_unrelated_frames() {
+        let (start, metrics) = navigation_frame();
+        let mut end = start.clone();
+        end.cursor.column += 4;
+        let motion = Navigation::between(&start, &end, metrics, None, 0.0).unwrap();
+        assert_eq!(motion.sample(0.0), (-32.0, 0.0, 0.0));
+        assert_eq!(motion.sample(0.030), (-4.0, 0.0, 0.0));
+        assert!(!motion.active(0.060));
+        let mut again = end.clone();
+        again.cursor.column += 1;
+        let continued = Navigation::between(&end, &again, metrics, Some(motion), 0.030).unwrap();
+        assert_eq!(continued.sample(0.030), (-12.0, 0.0, 0.0));
+        for invalidate in [
+            |f: &mut Vim9RenderFrame| f.cursor.column += 12,
+            |f: &mut Vim9RenderFrame| f.cursor.row += 4,
+            |f: &mut Vim9RenderFrame| f.mode = "i".into(),
+            |f: &mut Vim9RenderFrame| f.cursor.visible = false,
+            |f: &mut Vim9RenderFrame| f.window += 1,
+            |f: &mut Vim9RenderFrame| f.changedtick += 1,
+            |f: &mut Vim9RenderFrame| f.windows[0].leftcol += 1,
+            |f: &mut Vim9RenderFrame| f.windows.push(Vim9RenderWindow::default()),
+            |f: &mut Vim9RenderFrame| f.completion = Some(Default::default()),
+            |f: &mut Vim9RenderFrame| f.popups.push(Default::default()),
+        ] {
+            let mut unrelated = again.clone();
+            invalidate(&mut unrelated);
+            assert!(Navigation::between(&end, &unrelated, metrics, Some(motion), 0.030).is_none());
+        }
+    }
+
+    #[test]
+    fn keyboard_scroll_preserves_screen_caret_and_requires_real_margin_rows() {
+        let (start, metrics) = navigation_frame();
+        let mut end = start.clone();
+        end.windows[0].topline += 1;
+        assert!(Navigation::between(&start, &end, metrics, None, 0.0).is_none());
+        end.windows[0]
+            .overscan
+            .push(jterm_core::vim9::Vim9RenderMarginRow {
+                row: -1,
+                line: 11,
+                ..Default::default()
+            });
+        let motion = Navigation::between(&start, &end, metrics, None, 0.0).unwrap();
+        assert_eq!(motion.sample(0.0), (0.0, 0.0, 20.0));
+        assert_eq!(motion.sample(0.050), (0.0, 0.0, 2.5));
+        assert!(!motion.active(0.100));
+        end.windows[0].native_pointer = false;
+        assert!(Navigation::between(&start, &end, metrics, None, 0.0).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires GTK display; checks submitted cursor positions and motion policy"]
+    fn native_keyboard_motion_reuses_text_and_cancels_on_preedit_or_reduced_motion() {
+        gtk::init().unwrap();
+        let (start, metrics) = navigation_frame();
+        let surface = BufferSurface::new();
+        surface.allocate(240, 190, -1, None);
+        let mut end = start.clone();
+        end.cursor.column += 4;
+        let end = Arc::new(end);
+        let imp = surface.imp();
+        let draw = |frame, time| {
+            let mut state = imp.state.borrow_mut();
+            state.frame = Some(frame);
+            state.time = time;
+            state.metrics = metrics;
+            state.focused = true;
+            drop(state);
+            let snapshot = gtk::Snapshot::new();
+            imp.snapshot(&snapshot);
+            assert!(snapshot.to_node().is_some());
+            surface.presented_cursor().unwrap().x
+        };
+        for enabled in [false, true] {
+            assert_eq!(draw(Arc::new(start.clone()), 0.0), 9.0);
+            imp.keyboard_at.set(Some(0.0));
+            assert_eq!(
+                surface.update_navigation(Some(&end), metrics, 0.0, enabled),
+                enabled
+            );
+            assert_eq!(draw(end.clone(), 0.030), if enabled { 37.0 } else { 41.0 });
+        }
+        assert_eq!(imp.scene_builds.get(), 1);
+        surface.set_preedit(Some(Preedit {
+            text: "中".into(),
+            attributes: pango::AttrList::new(),
+            cursor: 1,
+        }));
+        assert_eq!(draw(end, 0.032), 41.0);
+        assert!(imp.navigation.get().is_none());
+    }
 
     #[test]
     fn overlay_identity_ignores_source_and_cursor_but_tracks_every_paint_key() {
@@ -4624,6 +4982,33 @@ mod tests {
         assert!(pixel(&image, 14, 18) < 0xc0c0c0);
         assert_eq!(pixel(&image, 11, 18), 0xc0c0c0);
         assert_eq!(pixel(&image, 24, 6), 0xc0c0c0);
+
+        // A selected row is gently rounded at the corner. The independently
+        // sampled final column stays available to Vim's own scrollbar.
+        assert_ne!(pixel(&image, 17, 24), 0x80a0c0);
+        let mut scrolling = frame.clone();
+        for (row, background) in [(1, 0x354555), (2, 0x90a0b0)] {
+            scrolling
+                .completion
+                .as_mut()
+                .unwrap()
+                .runs
+                .push(Vim9RenderRun {
+                    row,
+                    column: 5,
+                    cells: 1,
+                    text: " ".into(),
+                    style: Vim9RenderStyle {
+                        background: Some(background),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+        }
+        let scrolled = render(&scrolling);
+        assert_eq!(pixel(&scrolled, 44, 18), 0x354555);
+        assert_eq!(pixel(&scrolled, 44, 30), 0x90a0b0);
+        assert_eq!(pixel(&scrolled, 38, 30), 0x80a0c0);
 
         // A menu flush with the lower right edge still fills the exact Vim
         // rectangle, while the elevation cannot paint outside the widget.

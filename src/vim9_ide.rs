@@ -1011,7 +1011,13 @@ fn open_with_config_and_exit(
                 gdk::EventType::KeyPress | gdk::EventType::ButtonPress | gdk::EventType::TouchBegin
             ) {
                 if let Some(surface) = surface.upgrade() {
-                    surface.cancel_scroll();
+                    if event.event_type() == gdk::EventType::KeyPress {
+                        // A repeated key may continue a short cursor glide.
+                        // The editor controller records actual buffer input.
+                        surface.cancel_wheel();
+                    } else {
+                        surface.cancel_scroll();
+                    }
                 }
             }
             glib::Propagation::Proceed

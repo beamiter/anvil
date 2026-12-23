@@ -35,7 +35,15 @@ Stationary mouse events are not taken over. Custom mouse mappings, Select-mode,
 virtual columns, modifier clicks and multi-click handling remain on the Vim
 compatibility path. Complete multi-click equivalence during a fractional
 scroll gesture and drag-edge auto-scrolling remain future acceptance items.
-Raw precision-device pixels remain direct when smooth scrolling or system animations are disabled. Those settings control discrete-wheel interpolation; disabled wheel animation applies its distance directly.
+
+Small, confirmed Normal-mode keyboard movements in the same split interpolate
+the caret for about 60 ms and the text for about 100 ms. Key repeats continue
+from the visible position. Near a scroll boundary the cursor can stay on the
+same screen row while the text moves beneath it. Changes of split, large
+jumps, edits, composition and popup menus immediately use Vim’s position.
+Disabling smooth scrolling or GTK animations stops these transitions and
+applies wheel steps directly. Precision devices retain their pixel offsets.
+
 Unsupported native states keep the compatibility renderer and input path.
 No optional IDE chrome is enabled by this change.
 
