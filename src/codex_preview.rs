@@ -20,6 +20,8 @@ pub(crate) enum Action {
     Add,
     Bundle,
     Links,
+    // None exports the whole collection. A slot is zero-based internally.
+    Portable(Option<usize>),
     Check,
     Relocate,
     Prune,
@@ -46,6 +48,8 @@ impl Action {
             'a' => Some(Self::Add),
             'w' => Some(Self::Bundle),
             'l' => Some(Self::Links),
+            '0' => Some(Self::Portable(None)),
+            '1'..='8' => Some(Self::Portable(Some((ch as u8 - b'1') as usize))),
             'i' => Some(Self::Check),
             'n' => Some(Self::Relocate),
             'g' => Some(Self::Prune),
@@ -66,6 +70,7 @@ impl Action {
             Self::Help
                 | Self::Bundle
                 | Self::Links
+                | Self::Portable(_)
                 | Self::Check
                 | Self::Relocate
                 | Self::Prune
@@ -346,6 +351,12 @@ fn panel(row: &str, divider: Option<usize>) -> Option<&str> {
     Some(text.strip_prefix(' ').unwrap_or(text).trim_end_matches(' '))
 }
 
+// The overflow arrow occupies the left margin that panel() normally
+// removes. It shifts header hit-testing but never adds a column of code.
+fn overflow_margin(header: &str) -> usize {
+    usize::from(header.starts_with("‹ "))
+}
+
 // Single clicks still belong to Codex. On a double click, accept only the
 // title inside a closable tab. The first click may have selected a different
 // tab, so verify its displayed name against the path before dispatch.
@@ -413,32 +424,44 @@ fn matches_name(label: &str, path: &Path) -> bool {
         })
 }
 
-fn focused_panel(
-    rows: &[&str],
-    click: Option<(usize, usize)>,
-) -> Option<(Option<usize>, String, Option<String>)> {
-    // The CLI uses at most four hint rows. Don't treat a shortcut
-    // mentioned in the document above an active search as a footer.
-    let first = rows.len().saturating_sub(4);
-    let footer = &rows[first..];
-    let row = footer
+struct FocusedPanel {
+    divider: Option<usize>,
+    header: String,
+    clicked_tab: Option<String>,
+    separator: usize,
+    hints: String,
+}
+
+fn focused_panel(rows: &[&str], click: Option<(usize, usize)>) -> Option<FocusedPanel> {
+    // Codex separates up to four hint rows from the document with a blank
+    // row. Text above that boundary may itself be a copy of the help bar.
+    let row = rows
         .iter()
         .rev()
+        .take(4)
         .find(|row| row.contains("c copy path"))?;
     let divider = row.rsplit_once('│').map(|(left, _)| width(left));
-    let hints = footer
+    let first = rows.len().saturating_sub(5);
+    let bottom = rows[first..]
         .iter()
-        .filter_map(|row| panel(row, divider))
-        .collect::<Vec<_>>()
-        .join(" ");
+        .map(|row| panel(row, divider))
+        .collect::<Option<Vec<_>>>()?;
+    let gap = bottom.iter().rposition(|row| row.is_empty())?;
+    let separator = first + gap;
+    let hints = bottom[gap + 1..].join(" ");
     if !hints.contains("c copy path")
         || !hints.contains("p show path")
         || hints.contains("focus sidebar")
         || hints.contains("hide path")
-        || hints.contains("File changed. Reopen preview.")
-        || !(hints.contains("esc close")
-            || hints.contains("esc clear highlight")
-            || hints.contains("f show in folder"))
+        || hints.contains("esc cancel")
+        || hints.contains("enter/q close")
+        || bottom
+            .iter()
+            .any(|row| row.contains("File changed. Reopen preview."))
+        || !(hints.starts_with("esc close")
+            || hints.starts_with("esc clear highlight")
+            || hints.starts_with("f show in folder")
+            || (hints.starts_with("c copy path") && hints.contains("f show in folder")))
     {
         return None;
     }
@@ -448,20 +471,26 @@ fn focused_panel(
     }
     let mut clicked_tab = None;
     if let Some((0, col)) = click {
-        let offset = divider.map_or(1, |x| x + 2);
+        let offset = divider.map_or(1, |x| x + 2) - overflow_margin(header);
         clicked_tab = Some(tab_at(header, col.checked_sub(offset)?)?.to_owned());
     } else if let Some((line, col)) = click {
         let row = rows.get(line)?;
         let (prefix, _) = row.rsplit_once("o open with…")?;
         let start = width(prefix);
-        if line < first
+        if line <= separator
             || start < divider.unwrap_or(0)
             || !(start..start + width("o open with…")).contains(&col)
         {
             return None;
         }
     }
-    Some((divider, header.to_owned(), clicked_tab))
+    Some(FocusedPanel {
+        divider,
+        header: header.to_owned(),
+        clicked_tab,
+        separator,
+        hints,
+    })
 }
 
 impl Preview {
@@ -490,25 +519,17 @@ impl Preview {
             } => Some((row, col)),
             _ => None,
         };
-        let (divider, header, clicked_tab) = focused_panel(&rows, click)?;
-        let mut highlight = false;
-        let mut end = rows.len();
-        for row in (rows.len().saturating_sub(4)..rows.len()).rev() {
-            let Some(hint) = panel(rows[row], divider) else {
-                continue;
-            };
-            if action == Action::Folder && hint.contains("f show in folder") {
-                return None; // Keep Codex's own desktop portal when advertised.
-            }
-            if hint.starts_with("esc close")
-                || hint.starts_with("esc clear highlight")
-                || hint.starts_with("c copy path")
-            {
-                highlight |= hint.contains("esc clear highlight");
-                end = row;
-            }
+        let FocusedPanel {
+            divider,
+            header,
+            clicked_tab,
+            separator,
+            hints,
+        } = focused_panel(&rows, click)?;
+        if action == Action::Folder && hints.contains("f show in folder") {
+            return None; // Keep Codex's own desktop portal when advertised.
         }
-        let source = rows.get(1..end)?;
+        let source = rows.get(1..separator)?;
         if let Some((line, col)) = gutter_click {
             let (range, _) = gutter(panel(source.get(line - 1)?, divider)?)?;
             if !range.contains(&col.checked_sub(divider.map_or(1, |x| x + 2))?) {
@@ -526,7 +547,7 @@ impl Preview {
                     .map(|row| panel(row, divider).unwrap_or_default().to_owned())
                     .collect()
             },
-            highlight,
+            highlight: hints.contains("esc clear highlight"),
         };
         Some(Self {
             started: Instant::now(),
@@ -751,7 +772,7 @@ mod tests {
             "    │ esc close · c copy path",
             "    │ p show path · o open with…",
         ];
-        let hit = |col| focused_panel(&rows, Some((0, col))).and_then(|r| r.2);
+        let hit = |col| focused_panel(&rows, Some((0, col))).and_then(|r| r.clicked_tab);
         assert_eq!(hit(6).as_deref(), Some("文 档.rs"));
         assert_eq!(hit(15), None); // ×
         assert_eq!(hit(17).as_deref(), Some("app…TSX"));
@@ -765,12 +786,17 @@ mod tests {
     }
 
     #[test]
-    fn collection_gestures_are_lowercase_and_require_a_live_selection_for_add() {
+    fn collection_gestures_require_a_live_selection_only_for_add() {
         let mut collection = Collection::default();
+        assert_eq!(Action::key('9'), None);
+        assert_eq!(Action::key('１'), None);
         for (key, action) in [
             ('a', Action::Add),
             ('w', Action::Bundle),
             ('l', Action::Links),
+            ('0', Action::Portable(None)),
+            ('1', Action::Portable(Some(0))),
+            ('8', Action::Portable(Some(7))),
             ('i', Action::Check),
             ('n', Action::Relocate),
             ('g', Action::Prune),
@@ -778,7 +804,9 @@ mod tests {
             ('z', Action::Clear),
         ] {
             assert_eq!(Action::key(key), Some(action));
-            assert_eq!(Action::key(key.to_ascii_uppercase()), None);
+            if key.is_ascii_alphabetic() {
+                assert_eq!(Action::key(key.to_ascii_uppercase()), None);
+            }
             let mut preview = Preview {
                 started: Instant::now(),
                 child: -1,
@@ -818,6 +846,37 @@ mod tests {
         rows[4] = " File changed. Reopen preview.";
         rows[5] = " f show in folder · c copy path · p show path";
         assert!(focused_panel(&rows, None).is_none());
+    }
+
+    #[test]
+    fn a_document_mentioning_shortcuts_cannot_claim_search_selection_or_input() {
+        let mut rows = [
+            "会话│ demo.rs ×",
+            "    │ 20 esc close · c copy path · p show path    ↓",
+            "    │",
+            "    │ Find:",
+            "    │ Type to find · full transcript · esc cancel",
+        ];
+        assert!(focused_panel(&rows, None).is_none());
+        rows[3] = "    │";
+        for last in [
+            "    │ v mark · enter/q close",
+            "    │ ^x s focus sidebar",
+            "    │ Find: esc close · c copy path · p show path",
+        ] {
+            rows[4] = last;
+            assert!(focused_panel(&rows, None).is_none());
+        }
+        rows[3] = "    │ esc clear highlight";
+        rows[4] = "    │ c copy path …";
+        assert!(focused_panel(&rows, None).is_none());
+        rows[4] = "    │ c copy path · p show path …";
+        let preview = focused_panel(&rows, None).unwrap();
+        assert_eq!(preview.separator, 2);
+        assert_eq!(
+            preview.hints,
+            "esc clear highlight c copy path · p show path …"
+        );
     }
 
     #[test]
@@ -997,6 +1056,17 @@ mod tests {
 
     #[test]
     fn overflow_and_duplicate_tabs_keep_their_directory_identity() {
+        let rows = [
+            "    │‹  notes.md ×   pla….txt ×     +  ›",
+            "    │",
+            "    │ esc close · c copy path",
+            "    │ p show path · ↑/↓ read · f3 find …",
+        ];
+        let hit = |col| focused_panel(&rows, Some((0, col))).and_then(|r| r.clicked_tab);
+        assert_eq!(hit(7), None);
+        assert_eq!(hit(8).as_deref(), Some("notes.md"));
+        assert_eq!(hit(15).as_deref(), Some("notes.md"));
+        assert_eq!(hit(16), None);
         let header = "‹  1:f…ld/g…d ×   2:f…ld/g…d ×    +  ›";
         for col in [0, 1, 2, 13, 14, 15, 34, 37] {
             assert_eq!(tab_at(header, col), None, "col {col}");

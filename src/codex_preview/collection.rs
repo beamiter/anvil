@@ -12,9 +12,9 @@ use std::{
 // only another explicit h advances the guide on this terminal.
 const GUIDE: [&str; 4] = [
     "1/4  h More · x Quote · r Code · y Link · e Edit · o Open · f Folder",
-    "2/4  h More · a Add · i Check · w Copy all · l Links only · u Undo · z Clear",
-    "3/4  h More · n Relocate · g Drop stale · v Actions · t Tree · s Files · b Blame · d Diff",
-    "4/4  h Restart · Ctrl+X c Back to chat, then /agents for Command Center",
+    "2/4  h More · a Add · i Check · w Copy all · l Links · n Relocate · g Drop stale",
+    "3/4  h More · Copy without folders: 0 Merge all · 1–8 One excerpt · u Undo · z Clear",
+    "4/4  v Actions · t Tree · s Files · b Blame · d Diff · Ctrl+X c Chat → /agents",
 ];
 
 const MAX_ITEMS: usize = 8;
@@ -39,11 +39,19 @@ macro_rules! numbered {
 
 const STATUS: [&str; MAX_ITEMS] = numbered!(
     "",
-    "/8 collected · i Check · w Copy all · l Links only · u Remove last"
+    "/8 collected · 0 Copy merged · 1–8 Copy one · w Full paths · h Help"
 );
 const VERIFIED: [&str; MAX_ITEMS] = numbered!(
     "All verified · ",
-    "/8 collected · w Copy all · l Links only"
+    "/8 collected · 0 Copy merged · w Full paths · l Links"
+);
+const DUPLICATE: [&str; MAX_ITEMS] = numbered!(
+    "Already collected as excerpt ",
+    " · Press its number to copy · 0 Merge all"
+);
+const UPDATED: [&str; MAX_ITEMS] = numbered!(
+    "Updated excerpt ",
+    " · Press its number to copy · 0 Merge all"
 );
 const STALE: [&str; MAX_ITEMS] = numbered!(
     "Excerpt ",
@@ -54,6 +62,8 @@ const KEPT: [&str; MAX_ITEMS] = numbered!(
     "/8 left · w Copy all · l Links only"
 );
 const CLEARED: &str = "Collection cleared";
+const NO_SLOT: &str = "No excerpt in that slot. Press i to check the collection.";
+const EXPORT_FAILED: &str = "Could not build Markdown within 64 KiB. Clipboard unchanged.";
 
 // A shell can start several successive Codex processes on the same PTY.
 // Check Linux process start time as well as the reusable process group ID.
@@ -155,6 +165,57 @@ const UNRESOLVED: [&str; MAX_ITEMS] = numbered!(
     ". Nothing moved. Re-add it or press g to drop stale excerpts."
 );
 
+// Keep file order stable, but read each file in source order. Only join
+// overlapping or adjacent selections: a gap may contain unselected text.
+// This is an export projection. Slot numbers, links and undo stay untouched.
+fn portable(items: &[Excerpt], sources: &HashMap<&PathBuf, Option<String>>) -> Option<String> {
+    let mut text = String::new();
+    let mut file_number = 0;
+    for (index, item) in items.iter().enumerate() {
+        let path = &item.path;
+        if items[..index].iter().any(|prior| prior.path == *path) {
+            continue;
+        }
+        file_number += 1;
+        let src = sources.get(path)?.as_deref()?;
+        let mut ranges: Vec<_> = items[index..]
+            .iter()
+            .filter(|entry| entry.path == *path)
+            .map(|entry| entry.lines)
+            .collect();
+        ranges.sort_unstable_by_key(|lines| lines.first);
+        let mut ranges = ranges.into_iter().peekable();
+        // A code span protects Markdown syntax in filenames. The ordinal
+        // distinguishes same-named files without disclosing their parents.
+        let name = path.file_name()?.to_str()?;
+        let ticks = name.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+        let delimiter = "`".repeat(ticks + 1);
+        while let Some(mut span) = ranges.next() {
+            while let Some(next) = ranges.next_if(|next| next.first <= span.last.saturating_add(1))
+            {
+                span.last = span.last.max(next.last);
+            }
+            let code = source::code_lines(src, span)?;
+            let mut label = format!("{name}:{}", span.first);
+            if span.last != span.first {
+                label.push_str(&format!("-{}", span.last));
+            }
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            if items.len() > 1 {
+                text.push_str(&format!("File {file_number} · "));
+            }
+            text.push_str(&format!("{delimiter} {label} {delimiter}\n\n"));
+            text.push_str(&source::fenced_code(&code, path));
+            if text.len() > MAX_BYTES {
+                return None;
+            }
+        }
+    }
+    Some(text)
+}
+
 impl Collection {
     // Stage every replacement before committing. A failed search must not
     // silently change any of the user's references or touch the clipboard.
@@ -226,9 +287,11 @@ impl Collection {
             return Some(Feedback::Notice(GUIDE[page]));
         }
         match preview.action {
-            Action::Bundle | Action::Links | Action::Check | Action::Prune => {
-                Some(self.checked(preview.action))
-            }
+            Action::Bundle
+            | Action::Links
+            | Action::Portable(_)
+            | Action::Check
+            | Action::Prune => Some(self.checked(preview.action)),
             Action::Relocate => Some(self.relocate()),
             Action::Undo => Some(Feedback::Notice(match self.items.pop() {
                 None => EMPTY,
@@ -270,10 +333,10 @@ impl Collection {
         }
         if let Some(index) = previous {
             if self.items[index] == excerpt {
-                return "Already collected. Press w to copy all.";
+                return DUPLICATE[index];
             }
             self.items[index] = excerpt;
-            return "Updated the collected range. Press w to copy all.";
+            return UPDATED[index];
         }
         self.items.push(excerpt);
         STATUS[self.items.len() - 1]
@@ -281,10 +344,21 @@ impl Collection {
 
     // Each gesture sees one snapshot per file, even for nonadjacent ranges.
     // Check again on prune: a file may have recovered since the last warning.
-    fn stale_indices(&self) -> Vec<usize> {
+    fn checked(&mut self, action: Action) -> Feedback {
+        if self.items.is_empty() {
+            return Feedback::Notice(EMPTY);
+        }
+        // A single-slot copy must neither read nor be blocked by other files.
+        let (items, offset) = match action {
+            Action::Portable(Some(index)) => match self.items.get(index) {
+                Some(item) => (std::slice::from_ref(item), index),
+                None => return Feedback::Notice(NO_SLOT),
+            },
+            _ => (self.items.as_slice(), 0),
+        };
         let mut sources = HashMap::new();
         let mut stale = Vec::new();
-        for (index, item) in self.items.iter().enumerate() {
+        for (index, item) in items.iter().enumerate() {
             let file = sources
                 .entry(&item.path)
                 .or_insert_with(|| source::read_source(&item.path));
@@ -294,21 +368,13 @@ impl Collection {
                 .as_ref()
                 != Some(&item.markdown)
             {
+                if action != Action::Prune {
+                    return Feedback::Notice(STALE[offset + index]);
+                }
                 stale.push(index);
             }
         }
-        stale
-    }
-
-    fn checked(&mut self, action: Action) -> Feedback {
-        if self.items.is_empty() {
-            return Feedback::Notice(EMPTY);
-        }
-        let stale = self.stale_indices();
-        if let Some(&first) = stale.first() {
-            if action != Action::Prune {
-                return Feedback::Notice(STALE[first]);
-            }
+        if !stale.is_empty() {
             for index in stale.into_iter().rev() {
                 self.items.remove(index);
             }
@@ -323,6 +389,17 @@ impl Collection {
         // links from path and lines, never by slicing the stored source text.
         let mut text = String::new();
         let message = match action {
+            Action::Portable(slot) => {
+                let Some(text) = portable(items, &sources) else {
+                    return Feedback::Notice(EXPORT_FAILED);
+                };
+                let message = if slot.is_some() {
+                    "Excerpt copied without folder names"
+                } else {
+                    "Merged Markdown copied without folder names"
+                };
+                return Feedback::Copy { text, message };
+            }
             Action::Bundle => {
                 for item in &self.items {
                     if !text.is_empty() {
@@ -360,15 +437,102 @@ mod tests {
     }
 
     fn sample(path: &Path, n: u32) -> Excerpt {
-        let lines = Lines::single(n);
-        let markdown = source::quote(&source::read_source(path).unwrap(), path, lines).unwrap();
+        sample_range(path, n, n)
+    }
+
+    fn sample_range(path: &Path, first: u32, last: u32) -> Excerpt {
+        let lines = Lines { first, last };
+        let src = source::read_source(path).unwrap();
+        let markdown = source::quote(&src, path, lines).unwrap();
         Excerpt {
-            code: source::code_lines(&source::read_source(path).unwrap(), lines).unwrap(),
+            code: source::code_lines(&src, lines).unwrap(),
             job: job(),
             path: path.into(),
             lines,
             markdown,
         }
+    }
+
+    #[test]
+    fn portable_export_joins_only_covered_lines_and_preserves_slots_and_undo_order() {
+        let file = Path::new(file!()).canonicalize().unwrap();
+        let other = file.with_file_name("source.rs");
+        let mut items = Collection::default();
+        for item in [
+            sample_range(&file, 5, 7),
+            sample(&other, 1),
+            sample_range(&file, 1, 3),
+            sample(&file, 2),
+            sample(&file, 9),
+            sample_range(&file, 3, 4),
+        ] {
+            items.add(item);
+        }
+        let full = items.checked(Action::Bundle);
+        let links = items.checked(Action::Links);
+        let Feedback::Copy { text, .. } = items.checked(Action::Portable(None)) else {
+            panic!()
+        };
+        assert_eq!(text, format!(
+            "File 1 · ` collection.rs:1-7 `\n\n{}\n\nFile 1 · ` collection.rs:9 `\n\n{}\n\nFile 2 · ` source.rs:1 `\n\n{}",
+            source::fenced_code(&sample_range(&file, 1, 7).code, &file),
+            source::fenced_code(&sample(&file, 9).code, &file),
+            source::fenced_code(&sample(&other, 1).code, &other),
+        ));
+        assert_eq!(items.checked(Action::Bundle), full);
+        assert_eq!(items.checked(Action::Links), links);
+        assert_eq!(items.items.pop(), Some(sample_range(&file, 3, 4)));
+    }
+
+    #[test]
+    fn portable_slot_checks_only_that_range_and_keeps_its_original_error_number() {
+        let file = Path::new(file!()).canonicalize().unwrap();
+        let mut items = Collection::default();
+        items.add(sample(&file, 1));
+        items.add(sample(&file, 2));
+        items.items[0].path = file.join("unavailable");
+        let all = Action::Portable(None);
+        let second = Action::Portable(Some(1));
+        assert_eq!(items.checked(all), Feedback::Notice(STALE[0]));
+        let Feedback::Copy { text, .. } = items.checked(second) else {
+            panic!()
+        };
+        assert_eq!(
+            text,
+            format!(
+                "` collection.rs:2 `\n\n{}",
+                source::fenced_code(&items.items[1].code, &file)
+            )
+        );
+        items.items[1].markdown.push('!');
+        assert_eq!(items.checked(second), Feedback::Notice(STALE[1]));
+        assert_eq!(
+            items.checked(Action::Portable(Some(7))),
+            Feedback::Notice(NO_SLOT)
+        );
+        assert_eq!(items.items.len(), 2);
+    }
+
+    #[test]
+    fn portable_labels_disambiguate_same_names_and_fence_markdown_without_directories() {
+        let mut one = sample(Path::new(file!()), 1);
+        let mut two = sample(Path::new(file!()), 1);
+        one.path = "/private/a/`[示例]`.rs".into();
+        two.path = "/private/b/`[示例]`.rs".into();
+        let items = [one, two];
+        let mut sources = HashMap::from([
+            (&items[0].path, Some("```".to_string())),
+            (&items[1].path, Some("代码".to_string())),
+        ]);
+        assert_eq!(
+            portable(&items, &sources).unwrap(),
+            concat!(
+                "File 1 · `` `[示例]`.rs:1 ``\n\n````rust\n```\n````\n\n",
+                "File 2 · `` `[示例]`.rs:1 ``\n\n```rust\n代码\n```"
+            )
+        );
+        sources.insert(&items[0].path, Some("x".repeat(MAX_BYTES - 1)));
+        assert!(portable(&items, &sources).is_none());
     }
 
     #[test]
@@ -436,10 +600,10 @@ mod tests {
         let file = Path::new(file!()).canonicalize().unwrap();
         let other = file.with_file_name("source.rs");
         let mut items = Collection::default();
-        items.add(sample(&file, 2));
+        assert_eq!(items.add(sample(&file, 2)), STATUS[0]);
         items.add(sample(&other, 1));
         items.add(sample(&file, 1));
-        items.add(sample(&file, 2));
+        assert_eq!(items.add(sample(&file, 2)), DUPLICATE[0]);
         let expected = [
             sample(&file, 2).markdown,
             sample(&other, 1).markdown,
@@ -456,7 +620,7 @@ mod tests {
         // that same range refreshes its slot without losing the others.
         items.items[0].markdown.push('!');
         assert_eq!(items.checked(Action::Bundle), Feedback::Notice(STALE[0]));
-        items.add(sample(&file, 2));
+        assert_eq!(items.add(sample(&file, 2)), UPDATED[0]);
         let Feedback::Copy { text, .. } = items.checked(Action::Bundle) else {
             panic!()
         };

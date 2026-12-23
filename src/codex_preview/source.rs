@@ -24,6 +24,8 @@ struct Row {
 pub(super) struct Location {
     rows: Vec<Row>,
     clipped: bool,
+    // Only present for an unnumbered viewport without a highlight.
+    top_width: Option<usize>,
 }
 
 impl Preview {
@@ -59,7 +61,22 @@ impl Preview {
             return true;
         }
         let copy = matches!(self.action, Action::Quote | Action::Raw | Action::Add);
-        let mut selected = Location::default();
+        // The 0.179 reader hides the gutter at 40 + digit count cells or
+        // fewer (up to 10,000 lines). Without either selection cue, only
+        // consider the top of a narrow file, never a scrolled fragment.
+        let width = super::width(&self.header) - super::overflow_margin(&self.header);
+        let unmarked_top = copy
+            && !highlight
+            && self.header.ends_with('›')
+            && width <= 45
+            && !rows
+                .iter()
+                .enumerate()
+                .any(|(i, s)| number(i + 1, s).is_some());
+        let mut selected = Location {
+            top_width: unmarked_top.then_some(width),
+            ..Location::default()
+        };
         let mut first_number = None;
         let mut top_fragment = None;
         let mut indent = 0;
@@ -74,7 +91,7 @@ impl Preview {
             // arrow elsewhere (for example in a comment) belongs to the source.
             let rail = source.ends_with(['↑', '↓'])
                 && self.header.ends_with('›')
-                && super::width(&text) == super::width(&self.header) + 1;
+                && super::width(&text) == width + 1;
             // The first painted row may be a continuation. Prefer the
             // next complete numbered line to a guess from that fragment.
             first_number = first_number.or(line);
@@ -90,9 +107,14 @@ impl Preview {
                 }
                 continue;
             }
-            // Without a highlight, quote only a numbered viewport. Ignore
-            // the partial leading wrap and empty space below the last line.
-            if !highlight && line.is_none() && (selected.rows.is_empty() || source.is_empty()) {
+            // In a numbered viewport, skip an initial wrap and empty
+            // space below the last line. Without numbers, keep blank
+            // source lines until we can distinguish them from padding.
+            if !highlight
+                && !unmarked_top
+                && line.is_none()
+                && (selected.rows.is_empty() || source.is_empty())
+            {
                 continue;
             }
             if selected.rows.len() == MAX_ROWS {
@@ -117,6 +139,18 @@ impl Preview {
                 line,
                 marker,
             });
+        }
+        if unmarked_top {
+            while selected.rows.last().is_some_and(|row| row.text.is_empty()) {
+                selected.rows.pop();
+            }
+            let nonblank = selected
+                .rows
+                .iter()
+                .filter(|row| !row.text.trim().is_empty());
+            if top_fragment.is_some() || nonblank.count() < 2 {
+                return true;
+            }
         }
         self.location = if !selected.rows.is_empty() {
             Some(selected)
@@ -174,7 +208,7 @@ impl Location {
                 text: String::new(),
                 marker: None,
             }],
-            clipped: false,
+            ..Self::default()
         }
     }
 
@@ -185,7 +219,7 @@ impl Location {
                 text: text.to_owned(),
                 marker: None,
             }],
-            clipped: false,
+            ..Self::default()
         }
     }
 
@@ -269,7 +303,9 @@ impl Location {
             }
             starts.next();
         }
-        hit
+        // A stale or rendered preview can accidentally match farther
+        // down the file. Even a unique match must start at the top.
+        hit.filter(|found| self.top_width.is_none() || found.lines.first == 1)
     }
 
     fn match_at<'a>(&self, mut lines: impl Iterator<Item = &'a str>, first: u32) -> Option<Match> {
@@ -296,7 +332,7 @@ impl Location {
                 return None;
             }
             let offset = line.len() - rest.len();
-            let (tail, cursor) = consume(rest, row)?;
+            let (tail, cursor) = consume(rest, row, self.top_width)?;
             if last == first {
                 if let Some(byte) = cursor {
                     column = Some(offset + byte + 1);
@@ -364,15 +400,23 @@ pub(super) fn quote(source: &str, path: &Path, lines: Lines) -> Option<String> {
 
 pub(super) fn format_quote(code: &str, path: &Path, lines: Lines) -> Option<String> {
     let link = reference(path, Some(lines))?;
+    Some(format!("{link}\n\n{}", fenced_code(code, path)))
+}
+
+pub(super) fn fenced_code(code: &str, path: &Path) -> String {
     let language = language(path);
     let ticks = code.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
     let fence = "`".repeat(3.max(ticks + 1));
-    Some(format!("{link}\n\n{fence}{language}\n{code}{fence}"))
+    format!("{fence}{language}\n{code}{fence}")
 }
 
 // Compare a visual row, accounting for tab expansion, trimmed padding and
 // whitespace dropped at a wrap. Never compare just a substring of the last line.
-fn consume<'a>(source: &'a str, row: &Row) -> Option<(&'a str, Option<usize>)> {
+fn consume<'a>(
+    source: &'a str,
+    row: &Row,
+    top_width: Option<usize>,
+) -> Option<(&'a str, Option<usize>)> {
     let mut rest = source;
     let mut painted = row.text.as_str();
     let mut x = 0;
@@ -392,7 +436,36 @@ fn consume<'a>(source: &'a str, row: &Row) -> Option<(&'a str, Option<usize>)> {
         }
         rest = &rest[ch.len_utf8()..];
     }
-    Some((rest.trim_start_matches([' ', '\t']), cursor))
+    let tail = rest.trim_start_matches([' ', '\t']);
+    if let Some(width) = top_width {
+        if x > width {
+            return None;
+        }
+        // With no line numbers or highlight, every proposed continuation
+        // must explain the actual screen break. A long line alone is not
+        // evidence: an edit may have joined two previously separate lines.
+        if !tail.is_empty() {
+            if rest.len() == tail.len() {
+                // Inside a word, even the next character cannot fit.
+                x += cached_char_width(tail.chars().next()?);
+            } else {
+                // At whitespace, the next word must overflow this row.
+                for ch in rest[..rest.len() - tail.len()].chars() {
+                    x += if ch == '\t' { 8 - x % 8 } else { 1 };
+                }
+                for ch in tail.chars().take_while(|ch| !matches!(ch, ' ' | '\t')) {
+                    if x > width {
+                        break;
+                    }
+                    x += cached_char_width(ch);
+                }
+            }
+            if x <= width {
+                return None;
+            }
+        }
+    }
+    Some((tail, cursor))
 }
 
 fn language(path: &Path) -> String {
@@ -649,6 +722,107 @@ mod tests {
             Lines { first: 2, last: 3 }
         );
         assert!(loc.verify("clipped\ntwo\nthree↑ unseen").is_none());
+    }
+
+    #[test]
+    fn narrow_unmarked_viewport_recovers_wrapping_tabs_and_blank_lines() {
+        let bottom = format!("{:<22}↓", "}");
+        let rows = [
+            "fn demo() {",
+            "        let msg =",
+            "\"你好\";",
+            "",
+            &bottom,
+            "",
+        ];
+        let source = "fn demo() {\r\n\tlet msg = \"你好\";\r\n\r\n}\r\n// below";
+        let path = Path::new("/src/main.rs");
+        let lines = Lines { first: 1, last: 4 };
+        for action in [Action::Raw, Action::Quote, Action::Add] {
+            let mut p = preview(action, &rows, false);
+            assert!(p.capture(|_, _| Some((false, false, false))));
+            let loc = p.location.unwrap();
+            assert_eq!(loc.selected(source), Some(lines));
+            if action != Action::Add {
+                let Target::Copy { text, .. } = loc.payload(source, path, action).unwrap() else {
+                    panic!()
+                };
+                if action == Action::Raw {
+                    assert_eq!(text, "fn demo() {\n\tlet msg = \"你好\";\n\n}");
+                } else {
+                    assert_eq!(text, quote(source, path, lines).unwrap());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_unmarked_viewport_requires_a_unique_complete_top_match() {
+        let capture = |rows: &[&str]| {
+            let mut p = preview(Action::Raw, rows, false);
+            assert!(p.capture(|_, _| Some((false, false, false))));
+            p.location
+        };
+        assert!(capture(&["", ""]).is_none());
+        assert!(capture(&["one", "", ""]).is_none());
+        let top = format!("{:<22}↑", "one");
+        assert!(capture(&[&top, "two"]).is_none());
+        let loc = capture(&["one", "two", "", ""]).unwrap();
+        assert_eq!(
+            loc.selected("one\ntwo\n"),
+            Some(Lines { first: 1, last: 2 })
+        );
+        for source in [
+            "one\ntwo unseen",
+            "changed\none\ntwo",
+            "one\ntwo\none\ntwo",
+            "one\n**two**",
+            "one\n\ntwo",
+            "one two",
+            "one\ttwo",
+        ] {
+            assert!(loc
+                .payload(source, Path::new("/src/main.md"), Action::Raw)
+                .is_none());
+        }
+        let rows = vec!["one"; MAX_ROWS + 1];
+        assert!(capture(&rows)
+            .unwrap()
+            .selected(&"one\n".repeat(MAX_ROWS + 1))
+            .is_none());
+    }
+
+    #[test]
+    fn an_unmarked_wrap_must_break_at_the_observed_cell() {
+        let check = |rows: &[&str], source: &str| {
+            let mut p = preview(Action::Raw, rows, false);
+            p.header = "‹  spl….txt ×   wra….txt ×     +  ›".into();
+            assert!(p.capture(|_, _| Some((false, false, false))));
+            p.location.unwrap().selected(source)
+        };
+        let a = "A".repeat(10);
+        let b = "B".repeat(30);
+        let joined = format!("{a}{b}");
+        assert_eq!(check(&[&a, &b], &joined), None);
+        assert_eq!(
+            check(&[&a, &b], &format!("{a}\n{b}")),
+            Some(Lines { first: 1, last: 2 })
+        );
+        let (left, right) = joined.split_at(34);
+        assert_eq!(check(&[left, right], &joined), Some(Lines::single(1)));
+        let wide = "字".repeat(3);
+        let prefix = "a".repeat(33);
+        assert_eq!(
+            check(&[&prefix, &wide], &format!("{prefix}{wide}")),
+            Some(Lines::single(1))
+        );
+        assert_eq!(
+            check(
+                &["first", "short enough", "and more after this"],
+                "first short enough and more after this"
+            ),
+            None
+        );
     }
 
     #[test]
