@@ -35,6 +35,32 @@ struct PresentedFrame {
     cursor: Option<Vim9PixelRect>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScrollSource {
+    Discrete,
+    Smooth,
+    WaylandTouchpad(u32),
+}
+
+// Use the device timestamp when callbacks have queued behind a busy GTK
+// frame. Event times wrap every 2^32 ms. A compositor with a different clock
+// origin falls back to dispatch time. Never rewind a sampled animation.
+fn touchpad_time(
+    event_ms: u32,
+    dispatch_ms: u32,
+    now: std::time::Instant,
+    floor: Option<std::time::Instant>,
+) -> std::time::Instant {
+    let age = dispatch_ms.wrapping_sub(event_ms);
+    if event_ms == 0 || age > 120 {
+        return now;
+    }
+    let sampled = now
+        .checked_sub(std::time::Duration::from_millis(u64::from(age)))
+        .unwrap_or(now);
+    floor.map_or(sampled, |last| sampled.max(last).min(now))
+}
+
 #[derive(Clone, Copy)]
 enum CompletionGesture {
     Click(i32),
@@ -110,7 +136,10 @@ impl DragEdge {
             .get(&window.window)
             .copied()
             .unwrap_or_default();
-        let rows = (direction * offset / metrics.line_height).max(0.0).ceil();
+        // A fast flick can leave multiple whole rows translated while
+        // Vim is responding. On reversal, reveal the next row of *that*
+        // image before reaching into the opposite margin.
+        let rows = (direction * offset / metrics.line_height).ceil();
         let view = Vim9Viewport::new(
             &shown.frame,
             window.window,
@@ -350,11 +379,12 @@ struct Navigation {
     started: f64,
     dx: f32,
     dy: f32,
+    dw: f32,
     scroll: f32,
 }
 
 impl Navigation {
-    fn sample(self, now: f64) -> (f32, f32, f32) {
+    fn sample(self, now: f64) -> (f32, f32, f32, f32) {
         let elapsed = (now - self.started).max(0.0);
         let ease = |seconds: f64| (1.0 - elapsed / seconds).max(0.0).powi(3) as f32;
         let cursor = ease(0.060);
@@ -370,12 +400,13 @@ impl Navigation {
                     cursor
                 },
             self.scroll * scroll,
+            self.dw * cursor,
         )
     }
 
     fn active(self, now: f64) -> bool {
-        let (x, y, scroll) = self.sample(now);
-        x.abs().max(y.abs()).max(scroll.abs()) >= 0.05
+        let (x, y, scroll, width) = self.sample(now);
+        x.abs().max(y.abs()).max(scroll.abs()).max(width.abs()) >= 0.05
     }
 
     fn between(
@@ -399,7 +430,6 @@ impl Navigation {
             || previous.columns != next.columns
             || previous.default_style != next.default_style
             || previous.cursor.appearance != next.cursor.appearance
-            || previous.cursor.width != next.cursor.width
             || previous.cursor.row.abs_diff(next.cursor.row) > 3
             || previous.cursor.column.abs_diff(next.cursor.column) > 12
             || !previous
@@ -430,11 +460,14 @@ impl Navigation {
         }
         let start = metrics.cursor_rect(&previous.cursor)?;
         let end = metrics.cursor_rect(&next.cursor)?;
-        let (x, y, scroll) = motion.map_or((0.0, 0.0, 0.0), |m| m.sample(now));
+        let (x, y, scroll, width) = motion.map_or((0.0, 0.0, 0.0, 0.0), |m| m.sample(now));
         let travel = Self {
             started: now,
             dx: x + start.x - end.x,
             dy: y + start.y - end.y,
+            // Crossing between ASCII and CJK should grow/shrink the same
+            // moving block, including on rapid direction changes.
+            dw: width + start.width - end.width,
             scroll: scroll + shift as f32 * metrics.line_height,
         };
         // A missing margin must snap. Never expose a blank edge or accept a
@@ -566,6 +599,7 @@ mod imp {
         pub(super) state: RefCell<PaintState>,
         pub(super) layouts: RefCell<LayoutCache>,
         pub(super) layout_context_serial: Cell<u32>,
+        pub(super) render_scale: Cell<f32>,
         pub(super) text_scene: RefCell<Option<TextScene>>,
         pub(super) overlay_scene: RefCell<Option<OverlayScene>>,
         pub(super) motions: RefCell<HashMap<i64, WindowMotion>>,
@@ -573,6 +607,8 @@ mod imp {
         pub(super) pointer: Cell<Option<(f64, f64)>>,
         pub(super) pixels: RefCell<HashMap<i64, Vim9PixelScroll>>,
         pub(super) pixel_enabled: Cell<bool>,
+        pub(super) touchpad_window: Cell<Option<i64>>,
+        pub(super) scroll_clock: Cell<Option<std::time::Instant>>,
         pub(super) keyboard_at: Cell<Option<f64>>,
         pub(super) navigation: Cell<Option<Navigation>>,
         pub(super) wheel_animation: Cell<bool>,
@@ -704,12 +740,47 @@ mod imp {
             for window in &frame.windows {
                 let offset = surface.presentation_offset(&state, frame, window.window);
                 for (rect, color) in
-                    window.indent_guide_rects(metrics, offset, surface.scale_factor() as f32)
+                    window.indent_guide_rects(metrics, offset, surface.render_scale())
                 {
                     snapshot.append_color(&rgb(color), &graphene_rect(rect));
                 }
             }
             let cursor = surface.projected_cursor();
+            let mut ime_cursor = cursor;
+            // Cursor and composition are transient layers over the retained
+            // buffer scene, and never invalidate unchanged shaped text.
+            for region in frame.paint_views() {
+                let view = view_rectangle(region, metrics);
+                snapshot.push_clip(&view);
+                if frame.cursor.visible && region.contains(frame.cursor.row, frame.cursor.column) {
+                    let Some(cursor) = cursor.map(graphene_rect) else {
+                        snapshot.pop();
+                        continue;
+                    };
+                    let (foreground, _, _) = colors(
+                        window_normal_style(frame, frame.window),
+                        &frame.default_style,
+                    );
+                    if let Some(preedit) = state.preedit.as_ref() {
+                        ime_cursor =
+                            paint_preedit(&surface, snapshot, &state, preedit, &cursor, &view);
+                    } else if state.cursor_on {
+                        if frame.cursor.appearance.is_some() {
+                            paint_native_cursor(
+                                &surface,
+                                snapshot,
+                                &state,
+                                frame,
+                                &cursor,
+                                &self.layouts.borrow(),
+                            );
+                        } else {
+                            paint_cursor(snapshot, &cursor, foreground, &frame.mode, state.focused);
+                        }
+                    }
+                }
+                snapshot.pop();
+            }
             *self.presented.borrow_mut() = Some(PresentedFrame {
                 frame: frame.clone(),
                 metrics,
@@ -730,42 +801,8 @@ mod imp {
                     .copied()
                     .chain(keyboard_scroll.then_some(frame.window))
                     .collect(),
-                cursor,
+                cursor: ime_cursor,
             });
-            // Cursor and composition are transient layers over the retained
-            // buffer scene, and never invalidate unchanged shaped text.
-            for region in frame.paint_views() {
-                let view = view_rectangle(region, metrics);
-                snapshot.push_clip(&view);
-                if frame.cursor.visible && region.contains(frame.cursor.row, frame.cursor.column) {
-                    let Some(cursor) = cursor.map(graphene_rect) else {
-                        snapshot.pop();
-                        continue;
-                    };
-                    let (foreground, _, _) = colors(
-                        window_normal_style(frame, frame.window),
-                        &frame.default_style,
-                    );
-                    if state.cursor_on {
-                        if frame.cursor.appearance.is_some() {
-                            paint_native_cursor(
-                                &surface,
-                                snapshot,
-                                &state,
-                                frame,
-                                &cursor,
-                                &self.layouts.borrow(),
-                            );
-                        } else {
-                            paint_cursor(snapshot, &cursor, foreground, &frame.mode, state.focused);
-                        }
-                    }
-                    if let Some(preedit) = state.preedit.as_ref() {
-                        paint_preedit(&surface, snapshot, &state, preedit, &cursor, &view);
-                    }
-                }
-                snapshot.pop();
-            }
             paint_active_split(&surface, snapshot, &state, frame);
             paint_retained_overlays(
                 &surface,
@@ -820,7 +857,7 @@ fn paint_active_split(
         });
     let mut color = rgb(accent);
     color.set_alpha(if state.focused { 0.60 } else { 0.24 });
-    let edge = (1.0 / surface.scale_factor().max(1) as f32)
+    let edge = (1.0 / surface.render_scale())
         .min(view.width() * 0.5)
         .min(view.height() * 0.5);
     // Overlay only the inside edge of the active text viewport. Its position
@@ -1245,7 +1282,7 @@ fn paint_popup(
     if card {
         let mut border = rgb(foreground);
         border.set_alpha(0.20);
-        let pixel = 1.0 / surface.scale_factor().max(1) as f32;
+        let pixel = 1.0 / surface.render_scale();
         snapshot.append_border(&rounded, &[pixel; 4], &[border; 4]);
     }
     snapshot.pop();
@@ -1335,7 +1372,7 @@ fn paint_completion(
             layouts,
         );
     }
-    let edge = (1.0 / surface.scale_factor().max(1) as f32)
+    let edge = (1.0 / surface.render_scale())
         .min(view.width() * 0.5)
         .min(view.height() * 0.5);
     let mut border = rgb(foreground);
@@ -1574,6 +1611,7 @@ fn paint_native_cursor(
     if moving {
         full_cell.x = cell.x();
         full_cell.y = cell.y();
+        full_cell.width = cell.width();
     }
     snapshot.push_clip(cell);
     if !state.focused {
@@ -1584,7 +1622,7 @@ fn paint_native_cursor(
     let caret = graphene_rect(appearance.paint_rect(
         full_cell,
         state.metrics.cell_width,
-        surface.scale_factor() as f32,
+        surface.render_scale(),
     ));
     snapshot.append_color(&rgb(bg), &caret);
     snapshot.push_clip(&caret);
@@ -1685,18 +1723,30 @@ fn paint_preedit(
     preedit: &Preedit,
     cursor: &gtk::graphene::Rect,
     view: &gtk::graphene::Rect,
-) {
-    let Some(frame) = state.frame.as_ref() else {
-        return;
-    };
+) -> Option<Vim9PixelRect> {
+    let frame = state.frame.as_ref()?;
     let layout = surface.create_pango_layout(Some(&preedit.text));
     layout.set_font_description(Some(&state.font));
     layout.set_attributes(Some(&preedit.attributes));
     layout.set_single_paragraph_mode(true);
+    // GTK gives a character offset. Pango needs a UTF-8 byte index,
+    // including for preedit strings mixing pinyin, Hanzi and combining marks.
+    let byte = preedit
+        .text
+        .char_indices()
+        .nth(preedit.cursor.max(0) as usize)
+        .map_or(preedit.text.len(), |(byte, _)| byte);
+    let (strong, _) = layout.cursor_pos(byte.min(i32::MAX as usize) as i32);
+    let advance = strong.x() as f32 / pango::SCALE as f32;
+    let stroke = surface.render_scale().recip().min(view.width());
     let (width, _) = layout.pixel_size();
+    let right = view.x() + view.width();
+    // Keep the insertion bar in the split even for a long preedit string.
     let x = cursor
         .x()
-        .min((view.x() + view.width() - width as f32 - 4.0).max(view.x()));
+        .min((right - width as f32 - 4.0).max(view.x()))
+        .min(right - stroke - advance)
+        .max(view.x() - advance);
     let y =
         cursor.y() + row_baseline(surface, state) - layout.baseline() as f32 / pango::SCALE as f32;
     let (foreground, background, _) = colors(
@@ -1720,17 +1770,14 @@ fn paint_preedit(
             1.0,
         ),
     );
-    let byte = preedit
-        .text
-        .char_indices()
-        .nth(preedit.cursor.max(0) as usize)
-        .map_or(preedit.text.len(), |(byte, _)| byte);
-    let position = layout.index_to_pos(byte.min(i32::MAX as usize) as i32);
-    let caret_x = x + position.x() as f32 / pango::SCALE as f32;
-    snapshot.append_color(
-        &rgb(foreground),
-        &gtk::graphene::Rect::new(caret_x, cursor.y(), 1.0, state.metrics.line_height),
-    );
+    let caret = Vim9PixelRect {
+        x: x + advance,
+        y: cursor.y(),
+        width: stroke,
+        height: state.metrics.line_height,
+    };
+    snapshot.append_color(&rgb(foreground), &graphene_rect(caret));
+    Some(caret)
 }
 
 impl BufferSurface {
@@ -1751,19 +1798,42 @@ impl BufferSurface {
             surface.imp().pointer.set(None);
             surface.imp().presented.borrow_mut().take();
         });
-        surface.connect_scale_factor_notify(|surface| {
-            // Cached layouts belong to the widget's Pango context. Retire
-            // them when it moves between monitors with different DPI.
-            surface.cancel_scroll();
-            surface.imp().layouts.borrow_mut().clear();
-            surface.imp().text_scene.borrow_mut().take();
-            surface.imp().overlay_scene.borrow_mut().take();
-            surface.queue_draw();
-        });
+        surface.connect_scale_factor_notify(Self::update_render_scale);
         surface.update_property(&[gtk::accessible::Property::Label(
             "Native Vim buffer rendering",
         )]);
         surface
+    }
+
+    fn render_scale(&self) -> f32 {
+        let scale = self.imp().render_scale.get();
+        if scale > 0.0 {
+            scale
+        } else {
+            self.scale_factor().max(1) as f32
+        }
+    }
+
+    fn update_render_scale(&self) {
+        // A transition from 125% to 150% need not change the integer
+        // widget scale. GDK reports the actual fractional surface scale.
+        // Apply it only to physical strokes, never to pointer/IM coordinates.
+        let scale = self
+            .native()
+            .and_then(|native| native.surface())
+            .map_or_else(
+                || self.scale_factor() as f32,
+                |surface| surface.scale() as f32,
+            );
+        if self.imp().render_scale.replace(scale) == scale {
+            return;
+        }
+        self.cancel_scroll();
+        self.imp().presented.borrow_mut().take();
+        self.imp().layouts.borrow_mut().clear();
+        self.imp().text_scene.borrow_mut().take();
+        self.imp().overlay_scene.borrow_mut().take();
+        self.queue_draw();
     }
 
     fn set_font(&self, font: &pango::FontDescription) {
@@ -1885,11 +1955,15 @@ impl BufferSurface {
             .get(&frame.window)
             .copied()
             .unwrap_or_default();
-        if offset.abs() > 0.0 && offset.abs() < state.metrics.line_height {
+        // A flick may still have a whole sampled row on screen while
+        // Vim acknowledges it. Keep the same short-travel limit as the
+        // subsequent keyboard animation.
+        if offset.abs() > 0.0 && offset.abs() <= 3.0 * state.metrics.line_height {
             imp.navigation.set(Some(Navigation {
                 started: now,
                 dx: 0.0,
                 dy: offset,
+                dw: 0.0,
                 scroll: offset,
             }));
         }
@@ -1943,7 +2017,36 @@ impl BufferSurface {
         self.cancel_wheel();
     }
 
+    fn sample_touchpad_time(&self, event_ms: u32) -> std::time::Instant {
+        let time = touchpad_time(
+            event_ms,
+            (glib::monotonic_time() / 1_000) as u32,
+            std::time::Instant::now(),
+            self.imp().scroll_clock.get(),
+        );
+        self.imp().scroll_clock.set(Some(time));
+        time
+    }
+
+    fn stop_touchpad(&self) {
+        if let Some(id) = self.imp().touchpad_window.take() {
+            if let Some(scroll) = self.imp().pixels.borrow_mut().get_mut(&id) {
+                scroll.cancel_touchpad();
+            }
+        }
+    }
+
+    fn release_touchpad(&self, now: std::time::Instant) {
+        let imp = self.imp();
+        if let Some(id) = imp.touchpad_window.get() {
+            if let Some(scroll) = imp.pixels.borrow_mut().get_mut(&id) {
+                scroll.release_touchpad(now);
+            }
+        }
+    }
+
     pub(super) fn cancel_wheel(&self) {
+        self.imp().touchpad_window.set(None);
         self.imp().pixels.borrow_mut().clear();
         self.imp().source_gesture.borrow_mut().take();
         self.imp().motions.borrow_mut().clear();
@@ -2103,7 +2206,7 @@ impl BufferSurface {
     }
 
     pub(super) fn enqueue_scroll(&self, x: f64, y: f64, dy: f64, unit: gdk::ScrollUnit) -> bool {
-        self.enqueue_scroll_input(x, y, dy, unit, false)
+        self.enqueue_scroll_input(x, y, dy, unit, ScrollSource::Discrete)
     }
 
     fn enqueue_scroll_input(
@@ -2112,7 +2215,7 @@ impl BufferSurface {
         y: f64,
         dy: f64,
         unit: gdk::ScrollUnit,
-        smooth_event: bool,
+        source: ScrollSource,
     ) -> bool {
         self.cancel_navigation();
         if self.overlays_visible() {
@@ -2160,7 +2263,22 @@ impl BufferSurface {
         };
         // X11 touchpad valuators use smooth wheel units. Preserve their
         // supplied fractional distance and momentum just like surface pixels.
-        let precision = smooth_event || unit == gdk::ScrollUnit::Surface || dy.fract() != 0.0;
+        let precision = source != ScrollSource::Discrete
+            || unit == gdk::ScrollUnit::Surface
+            || dy.fract() != 0.0;
+        let finger = match source {
+            ScrollSource::WaylandTouchpad(time)
+                if unit == gdk::ScrollUnit::Surface
+                    && self.imp().wheel_animation.get()
+                    && state.focused =>
+            {
+                Some(time)
+            }
+            _ => None,
+        };
+        if finger.is_none() || self.imp().touchpad_window.get() != Some(window.window) {
+            self.stop_touchpad();
+        }
         let mut input = self.imp().scroll_input.borrow_mut();
         if self.imp().source_gesture.borrow().is_some() {
             return true;
@@ -2181,7 +2299,10 @@ impl BufferSurface {
                 }
             };
             let direct = precision || !self.imp().wheel_animation.get();
-            if direct {
+            if let Some(event_ms) = finger {
+                self.imp().touchpad_window.set(Some(window.window));
+                scroll.push_touchpad(lines, self.sample_touchpad_time(event_ms));
+            } else if direct {
                 scroll.push(lines);
             } else {
                 scroll.push_wheel(lines);
@@ -2238,9 +2359,10 @@ impl BufferSurface {
         }
         let mut cursor = state.metrics.cursor_rect(&frame.cursor)?;
         if let Some(travel) = self.imp().navigation.get() {
-            let (dx, dy, _) = travel.sample(state.time);
+            let (dx, dy, _, dw) = travel.sample(state.time);
             cursor.x += dx;
             cursor.y += dy;
+            cursor.width += dw;
             return Some(cursor);
         }
         cursor.y += offset;
@@ -2258,6 +2380,7 @@ impl BufferSurface {
         if state.metrics != presented.metrics
             || current.window != presented.frame.window
             || current.buffer != presented.frame.buffer
+            || current.view != presented.frame.view
         {
             return None;
         }
@@ -2512,8 +2635,9 @@ impl BufferSurface {
             scroll.stop_animation();
         }
         // Button capture at the workbench root may already have retired
-        // pending input. Preserve a presented sub-row offset as the visual
-        // origin of selection, without submitting any new scroll operation.
+        // pending input. While waiting for Vim, a fling can expose several
+        // sampled rows. Freeze the whole submitted image through the press,
+        // including the fractional part, without resuming the fling.
         if pixels.contains_key(&id) {
             return;
         }
@@ -2527,7 +2651,6 @@ impl BufferSurface {
         };
         let offset = shown.offsets.get(&id).copied().unwrap_or_default();
         if offset == 0.0
-            || offset.abs() >= state.metrics.line_height
             || !shown
                 .frame
                 .windows
@@ -2559,6 +2682,7 @@ impl BufferSurface {
             return true;
         };
         self.imp().gesture_sequence.set(gesture);
+        self.stop_touchpad();
         self.freeze_drag_offset(position.window);
         *self.imp().source_gesture.borrow_mut() = Some(SourceGesture {
             gesture,
@@ -2672,6 +2796,7 @@ impl BufferSurface {
             .take()
             .filter(|key| glib::monotonic_time() as f64 / 1_000_000.0 - key.started < 0.200);
         let Some(frame) = next.as_ref() else {
+            self.imp().touchpad_window.set(None);
             self.imp().pixels.borrow_mut().clear();
             self.imp().source_gesture.borrow_mut().take();
             // Keep last-image ownership until GTK actually clears/replaces
@@ -2721,6 +2846,17 @@ impl BufferSurface {
                             .any(|(a, b)| a.window != b.window || a.view != b.view)
                 })
         };
+        if self.imp().touchpad_window.get().is_some_and(|id| {
+            !enabled
+                || changed_geometry
+                || !matches!(frame.mode.as_str(), "n" | "i")
+                || !frame
+                    .windows
+                    .iter()
+                    .any(|w| w.window == id && w.native_scroll)
+        }) {
+            self.stop_touchpad();
+        }
         let mut pointer = self.imp().source_gesture.borrow_mut();
         if !enabled
             || changed_geometry
@@ -2830,6 +2966,17 @@ impl BufferSurface {
                         }
                     }
                 } else if gesture.released {
+                    // A click without a drag can return directly to Normal
+                    // mode. Discard whole-row motion frozen for hit testing
+                    // instead of sending it as a new scroll after release.
+                    if frame.mode == "n"
+                        && pixels
+                            .get(&gesture.last.window)
+                            .is_some_and(|scroll| scroll.command().is_some())
+                    {
+                        pixels.remove(&gesture.last.window);
+                        self.queue_draw();
+                    }
                     *pointer = None;
                 }
             }
@@ -3129,6 +3276,39 @@ impl NativeBuffer {
         let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
         scroll.set_name(Some("vim9-buffer-smooth-scroll"));
         scroll.set_propagation_phase(gtk::PropagationPhase::Capture);
+        // GTK delivers Wayland finger deltas in logical surface pixels.
+        // Only axis_stop can start a coast. A hold timeout, X11 smooth
+        // wheel or a new contact must never synthesize a second tail.
+        {
+            let surface = surface.downgrade();
+            scroll.connect_scroll_begin(move |_| {
+                if let Some(surface) = surface.upgrade() {
+                    surface.stop_touchpad();
+                    surface
+                        .imp()
+                        .scroll_clock
+                        .set(Some(std::time::Instant::now()));
+                }
+            });
+        }
+        {
+            let surface = surface.downgrade();
+            scroll.connect_scroll_end(move |controller| {
+                if let Some(surface) = surface.upgrade() {
+                    if controller.current_event().is_some_and(|event| {
+                        event
+                            .downcast_ref::<gdk::ScrollEvent>()
+                            .is_some_and(|event| event.is_stop())
+                    }) {
+                        surface.release_touchpad(
+                            surface.sample_touchpad_time(controller.current_event_time()),
+                        );
+                    } else {
+                        surface.stop_touchpad();
+                    }
+                }
+            });
+        }
         {
             let surface = surface.downgrade();
             let session = session.clone();
@@ -3143,6 +3323,14 @@ impl NativeBuffer {
                         | gdk::ModifierType::SUPER_MASK
                         | gdk::ModifierType::SHIFT_MASK,
                 );
+                if modified || dx.abs() > dy.abs() {
+                    surface.stop_touchpad();
+                }
+                if surface.is_preediting() {
+                    // Keep a candidate selection anchored to the composing
+                    // text. Letting this through would scroll the PTY below.
+                    return glib::Propagation::Stop;
+                }
                 if surface.overlays_visible() {
                     surface.cancel_scroll();
                     if let Some((x, y)) = surface.imp().pointer.get().filter(|_| !modified) {
@@ -3163,6 +3351,7 @@ impl NativeBuffer {
                     return glib::Propagation::Proceed;
                 }
                 let Some((x, y)) = surface.imp().pointer.get() else {
+                    surface.stop_touchpad();
                     return glib::Propagation::Proceed;
                 };
                 if surface.stale_scroll_source_at(x, y) {
@@ -3192,13 +3381,24 @@ impl NativeBuffer {
                         .is_some_and(|event| event.direction() == gdk::ScrollDirection::Smooth)
                 });
                 let accepted = if smooth_event {
-                    surface.enqueue_scroll_input(x, y, dy, controller.unit(), true)
+                    // Wayland also sends surface units for continuous
+                    // trackpoints. Only finger motion owns a release tail.
+                    let source = if controller.current_event_device().is_some_and(|device| {
+                        device.source() == gdk::InputSource::Touchpad
+                            && device.display().type_().name() == "GdkWaylandDisplay"
+                    }) {
+                        ScrollSource::WaylandTouchpad(controller.current_event_time())
+                    } else {
+                        ScrollSource::Smooth
+                    };
+                    surface.enqueue_scroll_input(x, y, dy, controller.unit(), source)
                 } else {
                     surface.enqueue_scroll(x, y, dy, controller.unit())
                 };
                 if accepted {
                     glib::Propagation::Stop
                 } else {
+                    surface.stop_touchpad();
                     glib::Propagation::Proceed
                 }
             });
@@ -3232,11 +3432,16 @@ impl NativeBuffer {
             let surface = surface.downgrade();
             let terminal = terminal.downgrade();
             let session = session.clone();
+            let im = im.clone();
             clicking.connect_pressed(move |gesture, count, x, y| {
                 let Some(surface) = surface.upgrade() else {
                     return;
                 };
                 if surface.contains_presented_buffer_point(x, y) {
+                    if surface.is_preediting() {
+                        im.reset();
+                        surface.set_preedit(None);
+                    }
                     if let Some(terminal) = terminal.upgrade() {
                         terminal.grab_focus();
                     }
@@ -3369,6 +3574,7 @@ impl NativeBuffer {
         }
         terminal.add_controller(zoom_scroll);
 
+        install_im_cursor(&surface, terminal, &im);
         let im_active = Rc::new(Cell::new(false));
         {
             let im = im.clone();
@@ -3380,6 +3586,10 @@ impl NativeBuffer {
                         im.focus_in();
                     } else {
                         im.focus_out();
+                        if surface.is_preediting() {
+                            im.reset();
+                            surface.set_preedit(None);
+                        }
                     }
                 }
                 if !terminal.has_focus() {
@@ -3433,11 +3643,13 @@ impl NativeBuffer {
                 && !terminal_selection
                 && geometry_matches
                 && frame.as_ref().is_some_and(|frame| frame.supported);
+            poll_surface.update_render_scale();
             let metrics = terminal_metrics(&terminal);
             let next = if active { frame.clone() } else { None };
             let animations =
                 smooth.is_active() && poll_surface.settings().is_gtk_enable_animations();
             if poll_surface.imp().wheel_animation.replace(animations) && !animations {
+                poll_surface.stop_touchpad();
                 for scroll in poll_surface.imp().pixels.borrow_mut().values_mut() {
                     scroll.stop_animation();
                 }
@@ -3445,6 +3657,12 @@ impl NativeBuffer {
             // Raw surface pixels describe direct manipulation, independent
             // of the optional animation used to interpolate wheel notches.
             poll_surface.advance_native_input(&session, &input, &next, metrics, active);
+            if poll_surface.imp().touchpad_window.get().is_some() {
+                poll_surface
+                    .imp()
+                    .scroll_clock
+                    .set(Some(std::time::Instant::now()));
+            }
             poll_surface.retarget_scroll(&next, metrics, now, animations);
             {
                 let mut input = poll_surface.imp().scroll_input.borrow_mut();
@@ -3484,7 +3702,17 @@ impl NativeBuffer {
                 _ => true,
             } || state.metrics != metrics;
             let focused = terminal.has_focus();
-            if navigating || poll_surface.imp().source_gesture.borrow().is_some() {
+            if navigating
+                || poll_surface.imp().source_gesture.borrow().is_some()
+                || next.as_ref().is_some_and(|frame| {
+                    poll_surface
+                        .imp()
+                        .pixels
+                        .borrow()
+                        .get(&frame.window)
+                        .is_some_and(Vim9PixelScroll::is_animating)
+                })
+            {
                 state.cursor_blink.reset();
             }
             let cursor_on =
@@ -3499,14 +3727,23 @@ impl NativeBuffer {
                 };
             changed |= state.cursor_on != cursor_on;
             state.cursor_on = cursor_on;
+            let reset_preedit = state.preedit.is_some()
+                && state
+                    .frame
+                    .as_ref()
+                    .zip(next.as_ref())
+                    .is_some_and(|(old, new)| old.window != new.window || old.buffer != new.buffer);
             state.metrics = metrics;
             state.time = now;
             state.frame = next;
-            state.focused = terminal.has_focus();
-            if !active {
+            state.focused = focused;
+            if !active || reset_preedit {
                 state.preedit = None;
             }
             drop(state);
+            if reset_preedit {
+                im.reset();
+            }
             if changed {
                 poll_surface.queue_draw();
             }
@@ -3522,16 +3759,6 @@ impl NativeBuffer {
                     im.focus_out();
                     im.reset();
                     im_keys.set_im_context(None::<&gtk::IMContext>);
-                }
-            }
-            if active {
-                if let Some(cursor) = poll_surface.presented_cursor() {
-                    im.set_cursor_location(&gdk::Rectangle::new(
-                        cursor.x.round() as i32,
-                        cursor.y.round() as i32,
-                        cursor.width.ceil() as i32,
-                        cursor.height.ceil() as i32,
-                    ));
                 }
             }
             let status = if !wanted {
@@ -3574,6 +3801,55 @@ impl NativeBuffer {
             surface,
         }
     }
+}
+
+// Notify the input method after the new snapshot, instead of reporting the
+// previous caret on every poll. The IM client and the overlay are siblings.
+// Their offsets are logical GTK coordinates even on a fractional-scale output.
+fn install_im_cursor(surface: &BufferSurface, terminal: &EditorTerminal, im: &gtk::IMMulticontext) {
+    let handler = Rc::new(Cell::new(None));
+    let mapped = handler.clone();
+    let client = terminal.widget().downgrade();
+    let im = im.downgrade();
+    surface.connect_map(move |surface| {
+        let Some(clock) = surface.frame_clock() else {
+            return;
+        };
+        let surface = surface.downgrade();
+        let client = client.clone();
+        let im = im.clone();
+        let last = Cell::new(None);
+        let id = clock.connect_after_paint(move |_| {
+            let (Some(surface), Some(client), Some(im)) =
+                (surface.upgrade(), client.upgrade(), im.upgrade())
+            else {
+                return;
+            };
+            let Some(cursor) = surface.presented_cursor().filter(|_| client.has_focus()) else {
+                last.set(None);
+                return;
+            };
+            let point = gtk::graphene::Point::new(cursor.x, cursor.y);
+            let Some(point) = surface.compute_point(&client, &point) else {
+                return;
+            };
+            let rect = gdk::Rectangle::new(
+                point.x().round() as i32,
+                point.y().round() as i32,
+                cursor.width.ceil() as i32,
+                cursor.height.ceil() as i32,
+            );
+            if last.replace(Some(rect)) != Some(rect) {
+                im.set_cursor_location(&rect);
+            }
+        });
+        mapped.set(Some((clock, id)));
+    });
+    surface.connect_unmap(move |_| {
+        if let Some((clock, id)) = handler.take() {
+            clock.disconnect(id);
+        }
+    });
 }
 
 // An X11 frame-clock tick can keep the display server busy even when the
@@ -3742,13 +4018,13 @@ mod tests {
         let mut end = start.clone();
         end.cursor.column += 4;
         let motion = Navigation::between(&start, &end, metrics, None, 0.0).unwrap();
-        assert_eq!(motion.sample(0.0), (-32.0, 0.0, 0.0));
-        assert_eq!(motion.sample(0.030), (-4.0, 0.0, 0.0));
+        assert_eq!(motion.sample(0.0), (-32.0, 0.0, 0.0, 0.0));
+        assert_eq!(motion.sample(0.030), (-4.0, 0.0, 0.0, 0.0));
         assert!(!motion.active(0.060));
         let mut again = end.clone();
         again.cursor.column += 1;
         let continued = Navigation::between(&end, &again, metrics, Some(motion), 0.030).unwrap();
-        assert_eq!(continued.sample(0.030), (-12.0, 0.0, 0.0));
+        assert_eq!(continued.sample(0.030), (-12.0, 0.0, 0.0, 0.0));
         for invalidate in [
             |f: &mut Vim9RenderFrame| f.cursor.column += 12,
             |f: &mut Vim9RenderFrame| f.cursor.row += 4,
@@ -3765,6 +4041,39 @@ mod tests {
             invalidate(&mut unrelated);
             assert!(Navigation::between(&end, &unrelated, metrics, Some(motion), 0.030).is_none());
         }
+    }
+
+    #[test]
+    fn touchpad_timestamp_accounts_for_dispatch_delay_and_wrap_without_rewinding() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let sampled = now - Duration::from_millis(24);
+        assert_eq!(touchpad_time(100, 124, now, None), sampled);
+        assert_eq!(touchpad_time(u32::MAX - 4, 19, now, None), sampled);
+        let frame = now - Duration::from_millis(7);
+        assert_eq!(touchpad_time(100, 124, now, Some(frame)), frame);
+        assert_eq!(touchpad_time(0, 12, now, None), now);
+        assert_eq!(touchpad_time(9, 1000, now, None), now);
+    }
+
+    #[test]
+    fn navigation_keeps_a_continuous_caret_across_wide_glyphs() {
+        let (ascii, mut metrics) = navigation_frame();
+        metrics.cell_width = 7.375;
+        let mut wide = ascii.clone();
+        wide.cursor.column += 1;
+        wide.cursor.width = 2;
+        let forward = Navigation::between(&ascii, &wide, metrics, None, 0.0).unwrap();
+        let (x, _, _, dw) = forward.sample(0.0);
+        assert_eq!((x, dw), (-metrics.cell_width, -metrics.cell_width));
+        let (x, _, _, dw) = forward.sample(0.030);
+        let reverse = Navigation::between(&wide, &ascii, metrics, Some(forward), 0.030).unwrap();
+        let (back, _, _, width) = reverse.sample(0.030);
+        assert_eq!(
+            (back, width),
+            (x + metrics.cell_width, dw + metrics.cell_width)
+        );
+        assert!(!reverse.active(0.100));
     }
 
     #[test]
@@ -3806,7 +4115,11 @@ mod tests {
         assert!(edge.step(&shown, last, 0.30).is_none());
         let mut reverse = DragEdge::at((4.0, -20.0), clip, Some(edge), 0.31).unwrap();
         assert!(reverse.step(&shown, last, 0.35).is_none());
-        assert_eq!(reverse.step(&shown, last, 0.42).unwrap().line, 10);
+        // With -28 pixels shown, line 12 is the first partially visible
+        // row. Reversing must visit 11 before the top overscan row 10.
+        assert_eq!(reverse.step(&shown, last, 0.42).unwrap().line, 11);
+        shown.offsets.insert(2, -8.0);
+        assert_eq!(reverse.step(&shown, last, 0.53).unwrap().line, 10);
         assert!(DragEdge::at((2.0, 50.0), clip, Some(reverse), 0.44).is_none());
         assert!(DragEdge::at((f32::NAN, -1.0), clip, None, 0.45).is_none());
         Arc::make_mut(&mut shown.frame).windows[0].changedtick += 1;
@@ -3992,8 +4305,8 @@ mod tests {
                 ..Default::default()
             });
         let motion = Navigation::between(&start, &end, metrics, None, 0.0).unwrap();
-        assert_eq!(motion.sample(0.0), (0.0, 0.0, 20.0));
-        assert_eq!(motion.sample(0.050), (0.0, 0.0, 2.5));
+        assert_eq!(motion.sample(0.0), (0.0, 0.0, 20.0, 0.0));
+        assert_eq!(motion.sample(0.050), (0.0, 0.0, 2.5, 0.0));
         assert!(!motion.active(0.100));
         end.windows[0].native_pointer = false;
         assert!(Navigation::between(&start, &end, metrics, None, 0.0).is_none());
@@ -4037,7 +4350,8 @@ mod tests {
             attributes: pango::AttrList::new(),
             cursor: 1,
         }));
-        assert_eq!(draw(end, 0.032), 41.0);
+        assert!(draw(end, 0.032) > 41.0);
+        assert_eq!(surface.projected_cursor().unwrap().x, 41.0);
         assert!(imp.navigation.get().is_none());
     }
 
@@ -4972,6 +5286,54 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires GTK display and Pango"]
+    fn native_preedit_follows_hanzi_inside_a_narrow_split() {
+        gtk::init().unwrap();
+        let surface = BufferSurface::new();
+        let (mut frame, mut metrics) = navigation_frame();
+        metrics.origin_x = 13.25;
+        metrics.cell_width = 7.375;
+        frame.mode = "i".into();
+        let clip = metrics.rect(&frame.view).unwrap();
+        {
+            let mut state = surface.imp().state.borrow_mut();
+            state.metrics = metrics;
+            state.focused = true;
+            state.frame = Some(Arc::new(frame));
+        }
+        surface.allocate(240, 190, -1, None);
+        surface.imp().render_scale.set(1.5);
+        let paint = |text: &str, cursor| {
+            surface.set_preedit(Some(Preedit {
+                text: text.into(),
+                attributes: pango::AttrList::new(),
+                cursor,
+            }));
+            let snapshot = gtk::Snapshot::new();
+            surface.imp().snapshot(&snapshot);
+            assert!(snapshot.to_node().is_some());
+            surface.presented_cursor().unwrap()
+        };
+        let start = paint("中文ni", 0);
+        let after_hanzi = paint("中文ni", 2);
+        let end = paint("中文ni", 4);
+        assert_eq!(start.x, metrics.origin_x + metrics.cell_width);
+        assert!(start.x < after_hanzi.x && after_hanzi.x < end.x);
+        assert_eq!(end.width, 1.0 / 1.5);
+        surface.imp().render_scale.set(2.0);
+        assert_eq!(paint("中文ni", 4), Vim9PixelRect { width: 0.5, ..end });
+        let long = "中文shurufa".repeat(12);
+        let right = paint(&long, long.chars().count() as i32);
+        assert!((right.x + right.width - (clip.x + clip.width)).abs() < 0.001);
+        assert_eq!(paint(&long, 0).x, clip.x);
+        assert_eq!(surface.scene_build_count(), 1);
+        surface.set_preedit(None);
+        let snapshot = gtk::Snapshot::new();
+        surface.imp().snapshot(&snapshot);
+        assert_eq!(surface.presented_cursor(), surface.projected_cursor());
+    }
+
+    #[test]
     #[ignore = "requires GTK display; verifies per-window IME composition background"]
     fn native_preedit_uses_blank_window_backdrop() {
         gtk::init().unwrap();
@@ -5024,7 +5386,7 @@ mod tests {
         };
         let snapshot = gtk::Snapshot::new();
         snapshot.append_color(&rgb(0), &gtk::graphene::Rect::new(0.0, 0.0, 40.0, 20.0));
-        paint_preedit(
+        let _ = paint_preedit(
             &surface,
             &snapshot,
             &state,
@@ -6055,8 +6417,19 @@ mod tests {
             cursor: 0,
         });
         let composed = render(&frame);
-        assert_eq!(pixel(&composed, 70, 2), 0xeeddaa);
-        assert_eq!(surface.presented_cursor(), Some(zoomed_cursor));
+        assert_eq!(surface.projected_cursor(), Some(zoomed_cursor));
+        assert_eq!(
+            surface.presented_cursor(),
+            Some(Vim9PixelRect {
+                width: surface.render_scale().recip(),
+                ..zoomed_cursor
+            })
+        );
+        if surface.render_scale() == 1.0 {
+            assert_eq!(pixel(&composed, 70, 2), 0xeeddaa);
+        } else {
+            assert_ne!(pixel(&composed, 70, 2), pixel(&composed, 69, 2));
+        }
         assert_eq!(surface.imp().scene_builds.get(), 3);
 
         // Removing the provider's properties restores both source placement
@@ -6516,6 +6889,53 @@ mod tests {
             state.frame = Some(frame.clone());
         }
         surface.imp().pixel_enabled.set(true);
+        // The GDK release belongs to the last finger-driven split only.
+        // Use deterministic sampling times so this also works on slow CI.
+        surface.imp().state.borrow_mut().focused = true;
+        for (source, smooth, armed) in [
+            (ScrollSource::WaylandTouchpad(0), true, true),
+            (ScrollSource::WaylandTouchpad(0), false, false),
+            (ScrollSource::Smooth, true, false),
+        ] {
+            surface.imp().wheel_animation.set(smooth);
+            assert!(surface.enqueue_scroll_input(
+                8.0,
+                10.0,
+                1.25,
+                gdk::ScrollUnit::Surface,
+                source
+            ));
+            assert_eq!(surface.imp().touchpad_window.get(), armed.then_some(10));
+            let start = std::time::Instant::now();
+            if armed {
+                let mut pixels = surface.imp().pixels.borrow_mut();
+                let scroll = pixels.get_mut(&10).unwrap();
+                for ms in [10, 20, 30] {
+                    scroll.push_touchpad(0.1, start + std::time::Duration::from_millis(ms));
+                }
+            }
+            surface.release_touchpad(start + std::time::Duration::from_millis(31));
+            assert_eq!(surface.imp().pixels.borrow()[&10].is_animating(), armed);
+            let offset = surface.scroll_offset(10);
+            surface.stop_touchpad();
+            assert_eq!(surface.scroll_offset(10), offset);
+            assert!(!surface.imp().pixels.borrow()[&10].is_animating());
+            surface.cancel_scroll();
+        }
+        // The window controller cancels the fling before drag capture.
+        // A full exposed margin row must remain the hit-test origin.
+        assert!(surface.enqueue_scroll(8.0, 10.0, 24.5, gdk::ScrollUnit::Surface));
+        let snapshot = gtk::Snapshot::new();
+        surface.imp().snapshot(&snapshot);
+        assert!(snapshot.to_node().is_some());
+        surface.cancel_scroll();
+        surface.freeze_drag_offset(10);
+        assert_eq!(surface.scroll_offset(10), -20.0);
+        assert_eq!(surface.source_at(9.0, 75.0).unwrap().line, 14);
+        surface.begin_keyboard(gdk::Key::j, gdk::ModifierType::empty(), 0.0);
+        assert_eq!(surface.scroll_offset(10), -20.0);
+        assert_eq!(surface.projected_cursor().unwrap().y, 0.0);
+        surface.cancel_scroll();
         // A real GTK snapshot must submit each supplied logical pixel, even
         // while Vim's source viewport has not moved by a whole line.
         for (delta, expected) in [(1.0, -1.0), (0.25, -1.25)] {
@@ -6894,16 +7314,10 @@ mod tests {
             assert!(!surface.imp().pixels.borrow()[&10].is_animating());
         }
         surface.imp().wheel_animation.set(true);
-        for (delta, smooth_event) in [(0.125, false), (1.0, true)] {
+        for (delta, source) in [(0.125, ScrollSource::Discrete), (1.0, ScrollSource::Smooth)] {
             surface.cancel_scroll();
             surface.imp().state.borrow_mut().frame = Some(frame.clone());
-            assert!(surface.enqueue_scroll_input(
-                8.0,
-                10.0,
-                delta,
-                gdk::ScrollUnit::Wheel,
-                smooth_event
-            ));
+            assert!(surface.enqueue_scroll_input(8.0, 10.0, delta, gdk::ScrollUnit::Wheel, source));
             assert_eq!(surface.scroll_offset(10), -(delta * 3.0 * 20.0).min(20.0));
             assert!(!surface.imp().pixels.borrow()[&10].is_animating());
         }

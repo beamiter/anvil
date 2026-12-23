@@ -48,6 +48,8 @@ jobs:
       - run: python3 tools/vte-oracle/run.py test --quiet --locked vim9 -- --test-threads=1
       - name: Exercise real GTK snapshot and source coordinates
         run: dbus-run-session -- xvfb-run -a python3 tools/vte-oracle/run.py test --quiet --locked native_pixel_snapshot_and_source_hit_round_trip -- --ignored --test-threads=1
+      - name: Track Chinese preedit across a scaled GTK split
+        run: GDK_SCALE=2 dbus-run-session -- xvfb-run -a python3 tools/vte-oracle/run.py test --quiet --locked native_preedit_follows_hanzi_inside_a_narrow_split -- --ignored --test-threads=1
       - name: Preserve blank-run decorations without shaping spaces
         run: dbus-run-session -- xvfb-run -a python3 tools/vte-oracle/run.py test --quiet --locked space_only_runs_skip_layouts_but_keep_decoration_pixels -- --ignored --test-threads=1
       - name: Preserve background layers while eliding redundant fills

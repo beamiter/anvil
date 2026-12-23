@@ -6,9 +6,15 @@ The native Vim buffer surface uses shared core's `Vim9PixelScroll` for GDK
 surface-unit precision input in supported idle Normal- and Insert-mode views. Sub-line input immediately updates
 logical-pixel presentation; it is not held until Vim acknowledges a whole row.
 The residual fraction persists across acknowledgements. Each split has at most
-one source/view-checked scroll command in flight. Platform momentum is consumed
-once rather than receiving a second synthetic easing curve. This includes X11
-smooth wheel-unit events as well as surface-pixel events.
+one source/view-checked scroll command in flight.
+
+Only Wayland touchpad samples in surface units feed the shared velocity
+estimator. A real GDK stop can start momentum for the split that accepted
+those samples. A new contact, pointer press, keyboard input, composition,
+focus loss, geometry change or disabled animations cancel that motion.
+X11 smooth wheel events, continuous trackpoints and discrete wheels keep
+their existing paths. A press freezes even a full exposed margin row.
+An edge drag that reverses direction visits the nearest hidden row first.
 
 During this gesture, the GTK snapshot paints real semantic overscan rows through
 `Vim9Viewport`, including partly exposed text at split edges. Pango shaping,
@@ -115,7 +121,10 @@ on screen. Once GTK paints the stationary replacement, normal Vim mouse
 ownership resumes. Buffer generation and geometry checks remain in place.
 
 The input-method candidate rectangle uses the caret captured in that submitted
-snapshot. Receiving a newer cursor frame no longer moves the candidate anchor
+snapshot. During composition the anchor is the Pango strong caret inside the
+preedit string. After paint GTK translates it to the IM client widget's
+logical coordinates. The fractional GDK surface scale controls the stroke
+width only. Receiving a newer cursor frame no longer moves the candidate anchor
 ahead of the visible caret. The next snapshot records the replacement caret;
 font geometry and active-buffer switches reject stale candidate coordinates.
 
