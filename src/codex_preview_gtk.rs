@@ -251,6 +251,28 @@ struct Flight {
     preview: Preview,
     revision: u64,
     queue: Queue,
+    // Only cache the panel check. Every key still needs a live job and
+    // matching input revision. No painted buffer or path is retained.
+    verified: Option<(u64, i32)>,
+}
+
+impl Flight {
+    fn accepts(&mut self, version: u64, pid: i32, text: impl FnOnce() -> glib::GString) -> bool {
+        if !self.preview.queueable() || self.preview.action_timed_out() {
+            return false;
+        }
+        let Some(group) = foreground_codex(pid) else {
+            return false;
+        };
+        if self.verified == Some((version, group)) {
+            return true;
+        }
+        if !self.preview.can_enqueue(&text(), pid) {
+            return false;
+        }
+        self.verified = Some((version, group));
+        true
+    }
 }
 
 enum Phase {
@@ -267,6 +289,7 @@ struct State {
     flight: RefCell<Option<Flight>>,
     artifact: RefCell<Option<ArtifactPress>>,
     hover: Hover,
+    buffer_version: Cell<u64>,
     pressed: RefCell<HashSet<u32>>,
     collection: RefCell<Collection>,
     notice: glib::WeakRef<adw::Toast>,
@@ -317,6 +340,9 @@ fn install<P: Pty>(
     let weak_view = screen.downgrade();
     screen.buffer().connect_changed(move |_| {
         if let (Some(state), Some(view)) = (clear.upgrade(), weak_view.upgrade()) {
+            state
+                .buffer_version
+                .set(state.buffer_version.get().wrapping_add(1));
             state.hover.clear(&view);
         }
     });
@@ -451,14 +477,13 @@ fn install<P: Pty>(
                 return glib::Propagation::Proceed;
             }
         }
-        let text = painted(pane.screen());
         let mut ongoing = state.flight.borrow_mut();
         if let Some(flight) = ongoing.as_mut() {
             // While the path page is visible there is no ordinary focused
             // footer. Only a gesture owned by this exact request may wait.
             if !action.queueable()
                 || flight.revision != pane.input_revision()
-                || !flight.preview.can_enqueue(&text, pid)
+                || !flight.accepts(state.buffer_version.get(), pid, || painted(pane.screen()))
             {
                 return glib::Propagation::Proceed;
             }
@@ -475,6 +500,7 @@ fn install<P: Pty>(
             }
         } else {
             drop(ongoing);
+            let text = painted(pane.screen());
             let Some(preview) = Preview::begin(&text, pid, action) else {
                 return glib::Propagation::Proceed;
             };
@@ -542,6 +568,7 @@ fn start<P: Pty>(
         revision: pane.input_revision(),
         preview,
         queue: Queue::default(),
+        verified: None,
     }));
     let pane = Rc::downgrade(pane);
     let mut phase = Phase::Start(action);
@@ -621,9 +648,13 @@ fn start<P: Pty>(
         // work per GTK tick, keeping only the last notice and clipboard write.
         let mut message = None;
         let mut copy = None;
+        let mut collected = false;
         if let Some(target) = staged.take() {
             message = Some(match target {
-                Some(Target::Collect(excerpt)) => owner.collection.borrow_mut().add(excerpt),
+                Some(Target::Collect(excerpt)) => {
+                    collected = true;
+                    owner.collection.borrow_mut().add(excerpt)
+                }
                 Some(Target::Copy { text, message }) => {
                     copy = Some(text);
                     message
@@ -636,7 +667,10 @@ fn start<P: Pty>(
         for _ in 0..8 {
             let action = match phase {
                 Phase::Start(action) => action,
-                Phase::Returning => match flight.queue.pop() {
+                Phase::Returning => match flight
+                    .queue
+                    .pop_after_capture(std::mem::take(&mut collected))
+                {
                     Some(key) => key,
                     None => break,
                 },
@@ -654,6 +688,7 @@ fn start<P: Pty>(
                 return None;
             }
             flight.preview = preview;
+            flight.verified = None;
             let Some(feedback) = owner.collection.borrow_mut().local(&flight.preview) else {
                 pane.write_input(vec![b'p']).ok()?;
                 flight.revision = pane.input_revision();

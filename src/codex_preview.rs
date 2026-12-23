@@ -110,6 +110,18 @@ impl Queue {
         self.0.pop_front()
     }
 
+    /// Reuse only a confirmed capture on the just-restored selection.
+    /// Clear, undo, copy and every other gesture end the run. If reading
+    /// the source failed, the next Add still gets its own attempt.
+    pub(crate) fn pop_after_capture(&mut self, collected: bool) -> Option<Action> {
+        if collected {
+            while self.0.front() == Some(&Action::Add) {
+                self.0.pop_front();
+            }
+        }
+        self.pop()
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -837,6 +849,27 @@ fn launch_system(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reuse_a_verified_capture_only_for_immediately_adjacent_adds() {
+        use Action::{Add, Bundle, Clear, Undo};
+        let mut queue = Queue::default();
+        for _ in 0..Queue::LIMIT - 1 {
+            assert!(queue.push(Add));
+        }
+        assert!(queue.push(Bundle));
+        assert_eq!(queue.pop_after_capture(true), Some(Bundle));
+        assert!(queue.is_empty());
+        for key in [Add, Add, Clear, Add, Undo, Add, Add] {
+            assert!(queue.push(key));
+        }
+        assert_eq!(queue.pop_after_capture(false), Some(Add));
+        assert_eq!(queue.pop_after_capture(true), Some(Clear));
+        assert_eq!(queue.pop(), Some(Add));
+        assert_eq!(queue.pop_after_capture(true), Some(Undo));
+        assert_eq!(queue.pop(), Some(Add));
+        assert_eq!(queue.pop_after_capture(true), None);
+    }
 
     #[test]
     fn only_desktop_formats_bypass_the_editor() {
