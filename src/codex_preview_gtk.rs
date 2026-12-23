@@ -58,12 +58,27 @@ fn view_point<P: Pty>(pane: &TerminalPane<P>, event: &gdk::Event) -> Option<gtk:
 
 fn click_cell<P: Pty>(pane: &TerminalPane<P>, event: &gdk::Event) -> Option<(usize, usize)> {
     let point = view_point(pane, event)?;
-    let (left, top, width, height) = pane.cell_metrics();
-    let col = (point.x().floor() as i32 - left).div_euclid(width.max(1));
-    let row = (point.y().floor() as i32 - top).div_euclid(height.max(1));
+    let view = pane.screen();
+    let (x, y) = view.window_to_buffer_coords(
+        gtk::TextWindowType::Widget,
+        point.x().floor() as i32,
+        point.y().floor() as i32,
+    );
+    // An integer cell width drifts several columns by the second file tab.
+    // Hit the glyph GTK painted, then count cells just as the preview parser
+    // does. The text offset alone misses wide characters in earlier titles.
+    let (hit, _) = view.iter_at_position(x, y)?;
+    let row = hit.line() as usize;
+    let mut start = hit;
+    start.set_line_offset(0);
+    let col: usize = view
+        .buffer()
+        .text(&start, &hit, false)
+        .chars()
+        .map(jterm_core::char_width::cached_char_width)
+        .sum();
     let (cols, rows) = pane.grid_size();
-    ((0..i32::from(cols)).contains(&col) && (0..i32::from(rows)).contains(&row))
-        .then_some((row as usize, col as usize))
+    (col < usize::from(cols) && row < usize::from(rows)).then_some((row, col))
 }
 
 struct ArtifactPress {
