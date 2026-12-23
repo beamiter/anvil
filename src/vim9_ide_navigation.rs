@@ -139,8 +139,17 @@ fn paged_list_index(current: Option<i32>, count: i32, delta: i32) -> i32 {
     })
 }
 
-// GTK 4.14 remove_all() can leave a detached row in the selection
-// bookkeeping if an activation callback still holds a reference to it.
+// GTK 4.14 can leave a dangling sequence iterator in a retained row after
+// removal. Check its parent before calling index(), even when the Rust
+// wrapper is still alive. A callback must refer to this exact list and row.
+pub(super) fn live_row_index(list: &gtk::ListBox, row: &gtk::ListBoxRow) -> Option<i32> {
+    if row.parent().as_ref() != Some(list.upcast_ref::<gtk::Widget>()) {
+        return None;
+    }
+    let index = row.index();
+    (index >= 0 && list.row_at_index(index).as_ref() == Some(row)).then_some(index)
+}
+
 fn clear_results(list: &gtk::ListBox) {
     while let Some(child) = list.first_child() {
         list.remove(&child);
@@ -541,18 +550,13 @@ impl QuickOpen {
             }
         });
         let weak = Rc::downgrade(&this);
-        this.list.connect_row_activated(move |_, row| {
+        this.list.connect_row_activated(move |list, row| {
             if let Some(this) = weak.upgrade() {
-                // Capture the displayed identity before sync can remove the
-                // row. A detached GTK row has index -1 (meaning "last row"
-                // to row_at_index), so it must never select a new action.
-                let Some(index) = usize::try_from(row.index()).ok() else {
+                // Capture the displayed identity before sync can remove the row.
+                let Some(index) = live_row_index(list, row) else {
                     return;
                 };
-                if this.list.row_at_index(index as i32).as_ref() != Some(row) {
-                    return;
-                }
-                let target = this.targets.borrow().get(index).cloned();
+                let target = this.targets.borrow().get(index as usize).cloned();
                 let shown_query = this.last_query.borrow().clone();
                 this.sync();
                 if shown_query == this.query.text().as_str() {
@@ -1576,15 +1580,24 @@ mod paging_tests {
 
         // Keep a reference alive across repeated refreshes as a pending
         // row-activated callback would. Index zero must now own a new row.
+        let other = gtk::ListBox::new();
         for _ in 0..3 {
             let retained = list.selected_row().unwrap();
+            assert_eq!(live_row_index(&list, &retained), Some(0));
             clear_results(&list);
             assert!(list.selected_row().is_none());
+            assert!(retained.parent().is_none());
+            assert_eq!(live_row_index(&list, &retained), None);
             list.append(&gtk::Label::new(Some("New result")));
             list.select_row(list.row_at_index(0).as_ref());
-            assert_eq!(retained.index(), -1);
-            assert!(retained.parent().is_none());
-            assert_ne!(list.selected_row().unwrap(), retained);
+            let replacement = list.selected_row().unwrap();
+            assert_ne!(replacement, retained);
+            assert_eq!(live_row_index(&list, &replacement), Some(0));
+            assert_eq!(live_row_index(&list, &retained), None);
+            other.append(&retained);
+            assert_eq!(live_row_index(&other, &retained), Some(0));
+            assert_eq!(live_row_index(&list, &retained), None);
+            other.remove(&retained);
         }
         window.close();
     }

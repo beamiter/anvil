@@ -1352,9 +1352,11 @@ fn open_with_config_and_exit(
         editor: editor.clone(),
     });
     let weak = Rc::downgrade(&browser);
-    files.connect_row_activated(move |_, row| {
-        if let Some(browser) = weak.upgrade() {
-            Browser::activate(&browser, row.index());
+    files.connect_row_activated(move |list, row| {
+        if let (Some(browser), Some(index)) =
+            (weak.upgrade(), navigation::live_row_index(list, row))
+        {
+            Browser::activate(&browser, index);
         }
     });
     let weak = Rc::downgrade(&browser);
@@ -1463,8 +1465,11 @@ fn open_with_config_and_exit(
         let ids = buffer_ids.clone();
         let message = message.clone();
         let editor = editor.clone();
-        buffers.connect_row_activated(move |_, row| {
-            if let Some(buffer) = ids.borrow().get(row.index() as usize) {
+        buffers.connect_row_activated(move |list, row| {
+            let Some(index) = navigation::live_row_index(list, row) else {
+                return;
+            };
+            if let Some(buffer) = ids.borrow().get(index as usize) {
                 dispatch(
                     &session,
                     Vim9Command::Buffer { buffer: *buffer },
@@ -1582,9 +1587,11 @@ fn open_with_config_and_exit(
         let targets = diagnostic_targets.clone();
         let message = message.clone();
         let editor = editor.clone();
-        problems.connect_row_activated(move |_, row| {
-            if let Some((path, line, column)) = targets.borrow().get(row.index() as usize).cloned()
-            {
+        problems.connect_row_activated(move |list, row| {
+            let Some(index) = navigation::live_row_index(list, row) else {
+                return;
+            };
+            if let Some((path, line, column)) = targets.borrow().get(index as usize).cloned() {
                 dispatch(
                     &session,
                     Vim9Command::Open {

@@ -1103,7 +1103,8 @@ fn native_vim9_command_palette_modes_and_live_availability() {
         .painted_frame()
         .is_some_and(|frame| frame.windows.len() == 1));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "before\n");
-    // A detached stale row has index -1 and may not resolve as GTK's last row.
+    // A delayed activation of a removed row must not run the new command.
+    assert!(stale_file.parent().is_none());
     list.emit_by_name::<()>("row-activated", &[&stale_file]);
     assert!(native_window.visible_dialog().is_some());
     query.emit_activate();
@@ -1271,7 +1272,10 @@ fn native_vim9_command_palette_modes_and_live_availability() {
     wait_for(widget, "Simple query restored", || {
         contains(&picker, "Document symbols")
     });
+    assert!(stale.parent().is_none());
     list.emit_by_name::<()>("row-activated", &[&stale]);
+    assert!(native_window.visible_dialog().is_some());
+    assert!(!query_output.exists());
     // A periodic refresh must not silently bind either Enter or a click to
     // the new cursor position, even if the query matches a real project file.
     let shown = list.row_at_index(0).unwrap();

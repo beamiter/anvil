@@ -135,6 +135,52 @@ impl Timeline {
         Self(turns)
     }
 
+    // Resolve by question, never by filtered page or by the current version
+    // of a path. Only paths may cross from the transcript into this draft.
+    pub fn review_draft(
+        &self,
+        question: u64,
+        request: &str,
+        draft: &str,
+    ) -> Result<String, &'static str> {
+        let turn = self
+            .0
+            .iter()
+            .find(|t| t.question_id == question)
+            .ok_or("提问已更新，请重新选择。")?;
+        let mut body = format!(
+            "第 {} 问 · {} 个变更文件\n\n{request}\n",
+            turn.number,
+            turn.files.len()
+        );
+        for (path, _) in &turn.files {
+            if path
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+            {
+                return Err("路径包含控制字符，草稿未更改。");
+            }
+            // Do not let a path become a link, image, or another task.
+            let ticks = path.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+            let fence = "`".repeat(ticks + 1);
+            let pad = if ticks == 0 { "" } else { " " };
+            body.push_str(&format!("\n- {fence}{pad}{path}{pad}{fence}"));
+            if body.len() > 128 * 1024 {
+                return Err("整组超过 128 KiB，草稿未更改。");
+            }
+        }
+        // Match a complete block, including when more text follows it.
+        if draft.match_indices(&body).any(|(at, _)| {
+            let before = &draft[..at];
+            let after = &draft[at + body.len()..];
+            (before.is_empty() || before.ends_with("\n\n") || before.ends_with("\n\r\n"))
+                && (after.is_empty() || after.starts_with("\n\n") || after.starts_with("\r\n\r\n"))
+        }) {
+            return Err("草稿中已有这组审查请求。");
+        }
+        Ok(body)
+    }
+
     pub fn filter(&self, query: &str) -> Vec<Group<'_>> {
         let query = query.trim().to_lowercase();
         let prompt = single_line(&query);
@@ -292,5 +338,57 @@ mod tests {
             |p| Some(p.into()),
         );
         assert!(partial.filter("").is_empty());
+    }
+
+    #[test]
+    fn review_uses_the_whole_turn_even_when_the_view_is_filtered_and_paged() {
+        let paths = [
+            "a.rs".into(),
+            "tricky `name`.md".into(),
+            "b.rs".into(),
+            "a.rs".into(),
+        ];
+        let history = Timeline::collect(
+            [
+                question(90, "private text"),
+                change(91, &paths),
+                question(3, "later"),
+                change(4, &["later.rs".into()]),
+            ]
+            .into_iter(),
+            |p| Some(p.into()),
+        );
+        let selected = &history.page(".rs", 1, 1).groups[0];
+        assert_eq!(selected.total, 3);
+        let group = history
+            .review_draft(selected.question_id, "请审查", "保留")
+            .unwrap();
+        assert_eq!(
+            group,
+            "第 1 问 · 3 个变更文件\n\n请审查\n\n- `a.rs`\n- `b.rs`\n- `` tricky `name`.md ``"
+        );
+        assert!(history
+            .review_draft(90, "请审查", &format!("保留\n\n{group}\n\n后续"))
+            .is_err());
+        assert!(history
+            .review_draft(90, "请审查", &format!("{group} revised"))
+            .is_ok());
+        assert!(history.review_draft(999, "请审查", "").is_err());
+    }
+
+    #[test]
+    fn review_never_returns_a_partial_block_for_unsafe_or_oversize_paths() {
+        for path in [
+            "a\n- extra".into(),
+            "a\u{2028}extra".into(),
+            "x".repeat(128 * 1024),
+        ] {
+            let paths = [path, "safe.rs".into()];
+            let history =
+                Timeline::collect([question(1, "q"), change(2, &paths)].into_iter(), |p| {
+                    Some(p.into())
+                });
+            assert!(history.review_draft(1, "review", "").is_err());
+        }
     }
 }

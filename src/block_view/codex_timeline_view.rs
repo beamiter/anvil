@@ -49,6 +49,49 @@ impl FileMenu {
         jump
     }
 
+    fn timeline_review(self: &Rc<Self>, group: &super::timeline::Group<'_>) -> gtk::Button {
+        let button = gtk::Button::with_label(&format!("整组审查 {}", group.total));
+        button.add_css_class("codex-chip");
+        let hint = format!(
+            "把第 {} 问全部 {} 个文件加入只读审查草稿，包含其他页和筛选隐藏的路径，不发送",
+            group.number, group.total
+        );
+        button.set_tooltip_text(Some(&hint));
+        button.update_property(&[gtk::accessible::Property::Label(&hint)]);
+        self.editor
+            .bind_property("editable", &button, "sensitive")
+            .sync_create()
+            .build();
+        let weak = Rc::downgrade(self);
+        let question = group.question_id;
+        button.connect_clicked(move |button| {
+            let Some(files) = weak.upgrade() else { return };
+            if !files.browsing()
+                || files.scope.selected() != TIMELINE
+                || !button.is_ancestor(&files.list)
+                || !button.is_sensitive()
+                || !files.editor.is_sensitive()
+            {
+                return;
+            }
+            let buffer = files.editor.buffer();
+            let draft = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+            let addition = files
+                .index
+                .borrow()
+                .timeline(&files.project, &files.find.rows.borrow())
+                .review_draft(question, super::REVIEW, &draft);
+            match addition {
+                Ok(body) => {
+                    files.button.popdown();
+                    super::append_draft_text(&files.editor, &files.overflow, &body, false);
+                }
+                Err(reason) => files.summary.set_text(reason),
+            }
+        });
+        button
+    }
+
     pub(super) fn populate_timeline(self: &Rc<Self>) {
         self.clear_actions();
         self.reader.launch.set_visible(false);
@@ -100,6 +143,7 @@ impl FileMenu {
             let badge = gtk::Label::new(Some(&total));
             badge.add_css_class("codex-badge");
             header.append(&badge);
+            header.append(&self.timeline_review(&group));
             header.append(&self.timeline_jump(
                 "看提问",
                 &format!("定位到{title}"),
@@ -219,6 +263,20 @@ pub(super) fn check_timeline(
     assert!(!menu.reader.launch.is_visible() && !menu.note_bar.is_visible());
     assert_eq!(menu.rendered.borrow()[0].source.unwrap().0, 3);
     super::wait_for_layout(&menu.scroll, || jump(0).width() > 0);
+    let review = || {
+        menu.list
+            .first_child()
+            .unwrap()
+            .last_child()
+            .unwrap()
+            .prev_sibling()
+            .and_downcast::<gtk::Button>()
+            .unwrap()
+    };
+    let retired = review();
+    let buffer = menu.editor.buffer();
+    let text = || buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+    let original = text();
     let header = menu.list.first_child().unwrap();
     let caption = header.first_child().and_downcast::<gtk::Label>().unwrap();
     assert_eq!(caption.text(), "第 2 问 · 最新版本");
@@ -232,6 +290,8 @@ pub(super) fn check_timeline(
     menu.button.popup();
     let stale = jump(0);
     menu.timeline_filter.set_text("FIRST");
+    retired.emit_clicked();
+    assert_eq!(text(), original);
     stale.emit_clicked();
     assert!(menu.button.is_active() && expanded.borrow().is_empty());
     assert_eq!(menu.rendered.borrow().len(), 1);
@@ -279,11 +339,37 @@ pub(super) fn check_timeline(
     assert!(menu.button.is_active());
     assert_eq!(menu.timeline_page.get(), 0);
     assert_eq!(menu.rendered.borrow().len(), PAGE);
+    // Filter to one matching path but compose the complete original group.
+    let mut group = change(65);
+    group.paths.push("src/b.rs".into());
+    apply(&[ask(64, "private prompt"), group]);
+    menu.timeline_filter.set_text("b.rs");
+    assert_eq!(menu.rendered.borrow().len(), 1);
+    assert_eq!(review().label().as_deref(), Some("整组审查 2"));
+    menu.editor.set_editable(false);
+    review().emit_clicked();
+    assert_eq!(text(), original);
+    menu.editor.set_editable(true);
+    review().emit_clicked();
+    let draft = text();
+    assert!(draft.starts_with(original.as_str()) && draft.contains("第 1 问 · 2 个变更文件"));
+    assert!(draft.contains("`src/a.rs`") && draft.contains("`src/b.rs`"));
+    assert!(!draft.contains("private prompt") && !draft.contains("+ old"));
+    assert!(!menu.button.is_active());
+    menu.button.popup();
+    review().emit_clicked();
+    assert_eq!(text(), draft);
+    assert!(menu.summary.text().contains("已有"));
+    buffer.undo();
+    assert_eq!(text(), original);
     let old_thread = jump(0);
+    let old_review = review();
     menu.reset();
     menu.button.popup();
     menu.scope.set_selected(TIMELINE);
     old_thread.emit_clicked();
+    old_review.emit_clicked();
+    assert_eq!(text(), original);
     assert!(!menu.return_to_timeline());
     assert!(menu.timeline_filter.text().is_empty());
     assert!(menu.button.is_active());
