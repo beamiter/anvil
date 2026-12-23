@@ -116,8 +116,8 @@ fn editor_chrome(
     terminal: EditorTerminal,
     header: &adw::HeaderBar,
     overlay: &gtk::Overlay,
+    scope: String,
 ) -> impl FnMut(&jterm_core::vim9::Vim9Snapshot) {
-    let scope = format!("vim9-{}", uuid::Uuid::new_v4().simple());
     overlay.add_css_class(&scope);
     header.add_css_class(&scope);
     let provider = gtk::CssProvider::new();
@@ -156,6 +156,22 @@ fn editor_chrome(
           headerbar.{scope} {{ box-shadow: inset 0 -1px alpha(#{fg:06x}, 0.10); }}
           headerbar.{scope} windowcontrols button, headerbar.{scope} menubutton > button {{
               color: #{fg:06x};
+          }}
+          .{scope}.vim9-picker, .{scope}.vim9-picker headerbar, .{scope}.vim9-picker list {{
+              color: #{fg:06x}; background: mix(#{bg:06x}, #{fg:06x}, 0.05);
+          }}
+          .{scope}.vim9-picker headerbar {{ box-shadow: inset 0 -1px alpha(#{fg:06x}, 0.10); }}
+          .{scope}.vim9-picker entry, .{scope}.vim9-picker searchentry {{
+              color: #{fg:06x}; background: #{bg:06x}; caret-color: #{fg:06x};
+          }}
+          .{scope}.vim9-picker button:not(.suggested-action),
+          .{scope}.vim9-picker list row {{ color: #{fg:06x}; }}
+          .{scope}.vim9-picker list row:hover,
+          .{scope}.vim9-picker button:not(.suggested-action):hover {{
+              background: alpha(#{fg:06x}, 0.09);
+          }}
+          .{scope}.vim9-picker list row:selected {{
+              background: mix(#{bg:06x}, @accent_bg_color, 0.32);
           }}
           .{scope} scrollbar slider {{ background-color: alpha(#{fg:06x}, 0.18); }}
           .{scope} scrollbar slider:hover {{ background-color: alpha(#{fg:06x}, 0.40); }}
@@ -1026,6 +1042,13 @@ fn open_with_config_and_exit(
     status.set_visible(config.status_bar);
 
     let header = adw::HeaderBar::new();
+    let chrome_scope = format!("vim9-{}", uuid::Uuid::new_v4().simple());
+    let mut update_chrome = editor_chrome(
+        editor.clone(),
+        &header,
+        &native.widget,
+        chrome_scope.clone(),
+    );
     // The surrounding pane already owns the workspace title. Keep the
     // toolbar's actions wired for shortcuts even when it takes no space.
     let title = if embedded.is_some() {
@@ -1106,6 +1129,7 @@ fn open_with_config_and_exit(
                 &editor,
                 &message,
                 picker_settings.as_ref(),
+                &chrome_scope,
             );
         });
     }
@@ -2154,7 +2178,6 @@ fn open_with_config_and_exit(
     // last pending data-only state even for embedded editors.
     let mut workspace_focus_pending = Some(workspace.focus);
     let mut workspace_height_pending = workspace.output_height;
-    let mut update_chrome = editor_chrome(editor.clone(), &header, &native.widget);
     let poll_editor = editor.clone();
     let embedded_poll = embedded.clone();
     glib::timeout_add_local(Duration::from_millis(100), move || {

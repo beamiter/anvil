@@ -20,21 +20,6 @@ const DEFAULT_BACKGROUND: u32 = 0x121720;
 
 type Metrics = Vim9RenderMetrics;
 
-// Until the release pin includes guides, only a newer core supplies the
-// inherent method. Older builds still draw the exact original buffer.
-#[allow(dead_code)]
-trait LegacyIndentGuides {
-    fn indent_guide_rects(
-        &self,
-        _: Metrics,
-        _: f32,
-        _: f32,
-    ) -> std::iter::Empty<(Vim9PixelRect, u32)> {
-        std::iter::empty()
-    }
-}
-impl LegacyIndentGuides for Vim9RenderWindow {}
-
 #[derive(Clone)]
 struct Preedit {
     text: String,

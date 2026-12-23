@@ -371,6 +371,7 @@ impl QuickOpen {
         editor: &super::EditorTerminal,
         message: &gtk::Label,
         editor_settings: Option<&gtk::MenuButton>,
+        chrome_scope: &str,
     ) {
         let dialog = adw::Dialog::new();
         dialog.set_widget_name(EDITOR_DIALOG_NAME);
@@ -378,6 +379,10 @@ impl QuickOpen {
         dialog.set_content_width(620);
         dialog.set_content_height(480);
         let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        // A dialog lives outside the editor overlay. Carry the session's
+        // palette here without styling other editors or system dialogs.
+        content.add_css_class(chrome_scope);
+        content.add_css_class("vim9-picker");
         let header = adw::HeaderBar::new();
         let title = adw::WindowTitle::new("Quick open", "Project files");
         header.set_title_widget(Some(&title));
@@ -571,6 +576,7 @@ impl QuickOpen {
                 this.editor.grab_focus();
             }
         });
+        this.dialog.set_focus(Some(&this.query));
         this.dialog.present(Some(window));
         this.query.grab_focus();
         this.sync();
