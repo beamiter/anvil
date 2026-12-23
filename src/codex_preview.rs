@@ -78,6 +78,52 @@ impl Action {
                 | Self::Clear
         )
     }
+
+    // Never defer an editor, external viewer, click or focus transition.
+    pub(crate) fn queueable(self) -> bool {
+        self.local_only() || matches!(self, Self::Add | Self::Quote | Self::Raw | Self::Reference)
+    }
+}
+
+/// Only resolved actions may wait behind a file request. No input bytes,
+/// paths, clipboard payloads or renderer events survive in this queue.
+#[derive(Default, Debug)]
+#[allow(dead_code, reason = "Aether already has a per-attachment input queue")]
+pub(crate) struct Queue(std::collections::VecDeque<Action>);
+
+#[allow(
+    dead_code,
+    reason = "Each frontend uses only the queue operations its input loop needs"
+)]
+impl Queue {
+    pub(crate) const LIMIT: usize = 128;
+
+    pub(crate) fn push(&mut self, action: Action) -> bool {
+        if !action.queueable() || self.len() >= Self::LIMIT {
+            return false;
+        }
+        self.0.push_back(action);
+        true
+    }
+
+    pub(crate) fn pop(&mut self) -> Option<Action> {
+        self.0.pop_front()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Resume {
+    Waiting,
+    Ready,
+    Cancel,
 }
 
 // Only these fixed startup actions are available from the preview. Neither a
@@ -563,27 +609,86 @@ impl Preview {
         })
     }
 
-    pub(crate) fn poll(&self, screen: &str, pid: i32) -> Poll {
-        if pid != self.child
-            || self.started.elapsed() > Duration::from_secs(2)
-            || foreground_codex(pid) != Some(self.foreground)
-        {
-            return Poll::Cancel;
-        }
-        let rows: Vec<_> = screen.lines().collect();
+    pub(crate) fn queueable(&self) -> bool {
+        self.action.queueable()
+    }
+
+    pub(crate) fn expired(&self) -> bool {
+        // Beyond two seconds only a verified return from the temporary path
+        // page is allowed. No action, file read or clipboard write is revived.
+        let limit = if self.queueable() { 5 } else { 2 };
+        self.started.elapsed() > Duration::from_secs(limit)
+    }
+
+    pub(crate) fn action_timed_out(&self) -> bool {
+        self.started.elapsed() > Duration::from_secs(2)
+    }
+
+    fn live(&self, pid: i32) -> bool {
+        pid == self.child && !self.expired() && foreground_codex(pid) == Some(self.foreground)
+    }
+
+    fn path_visible(&self, rows: &[&str]) -> bool {
         let cell = |i: usize| rows.get(i).and_then(|row| panel(row, self.divider));
-        if cell(0) != Some(self.header.as_str()) {
-            return Poll::Cancel;
-        }
-        if cell(2) != Some("File path")
-            || !rows
+        cell(0) == Some(self.header.as_str())
+            && cell(2) == Some("File path")
+            && rows
                 .iter()
                 .rev()
                 .take(2)
                 .filter_map(|row| panel(row, self.divider))
                 .any(|hint| hint.contains("p/esc hide path"))
+    }
+
+    fn resume_frame(&self, rows: &[&str]) -> Resume {
+        if self.path_visible(rows) {
+            Resume::Waiting
+        } else if focused_panel(rows, None)
+            .is_some_and(|panel| panel.header == self.header && panel.divider == self.divider)
         {
-            return Poll::Waiting;
+            Resume::Ready
+        } else {
+            Resume::Cancel
+        }
+    }
+
+    /// A successful write of the second p does not mean the reader is back.
+    /// Wait for the focused source panel before interpreting another gesture.
+    pub(crate) fn restored(&self, screen: &str, pid: i32) -> Resume {
+        if self.action_timed_out() || !self.live(pid) {
+            return Resume::Cancel;
+        }
+        self.resume_frame(&screen.lines().collect::<Vec<_>>())
+    }
+
+    #[allow(
+        dead_code,
+        reason = "Aether waits on the original request in its WebView FIFO"
+    )]
+    pub(crate) fn can_enqueue(&self, screen: &str, pid: i32) -> bool {
+        self.queueable() && self.restored(screen, pid) != Resume::Cancel
+    }
+
+    pub(crate) fn poll(&self, screen: &str, pid: i32) -> Poll {
+        if !self.live(pid) {
+            return Poll::Cancel;
+        }
+        self.poll_frame(screen)
+    }
+
+    fn poll_frame(&self, screen: &str) -> Poll {
+        let rows: Vec<_> = screen.lines().collect();
+        if !self.path_visible(&rows) {
+            return if rows.first().and_then(|row| panel(row, self.divider))
+                == Some(self.header.as_str())
+            {
+                Poll::Waiting
+            } else {
+                Poll::Cancel
+            };
+        }
+        if self.action_timed_out() {
+            return Poll::Restore(None);
         }
         let path = path_view(&rows, self.divider).filter(|path| {
             self.clicked_tab

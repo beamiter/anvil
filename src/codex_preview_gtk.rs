@@ -1,7 +1,8 @@
 //! Route explicit gestures on the live Codex file preview only. The runtime
 //! observer exists just for this transaction, never for ordinary PTY output.
 use crate::codex_preview::{
-    foreground_codex, open_system, sandbox, Action, Collection, Feedback, Poll, Preview, Target,
+    foreground_codex, open_system, sandbox, Action, Collection, Feedback, Poll, Preview, Queue,
+    Resume, Target,
 };
 use crate::quick_select_dialog::Alternate;
 use gtk::{gdk, glib, prelude::*};
@@ -244,11 +245,26 @@ fn painted(view: &gtk::TextView) -> glib::GString {
     buffer.text(&buffer.start_iter(), &buffer.end_iter(), false)
 }
 
+// Each path read needs two distinct acknowledgements. The first is the
+// verified path page. The second is the return to the original file panel.
+struct Flight {
+    preview: Preview,
+    revision: u64,
+    queue: Queue,
+}
+
+enum Phase {
+    Start(Action),
+    Path,
+    Returning,
+}
+
 // One instance per installed pane. Keep saved excerpts across temporary
 // focus changes, but discard input state if key releases go to another pane.
 #[derive(Default)]
 struct State {
     pending: Cell<Option<glib::SourceId>>,
+    flight: RefCell<Option<Flight>>,
     artifact: RefCell<Option<ArtifactPress>>,
     hover: Hover,
     pressed: RefCell<HashSet<u32>>,
@@ -291,6 +307,7 @@ fn install<P: Pty>(
             cancel.pressed.borrow_mut().clear();
             cancel.artifact.take();
             cancel.hover.clear(screen);
+            cancel.flight.take();
             if let Some(task) = cancel.pending.take() {
                 task.remove();
             }
@@ -421,30 +438,57 @@ fn install<P: Pty>(
             return glib::Propagation::Proceed;
         }
         // Avoid copying the grid for ordinary typing in the shell or editor.
-        let buffer = pane.screen().buffer();
-        let footer = buffer.iter_at_line((buffer.line_count() - 8).max(0));
-        if !footer.is_some_and(|start| {
-            buffer
-                .text(&start, &buffer.end_iter(), false)
-                .contains("c copy path")
-        }) {
-            return glib::Propagation::Proceed;
+        // A narrow path page can show only "p/esc hide path". Check it
+        // against the in-flight request below even if the copy hint is gone.
+        if state.flight.borrow().is_none() {
+            let buffer = pane.screen().buffer();
+            let footer = buffer.iter_at_line((buffer.line_count() - 8).max(0));
+            if !footer.is_some_and(|start| {
+                buffer
+                    .text(&start, &buffer.end_iter(), false)
+                    .contains("c copy path")
+            }) {
+                return glib::Propagation::Proceed;
+            }
         }
-        let Some(preview) = Preview::begin(&painted(pane.screen()), pid, action) else {
-            return glib::Propagation::Proceed;
-        };
-        if let Some(task) = state.pending.take() {
-            state.pending.set(Some(task));
-        } else if !start(
-            &pane,
-            root.clone(),
-            pid,
-            embedded.clone(),
-            action,
-            preview,
-            state.clone(),
-        ) {
-            return glib::Propagation::Proceed;
+        let text = painted(pane.screen());
+        let mut ongoing = state.flight.borrow_mut();
+        if let Some(flight) = ongoing.as_mut() {
+            // While the path page is visible there is no ordinary focused
+            // footer. Only a gesture owned by this exact request may wait.
+            if !action.queueable()
+                || flight.revision != pane.input_revision()
+                || !flight.preview.can_enqueue(&text, pid)
+            {
+                return glib::Propagation::Proceed;
+            }
+            let accepted = flight.queue.push(action);
+            drop(ongoing);
+            if !accepted {
+                if let Some(root) = root.upgrade() {
+                    notice(
+                        &root,
+                        &state,
+                        "Preview shortcut queue full. Try again after the current action.",
+                    );
+                }
+            }
+        } else {
+            drop(ongoing);
+            let Some(preview) = Preview::begin(&text, pid, action) else {
+                return glib::Propagation::Proceed;
+            };
+            if !start(
+                &pane,
+                root.clone(),
+                pid,
+                embedded.clone(),
+                action,
+                preview,
+                state.clone(),
+            ) {
+                return glib::Propagation::Proceed;
+            }
         }
         if let Some(key) = key {
             state.pressed.borrow_mut().insert(key.keycode());
@@ -483,7 +527,7 @@ fn start<P: Pty>(
     pid: i32,
     embedded: Option<Weak<EmbeddedTerminal<P>>>,
     action: Action,
-    mut preview: Preview,
+    preview: Preview,
     state: Rc<State>,
 ) -> bool {
     let runtime = if let Some(owner) = pane.runtime() {
@@ -494,15 +538,19 @@ fn start<P: Pty>(
     } else {
         None
     };
-    let mut revision = pane.input_revision();
+    state.flight.replace(Some(Flight {
+        revision: pane.input_revision(),
+        preview,
+        queue: Queue::default(),
+    }));
     let pane = Rc::downgrade(pane);
-    let mut requested = false;
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut phase = Phase::Start(action);
+    let mut staged = None;
     let owner = state.clone();
-    let mut step = move || -> Option<()> {
+    let mut step = move |flight: &mut Flight| -> Option<()> {
         let pane = pane.upgrade()?;
         let root = root.upgrade()?;
-        if !focused(&pane) || pane.input_revision() != revision || Instant::now() >= deadline {
+        if !focused(&pane) || pane.input_revision() != flight.revision || flight.preview.expired() {
             return None;
         }
         let text = painted(pane.screen());
@@ -533,80 +581,119 @@ fn start<P: Pty>(
         else {
             return Some(());
         };
-        match preview.poll(&text, pid) {
-            Poll::Cancel => None,
-            Poll::Waiting if !requested => {
-                // Sidebar focus can move back to the composer while the first
-                // observer frame is in flight, without changing its header.
-                preview = Preview::begin(&text, pid, action)?;
-                if !preview.capture(|row, col| {
-                    let cell = frame.rows().get(row)?.cells.get(col)?;
-                    Some((
-                        cell.flags.dim(),
-                        cell.background != Color::Default,
-                        cell.flags.inverse(),
-                    ))
-                }) {
-                    return None;
-                }
-                let feedback = owner.collection.borrow_mut().local(&preview);
-                if let Some(feedback) = feedback {
-                    let message = match feedback {
-                        Feedback::Notice(message) => message,
-                        Feedback::Copy { text, message } => {
-                            pane.screen().clipboard().set_text(&text);
-                            message
-                        }
-                    };
-                    notice(&root, &owner, message);
-                    return None;
-                }
-                pane.write_input(vec![b'p']).ok()?;
-                revision = pane.input_revision();
-                requested = true;
-                Some(())
+        if matches!(phase, Phase::Path) {
+            let target = match flight.preview.poll(&text, pid) {
+                Poll::Cancel => return None,
+                Poll::Waiting => return Some(()),
+                Poll::Restore(target) => target,
+            };
+            pane.write_input(vec![b'p']).ok()?;
+            flight.revision = pane.input_revision();
+            if flight.preview.queueable() {
+                // Keep the result private until the same panel is back.
+                staged = Some(target);
+                phase = Phase::Returning;
+                return Some(());
             }
-            Poll::Waiting => Some(()),
-            Poll::Restore(target) if requested => {
-                pane.write_input(vec![b'p']).ok()?;
-                let Some(target) = target else {
-                    notice(&root, &owner, "Could not read the full Codex file path");
-                    return None;
-                };
-                match target {
-                    Target::Vim(path, start) => {
-                        crate::vim9_ide::open_codex_file(&root, pane.screen(), path, start)
-                    }
-                    Target::Copy { text, message } => {
-                        pane.screen().clipboard().set_text(&text);
-                        notice(&root, &owner, message);
-                    }
-                    Target::Collect(excerpt) => {
-                        let message = owner.collection.borrow_mut().add(excerpt);
-                        notice(&root, &owner, message);
-                    }
-                    Target::Notice(message) => notice(&root, &owner, message),
-                    Target::System(path) => {
-                        if let Err(error) = open_system(&path) {
-                            log::warn!("Failed to launch the desktop file viewer: {error}");
-                            pane.screen().error_bell();
-                        }
+            match target {
+                Some(Target::Vim(path, start)) => {
+                    crate::vim9_ide::open_codex_file(&root, pane.screen(), path, start)
+                }
+                Some(Target::System(path)) => {
+                    if let Err(error) = open_system(&path) {
+                        log::warn!("Failed to launch the desktop file viewer: {error}");
+                        pane.screen().error_bell();
                     }
                 }
-                None
+                Some(Target::Notice(message)) => notice(&root, &owner, message),
+                _ => notice(&root, &owner, "Could not read the full Codex file path"),
             }
-            Poll::Restore(_) => None,
+            return None;
         }
+
+        match flight.preview.restored(&text, pid) {
+            Resume::Cancel => return None,
+            Resume::Waiting => return Some(()),
+            Resume::Ready => {}
+        }
+
+        // Drain short runs of local commands on this verified frame. Limit
+        // work per GTK tick, keeping only the last notice and clipboard write.
+        let mut message = None;
+        let mut copy = None;
+        if let Some(target) = staged.take() {
+            message = Some(match target {
+                Some(Target::Collect(excerpt)) => owner.collection.borrow_mut().add(excerpt),
+                Some(Target::Copy { text, message }) => {
+                    copy = Some(text);
+                    message
+                }
+                Some(Target::Notice(message)) => message,
+                _ => "Could not read the full Codex file path",
+            });
+        }
+        let tick = Instant::now();
+        for _ in 0..8 {
+            let action = match phase {
+                Phase::Start(action) => action,
+                Phase::Returning => match flight.queue.pop() {
+                    Some(key) => key,
+                    None => break,
+                },
+                Phase::Path => unreachable!(),
+            };
+            let mut preview = Preview::begin(&text, pid, action)?;
+            if !preview.capture(|row, col| {
+                let cell = frame.rows().get(row)?.cells.get(col)?;
+                Some((
+                    cell.flags.dim(),
+                    cell.background != Color::Default,
+                    cell.flags.inverse(),
+                ))
+            }) {
+                return None;
+            }
+            flight.preview = preview;
+            let Some(feedback) = owner.collection.borrow_mut().local(&flight.preview) else {
+                pane.write_input(vec![b'p']).ok()?;
+                flight.revision = pane.input_revision();
+                phase = Phase::Path;
+                break;
+            };
+            message = Some(match feedback {
+                Feedback::Notice(message) => message,
+                Feedback::Copy { text, message } => {
+                    copy = Some(text);
+                    message
+                }
+            });
+            phase = Phase::Returning;
+            if tick.elapsed() >= Duration::from_millis(5) {
+                break;
+            }
+        }
+        if let Some(text) = copy {
+            pane.screen().clipboard().set_text(&text);
+        }
+        let waiting = matches!(phase, Phase::Path) || !flight.queue.is_empty();
+        if !waiting {
+            if let Some(message) = message {
+                notice(&root, &owner, message);
+            }
+        }
+        waiting.then_some(())
     };
     let active = state.clone();
     let task = glib::timeout_add_local(Duration::from_millis(12), move || {
         let id = active.pending.take();
-        if step().is_some() {
-            active.pending.set(id);
-            glib::ControlFlow::Continue
-        } else {
-            glib::ControlFlow::Break
+        if let Some(mut flight) = active.flight.take() {
+            if step(&mut flight).is_some() {
+                active.flight.replace(Some(flight));
+                active.pending.set(id);
+                return glib::ControlFlow::Continue;
+            }
         }
+        glib::ControlFlow::Break
     });
     state.pending.set(Some(task));
     true

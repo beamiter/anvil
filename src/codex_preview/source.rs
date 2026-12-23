@@ -522,6 +522,140 @@ mod tests {
     }
 
     #[test]
+    fn queued_actions_are_bounded_and_never_replay_external_gestures() {
+        use super::super::Queue;
+        let mut queue = Queue::default();
+        for ch in "oefvtsbd".chars() {
+            assert!(!queue.push(Action::key(ch).unwrap()));
+        }
+        assert!(!queue.push(Action::Click {
+            row: 0,
+            col: 8,
+            double: true
+        }));
+        assert!(queue.is_empty());
+        let keys = "aazal0w1xryinhgu"
+            .chars()
+            .cycle()
+            .take(Queue::LIMIT)
+            .map(|ch| Action::key(ch).unwrap())
+            .collect::<Vec<_>>();
+        for &key in &keys {
+            assert!(queue.push(key));
+        }
+        assert!(!queue.push(Action::Clear));
+        assert_eq!(queue.len(), Queue::LIMIT);
+        for key in keys {
+            assert_eq!(queue.pop(), Some(key));
+        }
+        assert_eq!(queue.pop(), None);
+        assert!(queue.push(Action::Add));
+    }
+
+    #[test]
+    fn wait_for_the_original_focused_panel_not_just_a_path_toggle() {
+        use super::super::Resume;
+        let mut p = preview(Action::Add, &[], false);
+        let header = format!(" {}", p.header);
+        let footer = " esc close · c copy path · p show path";
+        let mut rows = [
+            header.as_str(),
+            "",
+            " File path",
+            "",
+            " /tmp/main.rs",
+            "",
+            " p/esc hide path · c copy path",
+        ];
+        assert_eq!(p.resume_frame(&rows), Resume::Waiting);
+        rows[2] = " fn demo() {}";
+        assert_eq!(p.resume_frame(&rows), Resume::Cancel);
+        rows[6] = footer;
+        assert_eq!(p.resume_frame(&rows), Resume::Ready);
+        // A valid frame does not grant permission to a replacement process.
+        assert!(!p.can_enqueue(&rows.join("\n"), 99));
+        for hint in [
+            " ^x s focus sidebar",
+            " f3 next · esc cancel",
+            " enter/q close",
+        ] {
+            rows[6] = hint;
+            assert_eq!(p.resume_frame(&rows), Resume::Cancel);
+        }
+        rows[6] = footer;
+        rows[0] = " other.rs ×";
+        assert_eq!(p.resume_frame(&rows), Resume::Cancel);
+        rows[2] = " File path";
+        rows[6] = " p/esc hide path · c copy path";
+        assert_eq!(p.resume_frame(&rows), Resume::Cancel);
+        p.started -= std::time::Duration::from_secs(3);
+        assert!(p.action_timed_out());
+        assert!(!p.expired());
+        assert_eq!(p.restored(&rows.join("\n"), p.child), Resume::Cancel);
+        assert_eq!(p.poll_frame(&rows.join("\n")), super::super::Poll::Cancel);
+        rows[0] = &header;
+        assert_eq!(
+            p.poll_frame(&rows.join("\n")),
+            super::super::Poll::Restore(None)
+        );
+        rows[6] = " esc cancel";
+        assert_eq!(p.poll_frame(&rows.join("\n")), super::super::Poll::Waiting);
+        p.started -= std::time::Duration::from_secs(3);
+        assert!(p.expired());
+    }
+
+    #[test]
+    fn rapid_add_clear_copy_and_undo_preserve_the_users_last_clipboard_write() {
+        use super::super::{collection, Collection, Feedback, Queue};
+        let path = Path::new(file!()).canonicalize().unwrap();
+        let src = read_source(&path).unwrap();
+        let numbered = format!("1 {}", src.lines().next().unwrap());
+        let quote = quote(&src, &path, Lines::single(1)).unwrap();
+        let link = quote.lines().next().unwrap();
+        for (keys, expected, retained) in [
+            ("azl", "untouched", false),
+            ("azw", "untouched", false),
+            ("aauw", "untouched", false),
+            ("azaaul", "untouched", false),
+            ("azaa", "untouched", true),
+            ("alzw", link, false),
+            ("awl", link, true),
+            ("alwz", quote.as_str(), false),
+            ("aziwal", link, true),
+        ] {
+            let mut queue = Queue::default();
+            for key in keys.chars() {
+                assert!(queue.push(Action::key(key).unwrap()));
+            }
+            let mut items = Collection::default();
+            let mut clipboard = "untouched".to_owned();
+            while let Some(action) = queue.pop() {
+                let mut p = preview(action, &[&numbered], true);
+                p.foreground = std::process::id() as i32;
+                assert!(p.capture(|_, c| Some((c == 1, c >= 3, false))));
+                match items.local(&p) {
+                    Some(Feedback::Copy { text, .. }) => clipboard = text,
+                    Some(Feedback::Notice(_)) => {}
+                    None => {
+                        let Target::Collect(excerpt) = collection::capture(&p, path.clone()) else {
+                            panic!()
+                        };
+                        items.add(excerpt);
+                    }
+                }
+            }
+            assert_eq!(clipboard, expected, "{keys}");
+            let mut read = preview(Action::Bundle, &[], false);
+            read.foreground = std::process::id() as i32;
+            assert_eq!(
+                matches!(items.local(&read), Some(Feedback::Copy { .. })),
+                retained,
+                "{keys}"
+            );
+        }
+    }
+
+    #[test]
     fn additions_wait_for_restore_and_local_commands_need_no_path() {
         use super::super::{collection, Collection, Feedback};
 
