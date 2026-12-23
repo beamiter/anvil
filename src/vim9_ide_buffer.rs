@@ -452,6 +452,62 @@ struct ScrollInput {
     fractions: Vim9ScrollAccumulator,
     pending: HashMap<i64, i32>,
     requested: HashMap<i64, f64>,
+    after_key: Option<WheelHandoff>,
+}
+
+// A wheel event can arrive after Vim has handled a navigation key but
+// before GTK has its new source rows. Keep painting the gesture locally,
+// then submit against the new viewport. A key at EOF may produce none.
+#[derive(Clone, Copy)]
+struct WheelHandoff {
+    window: i64,
+    expects_scroll: bool,
+    started: f64,
+    lines: f64,
+    direct: bool,
+}
+
+impl WheelHandoff {
+    fn record(&mut self, lines: f64, direct: bool) {
+        // A precision device takes over an unfinished notch. Reversing a
+        // discrete wheel also replaces its unplayed tail.
+        if self.direct != direct || (!direct && self.lines * lines < 0.0) {
+            self.lines = 0.0;
+        }
+        self.lines = (self.lines + lines).clamp(-120.0, 120.0);
+        self.direct = direct;
+    }
+
+    // An earlier key's cursor-only frame can arrive after Ctrl-E/Ctrl-Y.
+    // Distinguish that from a new viewport and from a replacement source.
+    fn viewport_moved(self, old: &Vim9RenderFrame, frame: &Vim9RenderFrame) -> Option<bool> {
+        if old.window != self.window
+            || frame.window != self.window
+            || old.mode != "n"
+            || frame.mode != "n"
+        {
+            return None;
+        }
+        let prior = old.windows.iter().find(|w| w.window == self.window)?;
+        let next = frame.windows.iter().find(|w| w.window == self.window)?;
+        if !same_scroll_window(old, frame, prior, next) || prior.scroll_ack != next.scroll_ack {
+            return None;
+        }
+        Some((prior.topline, prior.skipcol) != (next.topline, next.skipcol))
+    }
+
+    fn follow(self, w: &Vim9RenderWindow, metrics: Metrics) -> Option<Vim9PixelScroll> {
+        if self.lines == 0.0 || self.window != w.window {
+            return None;
+        }
+        let mut fresh = Vim9PixelScroll::new(w, metrics)?;
+        if self.direct {
+            fresh.push(self.lines);
+        } else {
+            fresh.push_wheel(self.lines);
+        }
+        Some(fresh)
+    }
 }
 
 /// Metadata distinguishes an explicit modern render-only window from old
@@ -1788,12 +1844,28 @@ impl BufferSurface {
                     | gdk::Key::l
             )
         };
-        if !navigation || !imp.wheel_animation.get() || imp.navigation.get().is_some() {
+        if !navigation {
+            return;
+        }
+        let state = imp.state.borrow();
+        if let Some(frame) = state
+            .frame
+            .as_ref()
+            .filter(|f| f.mode == "n" && !f.has_overlays())
+        {
+            imp.scroll_input.borrow_mut().after_key = Some(WheelHandoff {
+                window: frame.window,
+                expects_scroll: modifiers.contains(gdk::ModifierType::CONTROL_MASK),
+                started: now,
+                lines: 0.0,
+                direct: false,
+            });
+        }
+        if !imp.wheel_animation.get() || imp.navigation.get().is_some() {
             return;
         }
         // The outer window controller has already discarded unsent wheel
         // impulses. Start the glide at the last pixels actually displayed.
-        let state = imp.state.borrow();
         let shown = imp.presented.borrow();
         let (Some(frame), Some(shown)) = (&state.frame, shown.as_ref()) else {
             return;
@@ -1879,6 +1951,7 @@ impl BufferSurface {
         input.fractions.clear();
         input.pending.clear();
         input.requested.clear();
+        input.after_key = None;
         self.queue_draw();
     }
 
@@ -2098,21 +2171,27 @@ impl BufferSurface {
             && !input.pending.contains_key(&window.window)
         {
             let mut pixels = self.imp().pixels.borrow_mut();
-            if let Some(scroll) = pixels.get_mut(&window.window) {
-                if precision || !self.imp().wheel_animation.get() {
-                    scroll.push(lines);
-                } else {
-                    scroll.push_wheel(lines);
+            let scroll = match pixels.entry(window.window) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let Some(scroll) = Vim9PixelScroll::new(window, state.metrics) else {
+                        return false;
+                    };
+                    entry.insert(scroll)
                 }
-            } else if let Some(mut scroll) = Vim9PixelScroll::new(window, state.metrics) {
-                if precision || !self.imp().wheel_animation.get() {
-                    scroll.push(lines);
-                } else {
-                    scroll.push_wheel(lines);
-                }
-                pixels.insert(window.window, scroll);
+            };
+            let direct = precision || !self.imp().wheel_animation.get();
+            if direct {
+                scroll.push(lines);
             } else {
-                return false;
+                scroll.push_wheel(lines);
+            }
+            if let Some(key) = input
+                .after_key
+                .as_mut()
+                .filter(|k| k.window == window.window)
+            {
+                key.record(lines, direct);
             }
             input.fractions.discard(window.window);
             self.imp().motions.borrow_mut().clear();
@@ -2495,6 +2574,7 @@ impl BufferSurface {
         input.pending.clear();
         input.fractions.clear();
         input.requested.clear();
+        input.after_key = None;
         self.imp().motions.borrow_mut().clear();
         true
     }
@@ -2584,6 +2664,13 @@ impl BufferSurface {
         enabled: bool,
     ) {
         self.imp().pixel_enabled.set(enabled);
+        let after_key = self
+            .imp()
+            .scroll_input
+            .borrow_mut()
+            .after_key
+            .take()
+            .filter(|key| glib::monotonic_time() as f64 / 1_000_000.0 - key.started < 0.200);
         let Some(frame) = next.as_ref() else {
             self.imp().pixels.borrow_mut().clear();
             self.imp().source_gesture.borrow_mut().take();
@@ -2649,6 +2736,23 @@ impl BufferSurface {
         {
             *pointer = None;
         }
+        let mut waiting = None;
+        let mut moved = None;
+        if let Some(key) = after_key.filter(|_| enabled && !changed_geometry && pointer.is_none()) {
+            let state = self.imp().state.borrow();
+            if let Some(old) = &state.frame {
+                if Arc::ptr_eq(old, frame) {
+                    waiting = Some(key);
+                } else {
+                    match key.viewport_moved(old, frame) {
+                        Some(true) => moved = Some(key),
+                        Some(false) if key.expects_scroll => waiting = Some(key),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        self.imp().scroll_input.borrow_mut().after_key = waiting;
         let mut pixels = self.imp().pixels.borrow_mut();
         let before = pixels.len();
         let was_animating = pixels.values().any(Vim9PixelScroll::is_animating);
@@ -2667,7 +2771,18 @@ impl BufferSurface {
                         let pending = scroll
                             .request_id()
                             .is_some_and(|id| input.command_pending(id));
-                        scroll.reconcile(w, metrics, pending)
+                        if scroll.reconcile(w, metrics, pending) {
+                            return true;
+                        }
+                        // Never retry a submitted request or rebind a pointer.
+                        if pointer.is_some() || scroll.request_id().is_some() {
+                            return false;
+                        }
+                        let Some(fresh) = moved.and_then(|key| key.follow(w, metrics)) else {
+                            return false;
+                        };
+                        *scroll = fresh;
+                        true
                     })
             });
         }
@@ -2675,7 +2790,12 @@ impl BufferSurface {
             self.queue_draw();
         }
         if pointer.is_none() && matches!(frame.mode.as_str(), "n" | "i") {
-            for scroll in pixels.values_mut() {
+            // The same snapshot can span several ticks. Never send a
+            // generation-checked scroll against the pre-key topline.
+            for (window, scroll) in pixels.iter_mut() {
+                if waiting.is_some_and(|key| key.window == *window) {
+                    continue;
+                }
                 if let Some(command) = scroll.command() {
                     if let Ok(id) = session.send(command) {
                         scroll.submitted(id);
@@ -6494,6 +6614,71 @@ mod tests {
             std::env::temp_dir(),
         ))
         .unwrap();
+        // Deliver Ctrl-E's new viewport between the wheel callback and
+        // the next GTK tick. The wheel must follow the new first row,
+        // but never a different source, edit or acknowledgement.
+        for changed in ["top", "buffer", "edit", "ack"] {
+            let rollover = BufferSurface::new();
+            rollover.imp().state.borrow_mut().frame = Some(frame.clone());
+            rollover.imp().state.borrow_mut().metrics = metrics;
+            rollover.imp().pixel_enabled.set(true);
+            rollover.begin_keyboard(
+                gdk::Key::e,
+                gdk::ModifierType::CONTROL_MASK,
+                glib::monotonic_time() as f64 / 1_000_000.0,
+            );
+            // The preceding k may report a cursor change first. It is
+            // a new frame, but it cannot acknowledge the Ctrl-E scroll.
+            let mut cursor_only = (*frame).clone();
+            cursor_only.revision += 1;
+            cursor_only.cursor.row += 1;
+            let cursor_only = Some(Arc::new(cursor_only));
+            rollover.advance_native_input(
+                &session,
+                &Vim9InputSnapshot::default(),
+                &cursor_only,
+                metrics,
+                true,
+            );
+            rollover.imp().state.borrow_mut().frame = cursor_only.clone();
+            assert!(rollover.enqueue_scroll(8.0, 10.0, 2.5, gdk::ScrollUnit::Surface));
+            assert!(rollover.enqueue_scroll(8.0, 10.0, 3.0, gdk::ScrollUnit::Surface));
+            for _ in 0..2 {
+                rollover.advance_native_input(
+                    &session,
+                    &Vim9InputSnapshot::default(),
+                    &cursor_only,
+                    metrics,
+                    true,
+                );
+                assert!(rollover.imp().scroll_input.borrow().after_key.is_some());
+            }
+            let mut moved = (*frame).clone();
+            moved.revision += 2;
+            moved.windows[0].topline += 1;
+            moved.windows[0].botline += 1;
+            match changed {
+                "buffer" => moved.windows[0].buffer += 1,
+                "edit" => moved.windows[0].changedtick += 1,
+                "ack" => moved.windows[0].scroll_ack += 1,
+                _ => {}
+            }
+            let next = Some(Arc::new(moved));
+            rollover.advance_native_input(
+                &session,
+                &Vim9InputSnapshot::default(),
+                &next,
+                metrics,
+                true,
+            );
+            rollover.imp().state.borrow_mut().frame = next;
+            assert_eq!(
+                rollover.scroll_offset(10),
+                if changed == "top" { -5.5 } else { 0.0 },
+                "{changed}"
+            );
+            assert!(rollover.imp().scroll_input.borrow().after_key.is_none());
+        }
         let visual = Some(Arc::new(visual));
         assert!(surface.imp().source_gesture.borrow().is_none());
         // Exercise a polling tick after the release transaction has retired.
