@@ -157,6 +157,23 @@ impl EditorTerminal {
         let _ = delegated;
     }
 
+    // The terminal supplies the fractional-cell margins around the native
+    // grid and the command line. Keep both in sync without changing the font.
+    pub(super) fn set_editor_colors(&self, foreground: gtk::gdk::RGBA, background: gtk::gdk::RGBA) {
+        #[cfg(target_os = "linux")]
+        if let Some(font) = self.0.space.font_description() {
+            self.0.pane.set_theme(jterm_gtk_view::Theme {
+                font,
+                foreground,
+                background,
+                palette: jterm_gtk_view::default_ansi_palette(),
+                cursor: None,
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.0.set_colors(Some(&foreground), Some(&background), &[]);
+    }
+
     pub(super) fn set_font(&self, font: &pango::FontDescription) {
         #[cfg(target_os = "linux")]
         {

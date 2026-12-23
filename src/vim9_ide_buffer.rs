@@ -20,6 +20,21 @@ const DEFAULT_BACKGROUND: u32 = 0x121720;
 
 type Metrics = Vim9RenderMetrics;
 
+// Until the release pin includes guides, only a newer core supplies the
+// inherent method. Older builds still draw the exact original buffer.
+#[allow(dead_code)]
+trait LegacyIndentGuides {
+    fn indent_guide_rects(
+        &self,
+        _: Metrics,
+        _: f32,
+        _: f32,
+    ) -> std::iter::Empty<(Vim9PixelRect, u32)> {
+        std::iter::empty()
+    }
+}
+impl LegacyIndentGuides for Vim9RenderWindow {}
+
 #[derive(Clone)]
 struct Preedit {
     text: String,
@@ -442,6 +457,16 @@ mod imp {
                     }
                 }
                 drop(scene);
+            }
+            // Scope follows focus even on a cursor-only delta. Draw separately
+            // from retained text, at the same offset as this split's glyphs.
+            for window in &frame.windows {
+                let offset = surface.presentation_offset(&state, frame, window.window);
+                for (rect, color) in
+                    window.indent_guide_rects(metrics, offset, surface.scale_factor() as f32)
+                {
+                    snapshot.append_color(&rgb(color), &graphene_rect(rect));
+                }
             }
             let cursor = surface.projected_cursor();
             *self.presented.borrow_mut() = Some(PresentedFrame {
@@ -1078,7 +1103,7 @@ fn view_rectangle(view: &Vim9RenderRect, metrics: Metrics) -> gtk::graphene::Rec
         .unwrap_or_else(|| gtk::graphene::Rect::new(0.0, 0.0, 0.0, 0.0))
 }
 
-fn rgb(value: u32) -> gdk::RGBA {
+pub(super) fn rgb(value: u32) -> gdk::RGBA {
     gdk::RGBA::new(
         ((value >> 16) & 255) as f32 / 255.0,
         ((value >> 8) & 255) as f32 / 255.0,
@@ -1087,7 +1112,7 @@ fn rgb(value: u32) -> gdk::RGBA {
     )
 }
 
-fn colors(style: &Vim9RenderStyle, normal: &Vim9RenderStyle) -> (u32, u32, u32) {
+pub(super) fn colors(style: &Vim9RenderStyle, normal: &Vim9RenderStyle) -> (u32, u32, u32) {
     let foreground = style
         .foreground
         .or(normal.foreground)

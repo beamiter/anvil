@@ -110,6 +110,60 @@ fn set_tooltip_if_changed(widget: &impl IsA<gtk::Widget>, tooltip: &str) {
     }
 }
 
+// Follow Vim's Normal colors in this editor only. An unsupported transient
+// frame (e.g. Ex input) must not flash the system palette between keystrokes.
+fn editor_chrome(
+    terminal: EditorTerminal,
+    header: &adw::HeaderBar,
+    overlay: &gtk::Overlay,
+) -> impl FnMut(&jterm_core::vim9::Vim9Snapshot) {
+    let scope = format!("vim9-{}", uuid::Uuid::new_v4().simple());
+    overlay.add_css_class(&scope);
+    header.add_css_class(&scope);
+    let provider = gtk::CssProvider::new();
+    let display = overlay.display();
+    gtk::style_context_add_provider_for_display(
+        &display,
+        &provider,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+    let installed = provider.clone();
+    overlay.connect_destroy(move |_| {
+        gtk::style_context_remove_provider_for_display(&display, &installed);
+    });
+    let mut previous = None;
+    move |snapshot| {
+        if adw::StyleManager::default().is_high_contrast() {
+            if previous.take().is_some() {
+                provider.load_from_string("");
+            }
+            return;
+        }
+        let Some(frame) = snapshot.render.as_ref().filter(|f| f.supported) else {
+            return;
+        };
+        let (fg, bg, _) = native_buffer::colors(&frame.default_style, &frame.default_style);
+        if previous == Some((fg, bg)) {
+            return;
+        }
+        previous = Some((fg, bg));
+        terminal.set_editor_colors(native_buffer::rgb(fg), native_buffer::rgb(bg));
+        provider.load_from_string(&format!(
+            r#"
+          headerbar.{scope}, .{scope} scrollbar {{
+              color: #{fg:06x}; background: #{bg:06x};
+          }}
+          headerbar.{scope} {{ box-shadow: inset 0 -1px alpha(#{fg:06x}, 0.10); }}
+          headerbar.{scope} windowcontrols button, headerbar.{scope} menubutton > button {{
+              color: #{fg:06x};
+          }}
+          .{scope} scrollbar slider {{ background-color: alpha(#{fg:06x}, 0.18); }}
+          .{scope} scrollbar slider:hover {{ background-color: alpha(#{fg:06x}, 0.40); }}
+        "#
+        ));
+    }
+}
+
 fn scroll(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
     let scroll = gtk::ScrolledWindow::new();
     scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
@@ -2100,6 +2154,7 @@ fn open_with_config_and_exit(
     // last pending data-only state even for embedded editors.
     let mut workspace_focus_pending = Some(workspace.focus);
     let mut workspace_height_pending = workspace.output_height;
+    let mut update_chrome = editor_chrome(editor.clone(), &header, &native.widget);
     let poll_editor = editor.clone();
     let embedded_poll = embedded.clone();
     glib::timeout_add_local(Duration::from_millis(100), move || {
@@ -2115,6 +2170,7 @@ fn open_with_config_and_exit(
         // Keep the directory browser alive only as long as this workbench.
         let _ = &browser;
         let snapshot = session.snapshot();
+        update_chrome(&snapshot);
         let connected = snapshot.connected && !child_finished.get();
         let ready = editor_state_ready(&snapshot) && !child_finished.get();
         if ready {
