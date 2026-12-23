@@ -256,6 +256,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
+name = "color_quant"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b"
+
+[[package]]
 name = "colorchoice"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -822,6 +828,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gif"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159"
+dependencies = [
+ "color_quant",
+ "weezl",
+]
+
+[[package]]
 name = "gio"
 version = "0.22.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1050,11 +1066,24 @@ checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
+ "color_quant",
+ "gif",
+ "image-webp",
  "moxcms",
  "num-traits",
  "png",
  "zune-core",
  "zune-jpeg",
+]
+
+[[package]]
+name = "image-webp"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c8d2831f3eb9706eeac62164959a288f12c047a3c53b353c6c00d5d60eb5c7f"
+dependencies = [
+ "byteorder-lite",
+ "quick-error",
 ]
 
 [[package]]
@@ -1156,7 +1185,6 @@ dependencies = [
 [[package]]
 name = "jterm_core"
 version = "0.2.0"
-source = "git+https://github.com/beamiter/jterm_core.git?rev=02830da6752ae2a5fefcfbee17b9364929465af1#02830da6752ae2a5fefcfbee17b9364929465af1"
 dependencies = [
  "base64",
  "companion-client",
@@ -1194,7 +1222,6 @@ dependencies = [
 [[package]]
 name = "jterm_engine"
 version = "0.1.0"
-source = "git+https://github.com/beamiter/jterm_core.git?rev=02830da6752ae2a5fefcfbee17b9364929465af1#02830da6752ae2a5fefcfbee17b9364929465af1"
 dependencies = [
  "miniz_oxide 0.8.9",
  "simdutf8",
@@ -1207,14 +1234,13 @@ dependencies = [
 [[package]]
 name = "jterm_gtk_view"
 version = "0.1.0"
-source = "git+https://github.com/beamiter/jterm_core.git?rev=02830da6752ae2a5fefcfbee17b9364929465af1#02830da6752ae2a5fefcfbee17b9364929465af1"
 dependencies = [
  "futures-channel",
  "futures-util",
  "gdk4-wayland",
  "gtk4",
- "image",
  "jterm_engine",
+ "jterm_media",
  "jterm_pcre_subject",
  "jterm_protocol",
  "jterm_runtime",
@@ -1223,9 +1249,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "jterm_media"
+version = "0.1.0"
+dependencies = [
+ "gif",
+ "image",
+ "jterm_engine",
+ "rustix",
+ "vp8-decoder",
+]
+
+[[package]]
 name = "jterm_pcre_subject"
 version = "0.1.0"
-source = "git+https://github.com/beamiter/jterm_core.git?rev=02830da6752ae2a5fefcfbee17b9364929465af1#02830da6752ae2a5fefcfbee17b9364929465af1"
 dependencies = [
  "pcre2-sys",
 ]
@@ -1233,7 +1269,6 @@ dependencies = [
 [[package]]
 name = "jterm_protocol"
 version = "0.1.0"
-source = "git+https://github.com/beamiter/jterm_core.git?rev=02830da6752ae2a5fefcfbee17b9364929465af1#02830da6752ae2a5fefcfbee17b9364929465af1"
 dependencies = [
  "jterm_engine",
  "serde",
@@ -1242,7 +1277,6 @@ dependencies = [
 [[package]]
 name = "jterm_remote_client"
 version = "0.1.0"
-source = "git+https://github.com/beamiter/jterm_core.git?rev=02830da6752ae2a5fefcfbee17b9364929465af1#02830da6752ae2a5fefcfbee17b9364929465af1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1251,7 +1285,6 @@ dependencies = [
 [[package]]
 name = "jterm_runtime"
 version = "0.1.0"
-source = "git+https://github.com/beamiter/jterm_core.git?rev=02830da6752ae2a5fefcfbee17b9364929465af1#02830da6752ae2a5fefcfbee17b9364929465af1"
 dependencies = [
  "crossbeam-channel",
  "jterm_engine",
@@ -1463,7 +1496,6 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 [[package]]
 name = "organism_contracts"
 version = "0.1.0"
-source = "git+https://github.com/beamiter/jterm_core.git?rev=02830da6752ae2a5fefcfbee17b9364929465af1#02830da6752ae2a5fefcfbee17b9364929465af1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1620,6 +1652,12 @@ name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
+
+[[package]]
+name = "quick-error"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3"
 
 [[package]]
 name = "quick-xml"
@@ -2281,6 +2319,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
+name = "vp8-decoder"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7011d3a4631e53d8384affbae3a64d40434740d546ec618e31080eb433ebe3e0"
+
+[[package]]
 name = "wasi"
 version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2390,6 +2434,12 @@ dependencies = [
  "log",
  "pkg-config",
 ]
+
+[[package]]
+name = "weezl"
+version = "0.1.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "windows-link"

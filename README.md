@@ -119,6 +119,35 @@ Runtime integrations are optional:
 - `cargo-watch` for `make watch`
 - `valgrind` or `strace` for the matching debug helpers
 
+## Building with local terminal media
+
+In this checkout Cargo reads the shared terminal crates from a sibling
+`../jterm_core` directory. Keep the matching Anvil and jterm_core branches
+side by side. From the Anvil directory, with the development packages
+above and PCRE2 installed, run
+
+```bash
+cargo build --locked --bin anvil
+cargo run --locked --bin anvil
+```
+
+The live GTK terminal displays Kitty graphics, SIXEL and OSC 1337 inline
+files up to 4 MiB before base64 encoding. GIFs and short clips advance while
+the terminal is idle. Install a color emoji font such as Noto Color Emoji.
+For H.264, AV1 and VP9 video install FFmpeg with the `fd` protocol and
+`/usr/bin/ffmpeg` and `/usr/bin/ffprobe`, for example FFmpeg 7.1 on Debian 13.
+Audio stays muted unless you install `/usr/bin/ffplay` and launch Anvil with
+`JTERM_MEDIA_AUDIO=1`. The live owner plays sound once. History and read-only
+views stay silent. `JTERM_MEDIA_HWACCEL=auto` is the default. Set it to
+`vaapi`, `cuda` or `qsv` to request a device, or `off` for software decoding.
+Unsupported acceleration falls back to software.
+
+The installation and packaging instructions below assume a published release.
+Before building a standalone distribution, pin all shared Cargo dependencies
+to the same published revision, update the lockfile and Nix source hash, and
+regenerate the Flatpak sources. The current packaging metadata still refers to
+the previous release.
+
 ## Install
 
 ```bash
@@ -238,13 +267,8 @@ instructions are in
 
 For development:
 
-Clean checkouts fetch the exact published shared-core revision through Cargo. No
-`../jterm_core` sibling or source-materialization step is required. With the GTK,
-libadwaita and VTE development packages installed,
-`cargo check --all-targets --locked` and `cargo build --release --locked` work directly.
-`scripts/check-clean-build.sh` checks the committed tree in a fresh directory
-without a sibling checkout. The historical packaged core archive is not a
-production input.
+Use the sibling layout described in [Building with local terminal media](#building-with-local-terminal-media).
+Run `scripts/check-clean-build.sh` after restoring the published release pin.
 
 ```bash
 make run       # debug build and launch
@@ -1805,14 +1829,6 @@ anyway** before a second process is started. Background refreshes never move
 your selection, and **Copy command** copies the exact resume command. In the
 Tasks panel, **Hide** keeps the worktree and **Hidden tasks (N)** restores a task
 to its previous state; the top-bar Tasks button shows how many tasks need you.
-
-Cargo, Nix and Flatpak resolve the same exact `jterm_core` Git revision recorded
-in Cargo.toml and Cargo.lock. No sibling checkout or source archive is a default
-build input. Explicit local candidates use the core repository's
-`scripts/family-cargo.py`; archived `packaging/jterm-core-*` files retain their
-historical provenance. Repinning requires the matching Nix source-tree hash and
-regenerated Flatpak Cargo sources. This architecture candidate does not claim a
-completed shared terminal runtime or native visual acceptance.
 
 Resume resolves the CLI executable and its runtime when activated, including
 Node installations managed by NVM when a desktop launcher supplies a minimal
