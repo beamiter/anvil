@@ -228,6 +228,7 @@ pub(crate) struct WallpaperLayer {
     area: gtk::DrawingArea,
     workspace: bool,
     enabled: Cell<bool>,
+    shell_paper: Cell<Option<gtk::gdk::RGBA>>,
     theme: Cell<WelcomeTheme>,
     background: RefCell<Option<Background>>,
     phase: Cell<f64>,
@@ -269,6 +270,7 @@ impl WallpaperLayer {
             area: area.clone(),
             workspace,
             enabled: Cell::new(false),
+            shell_paper: Cell::new(None),
             theme: Cell::new(theme),
             background: RefCell::default(),
             phase: Cell::new(0.85),
@@ -360,23 +362,58 @@ impl WallpaperLayer {
         layer
     }
 
+    // Preserve the RGB for OSC replies and enough opacity for reverse video.
+    // Explicit OSC 11 colors are always opaque in the terminal renderer.
+    pub(crate) fn shell_background(config: &crate::config::Config) -> gtk::gdk::RGBA {
+        let mut paper = config.background;
+        if config.workspace_wallpaper {
+            paper.set_alpha(0.72);
+        }
+        paper
+    }
+
+    pub(crate) fn configure_shell(self: &Rc<Self>, config: &crate::config::Config) -> bool {
+        let paper = Some(Self::shell_background(config));
+        let changed = self.shell_paper.replace(paper) != paper;
+        self.configure(config.welcome_theme, config.workspace_wallpaper) || changed
+    }
+
     /// Shared shell views expose the terminal screen. Use its existing image
     /// overlay so detach, reattach and split operations preserve the same root.
     pub(crate) fn for_screen(
         screen: &gtk::TextView,
-        theme: WelcomeTheme,
-        enabled: bool,
+        config: &crate::config::Config,
     ) -> Option<Rc<Self>> {
         let overlay = screen
             .ancestor(gtk::Overlay::static_type())
             .and_downcast::<gtk::Overlay>()?;
-        let layer = Self::install(&overlay, theme, enabled);
+        let layer = Self::install(&overlay, config.welcome_theme, config.workspace_wallpaper);
+        layer.shell_paper.set(Some(Self::shell_background(config)));
         // The terminal's margins are palette paper, outside the cell grid.
         // Inset only the non-measuring decoration, never the PTY surface.
         layer.area.set_margin_start(screen.left_margin());
         layer.area.set_margin_end(screen.right_margin());
         layer.area.set_margin_top(screen.top_margin());
         layer.area.set_margin_bottom(screen.bottom_margin());
+
+        // The view already paints the shell paper. Repeating it on each
+        // glyph dims the scene twice and masks Find highlights in AT-SPI.
+        // Keep named tags and explicit ANSI, cursor and application colors.
+        let weak = Rc::downgrade(&layer);
+        screen
+            .buffer()
+            .tag_table()
+            .connect_tag_added(move |_, tag| {
+                if tag.name().is_some() || !tag.is_background_set() {
+                    return;
+                }
+                if let Some(layer) = weak.upgrade() {
+                    if layer.enabled.get() && tag.background_rgba() == layer.shell_paper.get() {
+                        tag.set_background_rgba(None);
+                    }
+                }
+            });
+
         // The shell can consume keystrokes before they reach our controller.
         // Give readers a stable view while pasted or streamed text settles.
         let weak = Rc::downgrade(&layer);
@@ -1364,11 +1401,38 @@ mod tests {
         screen.set_bottom_margin(5);
         let scroll = gtk::ScrolledWindow::builder().child(&screen).build();
         let overlay = gtk::Overlay::builder().child(&scroll).build();
-        let layer = WallpaperLayer::for_screen(&screen, WelcomeTheme::Winter, true).unwrap();
+        let mut config = crate::config::Config::safe_defaults();
+        config.welcome_theme = WelcomeTheme::Winter;
+        config.workspace_wallpaper = true;
+        let layer = WallpaperLayer::for_screen(&screen, &config).unwrap();
         assert_eq!(layer.area.margin_start(), screen.left_margin());
         assert_eq!(layer.area.margin_end(), screen.right_margin());
         assert_eq!(layer.area.margin_top(), screen.top_margin());
         assert_eq!(layer.area.margin_bottom(), screen.bottom_margin());
+        let table = screen.buffer().tag_table();
+        let keeps_background = |name, color| {
+            let tag = gtk::TextTag::new(name);
+            tag.set_background_rgba(Some(&color));
+            assert!(table.add(&tag));
+            tag.is_background_set()
+        };
+        let paper = WallpaperLayer::shell_background(&config);
+        assert!(!keeps_background(None, paper));
+        assert!(keeps_background(None, config.background));
+        assert!(keeps_background(Some("search"), paper));
+        config.background = gtk::gdk::RGBA::new(0.7, 0.2, 0.4, 1.0);
+        assert!(layer.configure_shell(&config));
+        assert!(keeps_background(None, paper));
+        let updated = WallpaperLayer::shell_background(&config);
+        assert!(!keeps_background(None, updated));
+        config.workspace_wallpaper = false;
+        assert!(layer.configure_shell(&config));
+        assert!(keeps_background(None, updated));
+        assert!(keeps_background(None, config.background));
+        config.workspace_wallpaper = true;
+        assert!(layer.configure_shell(&config));
+        assert!(!keeps_background(None, updated));
+
         let before = glib::monotonic_time();
         screen.buffer().set_text("output");
         let quiet_until = layer.busy_until.get();

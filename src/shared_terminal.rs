@@ -486,22 +486,14 @@ impl SharedTerminal {
         pane: &TerminalPane<OwnedPty>,
         config: &Config,
     ) -> Option<Rc<crate::block_view::WallpaperLayer>> {
-        crate::block_view::WallpaperLayer::for_screen(
-            pane.screen(),
-            config.welcome_theme,
-            config.workspace_wallpaper,
-        )
+        crate::block_view::WallpaperLayer::for_screen(pane.screen(), config)
     }
 
-    // Keep the configured RGB for terminal queries and enough opacity for
-    // reverse video, where the paper becomes the ink. OSC 11 overrides this
-    // default with an opaque color in the shared terminal renderer.
     fn shell_theme(config: &Config) -> Theme {
-        let mut theme = Self::theme(config);
-        if config.workspace_wallpaper {
-            theme.background.set_alpha(0.72);
+        Theme {
+            background: crate::block_view::WallpaperLayer::shell_background(config),
+            ..Self::theme(config)
         }
-        theme
     }
 
     pub(crate) fn theme(config: &Config) -> Theme {
@@ -921,6 +913,9 @@ impl SharedTerminal {
                     }
                     VteInput::ApplyTheme | VteInput::SetFont(_) | VteInput::SetFontScale(_) => {
                         let settings = self.config.borrow();
+                        if let Some(layer) = &self.wallpaper {
+                            layer.configure_shell(&settings);
+                        }
                         pane.set_theme(Self::shell_theme(&settings));
                         #[cfg(target_os = "linux")]
                         if let Some(controls) = &self.view_controls {
@@ -930,7 +925,7 @@ impl SharedTerminal {
                     VteInput::SyncConfig => {
                         if let Some(layer) = &self.wallpaper {
                             let config = self.config.borrow();
-                            if layer.configure(config.welcome_theme, config.workspace_wallpaper) {
+                            if layer.configure_shell(&config) {
                                 pane.set_theme(Self::shell_theme(&config));
                             }
                         }
