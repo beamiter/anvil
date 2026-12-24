@@ -400,11 +400,51 @@ pub fn draw_background(theme: WelcomeTheme, width: f32, height: f32, mut emit: i
     ));
 }
 
+/// Live terminal panes keep the same camera and clock as the welcome page.
+/// Only the number of foreground particles changes when the card disappears.
+/// Hosts apply their terminal palette and opacity below the cell layer.
+pub fn draw_workspace(
+    theme: WelcomeTheme,
+    width: f32,
+    height: f32,
+    seconds: f32,
+    mut emit: impl FnMut(Shape),
+) {
+    draw_background(theme, width, height, &mut emit);
+    draw_workspace_foreground(theme, width, height, seconds, emit);
+}
+
+/// Pair with a cached draw_background when available. Aura is all foreground.
+pub fn draw_workspace_foreground(
+    theme: WelcomeTheme,
+    width: f32,
+    height: f32,
+    seconds: f32,
+    emit: impl FnMut(Shape),
+) {
+    if theme == WelcomeTheme::Aura {
+        draw_aura(width, height, seconds, emit);
+    } else {
+        seasonal_foreground(theme, width, height, seconds, true, emit);
+    }
+}
+
 pub fn draw_foreground(
     theme: WelcomeTheme,
     width: f32,
     height: f32,
     seconds: f32,
+    emit: impl FnMut(Shape),
+) {
+    seasonal_foreground(theme, width, height, seconds, false, emit);
+}
+
+fn seasonal_foreground(
+    theme: WelcomeTheme,
+    width: f32,
+    height: f32,
+    seconds: f32,
+    working: bool,
     mut emit: impl FnMut(Shape),
 ) {
     if theme == WelcomeTheme::Aura || width < 1.0 || height < 1.0 {
@@ -413,7 +453,8 @@ pub fn draw_foreground(
     let scale = scene_scale(width, height);
     let festive = theme == WelcomeTheme::Christmas;
     let light = if festive { GOLD } else { ICE };
-    for i in 1..34 {
+    let stars = if working { 12 } else { 33 };
+    for i in 1..=stars {
         let x = sample(i) * width;
         let y = sample(i + 61) * height * 0.38;
         let r = (1.8 + (seconds * 1.3 + i as f32).sin()) * scale;
@@ -441,11 +482,12 @@ pub fn draw_foreground(
         }
         reindeer(width, height - 16. * scale, scale, seconds, &mut emit);
     }
-    snowfall(width, height, scale, seconds, &mut emit);
+    snowfall(width, height, scale, seconds, working, &mut emit);
 }
 
-fn snowfall(w: f32, h: f32, s: f32, time: f32, emit: &mut impl FnMut(Shape)) {
+fn snowfall(w: f32, h: f32, s: f32, time: f32, working: bool, emit: &mut impl FnMut(Shape)) {
     let count = (w * h / (3400. * s * s)).clamp(64., 230.) as u32;
+    let count = if working { count * 2 / 5 } else { count };
     for i in 1..=count {
         let depth = sample(i + 211);
         let angle = time * (0.43 + depth * 0.22) + i as f32;
@@ -573,6 +615,31 @@ mod tests {
         });
         assert_eq!(glows.count(), 4);
         draw_aura(0., 0., 0., |_| panic!("empty viewport"));
+    }
+
+    #[test]
+    fn workspace_reuses_the_scene_with_fewer_particles() {
+        for theme in WelcomeTheme::ALL {
+            let frame = |t| {
+                let mut output = Vec::new();
+                draw_workspace(theme, 980., 660., t, |s| output.push(s));
+                output
+            };
+            let working = frame(0.85);
+            assert_ne!(working, frame(1.));
+            let mut cached = Vec::new();
+            draw_background(theme, 980., 660., |s| cached.push(s));
+            let horizon = cached.len();
+            draw_workspace_foreground(theme, 980., 660., 0.85, |s| cached.push(s));
+            assert_eq!(working, cached);
+            if theme != WelcomeTheme::Aura {
+                let mut full = Vec::new();
+                draw(theme, 980., 660., 0.85, |s| full.push(s));
+                assert_eq!(working[..horizon], full[..horizon]);
+                assert!(working.len() < full.len());
+            }
+            draw_workspace(theme, 0., 0., 0., |_| panic!("empty viewport"));
+        }
     }
 
     #[test]

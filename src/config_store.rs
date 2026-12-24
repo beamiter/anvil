@@ -847,6 +847,10 @@ fn apply_config_to_table(config: &Config, table: &mut toml::Table) {
         toml::Value::Boolean(config.show_welcome_on_startup),
     );
     table.insert(
+        "workspace_wallpaper".into(),
+        toml::Value::Boolean(config.workspace_wallpaper),
+    );
+    table.insert(
         "welcome_theme".into(),
         toml::Value::String(config.welcome_theme.as_str().to_string()),
     );
@@ -1662,6 +1666,7 @@ fn validate_table(path: &Path, table: &toml::Table) -> ConfigValidationReport {
         "ui_font_size_absolute",
         "block_compact",
         "show_welcome_on_startup",
+        "workspace_wallpaper",
         "welcome_theme",
         "eva_companion_enabled",
         "ascii_organism_enabled",
@@ -1755,6 +1760,7 @@ fn validate_table(path: &Path, table: &toml::Table) -> ConfigValidationReport {
         "ui_font_size_absolute",
         "block_compact",
         "show_welcome_on_startup",
+        "workspace_wallpaper",
         "allow_remote_clipboard_write",
         "sidebar_visible",
         "agent_workspace_enabled",
@@ -2614,18 +2620,29 @@ mod tests {
 
         let mut config = config::load_config_from_table(None).0;
         assert_eq!(config.welcome_theme, WelcomeTheme::Winter);
+        assert!(config.workspace_wallpaper);
         let mut table = toml::Table::new();
         for theme in WelcomeTheme::ALL {
             config.welcome_theme = theme;
+            config.workspace_wallpaper = theme != WelcomeTheme::Aura;
             apply_config_to_table(&config, &mut table);
             assert_eq!(table["welcome_theme"].as_str(), Some(theme.as_str()));
+            assert_eq!(
+                table["workspace_wallpaper"].as_bool(),
+                Some(config.workspace_wallpaper)
+            );
             assert_eq!(table["theme"].as_str(), Some(config.theme_name.as_str()));
             let report = validate_table(Path::new("config.toml"), &table);
             assert_eq!(report.errors(), 0);
             let (loaded, _, _) = config::load_config_from_table(Some(&table));
             assert_eq!(loaded.welcome_theme, theme);
+            assert_eq!(loaded.workspace_wallpaper, config.workspace_wallpaper);
         }
-        for source in ["welcome_theme = 'fog'", "welcome_theme = 0"] {
+        for source in [
+            "welcome_theme = 'fog'",
+            "welcome_theme = 0",
+            "workspace_wallpaper = 1",
+        ] {
             let invalid = source.parse().unwrap();
             assert_eq!(
                 validate_table(Path::new("config.toml"), &invalid).errors(),

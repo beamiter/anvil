@@ -1828,6 +1828,15 @@ mod organism_preview {
     }
 }
 
+use crate::welcome_scene::WelcomeTheme;
+
+fn wallpaper_index(theme: WelcomeTheme) -> u32 {
+    WelcomeTheme::ALL
+        .iter()
+        .position(|&candidate| candidate == theme)
+        .unwrap_or_default() as u32
+}
+
 const EDIT_REMOTE_HOST_LABEL: &str = "Edit remote host";
 const REMOVE_REMOTE_HOST_LABEL: &str = "Remove remote host";
 
@@ -1845,6 +1854,8 @@ pub(crate) struct SettingsValues {
     pub(crate) terminal_mode: u32,
     pub(crate) block_compact: bool,
     pub(crate) show_welcome_on_startup: bool,
+    pub(crate) welcome_theme: WelcomeTheme,
+    pub(crate) workspace_wallpaper: bool,
     pub(crate) command_history: bool,
     pub(crate) eva_companion_enabled: bool,
     pub(crate) ascii_organism_enabled: bool,
@@ -2001,6 +2012,8 @@ pub(crate) enum SettingsMsg {
     TerminalMode(u32),
     BlockCompact(bool),
     ShowWelcomeOnStartup(bool),
+    WelcomeTheme(WelcomeTheme),
+    WorkspaceWallpaper(bool),
     CommandHistory(bool),
     EvaCompanion(bool),
     AsciiOrganism(bool),
@@ -2048,6 +2061,8 @@ pub(crate) enum SettingsOutput {
     TerminalMode(usize),
     BlockCompact(bool),
     ShowWelcomeOnStartup(bool),
+    WelcomeTheme(WelcomeTheme),
+    WorkspaceWallpaper(bool),
     CommandHistory(bool),
     EvaCompanion(bool),
     AsciiOrganism(bool),
@@ -2261,6 +2276,31 @@ impl Component for SettingsModel {
                         set_sensitive: !model.values.safe_mode,
                         connect_active_notify[sender] => move |row| {
                             sender.input(SettingsMsg::ShowWelcomeOnStartup(row.is_active()));
+                        },
+                    },
+
+                    #[name(wallpaper_row)]
+                    adw::ComboRow {
+                        set_title: "Wallpaper",
+                        set_subtitle: "Theme for the welcome page and terminal background",
+                        set_model: Some(&gtk::StringList::new(&WelcomeTheme::ALL.map(WelcomeTheme::label))),
+                        set_selected: wallpaper_index(model.values.welcome_theme),
+                        set_sensitive: !model.values.safe_mode,
+                        connect_selected_notify[sender] => move |row| {
+                            if let Some(&theme) = WelcomeTheme::ALL.get(row.selected() as usize) {
+                                sender.input(SettingsMsg::WelcomeTheme(theme));
+                            }
+                        },
+                    },
+
+                    #[name(workspace_wallpaper_row)]
+                    adw::SwitchRow {
+                        set_title: "Keep Background",
+                        set_subtitle: "Show a dimmer wallpaper behind Block, Chat, Unified and Shell",
+                        set_active: model.values.workspace_wallpaper,
+                        set_sensitive: !model.values.safe_mode,
+                        connect_active_notify[sender] => move |row| {
+                            sender.input(SettingsMsg::WorkspaceWallpaper(row.is_active()));
                         },
                     },
 
@@ -2638,6 +2678,16 @@ impl Component for SettingsModel {
                     .show_welcome_row
                     .set_sensitive(!self.values.safe_mode);
                 widgets
+                    .wallpaper_row
+                    .set_selected(wallpaper_index(self.values.welcome_theme));
+                widgets.wallpaper_row.set_sensitive(!self.values.safe_mode);
+                widgets
+                    .workspace_wallpaper_row
+                    .set_active(self.values.workspace_wallpaper);
+                widgets
+                    .workspace_wallpaper_row
+                    .set_sensitive(!self.values.safe_mode);
+                widgets
                     .command_history_row
                     .set_active(self.values.command_history);
                 widgets
@@ -2777,6 +2827,18 @@ impl Component for SettingsModel {
             SettingsMsg::ShowWelcomeOnStartup(enabled) => {
                 self.values.show_welcome_on_startup = enabled;
                 let _ = sender.output(SettingsOutput::ShowWelcomeOnStartup(enabled));
+            }
+            SettingsMsg::WelcomeTheme(theme) => {
+                if self.values.welcome_theme != theme {
+                    self.values.welcome_theme = theme;
+                    let _ = sender.output(SettingsOutput::WelcomeTheme(theme));
+                }
+            }
+            SettingsMsg::WorkspaceWallpaper(enabled) => {
+                if self.values.workspace_wallpaper != enabled {
+                    self.values.workspace_wallpaper = enabled;
+                    let _ = sender.output(SettingsOutput::WorkspaceWallpaper(enabled));
+                }
             }
             SettingsMsg::CommandHistory(enabled) => {
                 self.values.command_history = enabled;
@@ -3565,6 +3627,8 @@ mod tests {
                 terminal_mode: 0,
                 block_compact: false,
                 show_welcome_on_startup: true,
+                welcome_theme: WelcomeTheme::Winter,
+                workspace_wallpaper: true,
                 command_history: true,
                 eva_companion_enabled: false,
                 ascii_organism_enabled: false,

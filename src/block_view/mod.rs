@@ -109,7 +109,7 @@ pub(crate) use export::SessionExportFormat;
 pub(crate) use find::*;
 pub(crate) use history::{PaneHistoryInit, BLOCK_HISTORY_PERSIST_OPERATION};
 use onboarding::BlockOnboarding;
-pub(crate) use onboarding::WelcomeChange;
+pub(crate) use onboarding::{WallpaperLayer, WelcomeChange};
 pub(crate) use scroll::*;
 use selection_hold::SelectionFeedHold;
 pub(crate) use unified_chrome::format_block_duration;
@@ -13439,6 +13439,8 @@ impl TermView {
     /// snapshotted into `ParserConfig` at pane construction and are NOT
     /// affected.
     pub(crate) fn reload_config(&self, config: &Config) {
+        self.block_onboarding
+            .sync_workspace(config.welcome_theme, config.workspace_wallpaper);
         let density_changed = replace_runtime_config(&self.config, config);
         if density_changed {
             self.apply_block_density(config.block_compact);
@@ -13921,6 +13923,11 @@ impl TermView {
             matches!(mode, crate::config::TerminalMode::Block)
                 && !direct_cli
                 && initial_commands.is_empty(),
+        );
+        block_onboarding.install_workspace(
+            &scroll_overlay,
+            config.welcome_theme,
+            config.workspace_wallpaper,
         );
 
         // Streaming output would normally repaint away a live-VTE selection.

@@ -840,6 +840,9 @@ fn create_pane(
                             block_view::WelcomeChange::ShowOnStartup(enabled) => {
                                 AppMsg::SettingsShowWelcomeOnStartup(enabled)
                             }
+                            block_view::WelcomeChange::WorkspaceWallpaper(enabled) => {
+                                AppMsg::SettingsWorkspaceWallpaper(enabled)
+                            }
                             block_view::WelcomeChange::Theme(theme) => {
                                 AppMsg::SettingsWelcomeTheme(theme)
                             }
@@ -1526,6 +1529,8 @@ impl SimpleComponent for AppModel {
                         .presentation_index(),
                     block_compact: config.borrow().block_compact,
                     show_welcome_on_startup: config.borrow().show_welcome_on_startup,
+                    welcome_theme: config.borrow().welcome_theme,
+                    workspace_wallpaper: config.borrow().workspace_wallpaper,
                     command_history: config.borrow().command_history_enabled,
                     eva_companion_enabled: config.borrow().eva_companion_enabled,
                     ascii_organism_enabled: config.borrow().ascii_organism_enabled,
@@ -1584,6 +1589,12 @@ impl SimpleComponent for AppModel {
                 }
                 dialogs::settings::SettingsOutput::ShowWelcomeOnStartup(enabled) => {
                     AppMsg::SettingsShowWelcomeOnStartup(enabled)
+                }
+                dialogs::settings::SettingsOutput::WelcomeTheme(theme) => {
+                    AppMsg::SettingsWelcomeTheme(theme)
+                }
+                dialogs::settings::SettingsOutput::WorkspaceWallpaper(enabled) => {
+                    AppMsg::SettingsWorkspaceWallpaper(enabled)
                 }
                 dialogs::settings::SettingsOutput::CommandHistory(enabled) => {
                     AppMsg::SettingsCommandHistory(enabled)
@@ -3126,6 +3137,14 @@ impl SimpleComponent for AppModel {
             AppMsg::SettingsWelcomeTheme(theme) => {
                 if !self.safe_mode {
                     self.config.borrow_mut().welcome_theme = theme;
+                    self.sync_terminal_configs();
+                    self.persist_config();
+                }
+            }
+            AppMsg::SettingsWorkspaceWallpaper(enabled) => {
+                if !self.safe_mode {
+                    self.config.borrow_mut().workspace_wallpaper = enabled;
+                    self.sync_terminal_configs();
                     self.persist_config();
                 }
             }

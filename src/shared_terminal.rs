@@ -24,6 +24,7 @@ struct ViewControls {
 
 pub(crate) struct SharedTerminal {
     pub(crate) widget: gtk::Widget,
+    wallpaper: Option<Rc<crate::block_view::WallpaperLayer>>,
     pane: Option<Rc<TerminalPane<OwnedPty>>>,
     find: Option<Rc<jterm_gtk_view::TerminalFind<OwnedPty>>>,
     config: Rc<RefCell<Config>>,
@@ -182,8 +183,10 @@ impl SharedTerminal {
             (widget, None)
         };
         let find = Some(pane.find_controller());
+        let wallpaper = Self::wallpaper(&pane, &config.borrow());
         Ok(Self {
             widget,
+            wallpaper,
             find,
             pane: Some(pane),
             config,
@@ -425,8 +428,9 @@ impl SharedTerminal {
             Ok(Some((widget, pane, guard, view_controls))) => Some(Self {
                 widget,
                 find: Some(pane.find_controller()),
+                wallpaper: Self::wallpaper(&pane, &config.borrow()),
                 pane: Some(pane),
-                config,
+                config: config.clone(),
                 standalone: false,
                 launch_error: None,
                 runtime_guard: Some(guard),
@@ -441,6 +445,7 @@ impl SharedTerminal {
                 Some(Self {
                     widget: label.upcast(),
                     find: None,
+                    wallpaper: None,
                     pane: None,
                     config,
                     standalone: false,
@@ -475,6 +480,17 @@ impl SharedTerminal {
                 Box::new(move |uri| opener.open(uri))
             },
         }
+    }
+
+    fn wallpaper(
+        pane: &TerminalPane<OwnedPty>,
+        config: &Config,
+    ) -> Option<Rc<crate::block_view::WallpaperLayer>> {
+        crate::block_view::WallpaperLayer::for_screen(
+            pane.screen(),
+            config.welcome_theme,
+            config.workspace_wallpaper,
+        )
     }
 
     pub(crate) fn theme(config: &Config) -> Theme {
@@ -901,6 +917,10 @@ impl SharedTerminal {
                         }
                     }
                     VteInput::SyncConfig => {
+                        if let Some(layer) = &self.wallpaper {
+                            let config = self.config.borrow();
+                            layer.configure(config.welcome_theme, config.workspace_wallpaper);
+                        }
                         #[cfg(target_os = "linux")]
                         {
                             let allowed = self.config.borrow().allow_remote_clipboard_write;

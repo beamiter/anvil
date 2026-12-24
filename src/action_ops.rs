@@ -459,6 +459,8 @@ impl AppModel {
                         terminal_mode: config.terminal_mode_for_save().presentation_index(),
                         block_compact: config.block_compact,
                         show_welcome_on_startup: config.show_welcome_on_startup,
+                        welcome_theme: config.welcome_theme,
+                        workspace_wallpaper: config.workspace_wallpaper,
                         command_history: config.command_history_enabled,
                         eva_companion_enabled: self.config.borrow().eva_companion_enabled,
                         ascii_organism_enabled: config.ascii_organism_enabled,
