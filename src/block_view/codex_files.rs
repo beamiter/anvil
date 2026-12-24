@@ -541,8 +541,8 @@ struct NoteEdit {
     changed: Option<gtk::glib::SignalHandlerId>,
 }
 
-// A row is always retired on refresh. Keep its visual position and the
-// identity of each control separate from the callbacks on its widgets.
+// When a page needs rebuilding, keep the visual position and control
+// identity separate from the callbacks on the retired widgets.
 struct FileRow {
     path: String,
     // One path can occur in many prompts. Do not restore keyboard focus
@@ -872,9 +872,16 @@ impl FileMenu {
                     self.edit_buttons(edit, true);
                 }
             }
-            let anchor = self.anchor(&index);
+            // A timeline action targets a question or a change ID, never the
+            // patch text. Keep its focused/pressed widget across output deltas,
+            // but always reconcile version-sensitive review state.
+            let retain = self.retain_timeline(&index);
+            let anchor = if retain { None } else { self.anchor(&index) };
             *self.index.borrow_mut() = index;
             self.reconcile_review();
+            if retain {
+                return;
+            }
             if visible {
                 self.populate();
                 if let Some(anchor) = anchor {

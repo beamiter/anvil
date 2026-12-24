@@ -169,12 +169,14 @@ impl Timeline {
                 return Err("整组超过 128 KiB，草稿未更改。");
             }
         }
-        // Match a complete block, including when more text follows it.
+        // A single empty line at either edge still bounds a paragraph.
+        // In the middle, require a blank line so a longer list stays distinct.
+        let draft = draft.replace("\r\n", "\n");
         if draft.match_indices(&body).any(|(at, _)| {
             let before = &draft[..at];
             let after = &draft[at + body.len()..];
-            (before.is_empty() || before.ends_with("\n\n") || before.ends_with("\n\r\n"))
-                && (after.is_empty() || after.starts_with("\n\n") || after.starts_with("\r\n\r\n"))
+            (matches!(before, "" | "\n") || before.ends_with("\n\n"))
+                && (matches!(after, "" | "\n") || after.starts_with("\n\n"))
         }) {
             return Err("草稿中已有这组审查请求。");
         }
@@ -367,9 +369,17 @@ mod tests {
             group,
             "第 1 问 · 3 个变更文件\n\n请审查\n\n- `a.rs`\n- `b.rs`\n- `` tricky `name`.md ``"
         );
+        for draft in [
+            format!("保留\n\n{group}\n\n后续"),
+            format!("{group}\n"),
+            format!("\n{group}"),
+            format!("\n{group}\n").replace('\n', "\r\n"),
+        ] {
+            assert!(history.review_draft(90, "请审查", &draft).is_err());
+        }
         assert!(history
-            .review_draft(90, "请审查", &format!("保留\n\n{group}\n\n后续"))
-            .is_err());
+            .review_draft(90, "请审查", &format!("{group}\n- `more.rs`"))
+            .is_ok());
         assert!(history
             .review_draft(90, "请审查", &format!("{group} revised"))
             .is_ok());

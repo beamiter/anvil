@@ -1,6 +1,6 @@
 //! A read-only view: a historical change must never inherit actions for
 //! the latest version of the same path.
-use super::{chrome_label, gtk, FileMenu, FileRow, MAX_FILES, PAGE, TIMELINE};
+use super::{chrome_label, gtk, FileMenu, FileRow, Index, MAX_FILES, PAGE, TIMELINE};
 use gtk::prelude::*;
 use std::rc::Rc;
 
@@ -90,6 +90,34 @@ impl FileMenu {
             }
         });
         button
+    }
+
+    pub(super) fn retain_timeline(&self, incoming: &Index) -> bool {
+        // Only a visible timeline has been collected on the incoming index.
+        let Some(timeline) = incoming.timeline.get() else {
+            return false;
+        };
+        let previous = self.index.borrow();
+        // Compare all questions and paths, including those hidden by a filter
+        // or another page. They still contribute to a whole-group review.
+        if !self.browsing()
+            || self.summary.text().is_empty()
+            || previous.truncated != incoming.truncated
+            || previous.timeline.get() != Some(timeline)
+        {
+            return false;
+        }
+        // A later structural refresh must anchor against the latest evidence.
+        for row in self.rendered.borrow_mut().iter_mut() {
+            let Some((_, (id, digest))) = &mut row.source else {
+                return false;
+            };
+            let Some(version) = incoming.versions.get(id) else {
+                return false;
+            };
+            *digest = *version;
+        }
+        true
     }
 
     pub(super) fn populate_timeline(self: &Rc<Self>) {
@@ -342,15 +370,34 @@ pub(super) fn check_timeline(
     // Filter to one matching path but compose the complete original group.
     let mut group = change(65);
     group.paths.push("src/b.rs".into());
-    apply(&[ask(64, "private prompt"), group]);
+    let mut turn = [ask(64, "private prompt"), group];
+    apply(&turn);
     menu.timeline_filter.set_text("b.rs");
     assert_eq!(menu.rendered.borrow().len(), 1);
     assert_eq!(review().label().as_deref(), Some("整组审查 2"));
+    super::wait_for_layout(&menu.scroll, || review().width() > 0);
+    let held = review();
+    let location = jump(0);
+    assert!(held.grab_focus());
+    menu.index.borrow_mut().files[0].reviewed = true;
+    for n in 1..=4 {
+        turn[1].details = format!("+ output {n}");
+        apply(&turn);
+        assert_eq!(held, review());
+        assert!(held.has_focus());
+        assert_eq!(location, jump(0));
+        let index = menu.index.borrow();
+        assert_eq!(index.progress(), (0, 2));
+        assert_eq!(
+            menu.rendered.borrow()[0].source,
+            Some((64, (65, index.versions[&65])))
+        );
+    }
     menu.editor.set_editable(false);
-    review().emit_clicked();
+    held.emit_clicked();
     assert_eq!(text(), original);
     menu.editor.set_editable(true);
-    review().emit_clicked();
+    held.emit_clicked();
     let draft = text();
     assert!(draft.starts_with(original.as_str()) && draft.contains("第 1 问 · 2 个变更文件"));
     assert!(draft.contains("`src/a.rs`") && draft.contains("`src/b.rs`"));
@@ -362,6 +409,25 @@ pub(super) fn check_timeline(
     assert!(menu.summary.text().contains("已有"));
     buffer.undo();
     assert_eq!(text(), original);
+    // A hidden path changes the draft even if the filtered row and count
+    // stay identical. A new change ID also retires both old controls.
+    for replace_id in [false, true] {
+        let old_group = review();
+        let old_location = jump(0);
+        if replace_id {
+            turn[1].id = 66;
+        } else {
+            turn[1].paths[0] = "src/other.rs".into();
+        }
+        apply(&turn);
+        assert_ne!(review(), old_group);
+        assert_ne!(jump(0), old_location);
+        old_group.emit_clicked();
+        old_location.emit_clicked();
+        assert_eq!(text(), original);
+        assert!(menu.button.is_active());
+        assert!(!expanded.borrow().contains(&65));
+    }
     let old_thread = jump(0);
     let old_review = review();
     menu.reset();

@@ -2780,27 +2780,44 @@ fn native_vim9_fractional_scroll_and_split_isolation() {
             .topline,
         1
     );
+    // wait_for drains the main context before polling. A busy display can
+    // paint the entire wheel animation in one drain, so sample each paint.
+    let clock = buffer.frame_clock().expect("mapped Vim buffer");
+    let wheel_positions = Rc::new(RefCell::new(Vec::new()));
+    let positions = wheel_positions.clone();
+    let surface = buffer.downgrade();
+    let sample = clock.connect_after_paint(move |_| {
+        let Some(buffer) = surface.upgrade() else {
+            return;
+        };
+        let Some(frame) = buffer.painted_frame() else {
+            return;
+        };
+        if let Some(view) = frame.windows.iter().find(|view| view.window == inactive_id) {
+            positions
+                .borrow_mut()
+                .push(view.topline as f64 - buffer.scroll_offset(inactive_id) / line_height);
+        }
+    });
     for _ in 0..3 {
         assert!(buffer.enqueue_scroll(x, y, 1.0, gdk::ScrollUnit::Wheel));
     }
-    let wheel_positions = RefCell::new(Vec::new());
     wait_for(
         widget,
         "wheel burst is coalesced without losing distance",
         || {
             buffer.painted_frame().is_some_and(|frame| {
-                let view = frame
+                frame
                     .windows
                     .iter()
                     .find(|view| view.window == inactive_id)
-                    .unwrap();
-                wheel_positions
-                    .borrow_mut()
-                    .push(view.topline as f64 - buffer.scroll_offset(inactive_id) / line_height);
-                view.topline == 11
+                    .unwrap()
+                    .topline
+                    == 11
             })
         },
     );
+    clock.disconnect(sample);
     if buffer.settings().is_gtk_enable_animations() {
         assert!(
             wheel_positions
