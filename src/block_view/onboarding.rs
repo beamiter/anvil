@@ -370,11 +370,29 @@ impl WallpaperLayer {
         let overlay = screen
             .ancestor(gtk::Overlay::static_type())
             .and_downcast::<gtk::Overlay>()?;
-        Some(Self::install(&overlay, theme, enabled))
+        let layer = Self::install(&overlay, theme, enabled);
+        // The terminal's margins are palette paper, outside the cell grid.
+        // Inset only the non-measuring decoration, never the PTY surface.
+        layer.area.set_margin_start(screen.left_margin());
+        layer.area.set_margin_end(screen.right_margin());
+        layer.area.set_margin_top(screen.top_margin());
+        layer.area.set_margin_bottom(screen.bottom_margin());
+        // The shell can consume keystrokes before they reach our controller.
+        // Give readers a stable view while pasted or streamed text settles.
+        let weak = Rc::downgrade(&layer);
+        screen.buffer().connect_changed(move |_| {
+            if let Some(layer) = weak.upgrade() {
+                layer.defer_motion(glib::monotonic_time() + 1_500_000);
+            }
+        });
+        Some(layer)
     }
 
-    pub(crate) fn configure(self: &Rc<Self>, theme: WelcomeTheme, enabled: bool) {
+    /// Return whether the shell needs to refresh its default paper opacity.
+    pub(crate) fn configure(self: &Rc<Self>, theme: WelcomeTheme, enabled: bool) -> bool {
+        let changed = self.enabled.get() != enabled;
         self.configure_for(theme, enabled, false);
+        changed
     }
 
     fn configure_for(self: &Rc<Self>, theme: WelcomeTheme, enabled: bool, covered: bool) {
@@ -400,6 +418,10 @@ impl WallpaperLayer {
             self.sync_animation();
             self.area.queue_draw();
         }
+    }
+
+    fn defer_motion(&self, until: i64) {
+        self.busy_until.set(self.busy_until.get().max(until));
     }
 
     fn observe_input(self: &Rc<Self>, overlay: &gtk::Overlay) {
@@ -435,7 +457,7 @@ impl WallpaperLayer {
                 EventType::KeyPress | EventType::Scroll | EventType::ButtonPress
             ) {
                 if let Some(layer) = weak.upgrade() {
-                    layer.busy_until.set(glib::monotonic_time() + 450_000);
+                    layer.defer_motion(glib::monotonic_time() + 450_000);
                 }
             }
             glib::Propagation::Proceed
@@ -518,13 +540,16 @@ impl WallpaperLayer {
                 area.queue_draw();
             } else if now - last_frame > 80_000 {
                 // A missed run of display frames also indicates main-loop load.
-                layer.busy_until.set(now + 500_000);
+                layer.defer_motion(now + 500_000);
             }
-            let interval = frame_interval(
-                layer.workspace,
-                now < layer.busy_until.get(),
-                layer.paint_us.get(),
-            );
+            let busy = now < layer.busy_until.get();
+            // Keep text and decoration stable during input bursts. Resume
+            // from this phase instead of jumping ahead when typing stops.
+            if layer.workspace && busy {
+                last_draw.set(now);
+                return glib::ControlFlow::Continue;
+            }
+            let interval = frame_interval(layer.workspace, busy, layer.paint_us.get());
             let elapsed = now - last_draw.get();
             if elapsed >= interval {
                 layer
@@ -1333,9 +1358,26 @@ mod tests {
     fn working_wallpaper_is_below_the_shell_and_stops_when_hidden() {
         gtk::init().expect("GTK display");
         let screen = gtk::TextView::new();
+        screen.set_left_margin(6);
+        screen.set_right_margin(8);
+        screen.set_top_margin(4);
+        screen.set_bottom_margin(5);
         let scroll = gtk::ScrolledWindow::builder().child(&screen).build();
         let overlay = gtk::Overlay::builder().child(&scroll).build();
         let layer = WallpaperLayer::for_screen(&screen, WelcomeTheme::Winter, true).unwrap();
+        assert_eq!(layer.area.margin_start(), screen.left_margin());
+        assert_eq!(layer.area.margin_end(), screen.right_margin());
+        assert_eq!(layer.area.margin_top(), screen.top_margin());
+        assert_eq!(layer.area.margin_bottom(), screen.bottom_margin());
+        let before = glib::monotonic_time();
+        screen.buffer().set_text("output");
+        let quiet_until = layer.busy_until.get();
+        assert!(quiet_until > before);
+        layer.defer_motion(before);
+        assert_eq!(layer.busy_until.get(), quiet_until);
+        assert!(!layer.configure(WelcomeTheme::Winter, true));
+        assert!(layer.configure(WelcomeTheme::Winter, false));
+        assert!(layer.configure(WelcomeTheme::Winter, true));
         assert_eq!(overlay.child().unwrap(), scroll);
         assert_eq!(overlay.first_child().unwrap(), layer.area);
         assert!(!layer.area.can_target());

@@ -52,7 +52,7 @@ impl SharedTerminal {
         cwd: Option<&str>,
         close: impl Fn(&gtk::Widget) + 'static,
     ) -> Result<Self, String> {
-        let theme = Self::theme(&config.borrow());
+        let theme = Self::shell_theme(&config.borrow());
         let links = Self::links();
         #[cfg(all(target_os = "linux", test))]
         let mut runtime_guard = None;
@@ -407,7 +407,7 @@ impl SharedTerminal {
             };
             let (widget, pane) = mount(
                 runtime,
-                Self::theme(&config.borrow()),
+                Self::shell_theme(&config.borrow()),
                 jterm_core::review_input::safe_inline_display,
                 Self::links(),
             )?;
@@ -491,6 +491,17 @@ impl SharedTerminal {
             config.welcome_theme,
             config.workspace_wallpaper,
         )
+    }
+
+    // Keep the configured RGB for terminal queries and enough opacity for
+    // reverse video, where the paper becomes the ink. OSC 11 overrides this
+    // default with an opaque color in the shared terminal renderer.
+    fn shell_theme(config: &Config) -> Theme {
+        let mut theme = Self::theme(config);
+        if config.workspace_wallpaper {
+            theme.background.set_alpha(0.72);
+        }
+        theme
     }
 
     pub(crate) fn theme(config: &Config) -> Theme {
@@ -910,7 +921,7 @@ impl SharedTerminal {
                     }
                     VteInput::ApplyTheme | VteInput::SetFont(_) | VteInput::SetFontScale(_) => {
                         let settings = self.config.borrow();
-                        pane.set_theme(Self::theme(&settings));
+                        pane.set_theme(Self::shell_theme(&settings));
                         #[cfg(target_os = "linux")]
                         if let Some(controls) = &self.view_controls {
                             Self::style_view_controls(&controls.style, &settings);
@@ -919,7 +930,9 @@ impl SharedTerminal {
                     VteInput::SyncConfig => {
                         if let Some(layer) = &self.wallpaper {
                             let config = self.config.borrow();
-                            layer.configure(config.welcome_theme, config.workspace_wallpaper);
+                            if layer.configure(config.welcome_theme, config.workspace_wallpaper) {
+                                pane.set_theme(Self::shell_theme(&config));
+                            }
                         }
                         #[cfg(target_os = "linux")]
                         {

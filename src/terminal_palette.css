@@ -41,17 +41,13 @@
   border-color: alpha(@INK@, 0.18);
 }
 
-/* Keep the palette beneath the dim scene. Only default paper is transparent.
-   GTK text tags still own ANSI backgrounds, selections and search matches. */
+/* Let the shared screen paint its own paper, including OSC 11 and resets.
+   Only the surrounding canvas and completed records reveal the scene here. */
 .workspace-wallpaper { background: @PAPER@; }
 .workspace-wallpaper .block-scroll,
 .workspace-wallpaper .block-scroll > viewport,
 .workspace-wallpaper .block-list,
 .workspace-wallpaper .block-active,
-.workspace-wallpaper #shared-terminal-screen,
-.workspace-wallpaper #shared-terminal-screen text,
-.workspace-wallpaper #shared-finished-output,
-.workspace-wallpaper #shared-finished-output text,
 .workspace-wallpaper .block-reference-output { background: transparent; }
 .workspace-wallpaper .block-reference-card-surface,
 .workspace-wallpaper .block-reference-live { background: alpha(@PAPER@, 0.32); }
