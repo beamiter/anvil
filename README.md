@@ -26,7 +26,13 @@ restoration as the only copy of work in progress.
 打开远程主机选择或配置提示，**New shell** 在新标签中打开终端。
 可用空间不足时显示精简提示。开始输入后，引导会自动消失。
 
-在欢迎卡片底部切换动态背景。默认的 **Winter** 会飘雪，**Christmas** 有在雪地上走动的驯鹿，**Aura** 的四色光晕环绕卡片，每 6.4 秒明暗交替一次。Anvil 会记住选择，也可以在配置文件中设置 `welcome_theme = "winter"`、`"christmas"` 或 `"aura"`。默认情况下，Block、Chat、Unified 和 Shell 会在文字后方延续这个主题，亮度和飘雪密度会降低。也可以在 **Settings → Terminal & Blocks → Wallpaper** 随时切换主题。取消勾选 **Keep background** 或设置 `workspace_wallpaper = false` 即可仅在欢迎页显示。切换背景不会改变终端配色。关闭系统动画后，背景会保持静止。
+### 动态壁纸
+
+点击欢迎卡片底部的主题缩略图，从九张预览中选择壁纸。也可以用方向键移动，按 Enter 选定或 Esc 取消。Anvil 会记住选择。工作时可从 **Settings → Terminal & Blocks → Wallpaper** 切换。
+
+默认主题 **Winter** 会飘雪。**Christmas** 有在雪地上走动的驯鹿，**Aura** 的四色光晕每 6.4 秒呼吸一次。还可选择 **Rain** 雨夜玻璃、**Aurora** 北极光、**Sakura** 樱花、**Ocean** 深海、**Meteors** 流星雨或随本机时间变化的 **Daylight**。配置文件中的 `welcome_theme` 使用小写主题名，例如 `welcome_theme = "aurora"`。
+
+Block、Chat、Unified 和 Shell 默认沿用淡化的壁纸，保留终端配色。取消勾选 **Keep background** 或设置 `workspace_wallpaper = false` 即可仅在欢迎页显示。移动鼠标时，光晕或粒子会随指针变化。输入、滚动和绘制负载升高时，动画会降低帧率。窗口失焦或系统关闭动画时，壁纸暂停，Daylight 仍每分钟更新。
 
 Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取路径和行号、网址、命令参数或中文词段。按住第二次点击向两侧拖动，可以整词扩展或缩回选区。普通文件预览会等待双击判定，避免选词时打开侧栏。Ctrl 点击仍可直接操作。
 

@@ -2282,7 +2282,7 @@ impl Component for SettingsModel {
                     #[name(wallpaper_row)]
                     adw::ComboRow {
                         set_title: "Wallpaper",
-                        set_subtitle: "Theme for the welcome page and terminal background",
+                        set_subtitle: "Welcome page and terminal background. Daylight follows local time.",
                         set_model: Some(&gtk::StringList::new(&WelcomeTheme::ALL.map(WelcomeTheme::label))),
                         set_selected: wallpaper_index(model.values.welcome_theme),
                         set_sensitive: !model.values.safe_mode,

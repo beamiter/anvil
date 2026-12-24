@@ -11,7 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use crate::keybindings::{Action, KeybindingMap};
-use crate::welcome_scene::{self, Shape, WelcomeTheme};
+use crate::welcome_scene::{Scene, Shape, WelcomeTheme};
 
 const TITLE: &str = "Run a command to get started";
 const BODY: &str = "Select a finished command to reuse it. Right-click for actions.";
@@ -40,7 +40,6 @@ struct Welcome {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Wallpaper {
-    theme: WelcomeTheme,
     width: i32,
     height: i32,
     scale: i32,
@@ -48,14 +47,16 @@ struct Wallpaper {
 
 struct Background {
     wallpaper: Wallpaper,
+    theme: WelcomeTheme,
+    minute: u16,
     image: gtk::cairo::ImageSurface,
 }
 
 impl Wallpaper {
-    fn background(self) -> Option<Background> {
+    fn background(self, scene: Scene) -> Option<Background> {
         let width = self.width.checked_mul(self.scale)?;
         let height = self.height.checked_mul(self.scale)?;
-        // Keep at most one 32 MiB raster per startup pane, even on HiDPI displays.
+        // Keep at most one 32 MiB raster per mapped pane, even on HiDPI displays.
         if width <= 0 || height <= 0 || width.checked_mul(height)? > 8 * 1024 * 1024 {
             return None;
         }
@@ -64,41 +65,31 @@ impl Wallpaper {
         image.set_device_scale(self.scale.into(), self.scale.into());
         let cr = gtk::cairo::Context::new(&image).ok()?;
         cr.set_line_cap(gtk::cairo::LineCap::Round);
-        welcome_scene::draw_background(
-            self.theme,
-            self.width as f32,
-            self.height as f32,
-            |shape| paint_shape(&cr, shape),
-        );
+        scene.background(self.width as f32, self.height as f32, |shape| {
+            paint_shape(&cr, shape)
+        });
         cr.status().ok()?;
         Some(Background {
             wallpaper: self,
+            theme: scene.theme,
+            minute: scene.minute,
             image,
         })
     }
 
-    fn paint(
-        self,
-        cr: &gtk::cairo::Context,
-        phase: f64,
-        cache: &mut Option<Background>,
-        workspace: bool,
-    ) {
-        let Self {
-            theme,
-            width,
-            height,
-            ..
-        } = self;
-        if cache.as_ref().is_some_and(|entry| entry.wallpaper != self) {
+    fn paint(self, cr: &gtk::cairo::Context, scene: Scene, cache: &mut Option<Background>) {
+        let Self { width, height, .. } = self;
+        if cache.as_ref().is_some_and(|entry| {
+            entry.wallpaper != self || entry.theme != scene.theme || entry.minute != scene.minute
+        }) {
             *cache = None;
         }
-        if theme == WelcomeTheme::Aura {
-            paint_aura(cr, width as f32, height as f32, phase as f32);
+        if scene.theme == WelcomeTheme::Aura {
+            paint_aura(cr, width as f32, height as f32, scene);
             return;
         }
         if cache.is_none() {
-            *cache = self.background();
+            *cache = self.background(scene);
         }
 
         cr.set_line_cap(gtk::cairo::LineCap::Round);
@@ -106,28 +97,10 @@ impl Wallpaper {
         if let Some(background) = cache.as_ref() {
             let _ = cr.set_source_surface(&background.image, 0.0, 0.0);
             let _ = cr.paint();
-            if workspace {
-                welcome_scene::draw_workspace_foreground(
-                    theme,
-                    width as f32,
-                    height as f32,
-                    phase as f32,
-                    paint,
-                );
-            } else {
-                welcome_scene::draw_foreground(
-                    theme,
-                    width as f32,
-                    height as f32,
-                    phase as f32,
-                    paint,
-                );
-            }
-        } else if workspace {
-            welcome_scene::draw_workspace(theme, width as f32, height as f32, phase as f32, paint);
+            scene.foreground(width as f32, height as f32, paint);
         } else {
             // Oversized panes and allocation failures can still render directly.
-            welcome_scene::draw(theme, width as f32, height as f32, phase as f32, paint);
+            scene.draw(width as f32, height as f32, paint);
         }
     }
 }
@@ -157,6 +130,25 @@ fn paint_shape(cr: &gtk::cairo::Context, shape: Shape) {
             let _ = cr.set_source(&grad);
             cr.arc(x, y, radius.into(), 0.0, std::f64::consts::TAU);
         }
+        Shape::Quad([a, b, c, d], colors) => {
+            let midpoint = |a: f32, b: f32| f64::from((a + b) * 0.5);
+            let gradient = gtk::cairo::LinearGradient::new(
+                midpoint(a[0], b[0]),
+                midpoint(a[1], b[1]),
+                midpoint(c[0], d[0]),
+                midpoint(c[1], d[1]),
+            );
+            for (stop, color) in colors.into_iter().enumerate() {
+                let [r, g, b, alpha] = color.map(|c| f64::from(c) / 255.0);
+                gradient.add_color_stop_rgba(stop as f64, r, g, b, alpha);
+            }
+            let _ = cr.set_source(&gradient);
+            cr.move_to(a[0].into(), a[1].into());
+            for [x, y] in [b, c, d] {
+                cr.line_to(x.into(), y.into());
+            }
+            cr.close_path();
+        }
         Shape::Triangle([a, b, c], color) => {
             source(color);
             cr.move_to(a[0].into(), a[1].into());
@@ -178,7 +170,7 @@ fn paint_shape(cr: &gtk::cairo::Context, shape: Shape) {
 
 /// Composite the soft light at low resolution. Keep the orbits, glints and
 /// pinpoints at the display's full scale, including on HiDPI displays.
-fn paint_aura(cr: &gtk::cairo::Context, width: f32, height: f32, phase: f32) {
+fn paint_aura(cr: &gtk::cairo::Context, width: f32, height: f32, scene: Scene) {
     use gtk::cairo::{Context, Extend, Filter, Format, ImageSurface, LineCap, RadialGradient};
 
     if width < 1.0 || height < 1.0 {
@@ -204,7 +196,7 @@ fn paint_aura(cr: &gtk::cairo::Context, width: f32, height: f32, phase: f32) {
     };
 
     cr.set_line_cap(LineCap::Round);
-    welcome_scene::draw_aura(width, height, phase, |shape| {
+    scene.foreground(width, height, |shape| {
         if let (Some(layer), Shape::Glow(center, radius, color)) = (&light, &shape) {
             if *radius > 60.0 {
                 let [x, y] = center.map(f64::from);
@@ -238,12 +230,37 @@ pub(crate) struct WallpaperLayer {
     enabled: Cell<bool>,
     theme: Cell<WelcomeTheme>,
     background: RefCell<Option<Background>>,
-    phase: Rc<Cell<f64>>,
+    phase: Cell<f64>,
+    pointer: Cell<Option<[f32; 2]>>,
+    input: gtk::EventControllerLegacy,
+    busy_until: Cell<i64>,
+    paint_us: Cell<i64>,
+    minute_timer: RefCell<Option<glib::SourceId>>,
+    window: RefCell<Option<(glib::WeakRef<gtk::Window>, glib::SignalHandlerId)>>,
     tick: RefCell<Option<gtk::TickCallbackId>>,
 }
 
+/// Intervals in microseconds. Cap the wallpaper at roughly a quarter of
+/// the frame budget on a slow renderer and back off during terminal activity.
+fn frame_interval(workspace: bool, busy: bool, paint_us: i64) -> i64 {
+    let target = if busy {
+        125_000
+    } else if workspace {
+        48_000
+    } else {
+        32_000
+    };
+    target.max((paint_us * 4).min(200_000))
+}
+
+impl Drop for WallpaperLayer {
+    fn drop(&mut self) {
+        self.unmap();
+    }
+}
+
 impl WallpaperLayer {
-    fn new(theme: WelcomeTheme, workspace: bool) -> Rc<Self> {
+    fn new(overlay: &gtk::Overlay, theme: WelcomeTheme, workspace: bool) -> Rc<Self> {
         let area = gtk::DrawingArea::new();
         area.set_can_target(false);
         area.set_focusable(false);
@@ -254,17 +271,24 @@ impl WallpaperLayer {
             enabled: Cell::new(false),
             theme: Cell::new(theme),
             background: RefCell::default(),
-            phase: Rc::new(Cell::new(0.85)),
+            phase: Cell::new(0.85),
+            pointer: Cell::default(),
+            input: gtk::EventControllerLegacy::new(),
+            busy_until: Cell::default(),
+            paint_us: Cell::default(),
+            minute_timer: RefCell::default(),
+            window: RefCell::default(),
             tick: RefCell::default(),
         });
+        layer.observe_input(overlay);
         let weak = Rc::downgrade(&layer);
         area.set_draw_func(move |area, cr, width, height| {
             let Some(layer) = weak.upgrade() else { return };
             if !layer.enabled.get() {
                 return;
             }
+            let start = glib::monotonic_time();
             Wallpaper {
-                theme: layer.theme.get(),
                 width,
                 height,
                 // Working backgrounds are subdued. One raster pixel per logical
@@ -273,21 +297,38 @@ impl WallpaperLayer {
             }
             .paint(
                 cr,
-                layer.phase.get(),
+                Scene::new(
+                    layer.theme.get(),
+                    layer.phase.get(),
+                    workspace,
+                    layer.pointer.get(),
+                ),
                 &mut layer.background.borrow_mut(),
-                workspace,
             );
+            // Smooth over occasional cache rebuilds on a resize or theme switch.
+            let elapsed = glib::monotonic_time() - start;
+            layer.paint_us.set((layer.paint_us.get() * 7 + elapsed) / 8);
         });
         let weak = Rc::downgrade(&layer);
-        area.connect_map(move |_| {
-            if let Some(layer) = weak.upgrade() {
-                layer.sync_animation();
+        area.connect_map(move |area| {
+            let Some(layer) = weak.upgrade() else { return };
+            // A detached pane may map into another window. GTK's backdrop
+            // state is compositor-dependent, so track actual window activity.
+            if let Some(window) = area.root().and_downcast::<gtk::Window>() {
+                let weak = weak.clone();
+                let handler = window.connect_is_active_notify(move |_| {
+                    if let Some(layer) = weak.upgrade() {
+                        layer.sync_animation();
+                    }
+                });
+                layer.window.replace(Some((window.downgrade(), handler)));
             }
+            layer.sync_animation();
         });
         let weak = Rc::downgrade(&layer);
         area.connect_unmap(move |_| {
             if let Some(layer) = weak.upgrade() {
-                layer.stop();
+                layer.unmap();
             }
         });
         let settings = area.settings();
@@ -310,7 +351,7 @@ impl WallpaperLayer {
     /// Insert a non-measuring sibling *before* the real scrolling child. Its
     /// viewport, input controllers, PTY geometry and selection all stay intact.
     pub(crate) fn install(overlay: &gtk::Overlay, theme: WelcomeTheme, enabled: bool) -> Rc<Self> {
-        let layer = Self::new(theme, true);
+        let layer = Self::new(overlay, theme, true);
         overlay.add_overlay(&layer.area);
         layer.area.insert_before(overlay, overlay.child().as_ref());
         overlay.set_measure_overlay(&layer.area, false);
@@ -332,11 +373,11 @@ impl WallpaperLayer {
         Some(Self::install(&overlay, theme, enabled))
     }
 
-    pub(crate) fn configure(&self, theme: WelcomeTheme, enabled: bool) {
+    pub(crate) fn configure(self: &Rc<Self>, theme: WelcomeTheme, enabled: bool) {
         self.configure_for(theme, enabled, false);
     }
 
-    fn configure_for(&self, theme: WelcomeTheme, enabled: bool, covered: bool) {
+    fn configure_for(self: &Rc<Self>, theme: WelcomeTheme, enabled: bool, covered: bool) {
         self.enabled.set(enabled);
         if let Some(parent) = self.area.parent() {
             if enabled {
@@ -345,9 +386,7 @@ impl WallpaperLayer {
                 parent.remove_css_class("workspace-wallpaper");
             }
         }
-        if self.theme.replace(theme) != theme {
-            self.area.queue_draw();
-        }
+        self.change_theme(theme);
         self.area.set_opacity(if theme == WelcomeTheme::Aura {
             0.40
         } else {
@@ -356,46 +395,285 @@ impl WallpaperLayer {
         self.area.set_visible(enabled && !covered);
     }
 
+    fn change_theme(self: &Rc<Self>, theme: WelcomeTheme) {
+        if self.theme.replace(theme) != theme {
+            self.sync_animation();
+            self.area.queue_draw();
+        }
+    }
+
+    fn observe_input(self: &Rc<Self>, overlay: &gtk::Overlay) {
+        // The non-targetable drawing area fills the overlay. Capture on its
+        // parent so scrolling surfaces, selection and buttons remain the targets.
+        let motion = gtk::EventControllerMotion::new();
+        motion.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(self);
+        motion.connect_motion(move |_, x, y| {
+            if let Some(layer) = weak.upgrade() {
+                if layer.tick.borrow().is_some() {
+                    layer.pointer.set(Some([x as f32, y as f32]));
+                }
+            }
+        });
+        let weak = Rc::downgrade(self);
+        motion.connect_leave(move |_| {
+            if let Some(layer) = weak.upgrade() {
+                layer.pointer.set(None);
+            }
+        });
+        overlay.add_controller(motion);
+
+        // The prompt may be outside the overlay, so observe the current root
+        // only while animating. Do not claim any key, scroll or pointer event.
+        self.input
+            .set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(self);
+        self.input.connect_event(move |_, event| {
+            use gtk::gdk::EventType;
+            if matches!(
+                event.event_type(),
+                EventType::KeyPress | EventType::Scroll | EventType::ButtonPress
+            ) {
+                if let Some(layer) = weak.upgrade() {
+                    layer.busy_until.set(glib::monotonic_time() + 450_000);
+                }
+            }
+            glib::Propagation::Proceed
+        });
+    }
+
+    fn unmap(&self) {
+        if let Some((window, handler)) = self.window.take() {
+            if let Some(window) = window.upgrade() {
+                window.disconnect(handler);
+            }
+        }
+        self.stop();
+    }
+
     fn stop(&self) {
         if let Some(tick) = self.tick.take() {
             tick.remove();
         }
+        if let Some(root) = self.input.widget() {
+            root.remove_controller(&self.input);
+        }
+        if let Some(timer) = self.minute_timer.take() {
+            timer.remove();
+        }
+        self.pointer.set(None);
         self.background.take();
     }
 
-    fn sync_animation(&self) {
+    fn sync_animation(self: &Rc<Self>) {
         if !self.enabled.get() || !self.area.is_mapped() {
             self.stop();
             return;
         }
-        if !self.area.settings().is_gtk_enable_animations() {
+        let reduced = !self.area.settings().is_gtk_enable_animations();
+        let inactive = self
+            .area
+            .root()
+            .and_downcast::<gtk::Window>()
+            .is_some_and(|window| !window.is_active());
+        if reduced || inactive {
             self.stop();
-            self.phase.set(0.85);
+            if reduced {
+                self.phase.set(0.85);
+            }
             self.area.queue_draw();
+            if self.theme.get() == WelcomeTheme::Daylight {
+                let weak = self.area.downgrade();
+                let timer = glib::timeout_add_seconds_local(60, move || {
+                    let Some(area) = weak.upgrade() else {
+                        return glib::ControlFlow::Break;
+                    };
+                    area.queue_draw();
+                    glib::ControlFlow::Continue
+                });
+                self.minute_timer.replace(Some(timer));
+            }
             return;
         }
         if self.tick.borrow().is_some() {
             return;
         }
-        let phase = self.phase.clone();
-        let initial_phase = phase.get();
-        let start_us = Cell::new(None);
-        let interval = if self.workspace { 0.062 } else { 0.032 };
+        if let Some(timer) = self.minute_timer.take() {
+            timer.remove();
+        }
+        if let Some(root) = self.area.root() {
+            root.add_controller(self.input.clone());
+        }
+        let weak = Rc::downgrade(self);
+        let previous = Cell::new(0);
+        let last_draw = Cell::new(0);
         let tick = self.area.add_tick_callback(move |area, clock| {
+            let Some(layer) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
             let now = clock.frame_time();
-            let origin = start_us.get().unwrap_or_else(|| {
-                start_us.set(Some(now));
-                now
-            });
-            let next = initial_phase + (now - origin).max(0) as f64 / 1_000_000.0;
-            if next - phase.get() >= interval {
-                phase.set(next);
+            let last_frame = previous.replace(now);
+            if last_frame == 0 {
+                last_draw.set(now);
+                area.queue_draw();
+            } else if now - last_frame > 80_000 {
+                // A missed run of display frames also indicates main-loop load.
+                layer.busy_until.set(now + 500_000);
+            }
+            let interval = frame_interval(
+                layer.workspace,
+                now < layer.busy_until.get(),
+                layer.paint_us.get(),
+            );
+            let elapsed = now - last_draw.get();
+            if elapsed >= interval {
+                layer
+                    .phase
+                    .set(layer.phase.get() + elapsed as f64 / 1_000_000.0);
+                last_draw.set(now);
                 area.queue_draw();
             }
             glib::ControlFlow::Continue
         });
         self.tick.replace(Some(tick));
     }
+}
+
+/// A static, scaled view of the actual scene. The picker has no animation
+/// callbacks or per-theme surfaces, even if it stays open while the pane runs.
+fn theme_preview(theme: WelcomeTheme, width: i32, height: i32) -> gtk::DrawingArea {
+    let preview = gtk::DrawingArea::new();
+    preview.set_can_target(false);
+    preview.set_accessible_role(gtk::AccessibleRole::Presentation);
+    preview.set_content_width(width);
+    preview.set_content_height(height);
+    preview.add_css_class("wallpaper-preview");
+    preview.set_overflow(gtk::Overflow::Hidden);
+    preview.set_draw_func(move |_, cr, w, h| {
+        cr.scale(f64::from(w) / 720.0, f64::from(h) / 360.0);
+        cr.set_line_cap(gtk::cairo::LineCap::Round);
+        Scene::new(theme, 2.5, false, None).draw(720.0, 360.0, |shape| paint_shape(cr, shape));
+    });
+    preview
+}
+
+fn show_current_theme(menu: &gtk::MenuButton, theme: WelcomeTheme) {
+    let chip = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    chip.append(&theme_preview(theme, 40, 22));
+    let text = gtk::Label::new(Some(theme.label()));
+    text.set_width_chars(10);
+    text.set_xalign(0.0);
+    chip.append(&text);
+    menu.set_child(Some(&chip));
+    menu.update_property(&[gtk::accessible::Property::Label(&format!(
+        "Wallpaper, {}",
+        theme.label()
+    ))]);
+}
+
+fn wallpaper_picker(
+    selected: WelcomeTheme,
+    on_change: impl Fn(WelcomeTheme) + 'static,
+) -> (
+    gtk::MenuButton,
+    [gtk::ToggleButton; WelcomeTheme::ALL.len()],
+) {
+    let menu = gtk::MenuButton::new();
+    menu.add_css_class("entry-themes");
+    menu.set_valign(gtk::Align::Center);
+    menu.set_focus_on_click(false);
+    menu.set_always_show_arrow(true);
+    menu.set_tooltip_text(Some("Choose a wallpaper"));
+    show_current_theme(&menu, selected);
+
+    let popover = gtk::Popover::new();
+    popover.set_position(gtk::PositionType::Top);
+    popover.set_has_arrow(false);
+    popover.add_css_class("entry-wallpapers");
+    let grid = gtk::Grid::new();
+    grid.set_column_spacing(5);
+    grid.set_row_spacing(5);
+    grid.set_column_homogeneous(true);
+    popover.set_child(Some(&grid));
+    menu.set_popover(Some(&popover));
+    // A popover takes keyboard focus when it maps. Restore the previous
+    // prompt or keyboard trigger when a tile is chosen or Escape is pressed.
+    let focus = Rc::new(glib::WeakRef::<gtk::Widget>::new());
+    let save = focus.clone();
+    popover.connect_map(move |p| save.set(p.root().and_then(|r| r.focus()).as_ref()));
+    popover.connect_closed(move |popover| {
+        let Some(previous) = focus.upgrade() else {
+            return;
+        };
+        let popup = popover.downgrade();
+        // GTK focuses the trigger after emitting "closed". Return focus on
+        // the next main-loop turn, even while a busy terminal prevents idle.
+        glib::timeout_add_local_once(std::time::Duration::ZERO, move || {
+            let Some(menu) = popup
+                .upgrade()
+                .filter(|p| !p.is_visible())
+                .and_then(|p| p.parent())
+            else {
+                return;
+            };
+            let current = menu.root().and_then(|r| r.focus());
+            if current.is_some_and(|widget| widget == menu || widget.is_ancestor(&menu)) {
+                previous.grab_focus();
+            }
+        });
+    });
+
+    let on_change = Rc::new(on_change);
+    let mut group = None;
+    let mut index = 0;
+    let buttons = WelcomeTheme::ALL.map(|theme| {
+        let button = gtk::ToggleButton::new();
+        button.set_focus_on_click(false);
+        button.update_property(&[gtk::accessible::Property::Label(theme.label())]);
+        let tile = gtk::Box::new(gtk::Orientation::Vertical, 3);
+        tile.append(&theme_preview(theme, 86, 40));
+        tile.append(&gtk::Label::new(Some(theme.label())));
+        button.set_child(Some(&tile));
+        if theme == WelcomeTheme::Daylight {
+            button.set_tooltip_text(Some("Follows local time from dawn to night"));
+        }
+        if let Some(first) = &group {
+            button.set_group(Some(first));
+        } else {
+            group = Some(button.clone());
+        }
+        button.set_active(theme == selected);
+        let picker = menu.downgrade();
+        let changed = on_change.clone();
+        button.connect_toggled(move |button| {
+            if button.is_active() {
+                if let Some(menu) = picker.upgrade() {
+                    show_current_theme(&menu, theme);
+                }
+                changed(theme);
+            }
+        });
+        let popup = popover.downgrade();
+        button.connect_clicked(move |_| {
+            if let Some(popover) = popup.upgrade() {
+                popover.popdown();
+            }
+        });
+        grid.attach(&button, index % 3, index / 3, 1, 1);
+        index += 1;
+        button
+    });
+    let active = buttons.each_ref().map(|button| button.downgrade());
+    popover.connect_show(move |_| {
+        if let Some(button) = active
+            .iter()
+            .filter_map(|weak| weak.upgrade())
+            .find(|b| b.is_active())
+        {
+            button.grab_focus();
+        }
+    });
+    (menu, buttons)
 }
 
 impl Welcome {
@@ -765,49 +1043,26 @@ impl BlockOnboarding {
         preferences.append(&keep_toggle);
         footer.append(&preferences);
 
-        let themes = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-        themes.add_css_class("entry-themes");
-        themes.set_valign(gtk::Align::Center);
-        themes.set_accessible_role(gtk::AccessibleRole::Group);
-        themes.update_property(&[gtk::accessible::Property::Label("Welcome wallpaper")]);
         panel.add_css_class(initial_theme.as_str());
-        let mut group = None;
-        let theme_buttons = WelcomeTheme::ALL.map(|theme| {
-            let button = gtk::ToggleButton::with_label(theme.label());
-            button.set_focus_on_click(false);
-            button.set_tooltip_text(Some(&format!("{} wallpaper", theme.label())));
-            if let Some(first) = &group {
-                button.set_group(Some(first));
-            } else {
-                group = Some(button.clone());
+        let weak = Rc::downgrade(&self.inner);
+        let (themes, theme_buttons) = wallpaper_picker(initial_theme, move |theme| {
+            let Some(inner) = weak.upgrade() else { return };
+            let Some(welcome) = inner.welcome.get() else {
+                return;
+            };
+            let previous = welcome.wallpaper.theme.get();
+            welcome.panel.remove_css_class(previous.as_str());
+            welcome.panel.add_css_class(theme.as_str());
+            welcome.wallpaper.change_theme(theme);
+            if !welcome.reflecting.get() {
+                on_change(WelcomeChange::Theme(theme));
             }
-            button.set_active(theme == initial_theme);
-            let weak = Rc::downgrade(&self.inner);
-            let on_change = on_change.clone();
-            button.connect_toggled(move |button| {
-                if !button.is_active() {
-                    return;
-                }
-                let Some(inner) = weak.upgrade() else { return };
-                let Some(welcome) = inner.welcome.get() else {
-                    return;
-                };
-                let previous = welcome.wallpaper.theme.replace(theme);
-                welcome.panel.remove_css_class(previous.as_str());
-                welcome.panel.add_css_class(theme.as_str());
-                welcome.wallpaper.area.queue_draw();
-                if !welcome.reflecting.get() {
-                    on_change(WelcomeChange::Theme(theme));
-                }
-            });
-            themes.append(&button);
-            button
         });
         footer.append(&themes);
         panel.append(&footer);
 
         let welcome = self.inner.welcome.get_or_init(|| {
-            let wallpaper = WallpaperLayer::new(initial_theme, false);
+            let wallpaper = WallpaperLayer::new(&overlay, initial_theme, false);
             let observer = &wallpaper.area;
             observer.add_css_class("entry-glow");
             let weak_map = Rc::downgrade(&self.inner);
@@ -1001,43 +1256,76 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wallpaper_cache_tracks_theme_size_and_device_scale() {
+    fn wallpaper_cadence_prioritizes_input_and_limits_paint_time() {
+        let welcome = frame_interval(false, false, 1_000);
+        let workspace = frame_interval(true, false, 1_000);
+        let typing = frame_interval(true, true, 1_000);
+        assert!(welcome < workspace && workspace < typing);
+        assert_eq!(typing, 125_000);
+        assert_eq!(frame_interval(false, false, 36_000), 144_000);
+        assert_eq!(frame_interval(true, true, 80_000), 200_000);
+    }
+
+    #[test]
+    fn wallpaper_cache_tracks_theme_minute_size_and_device_scale() {
         let mut cache = None;
         let target = gtk::cairo::ImageSurface::create(gtk::cairo::Format::Rgb24, 500, 300).unwrap();
         let cr = gtk::cairo::Context::new(&target).unwrap();
-        let mut scene = Wallpaper {
-            theme: WelcomeTheme::Winter,
+        let mut view = Wallpaper {
             width: 500,
             height: 300,
             scale: 1,
         };
-        scene.paint(&cr, 0.85, &mut cache, false);
+        let mut scene = Scene::new(WelcomeTheme::Winter, 0.85, false, None);
+        view.paint(&cr, scene, &mut cache);
         let first = cache.as_ref().unwrap().image.clone();
-        scene.paint(&cr, 1.0, &mut cache, false);
+        scene.seconds += 1.;
+        scene.pointer = Some([130., 75.]);
+        view.paint(&cr, scene, &mut cache);
         assert_eq!(
             cache.as_ref().unwrap().image.to_raw_none(),
             first.to_raw_none()
         );
-        scene.theme = WelcomeTheme::Christmas;
-        scene.paint(&cr, 1.1, &mut cache, false);
+
+        scene.theme = WelcomeTheme::Daylight;
+        scene.minute = 360;
+        view.paint(&cr, scene, &mut cache);
+        let dawn = cache.as_ref().unwrap().image.clone();
+        assert_ne!(dawn.to_raw_none(), first.to_raw_none());
+        scene.minute += 1;
+        view.paint(&cr, scene, &mut cache);
         assert_ne!(
             cache.as_ref().unwrap().image.to_raw_none(),
-            first.to_raw_none()
+            dawn.to_raw_none()
         );
-        scene.scale = 2;
-        scene.width = 600;
-        scene.paint(&cr, 1.2, &mut cache, false);
+
+        scene.theme = WelcomeTheme::Christmas;
+        view.scale = 2;
+        view.width = 600;
+        view.paint(&cr, scene, &mut cache);
         assert_eq!(cache.as_ref().unwrap().image.width(), 1200);
         assert_eq!(cache.as_ref().unwrap().image.device_scale(), (2.0, 2.0));
         scene.theme = WelcomeTheme::Aura;
-        scene.paint(&cr, 1.3, &mut cache, false);
+        view.paint(&cr, scene, &mut cache);
         assert!(cache.is_none());
         assert!(cr.status().is_ok());
         scene.theme = WelcomeTheme::Winter;
-        scene.width = 8000;
-        assert!(scene.background().is_none());
-        scene.width = i32::MAX;
-        assert!(scene.background().is_none());
+        view.width = 8000;
+        assert!(view.background(scene).is_none());
+        view.width = i32::MAX;
+        assert!(view.background(scene).is_none());
+    }
+
+    fn wait_for(predicate: impl Fn() -> bool) {
+        let main = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !predicate() && std::time::Instant::now() < deadline {
+            while main.pending() {
+                main.iteration(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(predicate());
     }
 
     #[test]
@@ -1063,16 +1351,49 @@ mod tests {
         let settings = layer.area.settings();
         let previous = settings.is_gtk_enable_animations();
         settings.set_gtk_enable_animations(true);
-        assert!(layer.area.is_mapped());
+        wait_for(|| window.is_active() && layer.area.is_mapped());
         assert!(layer.tick.borrow().is_some());
+        assert_eq!(
+            layer.input.propagation_phase(),
+            gtk::PropagationPhase::Capture
+        );
+        assert_eq!(layer.input.widget().unwrap(), window);
+        let controllers = overlay.observe_controllers();
+        let motion = (0..controllers.n_items())
+            .filter_map(|i| {
+                controllers
+                    .item(i)
+                    .and_downcast::<gtk::EventControllerMotion>()
+            })
+            .find(|motion| motion.propagation_phase() == gtk::PropagationPhase::Capture)
+            .unwrap();
+        motion.emit_by_name::<()>("motion", &[&85.0_f64, &37.0_f64]);
+        assert_eq!(layer.pointer.get(), Some([85.0, 37.0]));
+        motion.emit_by_name::<()>("leave", &[]);
+        assert!(layer.pointer.get().is_none());
         settings.set_gtk_enable_animations(false);
+        motion.emit_by_name::<()>("motion", &[&85.0_f64, &37.0_f64]);
+        assert!(layer.pointer.get().is_none());
+        assert!(layer.input.widget().is_none());
         assert!(layer.tick.borrow().is_none());
         assert!(layer.area.is_visible());
+        layer.configure(WelcomeTheme::Daylight, true);
+        assert!(layer.minute_timer.borrow().is_some());
+        assert!(layer.tick.borrow().is_none());
+        layer.configure(WelcomeTheme::Ocean, true);
+        assert!(layer.minute_timer.borrow().is_none());
         settings.set_gtk_enable_animations(true);
         layer.configure(WelcomeTheme::Aura, true);
         assert!(layer.tick.borrow().is_some());
         assert_eq!(layer.theme.get(), WelcomeTheme::Aura);
+        let other = gtk::Window::new();
+        other.present();
+        wait_for(|| !window.is_active());
+        assert!(layer.tick.borrow().is_none());
+        assert!(layer.input.widget().is_none());
+        other.close();
         window.set_visible(false);
+        assert!(layer.window.borrow().is_none());
         assert!(layer.tick.borrow().is_none());
         assert!(layer.background.borrow().is_none());
         settings.set_gtk_enable_animations(previous);
@@ -1112,15 +1433,7 @@ mod tests {
             .build();
         window.present();
         entry.history_resolved(false);
-        let main = glib::MainContext::default();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while !welcome.layer.is_mapped() && std::time::Instant::now() < deadline {
-            while main.pending() {
-                main.iteration(false);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert!(welcome.layer.is_mapped());
+        wait_for(|| welcome.layer.is_mapped() && window.is_active());
         assert!(!workspace.area.is_visible());
         assert!(workspace.tick.borrow().is_none());
         assert!(workspace.background.borrow().is_none());
@@ -1128,12 +1441,38 @@ mod tests {
         assert!(events.borrow().is_empty());
         assert!(!welcome.wallpaper.area.can_target());
         assert!(changes.borrow().is_empty());
+        let prompt = overlay.child().unwrap();
+        prompt.set_focusable(true);
+        assert!(prompt.grab_focus());
+        let menu = welcome
+            .panel
+            .last_child()
+            .unwrap()
+            .last_child()
+            .and_downcast::<gtk::MenuButton>()
+            .unwrap();
+        for theme in WelcomeTheme::ALL {
+            entry.sync_workspace(theme, true);
+            assert_eq!(welcome.wallpaper.theme.get(), theme);
+            let label = menu
+                .child()
+                .unwrap()
+                .last_child()
+                .and_downcast::<gtk::Label>()
+                .unwrap();
+            assert_eq!(label.text(), theme.label());
+        }
+        assert!(changes.borrow().is_empty());
+        menu.popup();
+        let popover = menu.popover().unwrap();
+        wait_for(|| popover.is_mapped());
         for (theme, button) in WelcomeTheme::ALL.into_iter().zip(&welcome.theme_buttons) {
             assert!(!button.gets_focus_on_click());
             if theme == WelcomeTheme::Christmas {
                 button.emit_clicked();
             }
         }
+        wait_for(|| !popover.is_mapped() && prompt.has_focus());
         assert_eq!(welcome.wallpaper.theme.get(), WelcomeTheme::Christmas);
         assert!(welcome.panel.has_css_class("christmas"));
         assert_eq!(

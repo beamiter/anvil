@@ -8,16 +8,38 @@ pub enum WelcomeTheme {
     #[default]
     Winter,
     Christmas,
+    Rain,
+    Aurora,
+    Sakura,
+    Ocean,
+    Meteors,
+    Daylight,
 }
 
 impl WelcomeTheme {
-    pub const ALL: [Self; 3] = [Self::Aura, Self::Winter, Self::Christmas];
+    pub const ALL: [Self; 9] = [
+        Self::Aura,
+        Self::Winter,
+        Self::Christmas,
+        Self::Rain,
+        Self::Aurora,
+        Self::Sakura,
+        Self::Ocean,
+        Self::Meteors,
+        Self::Daylight,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Aura => "Aura",
             Self::Winter => "Winter",
             Self::Christmas => "Christmas",
+            Self::Rain => "Rain",
+            Self::Aurora => "Aurora",
+            Self::Sakura => "Sakura",
+            Self::Ocean => "Ocean",
+            Self::Meteors => "Meteors",
+            Self::Daylight => "Daylight",
         }
     }
 
@@ -26,6 +48,12 @@ impl WelcomeTheme {
             Self::Aura => "aura",
             Self::Winter => "winter",
             Self::Christmas => "christmas",
+            Self::Rain => "rain",
+            Self::Aurora => "aurora",
+            Self::Sakura => "sakura",
+            Self::Ocean => "ocean",
+            Self::Meteors => "meteors",
+            Self::Daylight => "daylight",
         }
     }
 
@@ -58,9 +86,125 @@ pub enum Shape {
     Circle(Point, f32, Color),
     Glow(Point, f32, Color),
     Triangle([Point; 3], Color),
+    /// Clockwise from upper left. Linear gradient between the horizontal edges.
+    Quad([Point; 4], [Color; 2]),
     Line([Point; 2], f32, Color),
 }
 use Shape::*;
+#[path = "landscapes.rs"]
+mod landscapes;
+
+/// Geometry is always relative to this pane. Only Daylight has a time-dependent
+/// background. Its minute is part of the host's raster cache key.
+#[derive(Clone, Copy, Debug)]
+pub struct Scene {
+    pub theme: WelcomeTheme,
+    pub seconds: f64,
+    pub working: bool,
+    pub pointer: Option<Point>,
+    pub minute: u16,
+}
+
+fn local_minute() -> u16 {
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    #[cfg(any(unix, windows))]
+    {
+        let time = timestamp as libc::time_t;
+        let mut out = std::mem::MaybeUninit::<libc::tm>::uninit();
+        // SAFETY: both APIs write to the caller-owned tm, and success
+        // initializes it. The input timestamp remains valid throughout.
+        unsafe {
+            #[cfg(unix)]
+            let valid = !libc::localtime_r(&time, out.as_mut_ptr()).is_null();
+            #[cfg(windows)]
+            let valid = libc::localtime_s(out.as_mut_ptr(), &time) == 0;
+            if valid {
+                let t = out.assume_init();
+                return (t.tm_hour * 60 + t.tm_min) as u16;
+            }
+        }
+    }
+    ((timestamp / 60) % 1440) as u16
+}
+
+impl Scene {
+    pub fn new(theme: WelcomeTheme, seconds: f64, working: bool, pointer: Option<Point>) -> Self {
+        Self {
+            theme,
+            seconds,
+            working,
+            pointer,
+            minute: if theme == WelcomeTheme::Daylight {
+                local_minute()
+            } else {
+                0
+            },
+        }
+    }
+
+    pub fn draw(self, width: f32, height: f32, mut emit: impl FnMut(Shape)) {
+        self.background(width, height, &mut emit);
+        self.foreground(width, height, emit);
+    }
+
+    pub fn background(self, width: f32, height: f32, mut emit: impl FnMut(Shape)) {
+        if width < 1. || height < 1. {
+            return;
+        }
+        match self.theme {
+            WelcomeTheme::Aura => (),
+            WelcomeTheme::Winter | WelcomeTheme::Christmas => {
+                draw_background(self.theme, width, height, emit)
+            }
+            _ => landscapes::background(self, width, height, &mut emit),
+        }
+    }
+
+    pub fn foreground(self, width: f32, height: f32, mut emit: impl FnMut(Shape)) {
+        if width < 1. || height < 1. {
+            return;
+        }
+        match self.theme {
+            WelcomeTheme::Aura => draw_aura(
+                width,
+                height,
+                self.seconds.rem_euclid(38.4) as f32,
+                self.pointer,
+                emit,
+            ),
+            WelcomeTheme::Winter | WelcomeTheme::Christmas => {
+                seasonal_foreground(self, width, height, emit)
+            }
+            _ => landscapes::foreground(self, width, height, &mut emit),
+        }
+    }
+}
+
+// Resolve a repeating movement before converting to logical pixels. An f32
+// uptime loses even 30 Hz steps after a week. Fractional harmonics in the
+// snow and aurora repeat after 100 turns.
+fn travel(seconds: f64, speed: f32, span: f32) -> f32 {
+    (seconds * f64::from(speed)).rem_euclid(f64::from(span)) as f32
+}
+fn angle(seconds: f64, rate: f32) -> f32 {
+    (seconds * f64::from(rate)).rem_euclid(std::f64::consts::TAU * 100.) as f32
+}
+
+/// Offset each particle as a unit. Displacement falls smoothly to zero at
+/// both the pointer and the outside of the breeze, preserving its silhouette.
+fn breeze([x, y]: Point, mouse: Option<Point>, scale: f32, depth: f32) -> Point {
+    let Some([mx, my]) = mouse else { return [x, y] };
+    let (dx, dy) = (x - mx, y - my);
+    let d2 = (dx * dx + dy * dy) / (132. * scale).powi(2);
+    if d2 >= 1. {
+        return [x, y];
+    }
+    let push = (1. - d2).powi(3) * (0.7 + depth * 1.7);
+    [x + (dx + dy * 0.24) * push, y + (dy - dx * 0.24) * push]
+}
 
 // A stable distribution keeps the same flakes when a window is resized.
 fn sample(index: u32) -> f32 {
@@ -75,14 +219,21 @@ pub fn breath(seconds: f32) -> f32 {
     0.5 - 0.5 * (seconds * TAU / 6.4).cos()
 }
 
-pub fn draw_aura(width: f32, height: f32, seconds: f32, mut emit: impl FnMut(Shape)) {
+fn draw_aura(
+    width: f32,
+    height: f32,
+    seconds: f32,
+    pointer: Option<Point>,
+    mut emit: impl FnMut(Shape),
+) {
     if width < 1. || height < 1. {
         return;
     }
     let pulse = breath(seconds);
     let drift = seconds * TAU / 38.4;
-    let cx = width * 0.5;
-    let cy = height * 0.48;
+    let [mx, my] = pointer.unwrap_or([width * 0.5, height * 0.5]);
+    let cx = width * 0.5 + ((mx - width * 0.5) * 0.1).clamp(-72., 72.);
+    let cy = height * 0.48 + ((my - height * 0.5) * 0.12).clamp(-54., 54.);
     // Place the light sources near the corners, outside the opaque center.
     // Clamp the composition on ultrawide screens and let it contract in splits.
     let rx = (width * 0.38).clamp(372., 510.).min(width * 0.465);
@@ -105,6 +256,14 @@ pub fn draw_aura(width: f32, height: f32, seconds: f32, mut emit: impl FnMut(Sha
         emit(Glow(center, radius, [r, g, b, alpha as u8]));
     }
 
+    if let Some(p) = pointer {
+        emit(Glow(
+            p,
+            148. * scale,
+            [115, 185, 255, (54. + 24. * pulse) as u8],
+        ));
+        emit(Glow(p, 65. * scale, [216, 153, 255, 56]));
+    }
     // Two thin, gently tilted orbits. Fade through the crossings instead
     // of rotating the entire ellipse, which would sweep across the controls.
     for layer in [0., 1.] {
@@ -188,17 +347,6 @@ pub fn draw_aura(width: f32, height: f32, seconds: f32, mut emit: impl FnMut(Sha
     }
 }
 
-pub fn draw(
-    theme: WelcomeTheme,
-    width: f32,
-    height: f32,
-    seconds: f32,
-    mut emit: impl FnMut(Shape),
-) {
-    draw_background(theme, width, height, &mut emit);
-    draw_foreground(theme, width, height, seconds, emit);
-}
-
 fn scene_scale(width: f32, height: f32) -> f32 {
     (height.min(width * 0.72) / 600.0).clamp(0.5, 1.7)
 }
@@ -217,7 +365,7 @@ fn branches(ground: f32, h: f32) -> impl Iterator<Item = (f32, f32, f32)> {
 
 /// The horizon only changes on resize or theme change. Software renderers
 /// can cache it independently of the moving particles.
-pub fn draw_background(theme: WelcomeTheme, width: f32, height: f32, mut emit: impl FnMut(Shape)) {
+fn draw_background(theme: WelcomeTheme, width: f32, height: f32, mut emit: impl FnMut(Shape)) {
     if theme == WelcomeTheme::Aura || width < 1.0 || height < 1.0 {
         return;
     }
@@ -400,56 +548,13 @@ pub fn draw_background(theme: WelcomeTheme, width: f32, height: f32, mut emit: i
     ));
 }
 
-/// Live terminal panes keep the same camera and clock as the welcome page.
-/// Only the number of foreground particles changes when the card disappears.
-/// Hosts apply their terminal palette and opacity below the cell layer.
-pub fn draw_workspace(
-    theme: WelcomeTheme,
-    width: f32,
-    height: f32,
-    seconds: f32,
-    mut emit: impl FnMut(Shape),
-) {
-    draw_background(theme, width, height, &mut emit);
-    draw_workspace_foreground(theme, width, height, seconds, emit);
-}
-
-/// Pair with a cached draw_background when available. Aura is all foreground.
-pub fn draw_workspace_foreground(
-    theme: WelcomeTheme,
-    width: f32,
-    height: f32,
-    seconds: f32,
-    emit: impl FnMut(Shape),
-) {
-    if theme == WelcomeTheme::Aura {
-        draw_aura(width, height, seconds, emit);
-    } else {
-        seasonal_foreground(theme, width, height, seconds, true, emit);
-    }
-}
-
-pub fn draw_foreground(
-    theme: WelcomeTheme,
-    width: f32,
-    height: f32,
-    seconds: f32,
-    emit: impl FnMut(Shape),
-) {
-    seasonal_foreground(theme, width, height, seconds, false, emit);
-}
-
-fn seasonal_foreground(
-    theme: WelcomeTheme,
-    width: f32,
-    height: f32,
-    seconds: f32,
-    working: bool,
-    mut emit: impl FnMut(Shape),
-) {
-    if theme == WelcomeTheme::Aura || width < 1.0 || height < 1.0 {
-        return;
-    }
+fn seasonal_foreground(scene: Scene, width: f32, height: f32, mut emit: impl FnMut(Shape)) {
+    let Scene {
+        theme,
+        seconds,
+        working,
+        ..
+    } = scene;
     let scale = scene_scale(width, height);
     let festive = theme == WelcomeTheme::Christmas;
     let light = if festive { GOLD } else { ICE };
@@ -457,7 +562,7 @@ fn seasonal_foreground(
     for i in 1..=stars {
         let x = sample(i) * width;
         let y = sample(i + 61) * height * 0.38;
-        let r = (1.8 + (seconds * 1.3 + i as f32).sin()) * scale;
+        let r = (1.8 + (angle(seconds, 1.3) + i as f32).sin()) * scale;
         let color = [light[0], light[1], light[2], 174];
         emit(Line([[x - r, y], [x + r, y]], scale, color));
         emit(Line([[x, y - r * 1.6], [x, y + r * 1.6]], scale, color));
@@ -476,24 +581,28 @@ fn seasonal_foreground(
                     light
                 };
                 emit(Circle(pos, 2.8 * scale, bulb));
-                bulb[3] = (90. + 55. * (seconds * 2. + (level + j) as f32).sin()) as u8;
+                bulb[3] = (90. + 55. * (angle(seconds, 2.) + (level + j) as f32).sin()) as u8;
                 emit(Glow(pos, 12. * scale, bulb));
             }
         }
         reindeer(width, height - 16. * scale, scale, seconds, &mut emit);
     }
-    snowfall(width, height, scale, seconds, working, &mut emit);
+    snowfall(width, height, scale, scene, &mut emit);
 }
 
-fn snowfall(w: f32, h: f32, s: f32, time: f32, working: bool, emit: &mut impl FnMut(Shape)) {
+fn snowfall(w: f32, h: f32, s: f32, scene: Scene, emit: &mut impl FnMut(Shape)) {
+    let time = scene.seconds;
+    let working = scene.working;
     let count = (w * h / (3400. * s * s)).clamp(64., 230.) as u32;
     let count = if working { count * 2 / 5 } else { count };
     for i in 1..=count {
         let depth = sample(i + 211);
-        let angle = time * (0.43 + depth * 0.22) + i as f32;
+        let angle = angle(time, 0.43 + depth * 0.22) + i as f32;
         let x = sample(i) * w + (angle.sin() * 17. + (angle * 0.57).sin() * 9.) * s;
-        let y = (sample(i + 531) * (h + 24.) + time * (12. + depth * 34.) * s).rem_euclid(h + 24.)
+        let y = (sample(i + 531) * (h + 24.) + travel(time, (12. + depth * 34.) * s, h + 24.))
+            .rem_euclid(h + 24.)
             - 12.;
+        let [x, y] = breeze([x, y], scene.pointer, s, depth);
         let color = [232, 248, 255, (78. + 166. * depth) as u8];
         if i % 14 != 0 {
             emit(Circle([x, y], (0.75 + depth * 1.65) * s, color));
@@ -511,10 +620,11 @@ fn snowfall(w: f32, h: f32, s: f32, time: f32, working: bool, emit: &mut impl Fn
     }
 }
 
-fn reindeer(width: f32, ground: f32, s: f32, time: f32, emit: &mut impl FnMut(Shape)) {
+fn reindeer(width: f32, ground: f32, s: f32, time: f64, emit: &mut impl FnMut(Shape)) {
     // Start in view, wrap only after the trailing hoof leaves the pane.
-    let x = (width * 0.18 + time * 46. * s).rem_euclid(width + 108. * s) - 54. * s;
-    let gait = time * TAU * 1.12;
+    let x = (width * 0.18 + travel(time, 46. * s, width + 108. * s)).rem_euclid(width + 108. * s)
+        - 54. * s;
+    let gait = angle(time, TAU * 1.12);
     let bob = (gait * 2.).cos() * 1.25;
     let p = |dx: f32, dy: f32| [x + dx * s, ground + (dy + bob) * s];
     let fur = [195, 114, 64, 255];
@@ -601,7 +711,7 @@ mod tests {
         assert!((breath(0.85) - breath(7.25)).abs() < 0.001);
         let frame = |time| {
             let mut shapes = Vec::new();
-            draw_aura(1080., 640., time, |shape| shapes.push(shape));
+            draw_aura(1080., 640., time, None, |shape| shapes.push(shape));
             shapes
         };
         let still = frame(0.85);
@@ -614,52 +724,121 @@ mod tests {
             )
         });
         assert_eq!(glows.count(), 4);
-        draw_aura(0., 0., 0., |_| panic!("empty viewport"));
-    }
-
-    #[test]
-    fn workspace_reuses_the_scene_with_fewer_particles() {
-        for theme in WelcomeTheme::ALL {
-            let frame = |t| {
-                let mut output = Vec::new();
-                draw_workspace(theme, 980., 660., t, |s| output.push(s));
-                output
-            };
-            let working = frame(0.85);
-            assert_ne!(working, frame(1.));
-            let mut cached = Vec::new();
-            draw_background(theme, 980., 660., |s| cached.push(s));
-            let horizon = cached.len();
-            draw_workspace_foreground(theme, 980., 660., 0.85, |s| cached.push(s));
-            assert_eq!(working, cached);
-            if theme != WelcomeTheme::Aura {
-                let mut full = Vec::new();
-                draw(theme, 980., 660., 0.85, |s| full.push(s));
-                assert_eq!(working[..horizon], full[..horizon]);
-                assert!(working.len() < full.len());
-            }
-            draw_workspace(theme, 0., 0., 0., |_| panic!("empty viewport"));
-        }
+        draw_aura(0., 0., 0., None, |_| panic!("empty viewport"));
     }
 
     #[test]
     fn scenes_are_deterministic_bounded_and_animate() {
-        let frame = |theme, t| {
+        assert_eq!(WelcomeTheme::from_id("unknown"), WelcomeTheme::Winter);
+        for theme in WelcomeTheme::ALL {
+            assert_eq!(WelcomeTheme::from_id(theme.as_str()), theme);
+            let scene = Scene::new(theme, 0.85, true, None);
+            let frame = |s: Scene| {
+                let mut output = Vec::new();
+                s.draw(1280., 720., |shape| output.push(shape));
+                output
+            };
+            let still = frame(scene);
+            assert_eq!(still, frame(scene));
+            assert!(
+                still.len() < 2400,
+                "{theme:?} generated {} shapes",
+                still.len()
+            );
+            assert_ne!(
+                still,
+                frame(Scene {
+                    seconds: 1.25,
+                    ..scene
+                })
+            );
+            let mut cached = Vec::new();
+            scene.background(1280., 720., |s| cached.push(s));
+            scene.foreground(1280., 720., |s| cached.push(s));
+            assert_eq!(still, cached);
+            scene.draw(0., 0., |_| panic!("empty pane"));
+            if matches!(theme, WelcomeTheme::Winter | WelcomeTheme::Christmas) {
+                assert!(
+                    still.len()
+                        < frame(Scene {
+                            working: false,
+                            ..scene
+                        })
+                        .len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn daylight_reflects_local_time_and_backdrops_are_cacheable() {
+        let background = |scene: Scene| {
             let mut shapes = Vec::new();
-            draw(theme, 3840., 2160., t, |shape| shapes.push(shape));
+            scene.background(960., 600., |s| shapes.push(s));
             shapes
         };
-        assert!(frame(WelcomeTheme::Aura, 0.).is_empty());
-        assert_eq!(WelcomeTheme::from_id("unknown"), WelcomeTheme::Winter);
-        for theme in [WelcomeTheme::Winter, WelcomeTheme::Christmas] {
-            let still = frame(theme, 0.);
-            assert!(!still.is_empty() && still.len() < 1000);
-            assert_eq!(still, frame(theme, 0.));
-            assert_ne!(still, frame(theme, 0.25));
+        let base = Scene::new(WelcomeTheme::Daylight, 0., false, None);
+        assert!(base.minute < 1440);
+        let hours = [0, 7, 12, 18].map(|h| {
+            background(Scene {
+                minute: h * 60,
+                ..base
+            })
+        });
+        for (i, frame) in hours.iter().enumerate() {
+            assert!(!hours[..i].contains(frame));
         }
-        assert_ne!(
-            frame(WelcomeTheme::Winter, 0.),
-            frame(WelcomeTheme::Christmas, 0.)
-        );
+        for theme in WelcomeTheme::ALL {
+            let scene = Scene { theme, ..base };
+            assert_eq!(
+                background(scene),
+                background(Scene {
+                    seconds: 3600.,
+                    pointer: Some([24., 35.]),
+                    working: true,
+                    ..scene
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn pointer_responds_locally_and_releases_without_simulation_state() {
+        assert_eq!(breeze([200., 0.], Some([0., 0.]), 1., 1.), [200., 0.]);
+        assert!(breeze([42., 0.], Some([0., 0.]), 1., 1.)[0] > 42.);
+        for theme in WelcomeTheme::ALL {
+            let scene = Scene::new(theme, 2.5, false, None);
+            let frame = |pointer| {
+                let mut shapes = Vec::new();
+                Scene { pointer, ..scene }.foreground(600., 360., |s| shapes.push(s));
+                shapes
+            };
+            let base = frame(None);
+            assert!(
+                [[105., 80.], [335., 245.], [45., 290.]]
+                    .iter()
+                    .any(|p| frame(Some(*p)) != base),
+                "{theme:?}"
+            );
+            assert_eq!(frame(None), base);
+        }
+    }
+
+    #[test]
+    fn motion_retains_sub_frame_precision_after_weeks() {
+        let uptime = 28. * 86400.;
+        let frame = |theme, seconds| {
+            let mut out = Vec::new();
+            Scene::new(theme, seconds, true, None).foreground(720., 420., |s| out.push(s));
+            out
+        };
+        for theme in WelcomeTheme::ALL {
+            assert_ne!(
+                frame(theme, uptime),
+                frame(theme, uptime + 1. / 60.),
+                "{theme:?}"
+            );
+        }
+        assert!((travel(uptime + 0.01, 400., 800.) - 4.).abs() < 0.001);
     }
 }

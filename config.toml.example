@@ -72,7 +72,8 @@ command_history_max_entries = 10000
 block_compact = false
 # Show the welcome page once when opening the application (never on new tabs or splits).
 show_welcome_on_startup = true
-# Wallpaper for the welcome page and terminal panes. Choose "winter" (snow), "christmas" (reindeer) or "aura".
+# Wallpapers: "aura", "winter", "christmas", "rain", "aurora", "sakura",
+# "ocean", "meteors" or "daylight" (follows local time).
 welcome_theme = "winter"
 # Keep a dimmer version behind Block, Chat, Unified and Shell.
 workspace_wallpaper = true

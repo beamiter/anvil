@@ -1,0 +1,756 @@
+//! Backdrops are independent of animation time. The foreground samples
+//! absolute time rather than stepping a simulation at the display frame rate.
+use super::*;
+
+fn alpha(mut c: Color, a: f32) -> Color {
+    c[3] = a.round() as u8;
+    c
+}
+fn mix(a: Color, b: Color, t: f32) -> Color {
+    std::array::from_fn(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t).round() as u8)
+}
+fn band(x: f32, y: f32, right: f32, bottom: f32, top: Color, base: Color) -> Shape {
+    Quad(
+        [[x, y], [right, y], [right, bottom], [x, bottom]],
+        [top, base],
+    )
+}
+
+const TEAL: Color = [95, 255, 224, 255];
+const PINK: Color = [255, 169, 220, 255];
+
+struct View<'a> {
+    scene: Scene,
+    w: f32,
+    h: f32,
+    s: f32,
+    emit: &'a mut dyn FnMut(Shape),
+}
+impl View<'_> {
+    fn sky(&mut self, zenith: Color, horizon: Color, water: Color, shore: f32) {
+        let (w, h) = (self.w, self.h);
+        (self.emit)(band(-1., -1., w + 1., shore * h + 1., zenith, horizon));
+        (self.emit)(band(
+            -1.,
+            shore * h,
+            w + 1.,
+            h + 1.,
+            mix(horizon, water, 0.44),
+            water,
+        ));
+    }
+
+    fn stars(&mut self, strength: f32, limit: f32) {
+        if strength <= 0. {
+            return;
+        }
+        for i in 0..120 {
+            let p = [sample(81 + i) * self.w, sample(441 + i) * limit * self.h];
+            let r = 0.35 + sample(i + 222) * 0.98;
+            (self.emit)(Circle(
+                p,
+                self.s * r,
+                alpha(ICE, (50. + r * 115.) * strength),
+            ));
+        }
+    }
+
+    /// Overlap neighboring facets by half a pixel to avoid seams under antialiasing.
+    fn ridge(&mut self, y: f32, amp: f32, bottom: f32, tint: Color, seed: u32) {
+        let segments = 48;
+        let height = |i: u32| {
+            let x = i as f32 / segments as f32;
+            let z = x * TAU + seed as f32;
+            (y - amp
+                * (0.52 * (z * 2.).cos() + 0.22 * (z * 5.3).sin() + 0.48 * sample(i + seed * 19)))
+                * self.h
+        };
+        for i in 0..segments {
+            let dx = self.w / segments as f32;
+            let x = i as f32 * dx;
+            let b = bottom * self.h;
+            (self.emit)(Quad(
+                [
+                    [x - 0.5, height(i)],
+                    [x + dx + 0.5, height(i + 1)],
+                    [x + dx + 0.5, b],
+                    [x - 0.5, b],
+                ],
+                [tint, tint],
+            ));
+        }
+    }
+
+    fn ripples(&mut self, waterline: f32, color: Color) {
+        let t = self.scene.seconds;
+        for i in 0..if self.scene.working { 24 } else { 52 } {
+            let z = sample(i + 41);
+            let p = [
+                self.w * sample(i + 276) + 9. * self.s * (angle(t, 0.35) + i as f32).sin(),
+                self.h * (waterline + z * (1. - waterline)),
+            ];
+            let [x, y] = breeze(p, self.scene.pointer, self.s, 0.18);
+            let length = self.s * (2. + 24. * z) * sample(i + 52);
+            let a = (angle(t, 1.4) + i as f32).sin() * 28. + 46.;
+            (self.emit)(Line(
+                [[x - length, y], [x + length, y]],
+                (0.75 + z) * self.s,
+                alpha(color, a),
+            ));
+        }
+    }
+
+    fn city(&mut self) {
+        let (w, h, s) = (self.w, self.h, self.s);
+        self.sky(
+            [12, 13, 43, 255],
+            [109, 92, 169, 255],
+            [9, 16, 50, 255],
+            0.79,
+        );
+        for (x, light) in [(0.17, TEAL), (0.76, PINK)] {
+            (self.emit)(Glow([w * x, h * 0.56], h * 0.66, alpha(light, 106.)));
+        }
+        for row in 0..2 {
+            let n = if row == 0 { 42 } else { 27 };
+            let dx = w / n as f32;
+            for i in 0..n {
+                let seed = i + 386 + row * 93;
+                let x = dx * i as f32;
+                let top = h * (0.67 - 0.34 * sample(seed) + 0.09 * row as f32);
+                let shade = if row == 0 {
+                    [42, 52, 101, 255]
+                } else {
+                    [16, 24, 57, 255]
+                };
+                let lamp = match seed % 5 {
+                    0 => PINK,
+                    1 => GOLD,
+                    _ => TEAL,
+                };
+                (self.emit)(band(
+                    x - 0.5,
+                    top,
+                    x + dx + 0.5,
+                    h * 0.79,
+                    shade,
+                    [11, 19, 49, 255],
+                ));
+                if seed % 4 == 0 {
+                    let tip = [x + dx * 0.5, top - h * 0.062];
+                    (self.emit)(Line([tip, [tip[0], top]], 1.5 * s, shade));
+                    (self.emit)(Circle(tip, 1.45 * s, lamp));
+                    (self.emit)(Glow(tip, s * 10., lamp));
+                }
+                for j in 0..if row == 0 { 3 } else { 8 } {
+                    let k = j + seed * 13;
+                    let p = [
+                        x + dx * (0.13 + 0.22 * (k % 4) as f32),
+                        top + (h * 0.77 - top) * (0.12 + sample(k) * 0.86),
+                    ];
+                    (self.emit)(Line(
+                        [p, [p[0] + dx * 0.095, p[1]]],
+                        1.8 * s,
+                        alpha(lamp, 56. + sample(k + 161) * 154.),
+                    ));
+                }
+                if row == 1 && seed % 3 != 0 {
+                    let y = top + h * 0.01;
+                    (self.emit)(Line(
+                        [[x + dx * 0.13, y], [x + dx * 0.13, y + 0.09 * h]],
+                        2. * s,
+                        lamp,
+                    ));
+                    (self.emit)(Glow([x, y], 29. * s, alpha(lamp, 110.)));
+                    (self.emit)(band(
+                        x,
+                        h * 0.79,
+                        x + dx * 0.47,
+                        h,
+                        alpha(lamp, 95.),
+                        alpha(lamp, 0.),
+                    ));
+                }
+            }
+        }
+        // Out-of-focus streetlights reflected in the wet glass.
+        for i in 0..36 {
+            let p = [sample(i + 40) * w, h * (0.64 + 0.16 * sample(i + 298))];
+            let r = (3. + sample(i + 999) * 13.) * s;
+            let c = [TEAL, GOLD, PINK][i as usize % 3];
+            (self.emit)(Glow(p, 2.6 * r, alpha(c, 130.)));
+            (self.emit)(Circle(p, r, alpha(c, 78.)));
+        }
+    }
+
+    fn rain(&mut self) {
+        self.ripples(0.8, [165, 204, 255, 255]);
+        let (w, h, s, t) = (self.w, self.h, self.s, self.scene.seconds);
+        for i in 0..if self.scene.working { 70 } else { 153 } {
+            let depth = sample(i + 526);
+            let drop = i % 4 == 0;
+            let speed = if drop {
+                9. + 34. * depth
+            } else {
+                190. + 280. * depth
+            };
+            let y = (sample(i + 291) * (h + 70.) + travel(t, speed * s, h + 70.))
+                .rem_euclid(h + 70.)
+                - 35.;
+            let x = sample(i + 444) * w + (h * 0.5 - y) * if drop { 0.012 } else { 0.124 };
+            let [x, y] = breeze([x, y], self.scene.pointer, s, depth);
+            if drop {
+                let r = (1.45 + depth * 3.2) * s;
+                (self.emit)(Line(
+                    [[x, y - r * 4.], [x, y]],
+                    0.7 * r,
+                    [191, 216, 255, 48],
+                ));
+                (self.emit)(Circle([x, y], r, [5, 17, 54, 167]));
+                (self.emit)(Circle(
+                    [x - r * 0.31, y - r * 0.34],
+                    r * 0.28,
+                    [209, 238, 255, 222],
+                ));
+                (self.emit)(Line(
+                    [[x - r * 0.34, y + r * 0.62], [x + r * 0.34, y + r * 0.5]],
+                    s,
+                    [154, 203, 252, 169],
+                ));
+            } else {
+                let l = (7. + depth * 28.) * s;
+                (self.emit)(Line(
+                    [[x, y], [x + l * 0.124, y - l]],
+                    (0.65 + depth * 0.62) * s,
+                    alpha(ICE, 31. + depth * 74.),
+                ));
+            }
+        }
+    }
+
+    fn polar_night(&mut self) {
+        let (w, h) = (self.w, self.h);
+        self.sky(
+            [4, 12, 41, 255],
+            [33, 113, 136, 255],
+            [4, 15, 39, 255],
+            0.78,
+        );
+        self.stars(0.92, 0.62);
+        (self.emit)(Glow([w * 0.32, h * 0.35], h * 0.62, [50, 255, 185, 80]));
+        (self.emit)(Glow([w * 0.94, h * 0.38], h * 0.61, [142, 112, 254, 140]));
+        self.ridge(0.62, 0.125, 0.78, [44, 90, 125, 255], 31);
+        self.ridge(0.69, 0.09, 0.78, [13, 39, 74, 255], 98);
+        self.ridge(0.743, 0.041, 0.78, [5, 22, 46, 255], 13);
+        for i in 0..16 {
+            let x = w * (0.78 + sample(910 + i) * 0.15);
+            (self.emit)(Circle([x, h * 0.773], self.s, GOLD));
+            (self.emit)(Line(
+                [[x, h * 0.79], [x, h * (0.794 + sample(i + 387) * 0.024)]],
+                self.s,
+                alpha(GOLD, 122.),
+            ));
+        }
+    }
+
+    fn aurora(&mut self) {
+        let (w, h, t) = (self.w, self.h, self.scene.seconds);
+        self.ripples(0.792, TEAL);
+        let offset = self.scene.pointer.map_or(0., |[x, _]| (x / w - 0.5) * 1.15);
+        // Joined vertical gradient strips form two translucent curtains.
+        let n = (w / if self.scene.working { 10. } else { 6. }).clamp(50., 176.) as u32;
+        // Taper the tilt at the edges so even portrait panes are covered.
+        let tilt = |x: f32| 0.06 * h.min(w) * (x / w * 7.).clamp(0., 1.);
+        for layer in 0..2 {
+            let phase = angle(t, 0.23) + layer as f32 * 3.1 + offset;
+            let hem = |x: f32| {
+                let fold = (x * 11. + phase).sin();
+                0.23 + 0.08 * layer as f32
+                    + 0.085 * (x * 6.5 + phase + fold * 0.6).sin()
+                    + 0.021 * (x * 25. - phase * 1.8).cos()
+            };
+            for i in 0..n {
+                let u = i as f32 / n as f32;
+                let x = w * u;
+                let x2 = x + w / n as f32 + 0.7;
+                let (y, y2) = (hem(u) * h, hem(u + 1. / n as f32) * h);
+                let shimmer = 0.5 + 0.5 * (u * 17. + phase * 2.).sin();
+                let c = mix(
+                    [61, 255, 177, 255],
+                    [169, 121, 255, 255],
+                    (u + 0.22 * shimmer).clamp(0., 1.),
+                );
+                let d = h * (0.15 + 0.12 * shimmer + 0.08 * sample(812 + i));
+                let edge = alpha(
+                    c,
+                    (90. + shimmer * 106.) * if layer == 0 { 1. } else { 0.58 },
+                );
+                (self.emit)(Quad(
+                    [
+                        [x + tilt(x), y - d],
+                        [x2 + tilt(x2), y2 - d],
+                        [x2, y2],
+                        [x, y],
+                    ],
+                    [alpha(c, 0.), edge],
+                ));
+                (self.emit)(Quad(
+                    [[x, y], [x2, y2], [x2, y2 + d * 0.19], [x, y + d * 0.19]],
+                    [edge, alpha(c, 0.)],
+                ));
+                if layer == 0 {
+                    (self.emit)(band(
+                        x,
+                        h * 0.79,
+                        x2,
+                        h * 1.02,
+                        alpha(c, 26. + 54. * shimmer),
+                        alpha(c, 0.),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn cosmos(&mut self) {
+        let (w, h, s) = (self.w, self.h, self.s);
+        self.sky(
+            [10, 8, 41, 255],
+            [116, 73, 161, 255],
+            [17, 20, 61, 255],
+            0.89,
+        );
+        for i in 0..9 {
+            let x = i as f32 * 0.136;
+            let p = [w * x, h * (0.68 - 0.63 * x + 0.035 * (x * 10.).sin())];
+            (self.emit)(Glow(
+                p,
+                0.31 * h,
+                if i % 2 == 0 {
+                    [94, 136, 253, 112]
+                } else {
+                    [236, 112, 206, 91]
+                },
+            ));
+        }
+        self.stars(1., 0.8);
+        for i in 0..225 {
+            let u = sample(i + 298);
+            let y = 0.68 - 0.63 * u + (sample(i + 654) + sample(i + 747) - 1.) * 0.19;
+            (self.emit)(Circle(
+                [u * w, y * h],
+                s * (0.32 + sample(i + 334) * 0.68),
+                alpha(ICE, 55. + 151. * sample(i + 67)),
+            ));
+        }
+        self.ridge(0.78, 0.11, 1., [48, 41, 97, 255], 7);
+        self.ridge(0.845, 0.14, 1., [23, 25, 65, 255], 16);
+        self.ridge(0.91, 0.13, 1., [9, 14, 41, 255], 13);
+    }
+
+    fn meteors(&mut self) {
+        let (w, h, s, t) = (self.w, self.h, self.s, self.scene.seconds);
+        for i in 0..if self.scene.working { 10 } else { 24 } {
+            let p = [w * sample(i + 263), h * 0.72 * sample(345 + i)];
+            let [x, y] = breeze(p, self.scene.pointer, s, 0.45);
+            let r = (2.3 + 1.8 * (angle(t, 1.25) + i as f32).sin()) * s;
+            for (dx, dy) in [(r, 0.), (0., r * 1.35)] {
+                (self.emit)(Line(
+                    [[x - dx, y - dy], [x + dx, y + dy]],
+                    s,
+                    alpha(ICE, 188.),
+                ));
+            }
+        }
+        for i in 0..if self.scene.working { 4 } else { 7 } {
+            let cycle = 4. + sample(i + 517) * 3.5;
+            let clock = t / f64::from(cycle) + f64::from(i) * 0.29;
+            let u = clock.fract() as f32 * 2.;
+            if u >= 1. {
+                continue;
+            }
+            let seed = i + (clock.floor() as u32 % 10_000_000) * 83;
+            let p = [
+                w * (sample(seed + 50) * 0.86 + 0.38 - u * 0.54),
+                h * (0.03 + sample(seed + 60) * 0.32 + u * 0.25),
+            ];
+            let [x, y] = breeze(p, self.scene.pointer, s, 0.12);
+            let k = (PI * u).sin();
+            let l = s * (96. + 142. * sample(seed + 95)) * k;
+            let tail = [x + l, y - l * 0.46 * h / w];
+            let c = if i % 3 == 1 { PINK } else { ICE };
+            (self.emit)(Quad(
+                [
+                    [tail[0], tail[1] - 0.3],
+                    [tail[0], tail[1] + 0.3],
+                    [x, y + 1.4 * s],
+                    [x, y - 1.4 * s],
+                ],
+                [alpha(c, 0.), alpha(c, 255. * k)],
+            ));
+            (self.emit)(Glow([x, y], s * 17., alpha(c, 162. * k)));
+            (self.emit)(Circle([x, y], s * 2.2, alpha(ICE, 255. * k)));
+        }
+    }
+
+    fn reef(&mut self) {
+        let (w, h, s) = (self.w, self.h, self.s);
+        (self.emit)(band(0., 0., w, h, [20, 151, 174, 255], [2, 11, 49, 255]));
+        (self.emit)(Glow([w * 0.32, 0.], h * 0.7, [92, 255, 227, 115]));
+        for i in 0..22 {
+            let x = sample(i + 948) * w;
+            let d = (0.01 + sample(i + 266) * 0.082) * w;
+            let end = x + (x - w * 0.34) * 0.7 - h * 0.12;
+            (self.emit)(Quad(
+                [
+                    [x, 0.],
+                    [x + d, 0.],
+                    [end + 2. * d, h * 0.87],
+                    [end, h * 0.87],
+                ],
+                [alpha(ICE, 9. + sample(i + 177) * 39.), alpha(TEAL, 0.)],
+            ));
+        }
+        self.ridge(0.8, 0.114, 1., [12, 60, 98, 255], 4);
+        self.ridge(0.88, 0.095, 1., [6, 35, 70, 255], 75);
+        for i in 0..23 {
+            let x = w * sample(i + 328);
+            let height = h * (0.06 + 0.225 * sample(i + 673)) * (0.45 + (x / w - 0.5).abs() * 1.35);
+            let tint = if i % 4 == 0 {
+                [75, 101, 153, 255]
+            } else {
+                [13, 83, 105, 255]
+            };
+            let mut p = [x, h * 0.985];
+            for j in 0..7 {
+                let k = i * 11 + j;
+                let tip = [
+                    p[0] + (sample(k + 883) - 0.5) * height * 0.21,
+                    p[1] - height * 0.14,
+                ];
+                let side = if j % 2 == 0 { 1. } else { -1. };
+                let arm = [
+                    p[0] + side * height * (0.07 + sample(k + 548) * 0.127),
+                    p[1] - height * 0.115,
+                ];
+                let r = s * (8. - j as f32 * 0.9);
+                (self.emit)(Line([p, tip], r, tint));
+                (self.emit)(Line([p, arm], r * 0.57, tint));
+                (self.emit)(Line(
+                    [
+                        arm,
+                        [arm[0] + side * height * 0.013, arm[1] - height * 0.09],
+                    ],
+                    r * 0.54,
+                    tint,
+                ));
+                p = tip;
+            }
+        }
+        self.ridge(0.945, 0.05, 1., [3, 19, 48, 255], 78);
+    }
+
+    fn shoals(&mut self) {
+        let (w, h, s, t) = (self.w, self.h, self.s, self.scene.seconds);
+        for i in 0..if self.scene.working { 41 } else { 75 } {
+            let z = sample(i + 683);
+            let p = [
+                w * sample(i + 488) + 15. * s * (i as f32 + angle(t, 0.51)).cos(),
+                h - (h * sample(i + 183) + travel(t, s * (9. + z * 26.), h)).rem_euclid(h),
+            ];
+            let [x, y] = breeze(p, self.scene.pointer, s, z);
+            let r = s * (0.6 + z * z * 3.);
+            (self.emit)(Circle([x, y], r, alpha(TEAL, 52. + z * 68.)));
+            (self.emit)(Circle(
+                [x - r * 0.28, y - r * 0.4],
+                r * 0.31,
+                alpha(ICE, 183.),
+            ));
+        }
+        for i in 0..24 {
+            let left = i >= 14;
+            let span = w * 1.36;
+            let trail = sample(i + 183);
+            let distance = (span * (if left { 0.44 } else { 0.27 })
+                + travel(t, s * if left { 30. } else { 43. }, span)
+                - trail * w * 0.28)
+                .rem_euclid(span);
+            let p = [
+                if left { w - distance } else { distance },
+                h * (if left { 0.32 } else { 0.58 }
+                    + (sample(i + 652) - 0.5) * (0.09 + trail * 0.24))
+                    + s * 8. * (angle(t, 1.5) + i as f32).sin(),
+            ];
+            let [x, y] = breeze(p, self.scene.pointer, s, 0.6);
+            let r = (6. + sample(i + 728) * 10.) * s;
+            let dx = if left { -r } else { r };
+            let tail = x - dx * (1.23 + 0.22 * (angle(t, 5.) + i as f32).sin());
+            let c = if left {
+                [3, 57, 93, 172]
+            } else {
+                [84, 205, 201, 197]
+            };
+            (self.emit)(Quad(
+                [
+                    [x + dx, y],
+                    [x, y + r * 0.37],
+                    [x - dx * 0.87, y],
+                    [x, y - r * 0.38],
+                ],
+                [c, c],
+            ));
+            (self.emit)(Triangle(
+                [
+                    [x - dx * 0.6, y],
+                    [tail, y - r * 0.34],
+                    [tail, y + r * 0.34],
+                ],
+                c,
+            ));
+        }
+    }
+
+    fn blossom(&mut self, [x, y]: Point, r: f32, seed: u32) {
+        let c = mix(
+            [229, 125, 167, 255],
+            [255, 235, 235, 255],
+            sample(seed + 993),
+        );
+        for j in 0..5 {
+            let a = j as f32 * TAU / 5. + seed as f32;
+            (self.emit)(Circle(
+                [x + r * a.cos() * 0.61, y + r * a.sin() * 0.61],
+                r * 0.53,
+                c,
+            ));
+        }
+        (self.emit)(Circle([x, y], r * 0.255, GOLD));
+    }
+
+    fn spring(&mut self) {
+        let (w, h, s) = (self.w, self.h, self.s);
+        self.sky(
+            [90, 68, 131, 255],
+            [255, 177, 175, 255],
+            [78, 56, 119, 255],
+            0.748,
+        );
+        let sun = [w * 0.817, h * 0.445];
+        (self.emit)(Glow(sun, h * 0.43, [255, 182, 132, 212]));
+        (self.emit)(Circle(sun, h * 0.081, [255, 235, 191, 255]));
+        self.ridge(0.596, 0.086, 0.748, [172, 115, 158, 255], 5);
+        self.ridge(0.689, 0.068, 0.748, [104, 74, 125, 255], 4);
+        (self.emit)(band(
+            0.,
+            h * 0.6,
+            w,
+            h * 0.75,
+            alpha(PINK, 0.),
+            alpha(PINK, 135.),
+        ));
+        self.ridge(0.73, 0.042, 0.75, [70, 50, 97, 255], 3);
+        for i in 0..47 {
+            let y = h * (0.75 + sample(i + 591) * 0.25);
+            let x = sun[0] + s * (sample(i + 314) - 0.5) * 81.;
+            (self.emit)(Line(
+                [[x, y], [x + s * sample(i + 168) * 40., y]],
+                s * 1.8,
+                alpha(GOLD, 114.),
+            ));
+        }
+        let bark = [55, 29, 67, 255];
+        let limb = [
+            [-0.02, 0.36],
+            [0.054, 0.223],
+            [0.136, 0.179],
+            [0.18, 0.1],
+            [0.293, 0.054],
+            [0.372, 0.083],
+            [0.459, 0.042],
+        ];
+        for (i, points) in limb.windows(2).enumerate() {
+            let p = [points[0][0] * w, points[0][1] * h];
+            let tip = [points[1][0] * w, points[1][1] * h];
+            let r = s * (23. - 3.9 * i as f32);
+            (self.emit)(Line([p, tip], r, bark));
+            for j in 0..3 {
+                let k = i as u32 * 3 + j;
+                let q = [
+                    tip[0] + w * 0.11 * (sample(k + 381) - 0.28),
+                    tip[1] + h * 0.27 * (sample(k + 439) - 0.47),
+                ];
+                (self.emit)(Line([tip, q], s * (2. + sample(k + 626) * 4.), bark));
+                for n in 0..7 {
+                    let seed = k * 7 + n;
+                    let t = sample(seed + 291);
+                    let center = [
+                        q[0] + (tip[0] - q[0]) * t + s * 58. * (sample(seed + 378) - 0.5),
+                        q[1] + (tip[1] - q[1]) * t + s * 54. * (sample(seed + 448) - 0.5),
+                    ];
+                    self.blossom(center, s * (5. + sample(seed + 555) * 9.), seed);
+                }
+            }
+        }
+    }
+
+    fn petals(&mut self) {
+        self.ripples(0.76, GOLD);
+        let (w, h, s, t) = (self.w, self.h, self.s, self.scene.seconds);
+        for i in 0..if self.scene.working { 42 } else { 86 } {
+            let z = sample(i + 863);
+            let a = i as f32 + angle(t, 0.65 + z);
+            let p = [
+                (sample(i + 789) * w + travel(t, s * (20. + z * 25.), w + 20.) + s * a.sin() * 29.)
+                    .rem_euclid(w + 20.)
+                    - 10.,
+                (sample(i + 443) * h + travel(t, s * (20. + z * 36.), h + 20.) + s * a.cos() * 12.)
+                    .rem_euclid(h + 20.)
+                    - 10.,
+            ];
+            let [x, y] = breeze(p, self.scene.pointer, s, z);
+            let r = s * (2. + z * 5.);
+            let (dx, dy) = (a.cos() * r, a.sin() * r);
+            let tilt = 0.15 + 0.48 * (a * 1.6).sin().abs();
+            let c = mix([255, 154, 200, 202], [255, 240, 238, 251], sample(i + 474));
+            (self.emit)(Quad(
+                [
+                    [x - dx, y - dy],
+                    [x + dy * tilt, y - dx * tilt],
+                    [x + dx, y + dy],
+                    [x - dy * tilt, y + dx * tilt],
+                ],
+                [c, alpha(PINK, 191.)],
+            ));
+        }
+    }
+
+    fn daylight(&mut self) {
+        let (w, h) = (self.w, self.h);
+        let hour = f32::from(self.scene.minute) / 60.;
+        let (top, horizon, night) = palette(hour);
+        self.sky(top, horizon, mix(top, [14, 27, 62, 255], 0.68), 0.76);
+        self.stars(night, 0.62);
+        let day = (6.0..18.0).contains(&hour);
+        let angle = (hour - 6.).rem_euclid(12.) * PI / 12.;
+        let visible = (angle.sin() * 5.).clamp(0., 1.);
+        let pos = [
+            w * (0.5 - angle.cos() * 0.36),
+            h * (0.646 - 0.49 * angle.sin()),
+        ];
+        let light = if day { [255, 243, 195, 255] } else { ICE };
+        (self.emit)(Glow(pos, h * 0.312, alpha(light, 145. * visible)));
+        (self.emit)(Circle(
+            pos,
+            h * if day { 0.057 } else { 0.042 },
+            alpha(light, 255. * visible),
+        ));
+        for i in 0..3 {
+            let z = i as f32;
+            let color = mix(horizon, [6, 19, 46, 255], 0.47 + 0.21 * z);
+            self.ridge(0.555 + 0.085 * z, 0.12 - 0.038 * z, 0.76, color, 5 + i * 8);
+        }
+        for i in 0..44 {
+            let z = sample(i + 338);
+            let p = [
+                pos[0] + (sample(i + 432) - 0.5) * (0.05 + z * 0.14) * w,
+                h * (0.765 + z * 0.235),
+            ];
+            (self.emit)(Line(
+                [p, [p[0] + w * 0.026 * sample(i + 482), p[1]]],
+                1.6 * self.s,
+                alpha(light, 95. * visible),
+            ));
+        }
+    }
+
+    fn flight(&mut self) {
+        let (w, h, s, t) = (self.w, self.h, self.s, self.scene.seconds);
+        let (_, _, night) = palette(f32::from(self.scene.minute) / 60.);
+        self.ripples(0.768, ICE);
+        for i in 0..if self.scene.working { 16 } else { 34 } {
+            let p = [w * sample(81 + i), sample(441 + i) * 0.62 * h];
+            let r = s * (1.2 + 0.9 * (angle(t, 1.) + i as f32).sin());
+            (self.emit)(Circle(p, r, alpha(ICE, night * 150.)));
+        }
+        for i in 0..10 {
+            let z = i as f32;
+            let x = (w * 0.24 + travel(t, s * 21., w + 280. * s)).rem_euclid(w + 280. * s)
+                - z * 24. * s;
+            let y = h * 0.32
+                + s * (if i % 2 == 0 { z * 9. } else { -z * 6. }
+                    + 13. * (z + angle(t, 0.65)).sin());
+            let [x, y] = breeze([x, y], self.scene.pointer, s, 0.85);
+            for dir in [-1., 1.] {
+                let tip = [
+                    x + dir * s * (9. - z * 0.38),
+                    y - s * (3. + 3.6 * (angle(t, 3.2) + z).sin()),
+                ];
+                (self.emit)(Line([[x, y], tip], s * 1.8, [21, 30, 59, 190]));
+            }
+        }
+    }
+}
+
+// Use local civil time, including DST. Interpolating the same night palette
+// on both sides of midnight also keeps the scene continuous across dates.
+fn palette(hour: f32) -> (Color, Color, f32) {
+    let night = ([7, 15, 48, 255], [66, 71, 126, 255], 1.);
+    let keys = [
+        (0., night),
+        (5., night),
+        (6.5, ([95, 101, 171, 255], [255, 167, 135, 255], 0.18)),
+        (9., ([32, 132, 208, 255], [188, 234, 252, 255], 0.)),
+        (14., ([29, 109, 193, 255], [161, 222, 247, 255], 0.)),
+        (17., ([86, 102, 177, 255], [255, 190, 131, 255], 0.08)),
+        (18.5, ([64, 46, 122, 255], [244, 119, 115, 255], 0.43)),
+        (20., night),
+        (24., night),
+    ];
+    for pair in keys.windows(2) {
+        let [(a, (x, y, z)), (b, (u, v, l))] = [pair[0], pair[1]];
+        if hour <= b {
+            let t = (hour - a) / (b - a);
+            let t = t * t * (3. - 2. * t);
+            return (mix(x, u, t), mix(y, v, t), z + (l - z) * t);
+        }
+    }
+    night
+}
+
+pub(super) fn background(scene: Scene, w: f32, h: f32, emit: &mut dyn FnMut(Shape)) {
+    let mut view = View {
+        scene,
+        w,
+        h,
+        s: scene_scale(w, h),
+        emit,
+    };
+    match scene.theme {
+        WelcomeTheme::Rain => view.city(),
+        WelcomeTheme::Aurora => view.polar_night(),
+        WelcomeTheme::Sakura => view.spring(),
+        WelcomeTheme::Ocean => view.reef(),
+        WelcomeTheme::Meteors => view.cosmos(),
+        WelcomeTheme::Daylight => view.daylight(),
+        _ => unreachable!(),
+    }
+}
+
+pub(super) fn foreground(scene: Scene, w: f32, h: f32, emit: &mut dyn FnMut(Shape)) {
+    let mut view = View {
+        scene,
+        w,
+        h,
+        s: scene_scale(w, h),
+        emit,
+    };
+    match scene.theme {
+        WelcomeTheme::Rain => view.rain(),
+        WelcomeTheme::Aurora => view.aurora(),
+        WelcomeTheme::Sakura => view.petals(),
+        WelcomeTheme::Ocean => view.shoals(),
+        WelcomeTheme::Meteors => view.meteors(),
+        WelcomeTheme::Daylight => view.flight(),
+        _ => unreachable!(),
+    }
+}
