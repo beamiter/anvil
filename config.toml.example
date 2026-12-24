@@ -72,6 +72,8 @@ command_history_max_entries = 10000
 block_compact = false
 # Show the welcome page once when opening the application (never on new tabs or splits).
 show_welcome_on_startup = true
+# Welcome wallpaper only. Choose "winter" (snow), "christmas" (reindeer) or "aura".
+welcome_theme = "winter"
 # Native ASCII organism, enabled by default. Motion: "full", "calm", "static", or
 # omit the motion key to follow the desktop animation preference.
 ascii_organism_enabled = true

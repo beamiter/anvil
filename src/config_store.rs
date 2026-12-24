@@ -847,6 +847,10 @@ fn apply_config_to_table(config: &Config, table: &mut toml::Table) {
         toml::Value::Boolean(config.show_welcome_on_startup),
     );
     table.insert(
+        "welcome_theme".into(),
+        toml::Value::String(config.welcome_theme.as_str().to_string()),
+    );
+    table.insert(
         "eva_companion_enabled".into(),
         toml::Value::Boolean(config.eva_companion_enabled),
     );
@@ -1658,6 +1662,7 @@ fn validate_table(path: &Path, table: &toml::Table) -> ConfigValidationReport {
         "ui_font_size_absolute",
         "block_compact",
         "show_welcome_on_startup",
+        "welcome_theme",
         "eva_companion_enabled",
         "ascii_organism_enabled",
         "ascii_organism_care_enabled",
@@ -1739,6 +1744,7 @@ fn validate_table(path: &Path, table: &toml::Table) -> ConfigValidationReport {
         "ai_base_url",
         "ai_api_key_file",
         "ai_model",
+        "welcome_theme",
         "ascii_organism_motion",
     ] {
         check_type(&mut report, table, key, ExpectedType::String);
@@ -1846,6 +1852,12 @@ fn validate_table(path: &Path, table: &toml::Table) -> ConfigValidationReport {
         table,
         "sidebar_view",
         &["tabs", "files", "file", "filetree", "file_tree"],
+    );
+    check_enum(
+        &mut report,
+        table,
+        "welcome_theme",
+        &crate::welcome_scene::WelcomeTheme::ALL.map(|theme| theme.as_str()),
     );
     check_enum(
         &mut report,
@@ -2594,6 +2606,32 @@ mod tests {
         );
         assert!(!contents.to_ascii_lowercase().contains("api_key"));
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn welcome_themes_round_trip_independently_of_the_terminal_palette() {
+        use crate::welcome_scene::WelcomeTheme;
+
+        let mut config = config::load_config_from_table(None).0;
+        assert_eq!(config.welcome_theme, WelcomeTheme::Winter);
+        let mut table = toml::Table::new();
+        for theme in WelcomeTheme::ALL {
+            config.welcome_theme = theme;
+            apply_config_to_table(&config, &mut table);
+            assert_eq!(table["welcome_theme"].as_str(), Some(theme.as_str()));
+            assert_eq!(table["theme"].as_str(), Some(config.theme_name.as_str()));
+            let report = validate_table(Path::new("config.toml"), &table);
+            assert_eq!(report.errors(), 0);
+            let (loaded, _, _) = config::load_config_from_table(Some(&table));
+            assert_eq!(loaded.welcome_theme, theme);
+        }
+        for source in ["welcome_theme = 'fog'", "welcome_theme = 0"] {
+            let invalid = source.parse().unwrap();
+            assert_eq!(
+                validate_table(Path::new("config.toml"), &invalid).errors(),
+                1
+            );
+        }
     }
 
     #[test]

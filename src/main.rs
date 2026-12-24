@@ -7,6 +7,8 @@
 mod child_pipe;
 mod composer_geometry;
 mod pane_restore;
+#[path = "../vendor/welcome_scene.rs"]
+mod welcome_scene;
 
 mod agent_cli;
 #[cfg(test)]
@@ -829,13 +831,19 @@ fn create_pane(
                 .forward(sender.input_sender(), forward);
             if let Some(view) = controller.model().term_view() {
                 let launcher = sender.clone();
-                let toggle_sender = sender.clone();
+                let preferences = sender.clone();
                 view.set_menu_keybindings(
                     keybindings.clone(),
-                    allow_startup_welcome,
-                    config.borrow().show_welcome_on_startup,
-                    move |enabled| {
-                        toggle_sender.input(AppMsg::SettingsShowWelcomeOnStartup(enabled));
+                    allow_startup_welcome.then_some(&config.borrow()),
+                    move |change| {
+                        preferences.input(match change {
+                            block_view::WelcomeChange::ShowOnStartup(enabled) => {
+                                AppMsg::SettingsShowWelcomeOnStartup(enabled)
+                            }
+                            block_view::WelcomeChange::Theme(theme) => {
+                                AppMsg::SettingsWelcomeTheme(theme)
+                            }
+                        });
                     },
                     move |_, action| {
                         launcher.input(AppMsg::Action(action));
@@ -3114,6 +3122,12 @@ impl SimpleComponent for AppModel {
             AppMsg::SettingsBlockCompact(enabled) => self.apply_settings_block_compact(enabled),
             AppMsg::SettingsShowWelcomeOnStartup(enabled) => {
                 self.apply_settings_show_welcome_on_startup(enabled)
+            }
+            AppMsg::SettingsWelcomeTheme(theme) => {
+                if !self.safe_mode {
+                    self.config.borrow_mut().welcome_theme = theme;
+                    self.persist_config();
+                }
             }
             AppMsg::SettingsCommandHistory(enabled) => self.apply_settings_command_history(enabled),
             AppMsg::SettingsEvaCompanion(enabled) => {

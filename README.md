@@ -26,6 +26,8 @@ restoration as the only copy of work in progress.
 打开远程主机选择或配置提示，**New shell** 在新标签中打开终端。
 可用空间不足时显示精简提示。开始输入后，引导会自动消失。
 
+在欢迎卡片底部切换动态背景。默认的 **Winter** 会飘雪，**Christmas** 有在雪地上走动的驯鹿，**Aura** 保留原来的呼吸光晕。Anvil 会记住选择，也可以在配置文件中设置 `welcome_theme = "winter"`、`"christmas"` 或 `"aura"`。切换背景不会改变终端配色。关闭系统动画后，背景会保持静止。
+
 Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取路径和行号、网址、命令参数或中文词段。按住第二次点击向两侧拖动，可以整词扩展或缩回选区。普通文件预览会等待双击判定，避免选词时打开侧栏。Ctrl 点击仍可直接操作。
 
 ## Agent Workspace

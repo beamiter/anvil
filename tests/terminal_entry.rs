@@ -5,3 +5,5 @@ mod keybindings;
 #[allow(dead_code)]
 #[path = "../src/block_view/onboarding.rs"]
 mod onboarding;
+#[path = "../vendor/welcome_scene.rs"]
+mod welcome_scene;

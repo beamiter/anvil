@@ -11,23 +11,146 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use crate::keybindings::{Action, KeybindingMap};
+use crate::welcome_scene::{self, Shape, WelcomeTheme};
 
 const TITLE: &str = "Run a command to get started";
 const BODY: &str = "Select a finished command to reuse it. Right-click for actions.";
 pub(crate) const BLOCK_ONBOARDING_ACCESSIBLE_LABEL: &str =
     "Run a command to get started. Select a finished command to reuse it. Right-click for actions.";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WelcomeChange {
+    ShowOnStartup(bool),
+    Theme(WelcomeTheme),
+}
+
 struct Welcome {
     layer: gtk::Box,
     panel: gtk::Box,
+    symbol: gtk::Label,
     shortcuts: gtk::Box,
     observer: gtk::DrawingArea,
-    startup_toggle: Option<gtk::CheckButton>,
+    startup_toggle: gtk::CheckButton,
+    theme: Cell<WelcomeTheme>,
+    theme_buttons: [gtk::ToggleButton; WelcomeTheme::ALL.len()],
     collapsed: Cell<bool>,
-    aura_phase: Rc<Cell<f64>>,
-    aura_start_us: Rc<Cell<Option<i64>>>,
-    aura_tick_active: Rc<Cell<bool>>,
-    aura_visible: Rc<Cell<bool>>,
+    background: RefCell<Option<Background>>,
+    animation_phase: Rc<Cell<f64>>,
+    animation_tick: RefCell<Option<gtk::TickCallbackId>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Wallpaper {
+    theme: WelcomeTheme,
+    width: i32,
+    height: i32,
+    scale: i32,
+}
+
+struct Background {
+    wallpaper: Wallpaper,
+    image: gtk::cairo::ImageSurface,
+}
+
+impl Wallpaper {
+    fn background(self) -> Option<Background> {
+        let width = self.width.checked_mul(self.scale)?;
+        let height = self.height.checked_mul(self.scale)?;
+        // Keep at most one 32 MiB raster per startup pane, even on HiDPI displays.
+        if width <= 0 || height <= 0 || width.checked_mul(height)? > 8 * 1024 * 1024 {
+            return None;
+        }
+        let image =
+            gtk::cairo::ImageSurface::create(gtk::cairo::Format::Rgb24, width, height).ok()?;
+        image.set_device_scale(self.scale.into(), self.scale.into());
+        let cr = gtk::cairo::Context::new(&image).ok()?;
+        cr.set_line_cap(gtk::cairo::LineCap::Round);
+        welcome_scene::draw_background(
+            self.theme,
+            self.width as f32,
+            self.height as f32,
+            |shape| paint_shape(&cr, shape),
+        );
+        cr.status().ok()?;
+        Some(Background {
+            wallpaper: self,
+            image,
+        })
+    }
+
+    fn paint(self, cr: &gtk::cairo::Context, phase: f64, cache: &mut Option<Background>) {
+        let Self {
+            theme,
+            width,
+            height,
+            ..
+        } = self;
+        if cache.as_ref().is_some_and(|entry| entry.wallpaper != self) {
+            *cache = None;
+        }
+        if theme == WelcomeTheme::Aura {
+            paint_gemini_aura(cr, width.into(), height.into(), phase);
+            return;
+        }
+        if cache.is_none() {
+            *cache = self.background();
+        }
+
+        cr.set_line_cap(gtk::cairo::LineCap::Round);
+        let paint = |shape| paint_shape(cr, shape);
+        if let Some(background) = cache.as_ref() {
+            let _ = cr.set_source_surface(&background.image, 0.0, 0.0);
+            let _ = cr.paint();
+            welcome_scene::draw_foreground(theme, width as f32, height as f32, phase as f32, paint);
+        } else {
+            // Oversized panes and allocation failures can still render directly.
+            welcome_scene::draw(theme, width as f32, height as f32, phase as f32, paint);
+        }
+    }
+}
+
+fn paint_shape(cr: &gtk::cairo::Context, shape: Shape) {
+    let source = |rgba: [u8; 4]| {
+        let [r, g, b, a] = rgba.map(|c| f64::from(c) / 255.0);
+        cr.set_source_rgba(r, g, b, a);
+    };
+    match shape {
+        Shape::Circle([x, y], radius, color) => {
+            source(color);
+            cr.arc(
+                x.into(),
+                y.into(),
+                radius.into(),
+                0.0,
+                std::f64::consts::TAU,
+            );
+        }
+        Shape::Glow(center, radius, color) => {
+            let [x, y] = center.map(f64::from);
+            let [r, g, b, a] = color.map(|c| f64::from(c) / 255.0);
+            let grad = gtk::cairo::RadialGradient::new(x, y, 0.0, x, y, radius.into());
+            grad.add_color_stop_rgba(0.0, r, g, b, a);
+            grad.add_color_stop_rgba(1.0, r, g, b, 0.0);
+            let _ = cr.set_source(&grad);
+            cr.arc(x, y, radius.into(), 0.0, std::f64::consts::TAU);
+        }
+        Shape::Triangle([a, b, c], color) => {
+            source(color);
+            cr.move_to(a[0].into(), a[1].into());
+            cr.line_to(b[0].into(), b[1].into());
+            cr.line_to(c[0].into(), c[1].into());
+            cr.close_path();
+        }
+        Shape::Line([a, b], width, color) => {
+            source(color);
+            cr.set_line_width(width.into());
+            cr.move_to(a[0].into(), a[1].into());
+            cr.line_to(b[0].into(), b[1].into());
+            let _ = cr.stroke();
+            return;
+        }
+    }
+    let _ = cr.fill();
 }
 
 /// Paint a Gemini-inspired multi-lobe breathing glow aura, sweeping halo ring,
@@ -161,45 +284,46 @@ fn paint_gemini_aura(cr: &gtk::cairo::Context, width: f64, height: f64, phase: f
 }
 
 impl Welcome {
-    fn sync_aura_animation(&self, expanded: bool) {
-        self.aura_visible.set(expanded);
+    fn sync_animation(&self, expanded: bool) {
         let animate = expanded
             && self.observer.is_mapped()
             && self.observer.settings().is_gtk_enable_animations();
         if !animate {
-            self.aura_start_us.set(None);
+            if let Some(tick) = self.animation_tick.take() {
+                tick.remove();
+            }
             if expanded {
+                self.animation_phase.set(0.85);
                 self.observer.queue_draw();
+            } else {
+                self.background.take();
             }
             return;
         }
-        if self.aura_tick_active.replace(true) {
+        if self.animation_tick.borrow().is_some() {
             return;
         }
-        let phase = self.aura_phase.clone();
-        let start_us = self.aura_start_us.clone();
-        let active = self.aura_tick_active.clone();
-        let visible = self.aura_visible.clone();
-        self.observer.add_tick_callback(move |area, clock| {
-            if !visible.get() || !area.is_mapped() || !area.settings().is_gtk_enable_animations() {
-                active.set(false);
-                start_us.set(None);
-                return glib::ControlFlow::Break;
-            }
+
+        let phase = self.animation_phase.clone();
+        let initial_phase = phase.get();
+        let start_us = Cell::new(None);
+        let tick = self.observer.add_tick_callback(move |area, clock| {
             let now = clock.frame_time();
-            let origin = match start_us.get() {
-                Some(t) => t,
-                None => {
-                    start_us.set(Some(now));
-                    now
-                }
-            };
-            let elapsed = ((now - origin).max(0) as f64) / 1_000_000.0;
-            phase.set(0.85 + elapsed);
-            area.queue_draw();
+            let origin = start_us.get().unwrap_or_else(|| {
+                start_us.set(Some(now));
+                now
+            });
+            let next = initial_phase + (now - origin).max(0) as f64 / 1_000_000.0;
+            // Cap wallpaper repaints on high-refresh displays.
+            if next - phase.get() >= 0.032 {
+                phase.set(next);
+                area.queue_draw();
+            }
             glib::ControlFlow::Continue
         });
+        self.animation_tick.replace(Some(tick));
     }
+
     fn sync_shortcuts(&self, map: &KeybindingMap) {
         while let Some(child) = self.shortcuts.first_child() {
             self.shortcuts.remove(&child);
@@ -220,12 +344,20 @@ impl Welcome {
             pair.append(&gtk::Label::new(Some(title)));
             self.shortcuts.append(&pair);
         }
-        self.shortcuts
-            .set_visible(self.shortcuts.first_child().is_some());
     }
 
-    fn fits(&self) -> bool {
+    fn layout_fits(&self) -> bool {
         let (width, height) = (self.observer.width(), self.observer.height());
+        // Keep the controls available before falling back to the plain text hint.
+        // The compact card also leaves some foreground below the shell actions.
+        self.symbol.set_visible(height >= 350);
+        if width < 680 || height < 560 {
+            self.panel.add_css_class("entry-compact");
+        } else {
+            self.panel.remove_css_class("entry-compact");
+        }
+        self.shortcuts
+            .set_visible(width >= 680 && height >= 420 && self.shortcuts.first_child().is_some());
         !self.collapsed.get()
             && width >= 500
             && height >= 280
@@ -342,7 +474,7 @@ impl BlockOnboardingInner {
             self.surface_suspended.get(),
             visible_notice,
         );
-        let expanded = eligible && self.welcome.get().is_some_and(Welcome::fits);
+        let expanded = eligible && self.welcome.get().is_some_and(Welcome::layout_fits);
         if let Some(welcome) = self.welcome.get() {
             welcome.layer.set_visible(expanded);
             if self.phase.get() == BlockOnboardingPhase::Dismissed
@@ -354,7 +486,7 @@ impl BlockOnboardingInner {
             welcome
                 .observer
                 .set_opacity(if expanded { 1.0 } else { 0.0 });
-            welcome.sync_aura_animation(expanded);
+            welcome.sync_animation(expanded);
         }
         self.card.set_visible(eligible && !expanded);
     }
@@ -406,29 +538,21 @@ impl BlockOnboarding {
 
     /// Install a separate non-measuring layer. The compact status remains
     /// pointer-transparent and the live prompt keeps the keyboard throughout.
-    #[allow(dead_code)]
     pub(super) fn install_welcome(
         &self,
         map: &KeybindingMap,
-        focus: impl Fn() + 'static,
-        dispatch: impl Fn(&gtk::Button, Action) + 'static,
-    ) {
-        self.install_welcome_with_startup_toggle(map, true, None::<fn(bool)>, focus, dispatch);
-    }
-
-    /// Install the startup welcome layer with an optional live-persisted
-    /// "Show welcome page on startup" checkbox.
-    pub(super) fn install_welcome_with_startup_toggle(
-        &self,
-        map: &KeybindingMap,
         show_welcome_by_default: bool,
-        on_toggle_default: Option<impl Fn(bool) + 'static>,
+        initial_theme: WelcomeTheme,
+        on_change: impl Fn(WelcomeChange) + 'static,
         focus: impl Fn() + 'static,
         dispatch: impl Fn(&gtk::Button, Action) + 'static,
     ) {
         if let Some(welcome) = self.inner.welcome.get() {
-            if let Some(toggle) = welcome.startup_toggle.as_ref() {
-                toggle.set_active(show_welcome_by_default);
+            welcome.startup_toggle.set_active(show_welcome_by_default);
+            for (theme, button) in WelcomeTheme::ALL.into_iter().zip(&welcome.theme_buttons) {
+                if theme == initial_theme {
+                    button.set_active(true);
+                }
             }
             self.sync_shortcuts(map);
             return;
@@ -495,36 +619,107 @@ impl BlockOnboarding {
         shortcuts.set_halign(gtk::Align::Center);
         panel.append(&shortcuts);
 
-        let startup_toggle = on_toggle_default.map(|on_toggle| {
-            let toggle = gtk::CheckButton::with_label("Show welcome page on startup");
-            toggle.set_active(show_welcome_by_default);
-            toggle.set_focus_on_click(false);
-            toggle.set_halign(gtk::Align::Center);
-            toggle.add_css_class("entry-startup-toggle");
-            toggle.connect_toggled(move |button| {
-                on_toggle(button.is_active());
-            });
-            panel.append(&toggle);
-            toggle
+        let footer = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+        footer.set_halign(gtk::Align::Center);
+        footer.set_margin_top(16);
+        let on_change = Rc::new(on_change);
+        let startup_toggle = gtk::CheckButton::with_label("Show welcome page on startup");
+        startup_toggle.set_active(show_welcome_by_default);
+        startup_toggle.set_focus_on_click(false);
+        startup_toggle.add_css_class("entry-startup-toggle");
+        let on_toggle = on_change.clone();
+        startup_toggle.connect_toggled(move |button| {
+            on_toggle(WelcomeChange::ShowOnStartup(button.is_active()));
         });
+        footer.append(&startup_toggle);
+
+        let themes = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        themes.add_css_class("entry-themes");
+        themes.set_accessible_role(gtk::AccessibleRole::Group);
+        themes.update_property(&[gtk::accessible::Property::Label("Welcome wallpaper")]);
+        panel.add_css_class(initial_theme.as_str());
+        let mut group = None;
+        let theme_buttons = WelcomeTheme::ALL.map(|theme| {
+            let button = gtk::ToggleButton::with_label(theme.label());
+            button.set_focus_on_click(false);
+            button.set_tooltip_text(Some(&format!("{} wallpaper", theme.label())));
+            if let Some(first) = &group {
+                button.set_group(Some(first));
+            } else {
+                group = Some(button.clone());
+            }
+            button.set_active(theme == initial_theme);
+            let weak = Rc::downgrade(&self.inner);
+            let on_change = on_change.clone();
+            button.connect_toggled(move |button| {
+                if !button.is_active() {
+                    return;
+                }
+                let Some(inner) = weak.upgrade() else { return };
+                let Some(welcome) = inner.welcome.get() else {
+                    return;
+                };
+                let previous = welcome.theme.replace(theme);
+                welcome.panel.remove_css_class(previous.as_str());
+                welcome.panel.add_css_class(theme.as_str());
+                welcome.observer.queue_draw();
+                on_change(WelcomeChange::Theme(theme));
+            });
+            themes.append(&button);
+            button
+        });
+        footer.append(&themes);
+        panel.append(&footer);
 
         let welcome = self.inner.welcome.get_or_init(|| {
-            let aura_phase = Rc::new(Cell::new(0.85_f64));
-            let aura_start_us = Rc::new(Cell::new(None));
-            let aura_tick_active = Rc::new(Cell::new(false));
-            let aura_visible = Rc::new(Cell::new(false));
-
             let observer = gtk::DrawingArea::new();
             observer.add_css_class("entry-glow");
             observer.set_can_target(false);
-            let draw_phase = aura_phase.clone();
-            observer.set_draw_func(move |_, cr, width, height| {
-                paint_gemini_aura(cr, f64::from(width), f64::from(height), draw_phase.get());
+            let weak = Rc::downgrade(&self.inner);
+            observer.set_draw_func(move |area, cr, width, height| {
+                let Some(inner) = weak.upgrade() else { return };
+                if let Some(welcome) = inner.welcome.get() {
+                    if welcome.layer.is_visible() {
+                        Wallpaper {
+                            theme: welcome.theme.get(),
+                            width,
+                            height,
+                            scale: area.scale_factor(),
+                        }
+                        .paint(
+                            cr,
+                            welcome.animation_phase.get(),
+                            &mut welcome.background.borrow_mut(),
+                        );
+                    }
+                }
+            });
+            let settings = observer.settings();
+            let weak = Rc::downgrade(&self.inner);
+            let handler = RefCell::new(Some(settings.connect_gtk_enable_animations_notify(
+                move |_| {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.sync_visibility();
+                    }
+                },
+            )));
+            observer.connect_destroy(move |_| {
+                if let Some(handler) = handler.borrow_mut().take() {
+                    settings.disconnect(handler);
+                }
             });
             let weak_map = Rc::downgrade(&self.inner);
             observer.connect_map(move |_| {
                 if let Some(inner) = weak_map.upgrade() {
                     inner.sync_visibility();
+                }
+            });
+            let weak = Rc::downgrade(&self.inner);
+            observer.connect_unmap(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    if let Some(welcome) = inner.welcome.get() {
+                        welcome.sync_animation(false);
+                    }
                 }
             });
             let weak = Rc::downgrade(&self.inner);
@@ -545,14 +740,16 @@ impl BlockOnboarding {
             Welcome {
                 layer,
                 panel,
+                symbol,
                 shortcuts,
                 observer,
                 startup_toggle,
+                theme: Cell::new(initial_theme),
+                theme_buttons,
                 collapsed: Cell::default(),
-                aura_phase,
-                aura_start_us,
-                aura_tick_active,
-                aura_visible,
+                background: RefCell::default(),
+                animation_phase: Rc::new(Cell::new(0.85)),
+                animation_tick: RefCell::default(),
             }
         });
         welcome.sync_shortcuts(map);
@@ -712,6 +909,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wallpaper_cache_tracks_theme_size_and_device_scale() {
+        let mut cache = None;
+        let target = gtk::cairo::ImageSurface::create(gtk::cairo::Format::Rgb24, 500, 300).unwrap();
+        let cr = gtk::cairo::Context::new(&target).unwrap();
+        let mut scene = Wallpaper {
+            theme: WelcomeTheme::Winter,
+            width: 500,
+            height: 300,
+            scale: 1,
+        };
+        scene.paint(&cr, 0.85, &mut cache);
+        let first = cache.as_ref().unwrap().image.clone();
+        scene.paint(&cr, 1.0, &mut cache);
+        assert_eq!(
+            cache.as_ref().unwrap().image.to_raw_none(),
+            first.to_raw_none()
+        );
+        scene.theme = WelcomeTheme::Christmas;
+        scene.paint(&cr, 1.1, &mut cache);
+        assert_ne!(
+            cache.as_ref().unwrap().image.to_raw_none(),
+            first.to_raw_none()
+        );
+        scene.scale = 2;
+        scene.width = 600;
+        scene.paint(&cr, 1.2, &mut cache);
+        assert_eq!(cache.as_ref().unwrap().image.width(), 1200);
+        assert_eq!(cache.as_ref().unwrap().image.device_scale(), (2.0, 2.0));
+        scene.theme = WelcomeTheme::Aura;
+        scene.paint(&cr, 1.3, &mut cache);
+        assert!(cache.is_none());
+        assert!(cr.status().is_ok());
+        scene.theme = WelcomeTheme::Winter;
+        scene.width = 8000;
+        assert!(scene.background().is_none());
+        scene.width = i32::MAX;
+        assert!(scene.background().is_none());
+    }
+
+    #[test]
     #[ignore = "requires DISPLAY"]
     fn welcome_keeps_the_prompt_live_and_respects_history_and_input() {
         gtk::init().expect("GTK display");
@@ -722,8 +959,13 @@ mod tests {
         let target = focused.clone();
         let events = Rc::new(RefCell::new(Vec::new()));
         let received = events.clone();
+        let changes = Rc::new(RefCell::new(Vec::new()));
+        let recorded = changes.clone();
         entry.install_welcome(
             &KeybindingMap::from_defaults(),
+            true,
+            WelcomeTheme::Winter,
+            move |change| recorded.borrow_mut().push(change),
             move || target.set(true),
             move |_, action| received.borrow_mut().push(action),
         );
@@ -748,8 +990,37 @@ mod tests {
         assert!(welcome.layer.is_mapped());
         assert!(!entry.inner.card.is_visible());
         assert!(events.borrow().is_empty());
+        assert!(!welcome.observer.can_target());
+        assert!(changes.borrow().is_empty());
+        for (theme, button) in WelcomeTheme::ALL.into_iter().zip(&welcome.theme_buttons) {
+            assert!(!button.gets_focus_on_click());
+            if theme == WelcomeTheme::Christmas {
+                button.emit_clicked();
+            }
+        }
+        assert_eq!(welcome.theme.get(), WelcomeTheme::Christmas);
+        assert!(welcome.panel.has_css_class("christmas"));
+        assert_eq!(
+            welcome
+                .theme_buttons
+                .iter()
+                .filter(|button| button.is_active())
+                .count(),
+            1
+        );
+        welcome.startup_toggle.set_active(false);
+        assert_eq!(
+            *changes.borrow(),
+            [
+                WelcomeChange::Theme(WelcomeTheme::Christmas),
+                WelcomeChange::ShowOnStartup(false),
+            ]
+        );
+        assert!(welcome.layer.is_visible());
         entry.set_surface_suspended(true);
         assert!(!welcome.layer.is_visible());
+        assert!(welcome.animation_tick.borrow().is_none());
+        assert!(welcome.background.borrow().is_none());
         entry.set_surface_suspended(false);
         assert!(welcome.layer.is_visible());
         let actions = welcome.shortcuts.prev_sibling().unwrap();

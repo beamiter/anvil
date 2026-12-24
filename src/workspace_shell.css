@@ -1216,16 +1216,55 @@ window.anvil-font-sync toastoverlay toast button:hover {
   padding: 1px 6px; font-family: monospace; font-size: 11px;
   border-radius: 5px; border: 1px solid rgba(138, 180, 248, .24); background: rgba(16, 26, 44, .82);
 }
+.terminal-entry.entry-compact { padding: 12px 16px; margin-bottom: 26px; }
+.terminal-entry.entry-compact label.entry-symbol {
+  min-width: 38px; min-height: 38px; margin-bottom: 6px; border-radius: 12px; font-size: 16px;
+}
+.terminal-entry.entry-compact label.entry-title { font-size: 20px; }
+.terminal-entry.entry-compact label.entry-description { margin: 6px 0 12px; }
+.terminal-entry.entry-compact button { min-height: 32px; padding: 0 12px; }
+.terminal-entry.entry-compact .entry-shortcuts { margin-top: 12px; padding-top: 9px; }
 .terminal-entry checkbutton.entry-startup-toggle {
-  margin-top: 16px; padding: 4px 12px; border-radius: 999px;
-  border: 1px solid rgba(138, 180, 248, .22);
-  background: rgba(17, 27, 45, .66);
-  color: #a4b5cd; font-size: 12px;
+  padding: 0; color: #b1bfd5; font-size: 12px;
 }
-.terminal-entry checkbutton.entry-startup-toggle:hover {
-  border-color: rgba(138, 180, 248, .52);
-  color: #e6edf7;
+.terminal-entry checkbutton.entry-startup-toggle:hover { color: #f1f5ff; }
+.terminal-entry .entry-themes {
+  padding: 3px; border-radius: 16px;
+  border: 1px solid rgba(168, 199, 250, .22);
+  background: rgba(6, 14, 29, .60);
 }
+.terminal-entry .entry-themes button {
+  min-height: 22px; min-width: 0; padding: 0 9px; border-radius: 12px;
+  background: transparent; border: 0; box-shadow: none; color: #b1bfd5;
+}
+.terminal-entry .entry-themes button label { font-size: 11px; }
+.terminal-entry .entry-themes button:hover { background: rgba(168, 199, 250, .14); color: white; }
+.terminal-entry .entry-themes button:checked { background: #c4b5fd; color: #17152e; }
+.terminal-entry.winter { border-color: rgba(164, 220, 255, .44); }
+.terminal-entry.winter .entry-themes button:checked { background: #b8e7ff; color: #0c2846; }
+.terminal-entry.winter label.entry-kicker { background: #1b3853; color: #b8e7ff; }
+.terminal-entry.winter label.entry-symbol,
+.terminal-entry.winter button.entry-primary {
+  border-color: #659bc2;
+  background: linear-gradient(135deg, #295886, #274271);
+  box-shadow: 0 4px 20px rgba(107, 191, 255, .20);
+}
+.terminal-entry.winter button.entry-primary:hover { background: #365f92; }
+.terminal-entry.christmas {
+  border-color: rgba(255, 221, 153, .42);
+  background: linear-gradient(155deg, rgba(15, 48, 55, .93), rgba(10, 24, 37, .96));
+}
+.terminal-entry.christmas .entry-themes button:checked { background: #ffe1a1; color: #35200c; }
+.terminal-entry.christmas label.entry-kicker {
+  background: #39342d; border-color: rgba(255, 221, 153, .32); color: #ffe1a1;
+}
+.terminal-entry.christmas label.entry-symbol,
+.terminal-entry.christmas button.entry-primary {
+  border-color: #65b9a2; color: #fff3d9;
+  background: linear-gradient(135deg, #20655b, #134944);
+  box-shadow: 0 4px 20px rgba(65, 174, 142, .22);
+}
+.terminal-entry.christmas button.entry-primary:hover { background: #28736b; }
 .shell-block-composer.terminal-toolbar {
     min-height: 0;
     padding: 4px 8px;

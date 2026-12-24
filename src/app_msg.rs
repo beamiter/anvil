@@ -148,6 +148,7 @@ pub(crate) enum AppMsg {
     SettingsTerminalMode(usize),
     SettingsBlockCompact(bool),
     SettingsShowWelcomeOnStartup(bool),
+    SettingsWelcomeTheme(crate::welcome_scene::WelcomeTheme),
     SettingsCommandHistory(bool),
     SettingsEvaCompanion(bool),
     SettingsAsciiOrganism(bool),
