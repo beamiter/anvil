@@ -367,7 +367,7 @@ wide result cards, and a bottom-docked live shell. Select `--mode chat` or
 `terminal_mode = "chat"`; see [Chat mode](docs/chat-mode.md). It applies to
 new/restored local panes and never replaces a running shell.
 
-Block mode is the default. Its live shell input is docked in the fixed bottom
+Block mode is an optional presentation. Its live shell input is docked in the fixed bottom
 composer, independently of history scrolling, and each finished command becomes
 a separate block. The same native terminal owns editing, completion, history
 and IME; foreground full-screen applications take over the terminal viewport.
@@ -480,7 +480,8 @@ Use the visible star on any result or `Ctrl+Shift+B` on the selected result;
 500-hit cap. Unified bookmarks are removed only when their completed record is
 retired, not when bounded output snapshots or visual chrome are discarded.
 
-Unified mode keeps one continuous VTE scrollback while retaining authenticated
+Unified mode is the default for new local panes and keeps one continuous VTE
+scrollback while retaining authenticated
 command zones, status chrome, bounded per-zone output snapshots, search/export,
 and session replay. Kitty `a=T` images use nonce-scoped row probes and remain
 aligned while scrolling and rewrapping; placements outside the live grid are

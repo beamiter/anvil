@@ -37,7 +37,7 @@ scrollback = 5000
 # New local tabs (Ctrl+Shift+T). The top bar opens a one-off tab.
 # "shell" (legacy "vte") for the plain terminal, "block" for command cards,
 # "unified" for continuous scrollback with command navigation, "chat" for bubbles.
-terminal_mode = "block"     # applies to new/restored local panes
+terminal_mode = "unified"   # default for new local panes
 tab_placement = "sidebar"   # "sidebar" or "top"
 sidebar_view = "tabs"       # "tabs" or "files"
 sidebar_visible = true

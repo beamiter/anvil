@@ -2193,14 +2193,13 @@ fn resolve_file_config(fc: FileConfig) -> (Config, Vec<Theme>, KeybindingMap) {
     let startup_commands =
         resolve_setting_text(None, fc.startup_commands, MAX_STARTUP_COMMANDS_BYTES);
 
-    // Block mode is anvil's defining experience and is required for the
-    // command-completion events consumed by Agent and command history. Users
-    // can still opt into the compatibility VTE backend explicitly.
+    // Unified is the normal default: continuous scrollback with authenticated
+    // command navigation. Explicit modes and the separate safe profile remain.
     let terminal_mode_str = resolve_setting_text(env_string("ANVIL_MODE"), fc.terminal_mode, 64)
-        .unwrap_or_else(|| "block".to_string());
+        .unwrap_or_else(|| "unified".to_string());
     let terminal_mode = TerminalMode::parse(&terminal_mode_str).unwrap_or_else(|| {
-        log::warn!("Unknown terminal_mode '{terminal_mode_str}', using block");
-        TerminalMode::Block
+        log::warn!("Unknown terminal_mode '{terminal_mode_str}', using unified");
+        TerminalMode::Unified
     });
 
     let tab_placement = TabPlacement::parse(
@@ -2616,6 +2615,28 @@ mod tests {
         assert!(TerminalMode::Chat.uses_term_view());
         assert!(!TerminalMode::Chat.is_unified());
         assert!(!TerminalMode::Vte.uses_term_view());
+    }
+
+    #[test]
+    fn normal_config_defaults_to_unified_and_preserves_explicit_modes() {
+        assert_eq!(
+            load_config_from_table(None).0.terminal_mode,
+            TerminalMode::Unified
+        );
+        let empty = toml::Table::new();
+        assert_eq!(
+            load_config_from_table(Some(&empty)).0.terminal_mode,
+            TerminalMode::Unified
+        );
+        for mode in TerminalMode::PRESENTATIONS {
+            let mut table = toml::Table::new();
+            table.insert(
+                "terminal_mode".into(),
+                toml::Value::String(mode.as_str().into()),
+            );
+            assert_eq!(load_config_from_table(Some(&table)).0.terminal_mode, mode);
+        }
+        assert_eq!(load_safe_config().0.terminal_mode, TerminalMode::Vte);
     }
 
     #[test]
