@@ -148,8 +148,13 @@ over the PTY. For trusted output, `cargo build --locked --features gstreamer`
 also supports native GTK playback. Set `JTERM_MEDIA_GTK=auto` to try VA and
 then stateless V4L2 decoding with direct DMA-BUF import. If no compatible
 pipeline opens, Anvil uses FFmpeg. Set `JTERM_MEDIA_GTK=gl` to share final
-GL textures after a software decode and GPU upload. See the hardware requirements and
-verification commands in `../jterm_core/crates/jterm_gtk_view/README.md`.
+GL textures after a software decode and GPU upload. See the hardware
+requirements and verification commands in
+`../jterm_core/crates/jterm_gtk_view/README.md`.
+
+On local Linux X11 displays without a visible GPU, Anvil prefers GTK's
+Cairo renderer to avoid compiling shaders on the CPU during startup.
+An explicit `GSK_RENDERER` setting takes precedence.
 
 The installation and packaging instructions below assume a published release.
 Before building a standalone distribution, pin all shared Cargo dependencies
