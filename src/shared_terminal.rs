@@ -486,12 +486,20 @@ impl SharedTerminal {
         pane: &TerminalPane<OwnedPty>,
         config: &Config,
     ) -> Option<Rc<crate::block_view::WallpaperLayer>> {
-        crate::block_view::WallpaperLayer::for_screen(pane.screen(), config)
+        crate::block_view::WallpaperLayer::for_screen(
+            pane.screen(),
+            config.welcome_theme,
+            config.workspace_wallpaper,
+            config.background,
+        )
     }
 
     fn shell_theme(config: &Config) -> Theme {
         Theme {
-            background: crate::block_view::WallpaperLayer::shell_background(config),
+            background: crate::block_view::WallpaperLayer::shell_background(
+                config.background,
+                config.workspace_wallpaper,
+            ),
             ..Self::theme(config)
         }
     }
@@ -914,7 +922,11 @@ impl SharedTerminal {
                     VteInput::ApplyTheme | VteInput::SetFont(_) | VteInput::SetFontScale(_) => {
                         let settings = self.config.borrow();
                         if let Some(layer) = &self.wallpaper {
-                            layer.configure_shell(&settings);
+                            layer.configure_shell(
+                                settings.welcome_theme,
+                                settings.workspace_wallpaper,
+                                settings.background,
+                            );
                         }
                         pane.set_theme(Self::shell_theme(&settings));
                         #[cfg(target_os = "linux")]
@@ -925,7 +937,11 @@ impl SharedTerminal {
                     VteInput::SyncConfig => {
                         if let Some(layer) = &self.wallpaper {
                             let config = self.config.borrow();
-                            if layer.configure_shell(&config) {
+                            if layer.configure_shell(
+                                config.welcome_theme,
+                                config.workspace_wallpaper,
+                                config.background,
+                            ) {
                                 pane.set_theme(Self::shell_theme(&config));
                             }
                         }
