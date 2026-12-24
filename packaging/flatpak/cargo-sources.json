@@ -14,8 +14,8 @@
     {
         "type": "git",
         "url": "https://github.com/beamiter/jterm_core",
-        "commit": "6d6df4f5f53dd9bbe9a2910fd5ad71917f148de8",
-        "dest": "flatpak-cargo/git/jterm_core-6d6df4f"
+        "commit": "99921f853eb3413ff5f9c43ee6e07636b57326c1",
+        "dest": "flatpak-cargo/git/jterm_core-99921f8"
     },
     {
         "type": "archive",
@@ -106,6 +106,19 @@
         "type": "inline",
         "contents": "{\"package\": \"291e6a250ff86cd4a820112fb8898808a366d8f9f58ce16d1f538353ad55747d\", \"files\": {}}",
         "dest": "cargo/vendor/anstyle-wincon-3.0.11",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
+        "type": "archive",
+        "archive-type": "tar-gzip",
+        "url": "https://static.crates.io/crates/atomic_refcell/atomic_refcell-0.1.14.crate",
+        "sha256": "21e4227379beff4205943696e6c3e0cd809bacdf3f0edd6e3dd153e2269571a4",
+        "dest": "cargo/vendor/atomic_refcell-0.1.14"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": \"21e4227379beff4205943696e6c3e0cd809bacdf3f0edd6e3dd153e2269571a4\", \"files\": {}}",
+        "dest": "cargo/vendor/atomic_refcell-0.1.14",
         "dest-filename": ".cargo-checksum.json"
     },
     {
@@ -340,6 +353,19 @@
         "type": "inline",
         "contents": "{\"package\": \"f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527\", \"files\": {}}",
         "dest": "cargo/vendor/cfg_aliases-0.2.2",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
+        "type": "archive",
+        "archive-type": "tar-gzip",
+        "url": "https://static.crates.io/crates/color_quant/color_quant-1.1.0.crate",
+        "sha256": "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b",
+        "dest": "cargo/vendor/color_quant-1.1.0"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": \"3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b\", \"files\": {}}",
+        "dest": "cargo/vendor/color_quant-1.1.0",
         "dest-filename": ".cargo-checksum.json"
     },
     {
@@ -605,6 +631,19 @@
         "type": "inline",
         "contents": "{\"package\": \"75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2\", \"files\": {}}",
         "dest": "cargo/vendor/downcast-rs-1.2.1",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
+        "type": "archive",
+        "archive-type": "tar-gzip",
+        "url": "https://static.crates.io/crates/either/either-1.19.0.crate",
+        "sha256": "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be",
+        "dest": "cargo/vendor/either-1.19.0"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": \"0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be\", \"files\": {}}",
+        "dest": "cargo/vendor/either-1.19.0",
         "dest-filename": ".cargo-checksum.json"
     },
     {
@@ -1057,6 +1096,19 @@
     {
         "type": "archive",
         "archive-type": "tar-gzip",
+        "url": "https://static.crates.io/crates/gif/gif-0.14.2.crate",
+        "sha256": "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159",
+        "dest": "cargo/vendor/gif-0.14.2"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": \"ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159\", \"files\": {}}",
+        "dest": "cargo/vendor/gif-0.14.2",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
+        "type": "archive",
+        "archive-type": "tar-gzip",
         "url": "https://static.crates.io/crates/gio/gio-0.22.8.crate",
         "sha256": "8b3e1f669909c326b9413bde5a742097b8c90a7d78f45326db13668984769ded",
         "dest": "cargo/vendor/gio-0.22.8"
@@ -1187,6 +1239,84 @@
     {
         "type": "archive",
         "archive-type": "tar-gzip",
+        "url": "https://static.crates.io/crates/gstreamer/gstreamer-0.25.4.crate",
+        "sha256": "f4237e2066a25ecb7e54be6c066409e30615920265b9799b8d560ef8ac9857c6",
+        "dest": "cargo/vendor/gstreamer-0.25.4"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": \"f4237e2066a25ecb7e54be6c066409e30615920265b9799b8d560ef8ac9857c6\", \"files\": {}}",
+        "dest": "cargo/vendor/gstreamer-0.25.4",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
+        "type": "archive",
+        "archive-type": "tar-gzip",
+        "url": "https://static.crates.io/crates/gstreamer-app/gstreamer-app-0.25.2.crate",
+        "sha256": "97f8ae9238c2352398dcc084de28df3f7099af216ac6c160b52318d23f25c010",
+        "dest": "cargo/vendor/gstreamer-app-0.25.2"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": \"97f8ae9238c2352398dcc084de28df3f7099af216ac6c160b52318d23f25c010\", \"files\": {}}",
+        "dest": "cargo/vendor/gstreamer-app-0.25.2",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
+        "type": "archive",
+        "archive-type": "tar-gzip",
+        "url": "https://static.crates.io/crates/gstreamer-app-sys/gstreamer-app-sys-0.25.4.crate",
+        "sha256": "0798b8aef6694341d40bb81edc759f8979b896b59f9f0f45d8cfa3bb7bf2e743",
+        "dest": "cargo/vendor/gstreamer-app-sys-0.25.4"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": \"0798b8aef6694341d40bb81edc759f8979b896b59f9f0f45d8cfa3bb7bf2e743\", \"files\": {}}",
+        "dest": "cargo/vendor/gstreamer-app-sys-0.25.4",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
+        "type": "archive",
+        "archive-type": "tar-gzip",
+        "url": "https://static.crates.io/crates/gstreamer-base/gstreamer-base-0.25.4.crate",
+        "sha256": "17cbd8f59586a369c40d4b0d2f3a61cf9e9287b3cf5503cdcd8e7c5faa99265e",
+        "dest": "cargo/vendor/gstreamer-base-0.25.4"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": \"17cbd8f59586a369c40d4b0d2f3a61cf9e9287b3cf5503cdcd8e7c5faa99265e\", \"files\": {}}",
+        "dest": "cargo/vendor/gstreamer-base-0.25.4",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
+        "type": "archive",
+        "archive-type": "tar-gzip",
+        "url": "https://static.crates.io/crates/gstreamer-base-sys/gstreamer-base-sys-0.25.4.crate",
+        "sha256": "3b05f77bfd76b5afee6b29c27dae19eaf5018b5cf8d0d17520f3de44c6385c32",
+        "dest": "cargo/vendor/gstreamer-base-sys-0.25.4"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": \"3b05f77bfd76b5afee6b29c27dae19eaf5018b5cf8d0d17520f3de44c6385c32\", \"files\": {}}",
+        "dest": "cargo/vendor/gstreamer-base-sys-0.25.4",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
+        "type": "archive",
+        "archive-type": "tar-gzip",
+        "url": "https://static.crates.io/crates/gstreamer-sys/gstreamer-sys-0.25.4.crate",
+        "sha256": "436d9532847489a8285d57b8c3670762c12a18f777fdc2ab159b52e0e6f521b9",
+        "dest": "cargo/vendor/gstreamer-sys-0.25.4"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": \"436d9532847489a8285d57b8c3670762c12a18f777fdc2ab159b52e0e6f521b9\", \"files\": {}}",
+        "dest": "cargo/vendor/gstreamer-sys-0.25.4",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
+        "type": "archive",
+        "archive-type": "tar-gzip",
         "url": "https://static.crates.io/crates/gtk4/gtk4-0.11.4.crate",
         "sha256": "98a0a0466484f64b07b5b8184d43fa46be78eb0b8e04ae4e179af31d770b76d9",
         "dest": "cargo/vendor/gtk4-0.11.4"
@@ -1291,6 +1421,19 @@
     {
         "type": "archive",
         "archive-type": "tar-gzip",
+        "url": "https://static.crates.io/crates/image-webp/image-webp-0.2.5.crate",
+        "sha256": "7c8d2831f3eb9706eeac62164959a288f12c047a3c53b353c6c00d5d60eb5c7f",
+        "dest": "cargo/vendor/image-webp-0.2.5"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": \"7c8d2831f3eb9706eeac62164959a288f12c047a3c53b353c6c00d5d60eb5c7f\", \"files\": {}}",
+        "dest": "cargo/vendor/image-webp-0.2.5",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
+        "type": "archive",
+        "archive-type": "tar-gzip",
         "url": "https://static.crates.io/crates/indexmap/indexmap-2.14.0.crate",
         "sha256": "d466e9454f08e4a911e14806c24e16fba1b4c121d1ea474396f396069cf949d9",
         "dest": "cargo/vendor/indexmap-2.14.0"
@@ -1325,6 +1468,19 @@
         "type": "inline",
         "contents": "{\"package\": \"a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695\", \"files\": {}}",
         "dest": "cargo/vendor/is_terminal_polyfill-1.70.2",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
+        "type": "archive",
+        "archive-type": "tar-gzip",
+        "url": "https://static.crates.io/crates/itertools/itertools-0.15.0.crate",
+        "sha256": "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc",
+        "dest": "cargo/vendor/itertools-0.15.0"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": \"8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc\", \"files\": {}}",
+        "dest": "cargo/vendor/itertools-0.15.0",
         "dest-filename": ".cargo-checksum.json"
     },
     {
@@ -1426,12 +1582,12 @@
     {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-6d6df4f/.\" \"cargo/vendor/jterm_core\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-99921f8/.\" \"cargo/vendor/jterm_core\""
         ]
     },
     {
         "type": "inline",
-        "contents": "[package]\nname = \"jterm_core\"\nversion = \"0.2.0\"\nedition = \"2021\"\nrust-version = \"1.89\"\ndescription = \"Shared UI-independent core for the jterm family of terminal emulators\"\nreadme = \"README.md\"\nrepository = \"https://github.com/beamiter/jterm_core\"\nlicense = \"MIT\"\nkeywords = [\"terminal\", \"pty\", \"parser\", \"jterm\"]\ncategories = [\"command-line-utilities\", \"development-tools\"]\n\n[features]\nimage-viewer = [\"dep:png\"]\nsession-parity-tests = []\nterminal-session-actor = [\"jterm_runtime/session-actor\"]\nterminal-session-actor-test-hooks = [\"terminal-session-actor\", \"jterm_runtime/session-actor-test-hooks\"]\n\n[dependencies]\nbase64 = \"0.23\"\ncrossbeam-channel = \"0.5\"\nparking_lot = \"0.12\"\nlibc = \"0.2.189\"\nlog = \"0.4\"\nlru = \"0.19\"\nmemchr = \"2.8.3\"\nonce_cell = \"1.21\"\ndirs = \"7.0\"\nfuzzy-matcher = \"0.3\"\nregex = \"1\"\nsha2 = \"0.10\"\nserde_norway = \"=0.9.42\"\ntoml = \"1.1\"\nunicode-width = \"0.2.3\"\nzstd = \"0.14\"\n\n[dependencies.png]\nversion = \"0.18\"\noptional = true\n\n[dependencies.organism_contracts]\nversion = \"0.1.0\"\npath = \"crates/organism_contracts\"\n\n[dependencies.jterm_engine]\nversion = \"0.1.0\"\npath = \"crates/jterm_engine\"\n\n[dependencies.jterm_protocol]\nversion = \"0.1.0\"\npath = \"crates/jterm_protocol\"\nfeatures = [\"engine-projection\"]\n\n[dependencies.jterm_remote_client]\nversion = \"0.1.0\"\npath = \"crates/jterm_remote_client\"\n\n[dependencies.jterm_runtime]\nversion = \"0.1.0\"\npath = \"crates/jterm_runtime\"\nfeatures = [\"session-actor\"]\n\n[dependencies.companion-protocol]\nversion = \"0.1.0\"\ngit = \"https://github.com/beamiter/jcompanion.git\"\nrev = \"240fe5ac33f34d86906e40ad5baa64fc2a9d90d9\"\n\n[dependencies.companion-core]\nversion = \"0.1.0\"\ngit = \"https://github.com/beamiter/jcompanion.git\"\nrev = \"240fe5ac33f34d86906e40ad5baa64fc2a9d90d9\"\n\n[dependencies.companion-client]\nversion = \"0.1.0\"\ngit = \"https://github.com/beamiter/jcompanion.git\"\nrev = \"240fe5ac33f34d86906e40ad5baa64fc2a9d90d9\"\n\n[dependencies.eva-character-atlas]\nversion = \"0.1.0\"\ngit = \"https://github.com/beamiter/jcompanion.git\"\nrev = \"240fe5ac33f34d86906e40ad5baa64fc2a9d90d9\"\n\n[dependencies.jagent]\nversion = \"0.7.0\"\ngit = \"https://github.com/beamiter/jagent.git\"\nrev = \"b6ecae39a901f4836543541b0147a15a76ecbc4e\"\n\n[dependencies.uuid]\nversion = \"~1.26.0\"\nfeatures = [\"v4\", \"serde\"]\n\n[dependencies.serde]\nversion = \"1.0.229\"\nfeatures = [\"derive\", \"rc\"]\n\n[dependencies.serde_json]\nversion = \"1.0.151\"\nfeatures = [\"raw_value\"]\n\n[dependencies.rusqlite]\nversion = \"=0.41.0\"\nfeatures = [\"bundled\", \"fallible_uint\"]\n\n[dependencies.roxmltree]\nversion = \"=0.21.2\"\ndefault-features = false\nfeatures = [\"std\"]\n",
+        "contents": "[package]\nname = \"jterm_core\"\nversion = \"0.2.0\"\nedition = \"2021\"\nrust-version = \"1.89\"\ndescription = \"Shared UI-independent core for the jterm family of terminal emulators\"\nreadme = \"README.md\"\nrepository = \"https://github.com/beamiter/jterm_core\"\nlicense = \"MIT\"\nkeywords = [\"terminal\", \"pty\", \"parser\", \"jterm\"]\ncategories = [\"command-line-utilities\", \"development-tools\"]\n\n[features]\nimage-viewer = [\"dep:png\"]\ninline-media = [\"dep:jterm_media\"]\ninline-media-ffmpeg = [\"inline-media\", \"jterm_media/ffmpeg\"]\nsession-parity-tests = []\nterminal-session-actor = [\"jterm_runtime/session-actor\"]\nterminal-session-actor-test-hooks = [\"terminal-session-actor\", \"jterm_runtime/session-actor-test-hooks\"]\n\n[dependencies]\nbase64 = \"0.23\"\ncrossbeam-channel = \"0.5\"\nparking_lot = \"0.12\"\nlibc = \"0.2.189\"\nlog = \"0.4\"\nlru = \"0.19\"\nmemchr = \"2.8.3\"\nonce_cell = \"1.21\"\ndirs = \"7.0\"\nfuzzy-matcher = \"0.3\"\nregex = \"1\"\nsha2 = \"0.10\"\nserde_norway = \"=0.9.42\"\ntoml = \"1.1\"\nunicode-width = \"0.2.3\"\nzstd = \"0.14\"\n\n[dependencies.png]\nversion = \"0.18\"\noptional = true\n\n[dependencies.organism_contracts]\nversion = \"0.1.0\"\npath = \"crates/organism_contracts\"\n\n[dependencies.jterm_engine]\nversion = \"0.1.0\"\npath = \"crates/jterm_engine\"\n\n[dependencies.jterm_media]\nversion = \"0.1.0\"\npath = \"crates/jterm_media\"\noptional = true\n\n[dependencies.jterm_protocol]\nversion = \"0.1.0\"\npath = \"crates/jterm_protocol\"\nfeatures = [\"engine-projection\"]\n\n[dependencies.jterm_remote_client]\nversion = \"0.1.0\"\npath = \"crates/jterm_remote_client\"\n\n[dependencies.jterm_runtime]\nversion = \"0.1.0\"\npath = \"crates/jterm_runtime\"\nfeatures = [\"session-actor\"]\n\n[dependencies.companion-protocol]\nversion = \"0.1.0\"\ngit = \"https://github.com/beamiter/jcompanion.git\"\nrev = \"240fe5ac33f34d86906e40ad5baa64fc2a9d90d9\"\n\n[dependencies.companion-core]\nversion = \"0.1.0\"\ngit = \"https://github.com/beamiter/jcompanion.git\"\nrev = \"240fe5ac33f34d86906e40ad5baa64fc2a9d90d9\"\n\n[dependencies.companion-client]\nversion = \"0.1.0\"\ngit = \"https://github.com/beamiter/jcompanion.git\"\nrev = \"240fe5ac33f34d86906e40ad5baa64fc2a9d90d9\"\n\n[dependencies.eva-character-atlas]\nversion = \"0.1.0\"\ngit = \"https://github.com/beamiter/jcompanion.git\"\nrev = \"240fe5ac33f34d86906e40ad5baa64fc2a9d90d9\"\n\n[dependencies.jagent]\nversion = \"0.7.0\"\ngit = \"https://github.com/beamiter/jagent.git\"\nrev = \"b6ecae39a901f4836543541b0147a15a76ecbc4e\"\n\n[dependencies.uuid]\nversion = \"~1.26.0\"\nfeatures = [\"v4\", \"serde\"]\n\n[dependencies.serde]\nversion = \"1.0.229\"\nfeatures = [\"derive\", \"rc\"]\n\n[dependencies.serde_json]\nversion = \"1.0.151\"\nfeatures = [\"raw_value\"]\n\n[dependencies.rusqlite]\nversion = \"=0.41.0\"\nfeatures = [\"bundled\", \"fallible_uint\"]\n\n[dependencies.roxmltree]\nversion = \"=0.21.2\"\ndefault-features = false\nfeatures = [\"std\"]\n",
         "dest": "cargo/vendor/jterm_core",
         "dest-filename": "Cargo.toml"
     },
@@ -1444,7 +1600,7 @@
     {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-6d6df4f/crates/jterm_engine\" \"cargo/vendor/jterm_engine\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-99921f8/crates/jterm_engine\" \"cargo/vendor/jterm_engine\""
         ]
     },
     {
@@ -1462,12 +1618,12 @@
     {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-6d6df4f/crates/jterm_gtk_view\" \"cargo/vendor/jterm_gtk_view\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-99921f8/crates/jterm_gtk_view\" \"cargo/vendor/jterm_gtk_view\""
         ]
     },
     {
         "type": "inline",
-        "contents": "[package]\nname = \"jterm_gtk_view\"\nversion = \"0.1.0\"\nedition = \"2021\"\nrust-version = \"1.93\"\ndescription = \"GTK4 presentation and input for shared terminal sessions\"\nlicense = \"MIT\"\npublish = false\n\n[dependencies]\npcre2 = \"0.2\"\n\n[dependencies.jterm_protocol]\nversion = \"0.1.0\"\npath = \"../jterm_protocol\"\n\n[dependencies.jterm_pcre_subject]\nversion = \"0.1.0\"\npath = \"pcre_subject\"\n\n[dependencies.gtk4]\nversion = \"0.11.4\"\nfeatures = [\"v4_12\"]\n\n[dependencies.image]\nversion = \"0.25.10\"\ndefault-features = false\nfeatures = [\"png\"]\n\n[dependencies.jterm_engine]\nversion = \"0.1.0\"\npath = \"../jterm_engine\"\n\n[dependencies.jterm_runtime]\nversion = \"0.1.0\"\npath = \"../jterm_runtime\"\nfeatures = [\"terminal\"]\n\n[dependencies.unicode-properties]\nversion = \"0.1.4\"\ndefault-features = false\nfeatures = [\"emoji\"]\n\n[target.\"cfg(target_os = \\\"linux\\\")\".dependencies]\nfutures-channel = \"0.3\"\n\n[target.\"cfg(target_os = \\\"linux\\\")\".dependencies.futures-util]\nversion = \"0.3\"\ndefault-features = false\n\n[target.\"cfg(target_os = \\\"linux\\\")\".dependencies.gdk4-wayland]\nversion = \"0.11.4\"\nfeatures = [\"wayland_crate\"]\n\n[target.\"cfg(target_os = \\\"linux\\\")\".dependencies.jterm_runtime]\nversion = \"0.1.0\"\npath = \"../jterm_runtime\"\nfeatures = [\"linux-pty\"]\n\n[target.\"cfg(target_os = \\\"linux\\\")\".dev-dependencies.rustix]\nversion = \"1\"\nfeatures = [\"time\"]\n\n[target.\"cfg(target_os = \\\"linux\\\")\".dev-dependencies.wayland-protocols]\nversion = \"0.32\"\nfeatures = [\"client\"]\n\n[workspace]\n",
+        "contents": "[package]\nname = \"jterm_gtk_view\"\nversion = \"0.1.0\"\nedition = \"2021\"\nrust-version = \"1.93\"\ndescription = \"GTK4 presentation and input for shared terminal sessions\"\nlicense = \"MIT\"\npublish = false\n\n[features]\ngstreamer = [\"dep:gstreamer\", \"dep:gstreamer-app\"]\n\n[dependencies]\npcre2 = \"0.2\"\n\n[dependencies.jterm_media]\nversion = \"0.1.0\"\npath = \"../jterm_media\"\nfeatures = [\"ffmpeg\"]\n\n[dependencies.jterm_protocol]\nversion = \"0.1.0\"\npath = \"../jterm_protocol\"\n\n[dependencies.jterm_pcre_subject]\nversion = \"0.1.0\"\npath = \"pcre_subject\"\n\n[dependencies.gtk4]\nversion = \"0.11.4\"\nfeatures = [\"v4_12\"]\n\n[dependencies.jterm_engine]\nversion = \"0.1.0\"\npath = \"../jterm_engine\"\n\n[dependencies.jterm_runtime]\nversion = \"0.1.0\"\npath = \"../jterm_runtime\"\nfeatures = [\"terminal\"]\n\n[dependencies.unicode-properties]\nversion = \"0.1.4\"\ndefault-features = false\nfeatures = [\"emoji\"]\n\n[target.\"cfg(target_os = \\\"linux\\\")\".dependencies]\nfutures-channel = \"0.3\"\n\n[target.\"cfg(target_os = \\\"linux\\\")\".dependencies.gstreamer]\nversion = \"0.25\"\noptional = true\n\n[target.\"cfg(target_os = \\\"linux\\\")\".dependencies.gstreamer-app]\nversion = \"0.25\"\noptional = true\n\n[target.\"cfg(target_os = \\\"linux\\\")\".dependencies.futures-util]\nversion = \"0.3\"\ndefault-features = false\n\n[target.\"cfg(target_os = \\\"linux\\\")\".dependencies.gdk4-wayland]\nversion = \"0.11.4\"\nfeatures = [\"wayland_crate\"]\n\n[target.\"cfg(target_os = \\\"linux\\\")\".dependencies.jterm_runtime]\nversion = \"0.1.0\"\npath = \"../jterm_runtime\"\nfeatures = [\"linux-pty\"]\n\n[target.\"cfg(target_os = \\\"linux\\\")\".dev-dependencies.rustix]\nversion = \"1\"\nfeatures = [\"time\"]\n\n[target.\"cfg(target_os = \\\"linux\\\")\".dev-dependencies.wayland-protocols]\nversion = \"0.32\"\nfeatures = [\"client\"]\n\n[workspace]\n",
         "dest": "cargo/vendor/jterm_gtk_view",
         "dest-filename": "Cargo.toml"
     },
@@ -1480,7 +1636,25 @@
     {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-6d6df4f/crates/jterm_gtk_view/pcre_subject\" \"cargo/vendor/jterm_pcre_subject\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-99921f8/crates/jterm_media\" \"cargo/vendor/jterm_media\""
+        ]
+    },
+    {
+        "type": "inline",
+        "contents": "[package]\nname = \"jterm_media\"\nversion = \"0.1.0\"\nedition = \"2021\"\nrust-version = \"1.89\"\nlicense = \"MIT\"\ndescription = \"Opt-in image and short video decoders for jterm_engine\"\npublish = false\n\n[features]\nffmpeg = [\"dep:rustix\"]\n\n[target.\"cfg(target_os = \\\"linux\\\")\".dependencies.rustix]\nversion = \"1\"\nfeatures = [\"fs\"]\noptional = true\n\n[dependencies]\nvp8-decoder = \"=0.1.3\"\n\n[dependencies.jterm_engine]\nversion = \"0.1.0\"\npath = \"../jterm_engine\"\n\n[dependencies.image]\nversion = \"0.25.10\"\ndefault-features = false\nfeatures = [\"gif\", \"jpeg\", \"png\", \"webp\"]\n\n[dependencies.gif]\nversion = \"0.14.2\"\ndefault-features = false\nfeatures = [\"std\"]\n\n[dev-dependencies]\nbase64 = \"0.23\"\n\n[workspace]\n\n[[example]]\nname = \"probe\"\nrequired-features = [\"ffmpeg\"]\n\n[[example]]\nname = \"latency\"\nrequired-features = [\"ffmpeg\"]\n",
+        "dest": "cargo/vendor/jterm_media",
+        "dest-filename": "Cargo.toml"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": null, \"files\": {}}",
+        "dest": "cargo/vendor/jterm_media",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
+        "type": "shell",
+        "commands": [
+            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-99921f8/crates/jterm_gtk_view/pcre_subject\" \"cargo/vendor/jterm_pcre_subject\""
         ]
     },
     {
@@ -1498,7 +1672,7 @@
     {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-6d6df4f/crates/jterm_protocol\" \"cargo/vendor/jterm_protocol\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-99921f8/crates/jterm_protocol\" \"cargo/vendor/jterm_protocol\""
         ]
     },
     {
@@ -1516,7 +1690,7 @@
     {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-6d6df4f/crates/jterm_remote_client\" \"cargo/vendor/jterm_remote_client\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-99921f8/crates/jterm_remote_client\" \"cargo/vendor/jterm_remote_client\""
         ]
     },
     {
@@ -1534,7 +1708,7 @@
     {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-6d6df4f/crates/jterm_runtime\" \"cargo/vendor/jterm_runtime\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-99921f8/crates/jterm_runtime\" \"cargo/vendor/jterm_runtime\""
         ]
     },
     {
@@ -1547,6 +1721,19 @@
         "type": "inline",
         "contents": "{\"package\": null, \"files\": {}}",
         "dest": "cargo/vendor/jterm_runtime",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
+        "type": "archive",
+        "archive-type": "tar-gzip",
+        "url": "https://static.crates.io/crates/kstring/kstring-2.0.5.crate",
+        "sha256": "7a09b82a7f771ed02dc0dd9b27130a0fa5499fa15ed3027116c1e5e4e591bd9e",
+        "dest": "cargo/vendor/kstring-2.0.5"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": \"7a09b82a7f771ed02dc0dd9b27130a0fa5499fa15ed3027116c1e5e4e591bd9e\", \"files\": {}}",
+        "dest": "cargo/vendor/kstring-2.0.5",
         "dest-filename": ".cargo-checksum.json"
     },
     {
@@ -1747,6 +1934,19 @@
     {
         "type": "archive",
         "archive-type": "tar-gzip",
+        "url": "https://static.crates.io/crates/muldiv/muldiv-1.0.1.crate",
+        "sha256": "956787520e75e9bd233246045d19f42fb73242759cc57fba9611d940ae96d4b0",
+        "dest": "cargo/vendor/muldiv-1.0.1"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": \"956787520e75e9bd233246045d19f42fb73242759cc57fba9611d940ae96d4b0\", \"files\": {}}",
+        "dest": "cargo/vendor/muldiv-1.0.1",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
+        "type": "archive",
+        "archive-type": "tar-gzip",
         "url": "https://static.crates.io/crates/munge/munge-0.4.7.crate",
         "sha256": "5e17401f259eba956ca16491461b6e8f72913a0a114e39736ce404410f915a0c",
         "dest": "cargo/vendor/munge-0.4.7"
@@ -1781,6 +1981,32 @@
         "type": "inline",
         "contents": "{\"package\": \"cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d\", \"files\": {}}",
         "dest": "cargo/vendor/nix-0.31.3",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
+        "type": "archive",
+        "archive-type": "tar-gzip",
+        "url": "https://static.crates.io/crates/num-integer/num-integer-0.1.47.crate",
+        "sha256": "7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b",
+        "dest": "cargo/vendor/num-integer-0.1.47"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": \"7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b\", \"files\": {}}",
+        "dest": "cargo/vendor/num-integer-0.1.47",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
+        "type": "archive",
+        "archive-type": "tar-gzip",
+        "url": "https://static.crates.io/crates/num-rational/num-rational-0.4.2.crate",
+        "sha256": "f83d14da390562dca69fc84082e73e548e1ad308d24accdedd2720017cb37824",
+        "dest": "cargo/vendor/num-rational-0.4.2"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": \"f83d14da390562dca69fc84082e73e548e1ad308d24accdedd2720017cb37824\", \"files\": {}}",
+        "dest": "cargo/vendor/num-rational-0.4.2",
         "dest-filename": ".cargo-checksum.json"
     },
     {
@@ -1836,9 +2062,22 @@
         "dest-filename": ".cargo-checksum.json"
     },
     {
+        "type": "archive",
+        "archive-type": "tar-gzip",
+        "url": "https://static.crates.io/crates/option-operations/option-operations-0.6.1.crate",
+        "sha256": "aca39cf52b03268400c16eeb9b56382ea3c3353409309b63f5c8f0b1faf42754",
+        "dest": "cargo/vendor/option-operations-0.6.1"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": \"aca39cf52b03268400c16eeb9b56382ea3c3353409309b63f5c8f0b1faf42754\", \"files\": {}}",
+        "dest": "cargo/vendor/option-operations-0.6.1",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-6d6df4f/crates/organism_contracts\" \"cargo/vendor/organism_contracts\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/jterm_core-99921f8/crates/organism_contracts\" \"cargo/vendor/organism_contracts\""
         ]
     },
     {
@@ -1903,6 +2142,19 @@
         "type": "inline",
         "contents": "{\"package\": \"2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1\", \"files\": {}}",
         "dest": "cargo/vendor/parking_lot_core-0.9.12",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
+        "type": "archive",
+        "archive-type": "tar-gzip",
+        "url": "https://static.crates.io/crates/pastey/pastey-0.2.3.crate",
+        "sha256": "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4",
+        "dest": "cargo/vendor/pastey-0.2.3"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": \"2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4\", \"files\": {}}",
+        "dest": "cargo/vendor/pastey-0.2.3",
         "dest-filename": ".cargo-checksum.json"
     },
     {
@@ -2059,6 +2311,19 @@
         "type": "inline",
         "contents": "{\"package\": \"d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea\", \"files\": {}}",
         "dest": "cargo/vendor/pxfm-0.1.30",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
+        "type": "archive",
+        "archive-type": "tar-gzip",
+        "url": "https://static.crates.io/crates/quick-error/quick-error-2.0.1.crate",
+        "sha256": "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3",
+        "dest": "cargo/vendor/quick-error-2.0.1"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": \"a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3\", \"files\": {}}",
+        "dest": "cargo/vendor/quick-error-2.0.1",
         "dest-filename": ".cargo-checksum.json"
     },
     {
@@ -2584,6 +2849,19 @@
     {
         "type": "archive",
         "archive-type": "tar-gzip",
+        "url": "https://static.crates.io/crates/static_assertions/static_assertions-1.1.0.crate",
+        "sha256": "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f",
+        "dest": "cargo/vendor/static_assertions-1.1.0"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": \"a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f\", \"files\": {}}",
+        "dest": "cargo/vendor/static_assertions-1.1.0",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
+        "type": "archive",
+        "archive-type": "tar-gzip",
         "url": "https://static.crates.io/crates/syn/syn-2.0.119.crate",
         "sha256": "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297",
         "dest": "cargo/vendor/syn-2.0.119"
@@ -3013,6 +3291,19 @@
     {
         "type": "archive",
         "archive-type": "tar-gzip",
+        "url": "https://static.crates.io/crates/vp8-decoder/vp8-decoder-0.1.3.crate",
+        "sha256": "7011d3a4631e53d8384affbae3a64d40434740d546ec618e31080eb433ebe3e0",
+        "dest": "cargo/vendor/vp8-decoder-0.1.3"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": \"7011d3a4631e53d8384affbae3a64d40434740d546ec618e31080eb433ebe3e0\", \"files\": {}}",
+        "dest": "cargo/vendor/vp8-decoder-0.1.3",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
+        "type": "archive",
+        "archive-type": "tar-gzip",
         "url": "https://static.crates.io/crates/wasi/wasi-0.11.1+wasi-snapshot-preview1.crate",
         "sha256": "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b",
         "dest": "cargo/vendor/wasi-0.11.1+wasi-snapshot-preview1"
@@ -3138,6 +3429,19 @@
         "type": "inline",
         "contents": "{\"package\": \"d8eab23fefc9e41f8e841df4a9c707e8a8c4ed26e944ef69297184de2785e3be\", \"files\": {}}",
         "dest": "cargo/vendor/wayland-sys-0.31.11",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
+        "type": "archive",
+        "archive-type": "tar-gzip",
+        "url": "https://static.crates.io/crates/weezl/weezl-0.1.12.crate",
+        "sha256": "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88",
+        "dest": "cargo/vendor/weezl-0.1.12"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": \"a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88\", \"files\": {}}",
+        "dest": "cargo/vendor/weezl-0.1.12",
         "dest-filename": ".cargo-checksum.json"
     },
     {
@@ -3272,7 +3576,7 @@
     },
     {
         "type": "inline",
-        "contents": "[source.vendored-sources]\ndirectory = \"cargo/vendor\"\n\n[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n[source.\"https://github.com/beamiter/jcompanion\"]\ngit = \"https://github.com/beamiter/jcompanion\"\nreplace-with = \"vendored-sources\"\nrev = \"240fe5ac33f34d86906e40ad5baa64fc2a9d90d9\"\n\n[source.\"https://github.com/beamiter/jagent\"]\ngit = \"https://github.com/beamiter/jagent\"\nreplace-with = \"vendored-sources\"\nrev = \"b6ecae39a901f4836543541b0147a15a76ecbc4e\"\n\n[source.\"https://github.com/beamiter/jterm_core\"]\ngit = \"https://github.com/beamiter/jterm_core\"\nreplace-with = \"vendored-sources\"\nrev = \"6d6df4f5f53dd9bbe9a2910fd5ad71917f148de8\"\n",
+        "contents": "[source.vendored-sources]\ndirectory = \"cargo/vendor\"\n\n[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n[source.\"https://github.com/beamiter/jcompanion\"]\ngit = \"https://github.com/beamiter/jcompanion\"\nreplace-with = \"vendored-sources\"\nrev = \"240fe5ac33f34d86906e40ad5baa64fc2a9d90d9\"\n\n[source.\"https://github.com/beamiter/jagent\"]\ngit = \"https://github.com/beamiter/jagent\"\nreplace-with = \"vendored-sources\"\nrev = \"b6ecae39a901f4836543541b0147a15a76ecbc4e\"\n\n[source.\"https://github.com/beamiter/jterm_core\"]\ngit = \"https://github.com/beamiter/jterm_core\"\nreplace-with = \"vendored-sources\"\nrev = \"99921f853eb3413ff5f9c43ee6e07636b57326c1\"\n",
         "dest": "cargo",
         "dest-filename": "config"
     }

@@ -3675,6 +3675,12 @@ fn main() {
         eprintln!("anvil: {error}");
         std::process::exit(1);
     }
+    #[cfg(target_os = "linux")]
+    if jterm_gtk_view::prefer_cairo_renderer() {
+        // SAFETY: the child environment is frozen and GTK and workers have
+        // not started. The renderer default applies only to this frontend.
+        unsafe { std::env::set_var("GSK_RENDERER", "cairo") };
+    }
     jterm_core::identity::init(jterm_core::identity::AppIdentity {
         app_name: host::APP_NAME,
         app_id: host::APP_ID,

@@ -11,6 +11,7 @@ keywords = ["terminal", "gtk", "rust", "shell", "productivity"]
 categories = ["command-line-utilities", "development-tools"]
 
 [features]
+gstreamer = ["jterm_gtk_view/gstreamer"]
 eva-handoff-recovery = []
 default = ["shared-terminal", "eva-handoff-recovery"]
 shared-terminal = []
@@ -22,9 +23,9 @@ companion-host = { version = "0.1.0", path = "vendor/companion-host" }
 companion-process = { version = "0.1.0", path = "vendor/companion-process" }
 eva-character-atlas = { version = "0.1.0", git = "https://github.com/beamiter/jcompanion.git", rev = "240fe5ac33f34d86906e40ad5baa64fc2a9d90d9" }
 # Cargo, Nix and Flatpak resolve the same published exact Git revision.
-jterm_core = { version = "0.2.0", git = "https://github.com/beamiter/jterm_core.git", rev = "6d6df4f5f53dd9bbe9a2910fd5ad71917f148de8" }
-jterm_engine = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "6d6df4f5f53dd9bbe9a2910fd5ad71917f148de8" }
-jterm_gtk_view = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "6d6df4f5f53dd9bbe9a2910fd5ad71917f148de8" }
+jterm_core = { version = "0.2.0", git = "https://github.com/beamiter/jterm_core.git", rev = "99921f853eb3413ff5f9c43ee6e07636b57326c1" }
+jterm_engine = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "99921f853eb3413ff5f9c43ee6e07636b57326c1" }
+jterm_gtk_view = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "99921f853eb3413ff5f9c43ee6e07636b57326c1" }
 relm4 = { version = "0.11", features = ["libadwaita", "gnome_46"] }
 log = { version = "0.4", features = ["std"] }
 memchr = "2"
@@ -53,14 +54,14 @@ env_logger = "0.11"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gdk4-wayland = "0.11.5"
-jterm_runtime = { version = "0.1.0", features = ["linux-pty"], git = "https://github.com/beamiter/jterm_core.git", rev = "6d6df4f5f53dd9bbe9a2910fd5ad71917f148de8" }
+jterm_runtime = { version = "0.1.0", features = ["linux-pty"], git = "https://github.com/beamiter/jterm_core.git", rev = "99921f853eb3413ff5f9c43ee6e07636b57326c1" }
 tokio = { version = "1", default-features = false, features = ["sync"] }
 
 [dev-dependencies]
 # Offline replay tests in src/terminal/grid.rs.
 unicode-bidi = "0.3"
 unicode-bidi-mirroring = "0.4"
-jterm_core = { version = "0.2.0", features = ["session-parity-tests"], git = "https://github.com/beamiter/jterm_core.git", rev = "6d6df4f5f53dd9bbe9a2910fd5ad71917f148de8" }
+jterm_core = { version = "0.2.0", features = ["session-parity-tests"], git = "https://github.com/beamiter/jterm_core.git", rev = "99921f853eb3413ff5f9c43ee6e07636b57326c1" }
 
 [profile.dev]
 opt-level = 1

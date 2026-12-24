@@ -127,6 +127,37 @@ Runtime integrations are optional:
 - `cargo-watch` for `make watch`
 - `valgrind` or `strace` for the matching debug helpers
 
+## Terminal media
+
+The live GTK terminal displays Kitty graphics, SIXEL and OSC 1337 inline
+files up to 4 MiB before base64 encoding. GIFs and short clips advance while
+the terminal is idle. Install a color emoji font such as Noto Color Emoji.
+For H.264, AV1 and VP9 video install FFmpeg with the `fd` protocol and
+`/usr/bin/ffmpeg` and `/usr/bin/ffprobe`, for example FFmpeg 7.1 on Debian 13.
+Audio stays muted unless you install `/usr/bin/ffplay` and launch Anvil with
+`JTERM_MEDIA_AUDIO=1`. The live owner plays sound once. History and read-only
+views stay silent. `JTERM_MEDIA_HWACCEL=auto` is the default. Set it to
+`vaapi`, `cuda` or `qsv` to request a device, or `off` for software decoding.
+Unsupported acceleration falls back to software.
+
+For long videos, use the sender from a checkout of
+[jterm_core](https://github.com/beamiter/jterm_core). In Anvil, from the
+jterm_core directory, run `python3 scripts/stream_media.py movie.mp4`.
+The sender streams small Matroska chunks over the PTY.
+
+For trusted output, build Anvil from its own repository with
+`cargo build --locked --features gstreamer` for native GTK playback.
+Set `JTERM_MEDIA_GTK=auto` to try VA and
+then stateless V4L2 decoding with direct DMA-BUF import. If no compatible
+pipeline opens, Anvil uses FFmpeg. Set `JTERM_MEDIA_GTK=gl` to share final
+GL textures after a software decode and GPU upload. See the hardware
+requirements and verification commands in
+[the GTK playback guide](https://github.com/beamiter/jterm_core/blob/master/crates/jterm_gtk_view/README.md).
+
+On local Linux X11 displays without a visible GPU, Anvil prefers GTK's
+Cairo renderer to avoid compiling shaders on the CPU during startup.
+An explicit `GSK_RENDERER` setting takes precedence.
+
 ## Install
 
 ```bash
