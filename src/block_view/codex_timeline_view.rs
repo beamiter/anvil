@@ -156,13 +156,17 @@ impl FileMenu {
         self.timeline_page.set(page);
         for group in result.groups {
             let title = format!("第 {} 问 · {}", group.number, group.preview);
-            let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            // Keep the title independent of the action widths. In a narrow
+            // popover, fallback glyphs can make the two buttons wider than
+            // the space left for even a short question.
+            let header = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            let heading = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             let caption = chrome_label(&title);
             caption.add_css_class("heading");
-            caption.set_wrap(false);
+            caption.set_lines(2);
             caption.set_ellipsize(gtk::pango::EllipsizeMode::End);
             caption.set_tooltip_text(Some(&title));
-            header.append(&caption);
+            heading.append(&caption);
             let total = if group.matches == group.total {
                 format!("{} 个文件", group.total)
             } else {
@@ -170,13 +174,17 @@ impl FileMenu {
             };
             let badge = gtk::Label::new(Some(&total));
             badge.add_css_class("codex-badge");
-            header.append(&badge);
-            header.append(&self.timeline_review(&group));
-            header.append(&self.timeline_jump(
+            heading.append(&badge);
+            header.append(&heading);
+            let controls = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            controls.set_halign(gtk::Align::End);
+            controls.append(&self.timeline_review(&group));
+            controls.append(&self.timeline_jump(
                 "看提问",
                 &format!("定位到{title}"),
                 group.question_id,
             ));
+            header.append(&controls);
             header.set_margin_top(5);
             self.list.append(&header);
 
@@ -291,13 +299,17 @@ pub(super) fn check_timeline(
     assert!(!menu.reader.launch.is_visible() && !menu.note_bar.is_visible());
     assert_eq!(menu.rendered.borrow()[0].source.unwrap().0, 3);
     super::wait_for_layout(&menu.scroll, || jump(0).width() > 0);
+    let header = || menu.list.first_child().unwrap();
+    let controls = || header().last_child().unwrap();
     let review = || {
-        menu.list
+        controls()
             .first_child()
+            .and_downcast::<gtk::Button>()
             .unwrap()
+    };
+    let question = || {
+        controls()
             .last_child()
-            .unwrap()
-            .prev_sibling()
             .and_downcast::<gtk::Button>()
             .unwrap()
     };
@@ -305,20 +317,23 @@ pub(super) fn check_timeline(
     let buffer = menu.editor.buffer();
     let text = || buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
     let original = text();
-    let header = menu.list.first_child().unwrap();
-    let caption = header.first_child().and_downcast::<gtk::Label>().unwrap();
+    let heading = header().first_child().unwrap();
+    let caption = heading.first_child().and_downcast::<gtk::Label>().unwrap();
     assert_eq!(caption.text(), "第 2 问 · 最新版本");
     assert!(caption.width() > 0 && !caption.layout().is_ellipsized());
-    header
-        .last_child()
-        .and_downcast::<gtk::Button>()
-        .unwrap()
-        .emit_clicked();
+    let badge = heading.last_child().and_downcast::<gtk::Label>().unwrap();
+    assert_eq!(badge.text(), "1 个文件");
+    assert!(badge.width() > 0 && !badge.layout().is_ellipsized());
+    assert!(controls().width() <= menu.scroll.width());
+    assert!(retired.width() > 0 && question().width() > 0);
+    question().emit_clicked();
     assert!(!menu.button.is_active() && expanded.borrow().is_empty());
     menu.button.popup();
     let stale = jump(0);
+    let stale_question = question();
     menu.timeline_filter.set_text("FIRST");
     retired.emit_clicked();
+    stale_question.emit_clicked();
     assert_eq!(text(), original);
     stale.emit_clicked();
     assert!(menu.button.is_active() && expanded.borrow().is_empty());
@@ -377,6 +392,7 @@ pub(super) fn check_timeline(
     assert_eq!(review().label().as_deref(), Some("整组审查 2"));
     super::wait_for_layout(&menu.scroll, || review().width() > 0);
     let held = review();
+    let held_question = question();
     let location = jump(0);
     assert!(held.grab_focus());
     menu.index.borrow_mut().files[0].reviewed = true;
@@ -385,6 +401,7 @@ pub(super) fn check_timeline(
         apply(&turn);
         assert_eq!(held, review());
         assert!(held.has_focus());
+        assert_eq!(question(), held_question);
         assert_eq!(location, jump(0));
         let index = menu.index.borrow();
         assert_eq!(index.progress(), (0, 2));
@@ -413,6 +430,7 @@ pub(super) fn check_timeline(
     // stay identical. A new change ID also retires both old controls.
     for replace_id in [false, true] {
         let old_group = review();
+        let old_question = question();
         let old_location = jump(0);
         if replace_id {
             turn[1].id = 66;
@@ -421,8 +439,10 @@ pub(super) fn check_timeline(
         }
         apply(&turn);
         assert_ne!(review(), old_group);
+        assert_ne!(question(), old_question);
         assert_ne!(jump(0), old_location);
         old_group.emit_clicked();
+        old_question.emit_clicked();
         old_location.emit_clicked();
         assert_eq!(text(), original);
         assert!(menu.button.is_active());
