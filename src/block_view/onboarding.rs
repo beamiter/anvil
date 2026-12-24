@@ -89,7 +89,7 @@ impl Wallpaper {
             *cache = None;
         }
         if theme == WelcomeTheme::Aura {
-            paint_gemini_aura(cr, width.into(), height.into(), phase);
+            paint_aura(cr, width as f32, height as f32, phase as f32);
             return;
         }
         if cache.is_none() {
@@ -153,133 +153,57 @@ fn paint_shape(cr: &gtk::cairo::Context, shape: Shape) {
     let _ = cr.fill();
 }
 
-/// Paint a Gemini-inspired multi-lobe breathing glow aura, sweeping halo ring,
-/// and subtle starlight sparkles onto the full-pane backdrop DrawingArea.
-fn paint_gemini_aura(cr: &gtk::cairo::Context, width: f64, height: f64, phase: f64) {
-    if width <= 1.0 || height <= 1.0 {
+/// Composite the soft light at low resolution. Keep the orbits, glints and
+/// pinpoints at the display's full scale, including on HiDPI displays.
+fn paint_aura(cr: &gtk::cairo::Context, width: f32, height: f32, phase: f32) {
+    use gtk::cairo::{Context, Extend, Filter, Format, ImageSurface, LineCap, RadialGradient};
+
+    if width < 1.0 || height < 1.0 {
         return;
     }
-    let cx = width * 0.5;
-    let cy = height * 0.48;
-    let scale = (width.min(height) / 560.0).clamp(0.55, 1.45);
-    let breath = 0.5 + 0.5 * (phase * 0.85).sin();
-
-    let draw_orb = |ox: f64, oy: f64, radius: f64, r: f64, g: f64, b: f64, peak_a: f64| {
-        let grad = gtk::cairo::RadialGradient::new(ox, oy, 0.0, ox, oy, radius);
-        grad.add_color_stop_rgba(0.0, r, g, b, peak_a);
-        grad.add_color_stop_rgba(0.45, r, g, b, peak_a * 0.42);
-        grad.add_color_stop_rgba(1.0, r, g, b, 0.0);
-        let _ = cr.set_source(&grad);
-        cr.arc(ox, oy, radius, 0.0, std::f64::consts::TAU);
-        let _ = cr.fill();
+    // At most 256 KiB of transparent pixels. The terminal's color shows through.
+    let scale = (256.0 / width.max(height)).min(1.0);
+    let mut light = ImageSurface::create(
+        Format::ARgb32,
+        (width * scale).ceil() as i32,
+        (height * scale).ceil() as i32,
+    )
+    .and_then(|image| {
+        image.set_device_scale(scale.into(), scale.into());
+        Context::new(&image)
+    })
+    .ok();
+    let composite = |layer: Context| {
+        let _ = cr.set_source_surface(layer.target(), 0., 0.);
+        cr.source().set_extend(Extend::Pad);
+        cr.source().set_filter(Filter::Bilinear);
+        let _ = cr.paint();
     };
 
-    // 1. Gemini Sapphire Blue -> Luminous Sky orb
-    let orb1_x = cx + (-106.0 * (phase * 0.62).cos() - 28.0) * scale;
-    let orb1_y = cy + (-56.0 * (phase * 0.48).sin() - 22.0) * scale;
-    let orb1_r = (210.0 + 36.0 * (phase * 0.72).sin()) * scale;
-    draw_orb(
-        orb1_x,
-        orb1_y,
-        orb1_r,
-        0.259,
-        0.522,
-        0.957,
-        0.22 + 0.09 * breath,
-    );
-
-    // 2. Nebula Violet / Amethyst orb
-    let orb2_x = cx + (112.0 * (phase * 0.53 + 1.8).cos() + 24.0) * scale;
-    let orb2_y = cy + (-40.0 * (phase * 0.67 + 0.9).sin() - 10.0) * scale;
-    let orb2_r = (205.0 + 34.0 * (phase * 0.64 + 1.5).sin()) * scale;
-    draw_orb(
-        orb2_x,
-        orb2_y,
-        orb2_r,
-        0.608,
-        0.447,
-        0.796,
-        0.21 + 0.08 * (1.0 - breath),
-    );
-
-    // 3. Warm Gemini Rose / Coral orb
-    let orb3_x = cx + (74.0 * (phase * 0.46 + 3.4).sin()) * scale;
-    let orb3_y = cy + (68.0 + 26.0 * (phase * 0.74 + 2.2).cos()) * scale;
-    let orb3_r = (176.0 + 28.0 * (phase * 0.81 + 2.6).sin()) * scale;
-    draw_orb(
-        orb3_x,
-        orb3_y,
-        orb3_r,
-        0.851,
-        0.396,
-        0.439,
-        0.14 + 0.07 * breath,
-    );
-
-    // 4. Electric Cyan core bloom behind the central emblem
-    let core_r = (158.0 + 30.0 * breath) * scale;
-    draw_orb(
-        cx,
-        cy - 24.0 * scale,
-        core_r,
-        0.220,
-        0.741,
-        0.973,
-        0.13 + 0.08 * breath,
-    );
-
-    // 5. Sweeping iridescent Gemini breathing halo ring
-    let ring_r = (205.0 + 12.0 * breath) * scale;
-    let segments = 64usize;
-    let base_angle = phase * 0.38;
-    cr.set_line_width(1.6 * scale);
-    let palette = [
-        (0.259, 0.522, 0.957), // Sapphire Blue
-        (0.220, 0.741, 0.973), // Luminous Cyan
-        (0.608, 0.447, 0.796), // Nebula Violet
-        (0.851, 0.396, 0.439), // Gemini Rose
-    ];
-    for i in 0..segments {
-        let f0 = i as f64 / segments as f64;
-        let f1 = (i + 1) as f64 / segments as f64;
-        let a0 = base_angle + f0 * std::f64::consts::TAU;
-        let a1 = base_angle + f1 * std::f64::consts::TAU + 0.015;
-        let p = f0 * palette.len() as f64;
-        let idx = (p.floor() as usize) % palette.len();
-        let next = (idx + 1) % palette.len();
-        let frac = p - p.floor();
-        let r = palette[idx].0 * (1.0 - frac) + palette[next].0 * frac;
-        let g = palette[idx].1 * (1.0 - frac) + palette[next].1 * frac;
-        let b = palette[idx].2 * (1.0 - frac) + palette[next].2 * frac;
-        let shimmer = 0.5 + 0.5 * (f0 * std::f64::consts::TAU * 2.0 + phase * 1.1).sin();
-        let alpha = (0.08 + 0.16 * shimmer) * (0.75 + 0.25 * breath);
-        cr.set_source_rgba(r, g, b, alpha);
-        cr.arc(cx, cy, ring_r, a0, a1);
-        let _ = cr.stroke();
-    }
-
-    // 6. Delicate 4-point Gemini starlight sparkles around the hero
-    let sparkles = [
-        (-228.0, -118.0, 5.5, 0.0, 0.659, 0.780, 0.980),
-        (232.0, -102.0, 6.2, 1.7, 0.769, 0.710, 0.992),
-        (-248.0, 82.0, 4.4, 3.1, 0.490, 0.827, 0.988),
-        (240.0, 94.0, 5.0, 4.5, 0.961, 0.722, 0.761),
-        (18.0, -172.0, 4.0, 2.3, 0.910, 0.941, 0.996),
-    ];
-    for (dx, dy, size, offset, r, g, b) in sparkles {
-        let twinkle = 0.5 + 0.5 * (phase * 1.55 + offset).sin();
-        let sx = cx + dx * scale;
-        let sy = cy + dy * scale;
-        let sr = size * scale * (0.78 + 0.32 * twinkle);
-        let alpha = 0.20 + 0.58 * twinkle;
-        cr.set_source_rgba(r, g, b, alpha);
-        cr.move_to(sx, sy - sr);
-        cr.curve_to(sx, sy - sr * 0.22, sx + sr * 0.22, sy, sx + sr, sy);
-        cr.curve_to(sx + sr * 0.22, sy, sx, sy + sr * 0.22, sx, sy + sr);
-        cr.curve_to(sx, sy + sr * 0.22, sx - sr * 0.22, sy, sx - sr, sy);
-        cr.curve_to(sx - sr * 0.22, sy, sx, sy - sr * 0.22, sx, sy - sr);
-        cr.close_path();
-        let _ = cr.fill();
+    cr.set_line_cap(LineCap::Round);
+    welcome_scene::draw_aura(width, height, phase, |shape| {
+        if let (Some(layer), Shape::Glow(center, radius, color)) = (&light, &shape) {
+            if *radius > 60.0 {
+                let [x, y] = center.map(f64::from);
+                let [r, g, b, alpha] = color.map(|c| f64::from(c) / 255.);
+                let gradient = RadialGradient::new(x, y, 0., x, y, f64::from(*radius));
+                for i in 0..=8 {
+                    let d = f64::from(i) / 8.;
+                    let falloff = 1. - d * d * (3. - 2. * d);
+                    gradient.add_color_stop_rgba(d, r, g, b, alpha * falloff);
+                }
+                let _ = layer.set_source(&gradient);
+                let _ = layer.paint();
+                return;
+            }
+        }
+        if let Some(layer) = light.take() {
+            composite(layer);
+        }
+        paint_shape(cr, shape);
+    });
+    if let Some(layer) = light {
+        composite(layer);
     }
 }
 

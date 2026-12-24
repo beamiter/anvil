@@ -1,5 +1,5 @@
-//! Shared between Anvil, Forge, Ember and Frost. The host owns clipping, time
-//! and the original Aura. No textures, font coverage or particle state needed.
+//! Shared between Anvil, Forge, Ember and Frost. Hosts own clipping, time and
+//! rendering. No font coverage or retained particle state is needed.
 use std::f32::consts::{PI, TAU};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -67,6 +67,125 @@ fn sample(index: u32) -> f32 {
     let x = index.wrapping_mul(0x9e3779b9);
     let hash = (x ^ (x >> 16)).wrapping_mul(0x85ebca6b);
     (hash >> 8) as f32 / 16_777_216.0
+}
+
+/// Slow in and out with zero velocity at both turning points. Pulse, orbit
+/// and highlights share one clock so the animation needs no retained state.
+pub fn breath(seconds: f32) -> f32 {
+    0.5 - 0.5 * (seconds * TAU / 6.4).cos()
+}
+
+pub fn draw_aura(width: f32, height: f32, seconds: f32, mut emit: impl FnMut(Shape)) {
+    if width < 1. || height < 1. {
+        return;
+    }
+    let pulse = breath(seconds);
+    let drift = seconds * TAU / 38.4;
+    let cx = width * 0.5;
+    let cy = height * 0.48;
+    // Place the light sources near the corners, outside the opaque center.
+    // Clamp the composition on ultrawide screens and let it contract in splits.
+    let rx = (width * 0.38).clamp(372., 510.).min(width * 0.465);
+    let ry = (height * 0.39).clamp(238., 336.).min(height * 0.436);
+    let scale = (ry / 250.).clamp(0.65, 1.4);
+    let radius = rx.min(ry * 1.48) * (0.77 + 0.16 * pulse);
+    for (dx, dy, rgb, strength) in [
+        (-0.65, -0.52, [48, 206, 255], 0.85),
+        (-0.53, 0.55, [72, 102, 255], 1.),
+        (0.61, -0.53, [162, 104, 255], 1.),
+        (0.62, 0.52, [247, 93, 164], 0.74),
+    ] {
+        let [r, g, b] = rgb;
+        let wave = drift + dx * 2. + dy * 3.;
+        let center = [
+            cx + rx * (dx + 0.082 * wave.sin()),
+            cy + ry * (dy + 0.13 * wave.cos()),
+        ];
+        let alpha = (92. + 38. * pulse + 16. * wave.cos()) * strength;
+        emit(Glow(center, radius, [r, g, b, alpha as u8]));
+    }
+
+    // Two thin, gently tilted orbits. Fade through the crossings instead
+    // of rotating the entire ellipse, which would sweep across the controls.
+    for layer in [0., 1.] {
+        let expansion = 0.93 + pulse * 0.061 + layer * 0.035;
+        let tilt = 0.13 * (1. - 2. * layer) + 0.038 * drift.sin();
+        let point = |a: f32| {
+            let (y, x) = a.sin_cos();
+            let reach = expansion + 0.018 * (3. * a + drift).sin();
+            [cx + rx * reach * x, cy + ry * reach * (y + tilt * x)]
+        };
+        const SEGMENTS: usize = 136;
+        let mut last = point(0.);
+        for i in 1..=SEGMENTS {
+            let a = TAU * i as f32 / SEGMENTS as f32;
+            let next = point(a);
+            let shimmer = 0.5 + 0.5 * (2. * a - 2. * drift + layer * PI).cos();
+            let alpha =
+                (16. + 72. * shimmer * shimmer) * (0.75 + 0.25 * pulse) * (1. - 0.55 * layer);
+            let tint = 0.5 + 0.5 * (a - 0.42).cos();
+            emit(Line(
+                [last, next],
+                1.25 * scale,
+                [
+                    (93. + 146. * tint) as u8,
+                    (215. - 72. * tint) as u8,
+                    255,
+                    alpha as u8,
+                ],
+            ));
+            last = next;
+        }
+        let a = drift * 2. + layer * PI;
+        let accent = if layer == 0. {
+            [236, 194, 255]
+        } else {
+            [145, 224, 255]
+        };
+        let [r, g, b] = accent;
+        emit(Glow(point(a), 26. * scale, [r, g, b, 102]));
+        emit(Circle(point(a), 2.8 * scale, [225, 246, 255, 245]));
+    }
+
+    // Sparse stationary points give the moving halo a frame of reference.
+    for i in 1..=72 {
+        let x = sample(i) * width;
+        let y = sample(i + 223) * height;
+        let wave = 0.5 + 0.5 * (3. * drift + i as f32 * 2.4).sin();
+        emit(Circle(
+            [x, y],
+            (0.6 + sample(i + 90) * 0.85) * scale,
+            [197, 220, 255, (46. + 109. * wave) as u8],
+        ));
+    }
+    for (i, (dx, dy)) in [
+        (-0.87, -0.63),
+        (0.77, -0.71),
+        (-0.99, 0.33),
+        (0.9, 0.67),
+        (-0.27, 0.96),
+        (0.21, -0.96),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x = cx + rx * dx;
+        let y = cy + ry * dy;
+        let twinkle = 0.5 + 0.5 * (6. * drift + i as f32 * 2.3).sin();
+        let r = (3.2 + 3.2 * twinkle) * scale;
+        let color = [213, 233, 255, (128. + 111. * twinkle) as u8];
+        emit(Glow([x, y], r * 3.4, [150, 197, 255, 70]));
+        for (u, v) in [(r, 0.), (-r, 0.), (0., r), (0., -r)] {
+            emit(Triangle(
+                [
+                    [x + u, y + v],
+                    [x - v * 0.21, y + u * 0.21],
+                    [x + v * 0.21, y - u * 0.21],
+                ],
+                color,
+            ));
+        }
+    }
 }
 
 pub fn draw(
@@ -432,6 +551,29 @@ fn reindeer(width: f32, ground: f32, s: f32, time: f32, emit: &mut impl FnMut(Sh
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aura_has_a_smooth_pulse_and_keeps_the_glow_outside_the_center() {
+        assert!(breath(0.).abs() < 0.001);
+        assert!((breath(3.2) - 1.).abs() < 0.001);
+        assert!((breath(0.85) - breath(7.25)).abs() < 0.001);
+        let frame = |time| {
+            let mut shapes = Vec::new();
+            draw_aura(1080., 640., time, |shape| shapes.push(shape));
+            shapes
+        };
+        let still = frame(0.85);
+        assert_eq!(still, frame(0.85));
+        assert_ne!(still, frame(3.2));
+        assert!(still.len() < 450);
+        let glows = still.iter().filter(|shape| {
+            matches!(shape,
+                Glow([x,_],r,_) if *r > 150. && (*x-540.).abs()+*r > 350.
+            )
+        });
+        assert_eq!(glows.count(), 4);
+        draw_aura(0., 0., 0., |_| panic!("empty viewport"));
+    }
 
     #[test]
     fn scenes_are_deterministic_bounded_and_animate() {
