@@ -142,6 +142,14 @@ views stay silent. `JTERM_MEDIA_HWACCEL=auto` is the default. Set it to
 `vaapi`, `cuda` or `qsv` to request a device, or `off` for software decoding.
 Unsupported acceleration falls back to software.
 
+Play long videos with `python3 ../jterm_core/scripts/stream_media.py movie.mp4`
+from this directory inside Anvil. The sender streams small Matroska chunks
+over the PTY. For trusted output, `cargo build --locked --features gstreamer`
+also supports native GTK playback. Set `JTERM_MEDIA_GTK=dmabuf` for VA decoding
+and direct DMA-BUF import, or `JTERM_MEDIA_GTK=gl` to share final GL textures
+after a software decode and GPU upload. See the hardware requirements and
+verification commands in `../jterm_core/crates/jterm_gtk_view/README.md`.
+
 The installation and packaging instructions below assume a published release.
 Before building a standalone distribution, pin all shared Cargo dependencies
 to the same published revision, update the lockfile and Nix source hash, and
