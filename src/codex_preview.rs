@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
-    /// Let Codex open the selected sidebar file before requesting its path.
-    Enter,
+    /// Internal first step of editing from the chooser. Enter belongs to Codex.
+    EditSelection,
     Open,
     Edit,
     Folder,
@@ -649,22 +649,28 @@ fn focused_panel(rows: &[&str], click: Option<(usize, usize)>) -> Option<Focused
 impl Preview {
     pub(crate) fn begin(screen: &str, pid: i32, action: Action) -> Option<Self> {
         let rows: Vec<_> = screen.lines().collect();
-        if action == Action::Enter {
-            let (chooser, divider, header) = Chooser::focused(&rows)?;
-            return Some(Self {
-                started: Instant::now(),
-                child: pid,
-                foreground: foreground_codex(pid)?,
-                chooser: Some(chooser),
-                header,
-                divider,
-                clicked_tab: None,
-                action,
-                gutter_click: None,
-                body: None,
-                location: None,
-            });
+        // Only e may promote a highlighted file to a reader for editing.
+        if action == Action::Edit {
+            if let Some((chooser, divider, header)) = Chooser::focused(&rows) {
+                return Some(Self {
+                    started: Instant::now(),
+                    child: pid,
+                    foreground: foreground_codex(pid)?,
+                    chooser: Some(chooser),
+                    header,
+                    divider,
+                    clicked_tab: None,
+                    action: Action::EditSelection,
+                    gutter_click: None,
+                    body: None,
+                    location: None,
+                });
+            }
         }
+        Self::begin_reader(&rows, pid, action)
+    }
+
+    fn begin_reader(rows: &[&str], pid: i32, action: Action) -> Option<Self> {
         let mut gutter_click = None;
         let click = match action {
             Action::Click {
@@ -694,7 +700,7 @@ impl Preview {
             clicked_tab,
             separator,
             hints,
-        } = focused_panel(&rows, click)?;
+        } = focused_panel(rows, click)?;
         if action == Action::Folder && hints.contains("f show in folder") {
             return None; // Keep Codex's own desktop portal when advertised.
         }
@@ -734,7 +740,7 @@ impl Preview {
     }
 
     pub(crate) fn initial_byte(&self) -> u8 {
-        if self.action == Action::Enter {
+        if self.action == Action::EditSelection {
             b'\r'
         } else {
             b'p'
@@ -773,7 +779,7 @@ impl Preview {
     }
 
     fn resume_frame(&self, rows: &[&str]) -> Resume {
-        if self.action == Action::Enter {
+        if self.action == Action::EditSelection {
             return if Chooser::focused(rows).is_some_and(|(choice, divider, header)| {
                 self.chooser.as_ref() == Some(&choice)
                     && self.divider == divider
@@ -821,14 +827,14 @@ impl Preview {
         if !self.live(pid) {
             return Poll::Cancel;
         }
-        if self.action == Action::Enter {
+        if self.action == Action::EditSelection {
             // Wait for Codex to do the open. Never send p to a chooser,
             // composer, search field or unrelated panel after the Enter.
             let rows: Vec<_> = screen.lines().collect();
             if self.resume_frame(&rows) == Resume::Ready || Chooser::opening(&rows, self.divider) {
                 return Poll::Waiting;
             }
-            let Some(mut reader) = Self::begin(screen, pid, Action::Edit) else {
+            let Some(mut reader) = Self::begin_reader(&rows, pid, Action::Edit) else {
                 return Poll::Cancel;
             };
             if reader.foreground != self.foreground
@@ -903,7 +909,7 @@ fn path_view(rows: &[&str], divider: Option<usize>) -> Option<PathBuf> {
 
 fn target(path: PathBuf, action: Action, location: Option<&Location>) -> Option<Target> {
     if action.local_only()
-        || matches!(action, Action::Add | Action::Enter)
+        || matches!(action, Action::Add | Action::EditSelection)
         || !path.is_absolute()
         || !path.is_file()
     {
@@ -1016,7 +1022,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn enter_requires_a_focused_file_not_a_chat_or_a_preview() {
+    fn enter_is_native_and_only_lowercase_e_requests_an_edit() {
+        for key in ['\r', '\n', 'E'] {
+            assert_eq!(Action::key(key), None);
+        }
+        assert_eq!(Action::key('e'), Some(Action::Edit));
+    }
+
+    #[test]
+    fn editing_a_selection_requires_a_focused_file_not_a_chat_or_a_preview() {
         let mut rows = [
             "会话│                +  ›",
             "    │",
@@ -1034,7 +1048,7 @@ mod tests {
         assert!(choice.matches(Path::new("/work/src/文 档.rs")));
         assert!(!choice.matches(Path::new("/work/tests/文 档.rs")));
         assert!(!choice.matches(Path::new("/work/src/demo.rs")));
-        assert!(!Action::Enter.queueable());
+        assert!(!Action::EditSelection.queueable());
         assert!(focused_panel(&rows, None).is_none());
         for footer in [
             "    │ back · ^x s focus sidebar · open · path",

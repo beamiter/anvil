@@ -47,7 +47,7 @@ impl Preview {
 
     /// Read styles before the reversible path toggle replaces the source.
     pub(crate) fn capture(&mut self, style: impl Fn(usize, usize) -> Option<Style>) -> bool {
-        if self.action == Action::Enter {
+        if self.action == Action::EditSelection {
             let left = self.divider.map_or(1, |x| x + 2);
             // Codex uses a colored background or reverse video according to
             // the terminal theme. Verify the selected marker on the live grid.

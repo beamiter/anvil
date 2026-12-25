@@ -447,10 +447,9 @@ fn install<P: Pty>(
             }
             KeyPress | ButtonPress => {
                 clicks.reset();
-                key.filter(|_| plain).and_then(|k| match k.keyval() {
-                    gdk::Key::Return | gdk::Key::KP_Enter => Some(Action::Enter),
-                    key => key.to_unicode().and_then(Action::key),
-                })
+                key.filter(|_| plain)
+                    .and_then(|k| k.keyval().to_unicode())
+                    .and_then(Action::key)
             }
             _ => None,
         };
@@ -471,13 +470,9 @@ fn install<P: Pty>(
             let buffer = pane.screen().buffer();
             let footer = buffer.iter_at_line((buffer.line_count() - 8).max(0));
             if !footer.is_some_and(|start| {
-                buffer.text(&start, &buffer.end_iter(), false).contains(
-                    if action == Action::Enter {
-                        "enter open"
-                    } else {
-                        "c copy path"
-                    },
-                )
+                let hints = buffer.text(&start, &buffer.end_iter(), false);
+                hints.contains("c copy path")
+                    || (action == Action::Edit && hints.contains("enter open"))
             }) {
                 return glib::Propagation::Proceed;
             }
