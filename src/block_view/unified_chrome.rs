@@ -1227,8 +1227,20 @@ fn rounded_rect_path(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, r
     cr.new_sub_path();
     cr.arc(right - r, y + r, r, -std::f64::consts::FRAC_PI_2, 0.0);
     cr.arc(right - r, bottom - r, r, 0.0, std::f64::consts::FRAC_PI_2);
-    cr.arc(x + r, bottom - r, r, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
-    cr.arc(x + r, y + r, r, std::f64::consts::PI, 3.0 * std::f64::consts::FRAC_PI_2);
+    cr.arc(
+        x + r,
+        bottom - r,
+        r,
+        std::f64::consts::FRAC_PI_2,
+        std::f64::consts::PI,
+    );
+    cr.arc(
+        x + r,
+        y + r,
+        r,
+        std::f64::consts::PI,
+        3.0 * std::f64::consts::FRAC_PI_2,
+    );
     cr.close_path();
 }
 
@@ -1900,7 +1912,12 @@ impl UnifiedChrome {
                             f64::from(wash.blue()),
                             alpha,
                         );
-                        cr.rectangle(x_gutter, row_y, (f64::from(width) - x_gutter).max(0.0), ch + 0.5);
+                        cr.rectangle(
+                            x_gutter,
+                            row_y,
+                            (f64::from(width) - x_gutter).max(0.0),
+                            ch + 0.5,
+                        );
                         let _ = cr.fill();
                     }
                     cr.set_source_rgba(

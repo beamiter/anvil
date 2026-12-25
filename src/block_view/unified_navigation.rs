@@ -555,9 +555,8 @@ impl NavigationBar {
                 None
             });
             let total = summary.count;
-            summary.selected = selected.map(|(index, record)| {
-                format_selected_command_summary(record, index, total)
-            });
+            summary.selected = selected
+                .map(|(index, record)| format_selected_command_summary(record, index, total));
             summary.copyable = selected.is_some_and(|(_, record)| {
                 command_is_copyable(
                     &record.cmd,
@@ -599,8 +598,10 @@ impl NavigationBar {
             Some(map) => tooltip_with_shortcut(base, Some(&map.borrow()), action),
             None => default_shortcut_tooltip(base, action),
         };
-        self.previous
-            .set_tooltip_text(Some(&format_tip("Previous command", Action::PreviousCommand)));
+        self.previous.set_tooltip_text(Some(&format_tip(
+            "Previous command",
+            Action::PreviousCommand,
+        )));
         self.next
             .set_tooltip_text(Some(&format_tip("Next command", Action::NextCommand)));
         self.find.set_tooltip_text(Some(&format_tip(
