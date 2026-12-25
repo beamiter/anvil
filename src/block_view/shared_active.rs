@@ -135,7 +135,11 @@ impl SharedActiveTerminal {
             TerminalProfile::Embedded,
             links.admit,
         )?;
-        let theme = SharedTerminal::theme(config);
+        let theme = if config.terminal_mode.is_unified() {
+            SharedTerminal::shell_theme(config)
+        } else {
+            SharedTerminal::theme(config)
+        };
         let (widget, terminal) = EmbeddedTerminal::attach(
             runtime.handle(),
             theme.clone(),
@@ -365,7 +369,11 @@ impl SharedActiveTerminal {
     }
 
     pub(super) fn update_theme(&self, config: &Config, scale: f64) {
-        let theme = SharedTerminal::theme_at_scale(config, scale);
+        let theme = if self.transcript.is_some() {
+            SharedTerminal::shell_theme_at_scale(config, scale)
+        } else {
+            SharedTerminal::theme_at_scale(config, scale)
+        };
         self.space_layout.set_font_description(Some(&theme.font));
         self.terminal.pane().set_theme(theme);
         #[cfg(target_os = "linux")]

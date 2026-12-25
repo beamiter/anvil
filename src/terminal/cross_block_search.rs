@@ -672,6 +672,7 @@ pub(super) fn toggle(
         .content_width(720)
         .content_height(520)
         .build();
+    dialog.add_css_class("workspace-dialog");
 
     let header_bar = adw::HeaderBar::new();
     let regex_toggle = gtk::ToggleButton::builder()

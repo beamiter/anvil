@@ -179,6 +179,13 @@ fn previous_run_ids(
     Ok([previous.id, current.id])
 }
 
+pub(super) fn has_comparable_previous_run(
+    records: &std::collections::VecDeque<super::CompletedCommandRecord>,
+    id: u64,
+) -> bool {
+    previous_run_ids(records, id).is_ok()
+}
+
 /// The caller supplies exact IDs, never a row index or newest-record fallback.
 pub(super) fn show<'a>(
     parent: &gtk::Widget,
@@ -194,6 +201,7 @@ pub(super) fn show<'a>(
         .content_width(900)
         .content_height(640)
         .build();
+    dialog.add_css_class("workspace-dialog");
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&adw::HeaderBar::new());
     let body = gtk::Box::new(gtk::Orientation::Vertical, 8);

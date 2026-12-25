@@ -2155,6 +2155,11 @@ impl Chrome {
         } else {
             self.center.remove_css_class("block-workspace");
         }
+        if mode == TerminalMode::Unified {
+            self.center.add_css_class("unified-workspace");
+        } else {
+            self.center.remove_css_class("unified-workspace");
+        }
         // Block and Chat own their real per-pane input dock; the outer shelf
         // is only for the traditional native terminal presentation.
         self.block_shelf.set_visible(

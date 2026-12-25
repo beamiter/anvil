@@ -939,6 +939,9 @@ impl Component for BlockTerminal {
                         crate::keybindings::Action::CopyCurrentCommand => {
                             sender.input(VteInput::CopyCurrentCommand)
                         }
+                        crate::keybindings::Action::CompareCommandOutput => {
+                            sender.input(VteInput::CompareCommandOutput)
+                        }
                         crate::keybindings::Action::CrossBlockSearch => {
                             sender.input(VteInput::CrossBlockSearch)
                         }
@@ -1092,7 +1095,7 @@ impl Component for BlockTerminal {
                     });
                 } else if view.is_unified() {
                     let _ = sender.output(VteOutput::Notice(
-                        "Use the shell's clear command in Block mode.".to_string(),
+                        "Use the shell's clear command in Unified mode.".to_string(),
                     ));
                 }
             }
@@ -1117,7 +1120,7 @@ impl Component for BlockTerminal {
                     });
                 } else if view.is_unified() {
                     let _ = sender.output(VteOutput::Notice(
-                        "Block mode has no command cards to delete.".to_string(),
+                        "Unified mode has no command cards to delete.".to_string(),
                     ));
                 } else {
                     let _ = sender.output(VteOutput::Notice(

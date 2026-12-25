@@ -144,6 +144,69 @@ fn command_is_copyable(command: &str, truncated: bool) -> bool {
             == command
 }
 
+fn format_selected_command_summary(
+    record: &super::CompletedCommandRecord,
+    position: usize,
+    total: usize,
+) -> String {
+    let outcome = if record.is_background {
+        Some("background".to_string())
+    } else {
+        match record.exit_code {
+            Some(0) => Some("✓".to_string()),
+            Some(code) => Some(format!("exit {code}")),
+            None => None,
+        }
+    };
+    let duration = record
+        .duration_ms
+        .map(super::unified_chrome::format_block_duration);
+    let preview = command_preview(&record.cmd);
+    let mut parts = Vec::with_capacity(4);
+    if total > 0 && position > 0 {
+        parts.push(format!("{position}/{total}"));
+    } else {
+        parts.push(format!("#{}", record.id));
+    }
+    if let Some(outcome) = outcome {
+        parts.push(outcome);
+    }
+    if let Some(duration) = duration {
+        parts.push(duration);
+    }
+    if !preview.is_empty() {
+        parts.push(preview);
+    }
+    parts.join(" · ")
+}
+
+fn should_stack_navigation_row(allocated_width: i32, inline_width: i32) -> bool {
+    allocated_width > 0 && allocated_width < inline_width
+}
+
+fn tooltip_with_shortcut(
+    base: &str,
+    map: Option<&crate::keybindings::KeybindingMap>,
+    action: Action,
+) -> String {
+    let shortcut = map
+        .map(|map| map.menu_binding_display(&action))
+        .unwrap_or_default();
+    if shortcut.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base} ({shortcut})")
+    }
+}
+
+fn default_shortcut_tooltip(base: &str, action: Action) -> String {
+    thread_local! {
+        static DEFAULTS: crate::keybindings::KeybindingMap =
+            crate::keybindings::KeybindingMap::from_defaults();
+    }
+    DEFAULTS.with(|map| tooltip_with_shortcut(base, Some(map), action))
+}
+
 type Refresh = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 type RecordSetStamp = (usize, Option<u64>, Option<u64>);
 
@@ -154,6 +217,7 @@ struct Summary {
     selected_id: Option<u64>,
     selected: Option<String>,
     copyable: bool,
+    comparable: bool,
 }
 
 #[derive(Clone)]
@@ -173,6 +237,7 @@ pub(super) struct NavigationBar {
     pub(super) live: gtk::Button,
     text_labels: Vec<gtk::Label>,
     width: Rc<Cell<i32>>,
+    split: Rc<Cell<bool>>,
     suspended: Rc<Cell<bool>>,
     programmatic: Rc<Cell<u32>>,
     refresh: Refresh,
@@ -190,14 +255,15 @@ impl Drop for NavigationGuard {
 
 impl NavigationBar {
     pub(super) fn new() -> Self {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         row.add_css_class("unified-navigation");
         row.set_accessible_role(gtk::AccessibleRole::Toolbar);
         row.update_property(&[gtk::accessible::Property::Label(
             "Unified terminal navigation",
         )]);
-        let summary_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        let summary_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         summary_row.set_hexpand(true);
+        summary_row.set_valign(gtk::Align::Center);
         row.append(&summary_row);
         let status = gtk::Label::new(Some("Live"));
         status.add_css_class("unified-navigation-status");
@@ -217,25 +283,23 @@ impl NavigationBar {
         command.set_xalign(0.0);
         summary_row.append(&command);
 
-        // The buttons can wrap into a narrow split without asking GTK to
-        // allocate a pane wider than its divider slot.
+        // Allow buttons to size to their natural width and wrap cleanly in both
+        // narrow single panes and narrow splits without widening the terminal.
         let controls = gtk::FlowBox::new();
         controls.set_accessible_role(gtk::AccessibleRole::Group);
         controls.set_selection_mode(gtk::SelectionMode::None);
         controls.set_activate_on_single_click(false);
         controls.set_focusable(false);
-        // On GTK 4.14 a non-homogeneous FlowBox can allocate invalid
-        // column widths as labels disappear during a resize. Equal slots
-        // also keep the icon targets aligned across rows in narrow splits.
-        controls.set_homogeneous(true);
-        controls.set_min_children_per_line(7);
+        controls.set_homogeneous(false);
+        controls.set_min_children_per_line(1);
         controls.set_max_children_per_line(7);
         controls.set_column_spacing(4);
         controls.set_row_spacing(2);
         controls.set_halign(gtk::Align::End);
+        controls.set_valign(gtk::Align::Center);
         row.append(&controls);
         let mut text_labels = Vec::new();
-        let mut button = |icon, text: &'static str, tooltip| {
+        let mut button = |icon, text: &'static str, tooltip: &str| {
             let button = gtk::Button::new();
             button.add_css_class("flat");
             button.set_focusable(true);
@@ -243,6 +307,8 @@ impl NavigationBar {
             button.set_tooltip_text(Some(tooltip));
             button.update_property(&[gtk::accessible::Property::Label(tooltip)]);
             let contents = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            contents.set_halign(gtk::Align::Center);
+            contents.set_valign(gtk::Align::Center);
             contents.append(&gtk::Image::from_icon_name(icon));
             if !text.is_empty() {
                 let label = gtk::Label::new(Some(text));
@@ -263,21 +329,48 @@ impl NavigationBar {
             controls.append(&item);
             button
         };
-        let previous = button("go-up-symbolic", "", "Previous command");
-        let next = button("go-down-symbolic", "", "Next command");
-        let find = button("edit-find-symbolic", "Find", "Find text in this terminal");
+        let previous = button(
+            "go-up-symbolic",
+            "",
+            &default_shortcut_tooltip("Previous command", Action::PreviousCommand),
+        );
+        let next = button(
+            "go-down-symbolic",
+            "",
+            &default_shortcut_tooltip("Next command", Action::NextCommand),
+        );
+        let find = button(
+            "edit-find-symbolic",
+            "Find",
+            &default_shortcut_tooltip("Find text in this terminal", Action::ToggleSearch),
+        );
         let browse = button(
             "view-list-symbolic",
             "Browse",
-            "Browse completed commands in this terminal",
+            &default_shortcut_tooltip(
+                "Browse completed commands in this terminal",
+                Action::CrossBlockSearch,
+            ),
         );
-        let copy = button("edit-copy-symbolic", "", "Copy the current command");
+        let copy = button(
+            "edit-copy-symbolic",
+            "",
+            &default_shortcut_tooltip("Copy the current command", Action::CopyCurrentCommand),
+        );
         let compare = button(
             "view-dual-symbolic",
             "",
-            "Compare output with the previous run of this command in the same folder",
+            &default_shortcut_tooltip(
+                "Compare output with the previous run of this command in the same folder",
+                Action::CompareCommandOutput,
+            ),
         );
-        let live = button("go-bottom-symbolic", "Live", "Return to live input");
+        let live = button(
+            "go-bottom-symbolic",
+            "Live",
+            &default_shortcut_tooltip("Return to live input", Action::ReturnToLive),
+        );
+        live.add_css_class("unified-navigation-live");
         let root = gtk::Overlay::new();
         root.set_child(Some(&row));
         root.set_vexpand(false);
@@ -316,6 +409,7 @@ impl NavigationBar {
             live,
             text_labels,
             width,
+            split: Rc::new(Cell::new(false)),
             refresh,
             suspended: Rc::new(Cell::new(false)),
             programmatic: Rc::new(Cell::new(0)),
@@ -356,7 +450,8 @@ impl NavigationBar {
         }
         let position = view.unified_position();
         let reading = position.is_some_and(|position| position.reading);
-        let compact = self.width.get() < 640;
+        let allocated_width = self.width.get();
+        let compact = allocated_width < 640;
         for label in &self.text_labels {
             label.set_visible(!compact);
         }
@@ -364,14 +459,19 @@ impl NavigationBar {
         let inline_width = self.summary_row.measure(horizontal, -1).0
             + self.controls.measure(horizontal, -1).1
             + self.row.spacing();
-        self.row.set_orientation(
-            if self.controls.min_children_per_line() == 1 && self.row.width() < inline_width {
-                gtk::Orientation::Vertical
-            } else {
-                horizontal
-            },
-        );
+        let stacked = should_stack_navigation_row(allocated_width, inline_width);
+        self.row.set_orientation(if stacked {
+            gtk::Orientation::Vertical
+        } else {
+            horizontal
+        });
+        self.controls.set_halign(if stacked {
+            gtk::Align::Start
+        } else {
+            gtk::Align::End
+        });
         let unread = view.unread_count.get();
+        let has_unread = reading && unread > 0;
         let status = if reading {
             if unread > 0 {
                 let count = if unread > 99 {
@@ -399,6 +499,13 @@ impl NavigationBar {
             self.status.add_css_class("reading");
         } else {
             self.status.remove_css_class("reading");
+        }
+        if has_unread {
+            self.status.add_css_class("has-unread");
+            self.live.add_css_class("has-unread");
+        } else {
+            self.status.remove_css_class("has-unread");
+            self.live.remove_css_class("has-unread");
         }
         self.status.set_tooltip_text(Some(&position.map_or_else(
             || "Waiting for terminal geometry".to_string(),
@@ -435,22 +542,33 @@ impl NavigationBar {
         if records_changed || summary.selected_id != selected_id {
             summary.selected_id = selected_id;
             let selected = selected_id.and_then(|id| {
-                zones
-                    .records
-                    .iter()
-                    .rev()
-                    .find(|record| record.id == id && navigable_record(record))
+                let mut navigable_index = 0usize;
+                for record in &zones.records {
+                    if !navigable_record(record) {
+                        continue;
+                    }
+                    navigable_index += 1;
+                    if record.id == id {
+                        return Some((navigable_index, record));
+                    }
+                }
+                None
             });
-            summary.selected =
-                selected.map(|record| format!("#{} · {}", record.id, command_preview(&record.cmd)));
-            summary.copyable = selected.is_some_and(|record| {
+            let total = summary.count;
+            summary.selected = selected.map(|(index, record)| {
+                format_selected_command_summary(record, index, total)
+            });
+            summary.copyable = selected.is_some_and(|(_, record)| {
                 command_is_copyable(
                     &record.cmd,
                     record.command_source == super::CommandTextSource::ScreenAfterTruncation,
                 )
             });
+            summary.comparable = selected.is_some_and(|(_, record)| {
+                super::output_compare::has_comparable_previous_run(&zones.records, record.id)
+            });
             if selected_id.is_some() && selected.is_none() {
-                view.navigated_record_id.set(None);
+                view.set_navigated_record_id(None);
             }
         }
         self.previous.set_sensitive(summary.count > 0);
@@ -460,6 +578,11 @@ impl NavigationBar {
             .set_sensitive(reading || summary.selected.is_some());
         self.copy.set_sensitive(summary.copyable);
         self.compare.set_sensitive(summary.selected.is_some());
+        if summary.comparable {
+            self.compare.add_css_class("compare-ready");
+        } else {
+            self.compare.remove_css_class("compare-ready");
+        }
         let text = summary.selected.clone().unwrap_or_else(|| {
             if summary.count == 0 {
                 "Commands appear with shell integration".into()
@@ -471,18 +594,56 @@ impl NavigationBar {
         });
         self.command.set_text(&text);
         self.command.set_tooltip_text(Some(&text));
-        self.copy.set_tooltip_text(Some(if summary.copyable {
-            "Copy this recorded command without changing the terminal selection"
-        } else { "Choose a completed command with Previous, Next or Browse; incomplete command text cannot be copied here" }));
+        let keybindings_rc = view.menu_keybindings.borrow().clone();
+        let format_tip = |base: &str, action: Action| match keybindings_rc.as_ref() {
+            Some(map) => tooltip_with_shortcut(base, Some(&map.borrow()), action),
+            None => default_shortcut_tooltip(base, action),
+        };
+        self.previous
+            .set_tooltip_text(Some(&format_tip("Previous command", Action::PreviousCommand)));
+        self.next
+            .set_tooltip_text(Some(&format_tip("Next command", Action::NextCommand)));
+        self.find.set_tooltip_text(Some(&format_tip(
+            "Find text in this terminal",
+            Action::ToggleSearch,
+        )));
+        self.browse.set_tooltip_text(Some(&format_tip(
+            "Browse completed commands in this terminal",
+            Action::CrossBlockSearch,
+        )));
+        self.live.set_tooltip_text(Some(&format_tip(
+            if has_unread {
+                "Return to live input (new completed commands available)"
+            } else {
+                "Return to live input"
+            },
+            Action::ReturnToLive,
+        )));
+        self.copy.set_tooltip_text(Some(&format_tip(
+            if summary.copyable {
+                "Copy this recorded command without changing the terminal selection"
+            } else {
+                "Choose a completed command with Previous, Next or Browse; incomplete command text cannot be copied here"
+            },
+            Action::CopyCurrentCommand,
+        )));
+        self.compare.set_tooltip_text(Some(&format_tip(
+            if summary.comparable {
+                "Compare output with the previous run of this command in the same folder"
+            } else if summary.selected.is_some() {
+                "Compare output with the previous run (no earlier matching run in this folder yet)"
+            } else {
+                "Choose a completed command with Previous, Next or Browse to compare output"
+            },
+            Action::CompareCommandOutput,
+        )));
     }
 }
 
 impl TermView {
     pub(crate) fn set_unified_navigation_split(&self, split: bool) {
         if let Some(bar) = &self.unified_navigation {
-            let min_per_line = if split { 1 } else { 7 };
-            if bar.controls.min_children_per_line() != min_per_line {
-                bar.controls.set_min_children_per_line(min_per_line);
+            if bar.split.replace(split) != split {
                 bar.request_refresh();
             }
         }
@@ -493,7 +654,8 @@ impl TermView {
     /// on manual adjustment movement, so Copy never names an unrelated row.
     pub(crate) fn clear_unified_navigation_cursor(&self) {
         if let Some(bar) = &self.unified_navigation {
-            if self.navigated_record_id.take().is_some() {
+            if self.navigated_record_id.get().is_some() {
+                self.set_navigated_record_id(None);
                 bar.request_refresh();
             }
         }
@@ -540,7 +702,7 @@ impl TermView {
                         .as_ref()
                         .is_some_and(|bar| bar.programmatic.get() == 0)
                 {
-                    view.navigated_record_id.set(None);
+                    view.set_navigated_record_id(None);
                 }
                 view.sync_unified_scroll_state();
             });
@@ -624,7 +786,7 @@ impl TermView {
             adjustment
                 .set_value((adjustment.upper() - adjustment.page_size()).max(adjustment.lower()));
         }
-        self.navigated_record_id.set(None);
+        self.set_navigated_record_id(None);
         self.user_scrolled_up.set(false);
         self.unread_count.set(0);
         self.jump_fab.set_visible(false);
@@ -673,7 +835,7 @@ impl TermView {
             Step::Empty => Err("No completed commands yet. Browse becomes useful after shell integration records a command."),
             Step::Oldest => Err("Already at the oldest retained command."),
             Step::Stale => {
-                self.navigated_record_id.set(None);
+                self.set_navigated_record_id(None);
                 bar.request_refresh();
                 Err("That command is no longer retained. Choose another command in Browse.")
             }

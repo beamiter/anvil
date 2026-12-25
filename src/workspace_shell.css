@@ -197,9 +197,9 @@ window.anvil-font-sync,window.anvil-font-sync decoration { padding:0; margin:0; 
 .shell-block-composer { min-height:61px; padding:10px 11px 7px; }
 .workspace-navigation-footer { background:#162133; border-top:1px solid #2a384d; padding:11px 14px 6px; }
 .workspace-navigation-footer label { font-family:"DejaVu Sans",sans-serif; font-size:8px; color:#8798b4; }
-.workspace-center .unified-navigation { min-height:28px; padding:0 8px; }
-.workspace-center .unified-navigation label,.workspace-center .unified-navigation button label { font-family:"DejaVu Sans",sans-serif; font-size:10px; }
-.workspace-center .unified-navigation button { min-height:24px; padding:0 4px; }
+.workspace-center .unified-navigation { min-height:30px; padding:2px 10px; }
+.workspace-center .unified-navigation label:not(.unified-navigation-command),.workspace-center .unified-navigation button label { font-family:"DejaVu Sans",sans-serif; font-size:11px; }
+.workspace-center .unified-navigation button { min-height:24px; padding:0 6px; }
 
 .workspace-center .chat-composer { min-height:64px; padding:8px 10px; }
 .shell-block-composer { min-height:61px; padding:10px 11px 7px; }
@@ -1301,3 +1301,62 @@ popover.entry-wallpapers > contents {
     border-radius: 8px;
     box-shadow: none;
 }
+
+/* Unified workspace: continuous full-bleed dark terminal canvas with dark
+   chrome, dark Find bar, and dark toolbar cohesion matching Block mode. */
+.workspace-center.unified-workspace { background:#091323; color:#d5deec; }
+.unified-workspace .workspace-canvas-header { background:#141f30; color:#e6edf7; border-color:#293c57; }
+.unified-workspace .workspace-canvas-header label { color:#d5deec; }
+.unified-workspace .workspace-canvas-header .shell-canvas-subtitle { color:#91a4bf; }
+.unified-workspace .workspace-canvas-header button { color:#91a4bf; }
+.unified-workspace .workspace-canvas-header button:hover { background:#1d304d; color:#e5eefc; }
+.unified-workspace .workspace-canvas-header button:active { background:#263e63; color:#ffffff; }
+.unified-workspace .workspace-canvas-header button:focus-visible { outline:2px solid #4199ff; outline-offset:-2px; }
+.workspace-center .term-view-root.unified-terminal-canvas:not(.chat-mode) { margin:0; border:none; border-radius:0; outline:none; background:#091323; }
+.unified-terminal-canvas .block-scroll,
+.unified-terminal-canvas .block-list { background:#091323; }
+.unified-terminal-canvas .sticky-running-header { background:#172338; border:1px solid #293c57; color:#d5deec; }
+.unified-workspace .shell-block-composer { background:#172338; border-color:#293c57; color:#91a4bf; }
+.unified-workspace .shell-block-input-hint { color:#91a4bf; }
+.unified-workspace .shell-block-composer button { background:#16243a; border-color:#293c57; color:#91a4bf; }
+.unified-workspace .shell-block-composer button:disabled,
+.unified-workspace .shell-block-composer button:disabled * { background-image:none; filter:none; opacity:1; color:#91a4bf; }
+.unified-workspace .shell-block-composer .chat-controls button:not(.chat-send):not(.chat-stop) { background:#16243a; background-image:none; border-color:#293c57; color:#91a4bf; }
+.unified-workspace .shell-block-composer .chat-controls button.chat-send { background:#347df6; background-image:none; border-color:#347df6; color:#d5deec; }
+.unified-workspace .shell-block-composer .chat-controls button.chat-send:disabled,
+.unified-workspace .shell-block-composer .chat-controls button.chat-send:disabled * { background:#203650; border-color:#345171; color:#9badc7; opacity:1; }
+.unified-terminal-canvas scrollbar { background:transparent; }
+.unified-terminal-canvas scrollbar slider { min-width:6px; min-height:24px; border-radius:999px; background:rgba(145,164,191,0.26); transition:background-color 120ms ease; }
+.unified-terminal-canvas scrollbar slider:hover { background:rgba(145,164,191,0.48); }
+.unified-terminal-canvas scrollbar slider:active { background:rgba(92,126,240,0.72); }
+.workspace-center.unified-workspace searchbar > revealer > box {
+  background:#101c30;
+  border-bottom:1px solid #293c57;
+  color:#d5deec;
+}
+.workspace-center.unified-workspace searchbar searchentry {
+  background:#0a1322;
+  color:#d5deec;
+  caret-color:#d5deec;
+  border-color:#344864;
+}
+.workspace-center.unified-workspace searchbar searchentry:focus-within {
+  border-color:#4199ff;
+  box-shadow:0 0 0 2px rgba(65,153,255,0.22);
+}
+.workspace-center.unified-workspace searchbar button {
+  background:#17263d;
+  border-color:#344864;
+  color:#a8bad6;
+}
+.workspace-center.unified-workspace searchbar button:not(:disabled):hover {
+  background:#223656;
+  border-color:#4b6ca0;
+  color:#eef4ff;
+}
+.workspace-center.unified-workspace searchbar button:checked {
+  background:#283d6f;
+  border-color:#5c7ef0;
+  color:#ffffff;
+}
+

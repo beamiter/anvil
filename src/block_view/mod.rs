@@ -1884,6 +1884,27 @@ pub(crate) fn selected_recall_notice(result: SelectedRecall) -> Option<&'static 
     }
 }
 
+fn recall_command_text_at_prompt(
+    submission: &VerifiedSubmissionCtx,
+    command: &str,
+    bracketed_paste: bool,
+) -> SelectedRecall {
+    if command.is_empty() {
+        return SelectedRecall::Empty;
+    }
+    // Without bracketed paste, the generic recall encoder deliberately keeps
+    // only the first line. Never apply that fallback to a multi-card selection:
+    // silently dropping selected commands is worse than refusing the action.
+    if !selected_command_recall_is_lossless(command, bracketed_paste) {
+        return SelectedRecall::WouldDropLines;
+    }
+    if submission.try_recall_command(command, bracketed_paste) {
+        SelectedRecall::Recalled
+    } else {
+        SelectedRecall::NotAtPrompt
+    }
+}
+
 fn recall_selected_commands_at_prompt(
     submission: &VerifiedSubmissionCtx,
     finished: &[FinishedBlock],
@@ -1896,20 +1917,7 @@ fn recall_selected_commands_at_prompt(
             .map(|block| (block.id, block.cmd_text.as_str())),
         selected,
     );
-    if command.is_empty() {
-        return SelectedRecall::Empty;
-    }
-    // Without bracketed paste, the generic recall encoder deliberately keeps
-    // only the first line. Never apply that fallback to a multi-card selection:
-    // silently dropping selected commands is worse than refusing the action.
-    if !selected_command_recall_is_lossless(&command, bracketed_paste) {
-        return SelectedRecall::WouldDropLines;
-    }
-    if submission.try_recall_command(&command, bracketed_paste) {
-        SelectedRecall::Recalled
-    } else {
-        SelectedRecall::NotAtPrompt
-    }
+    recall_command_text_at_prompt(submission, &command, bracketed_paste)
 }
 
 fn selected_command_recall_is_lossless(command: &str, bracketed_paste: bool) -> bool {
@@ -4742,7 +4750,7 @@ pub struct TermView {
     /// `selected_block_id` — which only ever holds an id that passes the
     /// finished-block lookup — stays `None` for the pane's whole life. Holds
     /// the record this view last navigated to, so next/previous can advance.
-    navigated_record_id: Cell<Option<u64>>,
+    navigated_record_id: Rc<Cell<Option<u64>>>,
     selection_anchor_id: Rc<Cell<Option<u64>>>,
     bookmarks: Rc<BookmarkState>,
     /// Blocks removed by the most recent Clear Blocks, kept as data so an
@@ -5708,6 +5716,12 @@ trait RenderBackend {
     fn record_scroll_value(&self, _block_id: u64) -> Option<f64> {
         None
     }
+    /// Reveal the currently running command's prompt/start when the backend
+    /// owns multi-command scrollback (Unified). Returns `None` for per-command
+    /// live surfaces (Block mode) so Block keeps its own scroll behavior.
+    fn reveal_running_command(&self) -> Option<bool> {
+        None
+    }
     /// Resolve one result page without moving focus or scroll state. The
     /// default retains backend-specific lookup/proof semantics; mounted-card
     /// backends override it to avoid one document scan per candidate.
@@ -6277,6 +6291,19 @@ fn prune_retired_record_bookmarks(bookmarks: &BookmarkState, retired_record_ids:
     bookmarks.remove_ids(retired_record_ids.iter().copied());
 }
 
+fn record_unified_finalize_unread(
+    unread_count: &Cell<u32>,
+    is_background: bool,
+    user_scrolled_up: bool,
+) -> bool {
+    if !is_background && user_scrolled_up {
+        unread_count.set(unread_count.get().saturating_add(1));
+        true
+    } else {
+        false
+    }
+}
+
 /// TAIL cut of raw captured bytes. The cut may land inside an escape sequence
 /// whose introducer lies before it; resuming after that sequence keeps its
 /// parameter bytes from surfacing as literal text. UTF-8 continuation bytes at
@@ -6761,6 +6788,10 @@ struct UnifiedBackend {
     /// Probe/paint half of Unified zone chrome. Marker authority is separate
     /// from completed records so eviction cannot delete history metadata.
     chrome: unified_chrome::UnifiedChrome,
+    /// Currently open prompt/running zone id, used so clicking the sticky
+    /// running header in Unified reveals this command's start rather than the
+    /// top of the entire session scrollback.
+    active_zone_id: Cell<Option<u64>>,
     /// Shared with the engine so a replayed zone draws from the same id
     /// sequence a live one does; a persisted id is never reused.
     reserved_history_block_ids: Rc<RefCell<HashSet<u64>>>,
@@ -10922,6 +10953,7 @@ impl RenderBackend for UnifiedBackend {
     }
 
     fn begin_prompt_zone(&self, zone_id: u64) {
+        self.active_zone_id.set(Some(zone_id));
         match &self.surface {
             #[cfg(anvil_shared_terminal)]
             UnifiedSurface::Shared(terminal) => {
@@ -10974,6 +11006,9 @@ impl RenderBackend for UnifiedBackend {
     }
 
     fn close_prompt_zone(&self, zone_id: Option<u64>) {
+        if let Some(id) = zone_id {
+            self.active_zone_id.set(Some(id));
+        }
         match &self.surface {
             #[cfg(anvil_shared_terminal)]
             UnifiedSurface::Shared(terminal) => {
@@ -11010,6 +11045,7 @@ impl RenderBackend for UnifiedBackend {
     }
 
     fn hard_reset(&self) {
+        self.active_zone_id.set(None);
         #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
         if let Some(legacy) = self.legacy_surface_opt() {
             legacy.zone_marker.borrow_mut().close_zone(None);
@@ -11141,6 +11177,14 @@ impl RenderBackend for UnifiedBackend {
                 .chrome
                 .proven_zone_scroll_value(&self.legacy_surface().vte, block_id),
         }
+    }
+
+    fn reveal_running_command(&self) -> Option<bool> {
+        Some(
+            self.active_zone_id
+                .get()
+                .is_some_and(|zone_id| self.scroll_to_record(zone_id)),
+        )
     }
 
     fn completed_search_surfaces(
@@ -11410,6 +11454,9 @@ impl RenderBackend for UnifiedBackend {
                 is_background: record.is_background,
                 lifecycle_health: record.lifecycle_health(),
             });
+        if self.active_zone_id.get() == Some(record.id) {
+            self.active_zone_id.set(None);
+        }
         match &self.surface {
             #[cfg(anvil_shared_terminal)]
             UnifiedSurface::Shared(terminal) => {
@@ -11418,24 +11465,24 @@ impl RenderBackend for UnifiedBackend {
                 transcript.retire(&retired_record_ids);
             }
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
-            UnifiedSurface::Legacy(_) => {
-                log::debug!(
-                    "unified zone {} recorded: exit={:?} duration_ms={:?} background={} zones={}",
-                    record.id,
-                    record.exit_code,
-                    record.duration_ms,
-                    record.is_background,
-                    self.zones.borrow().records.len(),
-                );
-                self.kitty_assembler.borrow_mut().reset_in_flight();
-                self.kitty_pending_admission.borrow_mut().take();
-                if !record.is_background && self.user_scrolled_up.get() {
-                    self.unread_count
-                        .set(self.unread_count.get().saturating_add(1));
-                }
-                self.navigation.request_refresh();
-            }
+            UnifiedSurface::Legacy(_) => {}
         }
+        log::debug!(
+            "unified zone {} recorded: exit={:?} duration_ms={:?} background={} zones={}",
+            record.id,
+            record.exit_code,
+            record.duration_ms,
+            record.is_background,
+            self.zones.borrow().records.len(),
+        );
+        self.kitty_assembler.borrow_mut().reset_in_flight();
+        self.kitty_pending_admission.borrow_mut().take();
+        record_unified_finalize_unread(
+            &self.unread_count,
+            record.is_background,
+            self.user_scrolled_up.get(),
+        );
+        self.navigation.request_refresh();
     }
 
     // The block chrome is permanently absent. The organism overlay still has
@@ -13439,11 +13486,23 @@ impl TermView {
     /// snapshotted into `ParserConfig` at pane construction and are NOT
     /// affected.
     pub(crate) fn reload_config(&self, config: &Config) {
+        let wallpaper_changed = {
+            let current = self.config.borrow();
+            current.workspace_wallpaper != config.workspace_wallpaper
+                || current.welcome_theme != config.welcome_theme
+        };
         self.block_onboarding
             .sync_workspace(config.welcome_theme, config.workspace_wallpaper);
         let density_changed = replace_runtime_config(&self.config, config);
         if density_changed {
             self.apply_block_density(config.block_compact);
+        }
+        #[cfg(anvil_shared_terminal)]
+        if wallpaper_changed {
+            if let Some(terminal) = self.active.borrow().shared_terminal() {
+                let pane_config = self.config.borrow();
+                terminal.update_theme(&pane_config, pane_config.default_font_scale);
+            }
         }
         // The live-card layout reads this from the ActiveBlock rather than the
         // shared config: it runs on the reader path, where a `borrow()` of the
@@ -13602,6 +13661,9 @@ impl TermView {
         }
         if *mode == crate::config::TerminalMode::Block {
             root.add_css_class("block-command-canvas");
+        } else if mode.is_unified() {
+            root.add_css_class("unified-terminal-canvas");
+            root.set_overflow(gtk::Overflow::Hidden);
         }
 
         // Block list inside a scrolled window
@@ -15017,6 +15079,8 @@ impl TermView {
         // also read by TermView (block rebuilds) and cleared by it (theme
         // switch), so the cell is created here and shared with ReaderCtx.
         let dynamic_colors: DynamicColorsRc = Rc::new(Cell::new(DynamicColors::default()));
+        let render_backend_for_sticky: Rc<RefCell<Option<std::rc::Weak<dyn RenderBackend>>>> =
+            Rc::new(RefCell::new(None));
         // A finished-block sticky header behaves like Warp's: click it to return
         // to the command at the top of the oversized block.
         {
@@ -15024,6 +15088,7 @@ impl TermView {
             let finished = finished_blocks_rc.clone();
             let scroll = block_scroll.clone();
             let active_for_jump = Rc::downgrade(&active);
+            let backend_for_jump = render_backend_for_sticky.clone();
             let state_for_jump = bstate.clone();
             let click = gtk::GestureClick::new();
             click.set_button(1);
@@ -15036,6 +15101,15 @@ impl TermView {
                     // as a retained block. Bounds are relative to the viewport.
                     if state_for_jump.get() != BlockState::CollectingOutput {
                         return;
+                    }
+                    if let Some(backend) = backend_for_jump
+                        .borrow()
+                        .as_ref()
+                        .and_then(std::rc::Weak::upgrade)
+                    {
+                        if backend.reveal_running_command().is_some() {
+                            return;
+                        }
                     }
                     let Some(active) = active_for_jump.upgrade() else {
                         return;
@@ -15090,6 +15164,7 @@ impl TermView {
         let selected_block_ids: SelectedBlockIds =
             Rc::new(RefCell::new(std::collections::HashSet::new()));
         let selected_block_id: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
+        let navigated_record_id: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
         let selection_anchor_id: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
         // Completed-record bookmarks are pane-local runtime state. They remain
         // outside both persisted history formats (Block rkyv and Unified zone
@@ -15389,6 +15464,8 @@ impl TermView {
                             &active_rc.borrow().unified_chrome_surface,
                             Rc::new(RefCell::new(unified_chrome::ZoneChromeAuthority::new(None))),
                             config_for_cb.clone(),
+                            navigated_record_id.clone(),
+                            block_bookmarks.clone(),
                             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
                             retained_floor_observer.clone(),
                             terminal,
@@ -15406,6 +15483,8 @@ impl TermView {
                                 nonce,
                             ))),
                             config_for_cb.clone(),
+                            navigated_record_id.clone(),
+                            block_bookmarks.clone(),
                             retained_floor_observer.clone(),
                             #[cfg(anvil_shared_terminal)]
                             None,
@@ -15456,6 +15535,7 @@ impl TermView {
                     bookmarks: block_bookmarks.clone(),
                     find_state_for_cb: find_state.clone(),
                     chrome,
+                    active_zone_id: Cell::new(None),
                     reserved_history_block_ids: reserved_history_block_ids.clone(),
                     kitty_assembler: RefCell::new(kitty_graphics::Assembler::new()),
                     kitty_pending_admission: RefCell::new(None),
@@ -15512,6 +15592,7 @@ impl TermView {
                     cross_selection_slot: cross_selection_slot.clone(),
                 })
             };
+            *render_backend_for_sticky.borrow_mut() = Some(Rc::downgrade(&backend));
             *render_backend_slot.borrow_mut() = Some(backend.clone());
             _ordered_reader = ReaderCtx {
                 #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
@@ -17197,7 +17278,7 @@ impl TermView {
             visible_indices,
             selected_block_ids,
             selected_block_id,
-            navigated_record_id: Cell::new(None),
+            navigated_record_id,
             selection_anchor_id,
             bookmarks: block_bookmarks,
             cleared_stash: RefCell::new(Vec::new()),
@@ -18613,6 +18694,30 @@ impl TermView {
         if self.fullscreen.get() {
             return Some("Exit the fullscreen program before reinputting commands.");
         }
+        if !self.render_backend.supports_block_mutation() {
+            let Some(id) = self.navigated_record_id.get() else {
+                return Some("Choose a command with Previous, Next or Browse first.");
+            };
+            let command = {
+                let records = self.render_backend.records();
+                let BackendRecords::Metadata(store) = &records else {
+                    return Some("Choose a command with Previous, Next or Browse first.");
+                };
+                match unified_reinput_command(&store.records, id) {
+                    Ok(cmd) => cmd.to_string(),
+                    Err(notice) => return Some(notice),
+                }
+            };
+            let recalled = recall_command_text_at_prompt(
+                &self.verified_submission,
+                &command,
+                self.bracketed_paste.get(),
+            );
+            if recalled == SelectedRecall::Recalled {
+                let _ = self.return_to_live();
+            }
+            return selected_recall_notice(recalled);
+        }
         let finished = self.finished_blocks.borrow();
         if self.selected_block_ids.borrow().len() > 1 {
             if let Some(card) = finished
@@ -19275,6 +19380,12 @@ impl TermView {
         self.navigate_to_record_id(record_id, false)
     }
 
+    pub(super) fn set_navigated_record_id(&self, id: Option<u64>) {
+        if self.navigated_record_id.replace(id) != id {
+            self.active.borrow().unified_chrome_surface.queue_draw();
+        }
+    }
+
     /// Read the pane-local bookmark model, independent of whether this backend
     /// represents the record as a Block card or Unified metadata.
     pub(crate) fn is_record_bookmarked(&self, record_id: u64) -> bool {
@@ -19300,6 +19411,7 @@ impl TermView {
         {
             set_finished_block_bookmarked(block, authoritative);
         }
+        self.active.borrow().unified_chrome_surface.queue_draw();
         Some(authoritative)
     }
 
@@ -19317,19 +19429,21 @@ impl TermView {
         {
             set_finished_block_bookmarked(block, authoritative);
         }
+        self.active.borrow().unified_chrome_surface.queue_draw();
         Some(authoritative)
     }
 
     pub fn apply_pinned_filter(&self) {
-        let finished = self.finished_blocks.borrow();
         let bookmarks = self.bookmarks.snapshot();
-        if let Some((idx, _)) = finished
-            .iter()
-            .enumerate()
-            .find(|(_, block)| bookmarks.contains(&block.id))
-        {
-            drop(finished);
-            self.scroll_to_block(idx);
+        let first_pinned = {
+            let records = self.render_backend.records();
+            records
+                .iter()
+                .map(|record| record.id())
+                .find(|id| bookmarks.contains(id))
+        };
+        if let Some(record_id) = first_pinned {
+            let _ = self.navigate_to_record_id(record_id, false);
         }
     }
 
@@ -19338,17 +19452,31 @@ impl TermView {
     }
 
     pub fn jump_to_pinned(&self, direction: i32) -> RecordNavigationResult {
-        let marked: Vec<usize> = {
-            let finished = self.finished_blocks.borrow();
-            let bookmarks = self.bookmarks.snapshot();
-            finished
-                .iter()
-                .enumerate()
-                .filter(|(_, block)| bookmarks.contains(&block.id))
-                .map(|(idx, _)| idx)
-                .collect()
+        let record_ids = {
+            let records = self.render_backend.records();
+            records.iter().map(|record| record.id()).collect::<Vec<_>>()
         };
-        self.jump_to_marked_index(&marked, direction)
+        let bookmarks = self.bookmarks.snapshot();
+        let pinned: Vec<u64> = record_ids
+            .iter()
+            .copied()
+            .filter(|id| bookmarks.contains(id))
+            .collect();
+        if pinned.is_empty() {
+            return RecordNavigationResult::NoMatchingRecord;
+        }
+        let target = step_marked_record_ids(
+            &record_ids,
+            &pinned,
+            self.selected_block_id
+                .get()
+                .or_else(|| self.navigated_record_id.get()),
+            direction,
+        );
+        let Some(record_id) = target else {
+            return RecordNavigationResult::NoMatchingRecord;
+        };
+        self.navigate_to_record_id(record_id, false)
     }
 
     /// Jump to the previous / next failed (non-zero exit) block, wrapping to
@@ -19374,26 +19502,6 @@ impl TermView {
             return RecordNavigationResult::NoMatchingRecord;
         };
         self.navigate_to_record_id(record_id, false)
-    }
-
-    /// Shared stepping for pinned/failed navigation: `marked` is an ascending
-    /// index list into the finished blocks.
-    fn jump_to_marked_index(&self, marked: &[usize], direction: i32) -> RecordNavigationResult {
-        if marked.is_empty() {
-            return RecordNavigationResult::NoMatchingRecord;
-        }
-        let cur = self.selected_block_id.get().and_then(|id| {
-            self.finished_blocks
-                .borrow()
-                .iter()
-                .position(|block| block.id == id)
-        });
-        if let Some(idx) = step_marked_indices(marked, cur, direction) {
-            self.scroll_to_block(idx);
-            RecordNavigationResult::Navigated
-        } else {
-            RecordNavigationResult::NoMatchingRecord
-        }
     }
 
     /// Apply updated theme colors to the block widgets and the live VTE.
@@ -19494,6 +19602,7 @@ impl TermView {
             }
         }
         install_block_css(&config);
+        self.active.borrow().unified_chrome_surface.queue_draw();
     }
 
     /// Update font for VTE terminal and block view CSS.
@@ -19533,6 +19642,7 @@ impl TermView {
             terminal.update_theme(&config, config.default_font_scale);
         }
         install_block_css(&self.config.borrow());
+        self.active.borrow().unified_chrome_surface.queue_draw();
         (self.layout_active_surface)();
         let refit = self.layout_active_surface.clone();
         glib::idle_add_local_once(move || refit());
@@ -19574,6 +19684,7 @@ impl TermView {
         }
         // Regenerate CSS with updated font scale
         install_block_css(&self.config.borrow());
+        self.active.borrow().unified_chrome_surface.queue_draw();
         (self.layout_active_surface)();
         let refit = self.layout_active_surface.clone();
         glib::idle_add_local_once(move || refit());
@@ -19909,24 +20020,36 @@ impl TermView {
     /// a `cargo build` block doesn't blow the request budget. Returns `None`
     /// when no block is selected (Ctrl+Shift+Q from the live cell etc.).
     pub fn selected_block_context(&self, lines_per_side: usize) -> Option<crate::ai::BlockContext> {
-        let id = self.selected_block_id.get()?;
-        let finished = self.finished_blocks.borrow();
-        let block = finished.iter().find(|b| b.id == id)?;
-        let data = self.block_data.borrow();
-        let bd = data.iter().find(|b| b.id == id);
+        if let Some(id) = self.selected_block_id.get() {
+            let finished = self.finished_blocks.borrow();
+            let block = finished.iter().find(|b| b.id == id)?;
+            let data = self.block_data.borrow();
+            let bd = data.iter().find(|b| b.id == id);
 
-        let output =
-            block.with_stripped_output(|s| crate::ai::truncate_for_context(s, lines_per_side));
-        let truncated = output.contains("lines elided") || output.contains("bytes elided");
-        let (output, exit_code) =
-            shared_block_context_output(output, bd.and_then(|block| block.exit_code));
-        Some(crate::ai::BlockContext {
-            cmd: block.cmd_text.clone(),
-            output,
-            cwd: bd.and_then(|b| b.cwd.clone()),
-            exit_code,
-            truncated,
-        })
+            let output =
+                block.with_stripped_output(|s| crate::ai::truncate_for_context(s, lines_per_side));
+            let truncated = output.contains("lines elided") || output.contains("bytes elided");
+            let (output, exit_code) =
+                shared_block_context_output(output, bd.and_then(|block| block.exit_code));
+            return Some(crate::ai::BlockContext {
+                cmd: block.cmd_text.clone(),
+                output,
+                cwd: bd.and_then(|b| b.cwd.clone()),
+                exit_code,
+                truncated,
+            });
+        }
+        let id = self.navigated_record_id.get()?;
+        let records = self.render_backend.records();
+        let record = records.iter().find(|record| record.id() == id)?;
+        let BackendRecordRef::Metadata { record, snapshot } = record else {
+            return None;
+        };
+        Some(block_context_from_metadata_record(
+            record,
+            snapshot,
+            lines_per_side,
+        ))
     }
 
     /// Snapshot the selected finished block as agent-task evidence, preserving
@@ -19967,6 +20090,44 @@ impl TermView {
             started_at: to_time(bd.and_then(|b| b.start_time_ms)),
             finished_at: to_time(bd.and_then(|b| b.end_time_ms)),
         })
+    }
+}
+
+fn unified_reinput_command(
+    records: &VecDeque<CompletedCommandRecord>,
+    id: u64,
+) -> Result<&str, &'static str> {
+    let record = records
+        .iter()
+        .find(|record| record.id == id)
+        .ok_or("That command is no longer retained. Choose another command in Browse.")?;
+    if record.is_background
+        || record.cmd.trim().is_empty()
+        || record.cmd == UNAVAILABLE_COMMAND_PLACEHOLDER
+        || record.command_source == CommandTextSource::ScreenAfterTruncation
+    {
+        return Err("Complete command text is unavailable for this record.");
+    }
+    Ok(record.cmd.as_str())
+}
+
+fn block_context_from_metadata_record(
+    record: &CompletedCommandRecord,
+    snapshot: Option<&ZoneOutputSnapshot>,
+    lines_per_side: usize,
+) -> crate::ai::BlockContext {
+    let raw_output = snapshot.map_or("", |snap| snap.plain.as_str());
+    let output = crate::ai::truncate_for_context(raw_output, lines_per_side);
+    let truncated = snapshot.is_some_and(|snap| snap.truncated)
+        || output.contains("lines elided")
+        || output.contains("bytes elided");
+    let (output, exit_code) = shared_block_context_output(output, record.exit_code);
+    crate::ai::BlockContext {
+        cmd: record.cmd.clone(),
+        output,
+        cwd: record.cwd.clone(),
+        exit_code,
+        truncated,
     }
 }
 
@@ -32253,6 +32414,9 @@ mod incremental_find_tests;
 impl TermView {
     pub(crate) fn sync_welcome_shortcuts(&self, map: &crate::keybindings::KeybindingMap) {
         self.block_onboarding.sync_shortcuts(map);
+        if let Some(bar) = &self.unified_navigation {
+            bar.request_refresh();
+        }
     }
 
     /// Use the live dispatch map for the launcher and each rebuilt context menu.
@@ -32281,6 +32445,9 @@ impl TermView {
             self.block_onboarding.disable();
         }
         *self.menu_keybindings.borrow_mut() = Some(map);
+        if let Some(bar) = &self.unified_navigation {
+            bar.request_refresh();
+        }
     }
 }
 

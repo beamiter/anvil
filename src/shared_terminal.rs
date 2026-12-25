@@ -494,13 +494,17 @@ impl SharedTerminal {
         )
     }
 
-    fn shell_theme(config: &Config) -> Theme {
+    pub(crate) fn shell_theme(config: &Config) -> Theme {
+        Self::shell_theme_at_scale(config, config.default_font_scale)
+    }
+
+    pub(crate) fn shell_theme_at_scale(config: &Config, scale: f64) -> Theme {
         Theme {
             background: crate::block_view::WallpaperLayer::shell_background(
                 config.background,
                 config.workspace_wallpaper,
             ),
-            ..Self::theme(config)
+            ..Self::theme_at_scale(config, scale)
         }
     }
 

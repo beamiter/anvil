@@ -421,26 +421,27 @@ fn block_css(config: &Config) -> String {
             color: {dim_fg};
             background-color: {block_bg_hex};
             border-bottom: 1px solid rgba({fg_r},{fg_g},{fg_b},0.12);
-            padding: 3px 6px;
-            font-size: 0.85em;
+            padding: 3px 8px;
+            font-size: 0.90em;
         }}
         .unified-navigation flowboxchild {{
             padding: 0;
         }}
         .unified-navigation button {{
             color: {fg_hex};
-            min-width: 18px;
-            min-height: 22px;
-            padding: 3px 4px;
+            min-width: 24px;
+            min-height: 24px;
+            padding: 2px 6px;
             border-radius: 6px;
-            transition: background-color 110ms ease, color 110ms ease;
+            border: 1px solid transparent;
+            transition: background-color 110ms ease, color 110ms ease, border-color 110ms ease;
         }}
         .unified-navigation button:disabled {{
-            color: rgba({fg_r},{fg_g},{fg_b},0.30);
+            color: rgba({fg_r},{fg_g},{fg_b},0.32);
         }}
         .unified-navigation button:hover {{
             color: {fg_hex};
-            background-color: rgba({fg_r},{fg_g},{fg_b},0.10);
+            background-color: rgba({fg_r},{fg_g},{fg_b},0.11);
         }}
         .unified-navigation button:active {{
             background-color: rgba({fg_r},{fg_g},{fg_b},0.18);
@@ -449,17 +450,41 @@ fn block_css(config: &Config) -> String {
             outline: 2px solid {accent};
             outline-offset: -2px;
         }}
+        .unified-navigation button.unified-navigation-live.has-unread {{
+            color: {accent};
+            background-color: rgba({acc_r},{acc_g},{acc_b},0.16);
+            border-color: rgba({acc_r},{acc_g},{acc_b},0.42);
+            font-weight: 600;
+        }}
+        .unified-navigation button.unified-navigation-live.has-unread:hover {{
+            background-color: rgba({acc_r},{acc_g},{acc_b},0.26);
+        }}
+        .unified-navigation button.compare-ready:not(:disabled) {{
+            color: {accent};
+        }}
         .unified-navigation-status {{
             color: {ok_hex};
-            font-weight: bold;
-            padding: 0 5px;
+            background-color: rgba({ok_r},{ok_g},{ok_b},0.12);
+            border: 1px solid rgba({ok_r},{ok_g},{ok_b},0.24);
+            border-radius: 999px;
+            font-weight: 600;
+            padding: 1px 8px;
         }}
         .unified-navigation-status.reading {{
             color: {fg_hex};
+            background-color: rgba({fg_r},{fg_g},{fg_b},0.10);
+            border-color: rgba({fg_r},{fg_g},{fg_b},0.18);
+        }}
+        .unified-navigation-status.reading.has-unread {{
+            color: {accent};
+            background-color: rgba({acc_r},{acc_g},{acc_b},0.16);
+            border-color: rgba({acc_r},{acc_g},{acc_b},0.38);
         }}
         .unified-navigation-command {{
             font-family: {font_stack};
-            margin: 0 4px;
+            font-size: 0.96em;
+            color: {fg_hex};
+            margin: 0 6px;
         }}
         .block-onboarding {{
             background-color: #141f30;

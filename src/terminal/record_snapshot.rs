@@ -43,6 +43,7 @@ pub(super) fn present(
         .content_width(640)
         .content_height(480)
         .build();
+    dialog.add_css_class("workspace-dialog");
     let header_bar = adw::HeaderBar::new();
 
     let body = gtk::Box::new(gtk::Orientation::Vertical, 8);

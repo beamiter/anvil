@@ -7572,7 +7572,11 @@ impl ActiveBlock {
         };
         let live_scrollbar = gtk::Scrollbar::new(Orientation::Vertical, adjustment.as_ref());
         live_scrollbar.add_css_class("block-output-scrollbar");
-        live_scrollbar.set_tooltip_text(Some("Scroll within the running output"));
+        live_scrollbar.set_tooltip_text(Some(if config.terminal_mode.is_unified() {
+            "Scroll terminal history"
+        } else {
+            "Scroll within the running output"
+        }));
         live_scrollbar.set_halign(gtk::Align::End);
         live_scrollbar.set_visible(false);
         // Added last so it paints above the pass-through organism surface.

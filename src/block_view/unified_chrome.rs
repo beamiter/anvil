@@ -9,9 +9,7 @@
 
 use gtk::prelude::*;
 use relm4::gtk;
-#[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
-use std::cell::Cell;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
 use std::collections::BTreeMap;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -26,9 +24,10 @@ const URI_PREFIX: &str = "block://";
 #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
 const NONCE_HEX_LEN: usize = 32;
 #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
-const GUTTER_X: f64 = 3.0;
-const GUTTER_WIDTH: f64 = 2.0;
-const BADGE_PAD_X: f64 = 5.0;
+const GUTTER_X: f64 = 2.5;
+const GUTTER_WIDTH: f64 = 2.5;
+const SELECTED_GUTTER_WIDTH: f64 = 3.0;
+const BADGE_PAD_X: f64 = 7.0;
 const BADGE_PAD_Y: f64 = 2.0;
 #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
 const MAX_CACHED_HEADS: usize = 512;
@@ -149,6 +148,15 @@ impl ZoneChromeRecord {
         self.duration_ms.map_or(status.clone(), |duration| {
             format!("{status} · {}", format_block_duration(duration))
         })
+    }
+
+    fn badge_with_bookmark(&self, bookmarked: bool) -> String {
+        let base = self.badge();
+        if bookmarked {
+            format!("★ {base}")
+        } else {
+            base
+        }
     }
 }
 
@@ -1132,12 +1140,105 @@ struct BadgeLayout {
     columns: i64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ZoneVisualStyle {
+    rail_color: gtk::gdk::RGBA,
+    rail_alpha: f64,
+    rail_width: f64,
+    divider_color: gtk::gdk::RGBA,
+    divider_alpha: f64,
+    wash_color: Option<(gtk::gdk::RGBA, f64)>,
+    badge_color: gtk::gdk::RGBA,
+}
+
+fn zone_visual_style(
+    record: &ZoneChromeRecord,
+    completed: bool,
+    selected: bool,
+    colors: &ChromeColors,
+) -> ZoneVisualStyle {
+    let outcome_color = if !completed || record.is_background {
+        colors.info
+    } else {
+        match record.exit_code {
+            Some(0) => colors.success,
+            Some(code) if super::interrupt_signal(code).is_some() => colors.warning,
+            Some(_) => colors.error,
+            None => colors.muted,
+        }
+    };
+    let badge_color = if record.is_background {
+        colors.info
+    } else {
+        match record.exit_code {
+            Some(0) => colors.success,
+            Some(code) if super::interrupt_signal(code).is_some() => colors.warning,
+            Some(_) => colors.error,
+            None => colors.warning,
+        }
+    };
+    if selected {
+        return ZoneVisualStyle {
+            rail_color: colors.accent,
+            rail_alpha: 0.96,
+            rail_width: SELECTED_GUTTER_WIDTH,
+            divider_color: colors.accent,
+            divider_alpha: 0.62,
+            wash_color: Some((colors.info, 0.11)),
+            badge_color,
+        };
+    }
+    let rail_alpha = if !completed {
+        0.72
+    } else if record.is_background {
+        0.56
+    } else {
+        match record.exit_code {
+            Some(0) => 0.56,
+            Some(_) => 0.82,
+            None => 0.38,
+        }
+    };
+    let divider_alpha = if completed
+        && !record.is_background
+        && record
+            .exit_code
+            .is_some_and(|code| code != 0 && super::interrupt_signal(code).is_none())
+    {
+        0.34
+    } else {
+        0.22
+    };
+    ZoneVisualStyle {
+        rail_color: outcome_color,
+        rail_alpha,
+        rail_width: GUTTER_WIDTH,
+        divider_color: outcome_color,
+        divider_alpha,
+        wash_color: None,
+        badge_color,
+    }
+}
+
+fn rounded_rect_path(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, radius: f64) {
+    let r = radius.min(w * 0.5).min(h * 0.5).max(0.0);
+    let right = x + w;
+    let bottom = y + h;
+    cr.new_sub_path();
+    cr.arc(right - r, y + r, r, -std::f64::consts::FRAC_PI_2, 0.0);
+    cr.arc(right - r, bottom - r, r, 0.0, std::f64::consts::FRAC_PI_2);
+    cr.arc(x + r, bottom - r, r, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
+    cr.arc(x + r, y + r, r, std::f64::consts::PI, 3.0 * std::f64::consts::FRAC_PI_2);
+    cr.close_path();
+}
+
 fn paint_badge(
     cr: &gtk::cairo::Context,
     geometry: BadgeLayout,
     y: f64,
-    colors: &ChromeColors,
+    color: gtk::gdk::RGBA,
     record: &ZoneChromeRecord,
+    bookmarked: bool,
     blank_from: impl FnOnce(i64) -> bool,
 ) {
     let BadgeLayout {
@@ -1147,47 +1248,53 @@ fn paint_badge(
         cell_height,
         columns,
     } = geometry;
-    let badge = record.badge();
+    let badge = record.badge_with_bookmark(bookmarked);
     cr.select_font_face(
         "sans-serif",
         gtk::cairo::FontSlant::Normal,
         gtk::cairo::FontWeight::Bold,
     );
-    cr.set_font_size((cell_height * 0.62).clamp(8.0, 13.0));
+    cr.set_font_size((cell_height * 0.62).clamp(8.5, 13.0));
     let Ok(extents) = cr.text_extents(&badge) else {
         return;
     };
     let badge_width = extents.width() + BADGE_PAD_X * 2.0;
     let badge_height = (extents.height() + BADGE_PAD_Y * 2.0).min(cell_height - 1.0);
-    let badge_x = (f64::from(width) - badge_width - 6.0).max(content_x + cell_width);
+    let badge_x = (f64::from(width) - badge_width - 8.0).max(content_x + cell_width);
     let start_col = (((badge_x - content_x) / cell_width).floor() as i64).clamp(0, columns);
     if !blank_from(badge_blank_check_start_col(start_col)) {
         return;
     }
     let y = y + (cell_height - badge_height) / 2.0;
-    let color = if record.is_background {
-        colors.info
-    } else {
-        match record.exit_code {
-            Some(0) => colors.success,
-            Some(code) if super::interrupt_signal(code).is_some() => colors.muted,
-            Some(_) => colors.error,
-            None => colors.warning,
-        }
-    };
-    cr.set_source_rgba(
-        f64::from(color.red()),
-        f64::from(color.green()),
-        f64::from(color.blue()),
-        0.20,
+    let radius = (badge_height * 0.5).min(6.5);
+    rounded_rect_path(
+        cr,
+        badge_x + 0.5,
+        y + 0.5,
+        (badge_width - 1.0).max(0.0),
+        (badge_height - 1.0).max(0.0),
+        radius,
     );
-    cr.rectangle(badge_x, y, badge_width, badge_height);
-    let _ = cr.fill();
     cr.set_source_rgba(
         f64::from(color.red()),
         f64::from(color.green()),
         f64::from(color.blue()),
-        1.0,
+        0.16,
+    );
+    let _ = cr.fill_preserve();
+    cr.set_line_width(1.0);
+    cr.set_source_rgba(
+        f64::from(color.red()),
+        f64::from(color.green()),
+        f64::from(color.blue()),
+        0.44,
+    );
+    let _ = cr.stroke();
+    cr.set_source_rgba(
+        f64::from(color.red()),
+        f64::from(color.green()),
+        f64::from(color.blue()),
+        0.96,
     );
     cr.move_to(
         badge_x + BADGE_PAD_X - extents.x_bearing(),
@@ -1200,6 +1307,8 @@ fn paint_badge(
 pub(super) struct UnifiedChrome {
     surface: gtk::DrawingArea,
     authority: Rc<RefCell<ZoneChromeAuthority>>,
+    selected_record_id: Rc<Cell<Option<u64>>>,
+    bookmarks: Rc<super::BookmarkState>,
     #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
     projection: Rc<Cell<Option<ViewportProjection>>>,
     #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
@@ -1231,6 +1340,8 @@ impl UnifiedChrome {
         surface: &gtk::DrawingArea,
         authority: Rc<RefCell<ZoneChromeAuthority>>,
         config: Rc<RefCell<super::Config>>,
+        selected_record_id: Rc<Cell<Option<u64>>>,
+        bookmarks: Rc<super::BookmarkState>,
         #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
         retained_floor_observer: RetainedFloorObserver,
         shared: &Rc<super::SharedActiveTerminal>,
@@ -1246,6 +1357,8 @@ impl UnifiedChrome {
         let chrome = Self {
             surface: surface.clone(),
             authority: authority.clone(),
+            selected_record_id,
+            bookmarks,
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             projection: projection.clone(),
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
@@ -1262,11 +1375,14 @@ impl UnifiedChrome {
     }
 
     #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         terminal: Option<&Terminal>,
         surface: &gtk::DrawingArea,
         authority: Rc<RefCell<ZoneChromeAuthority>>,
         config: Rc<RefCell<super::Config>>,
+        selected_record_id: Rc<Cell<Option<u64>>>,
+        bookmarks: Rc<super::BookmarkState>,
         retained_floor_observer: RetainedFloorObserver,
         #[cfg(anvil_shared_terminal)] shared: Option<&Rc<super::SharedActiveTerminal>>,
     ) -> Self {
@@ -1277,6 +1393,8 @@ impl UnifiedChrome {
         let chrome = Self {
             surface: surface.clone(),
             authority: authority.clone(),
+            selected_record_id: selected_record_id.clone(),
+            bookmarks: bookmarks.clone(),
             projection: projection.clone(),
             calibration_anchor: calibration_anchor.clone(),
             row_epoch: row_epoch.clone(),
@@ -1292,6 +1410,8 @@ impl UnifiedChrome {
         let terminal_for_draw = terminal.clone();
         let authority_for_draw = authority.clone();
         let config_for_draw = config;
+        let selected_for_draw = selected_record_id;
+        let bookmarks_for_draw = bookmarks;
         let cache_for_draw = cache.clone();
         let projection_for_draw = projection.clone();
         let calibration_anchor_for_draw = calibration_anchor.clone();
@@ -1414,14 +1534,11 @@ impl UnifiedChrome {
             }
 
             let colors = ChromeColors::from_config(&config_for_draw.borrow());
-            let accent = colors.accent;
-            cr.set_source_rgba(
-                f64::from(accent.red()),
-                f64::from(accent.green()),
-                f64::from(accent.blue()),
-                0.72,
-            );
+            let selected_id = selected_for_draw.get();
             for line in &lines {
+                let Some(record) = authority.record(line.zone_id) else {
+                    continue;
+                };
                 let Some(adjustment_row) = line.absolute_row.checked_sub(projection.row_offset)
                 else {
                     continue;
@@ -1434,9 +1551,33 @@ impl UnifiedChrome {
                     continue;
                 };
                 let y = content_y + row_y;
-                cr.rectangle(content_x + GUTTER_X, y, GUTTER_WIDTH, cell_height + 0.5);
+                let completed = authority.is_completed(line.zone_id);
+                let selected = selected_id == Some(line.zone_id);
+                let style = zone_visual_style(record, completed, selected, &colors);
+                if let Some((wash, alpha)) = style.wash_color {
+                    cr.set_source_rgba(
+                        f64::from(wash.red()),
+                        f64::from(wash.green()),
+                        f64::from(wash.blue()),
+                        alpha,
+                    );
+                    cr.rectangle(
+                        content_x + GUTTER_X,
+                        y,
+                        (f64::from(width) - content_x - GUTTER_X).max(0.0),
+                        cell_height + 0.5,
+                    );
+                    let _ = cr.fill();
+                }
+                cr.set_source_rgba(
+                    f64::from(style.rail_color.red()),
+                    f64::from(style.rail_color.green()),
+                    f64::from(style.rail_color.blue()),
+                    style.rail_alpha,
+                );
+                cr.rectangle(content_x + GUTTER_X, y, style.rail_width, cell_height + 0.5);
+                let _ = cr.fill();
             }
-            let _ = cr.fill();
 
             for line in lines.iter().filter(|line| line.is_head) {
                 let Some(record) = authority.record(line.zone_id) else {
@@ -1454,16 +1595,19 @@ impl UnifiedChrome {
                     continue;
                 };
                 let y = content_y + row_y;
+                let completed = authority.is_completed(line.zone_id);
+                let selected = selected_id == Some(line.zone_id);
+                let style = zone_visual_style(record, completed, selected, &colors);
                 cr.set_source_rgba(
-                    f64::from(accent.red()),
-                    f64::from(accent.green()),
-                    f64::from(accent.blue()),
-                    0.45,
+                    f64::from(style.divider_color.red()),
+                    f64::from(style.divider_color.green()),
+                    f64::from(style.divider_color.blue()),
+                    style.divider_alpha,
                 );
                 cr.rectangle(
                     content_x + GUTTER_X,
                     y,
-                    (f64::from(width) - content_x).max(0.0),
+                    (f64::from(width) - content_x - GUTTER_X).max(0.0),
                     1.0,
                 );
                 let _ = cr.fill();
@@ -1471,10 +1615,11 @@ impl UnifiedChrome {
                 // The open prompt participates in gutter/separator geometry,
                 // but has no outcome yet and must not render a fabricated
                 // `exit:?` badge.
-                if !authority.is_completed(line.zone_id) {
+                if !completed {
                     continue;
                 }
 
+                let bookmarked = bookmarks_for_draw.contains(line.zone_id);
                 paint_badge(
                     cr,
                     BadgeLayout {
@@ -1485,8 +1630,9 @@ impl UnifiedChrome {
                         columns,
                     },
                     y,
-                    &colors,
+                    style.badge_color,
                     record,
+                    bookmarked,
                     |start_col| {
                         terminal_for_draw
                             .text_range_format(
@@ -1705,6 +1851,8 @@ impl UnifiedChrome {
         }));
         let terminal = Rc::downgrade(terminal);
         let records = self.authority.clone();
+        let selected_record_id = self.selected_record_id.clone();
+        let bookmarks = self.bookmarks.clone();
         self.surface
             .set_draw_func(move |surface, cr, width, height| {
                 let Some(terminal) = terminal.upgrade() else {
@@ -1720,9 +1868,8 @@ impl UnifiedChrome {
                 let x = f64::from(origin.x()) + f64::from(left);
                 let y = f64::from(origin.y()) + f64::from(top);
                 let ch = f64::from(ch.max(1));
-                let x_gutter = x - GUTTER_WIDTH - 1.0;
                 let colors = ChromeColors::from_config(&config.borrow());
-                let accent = colors.accent;
+                let selected_id = selected_record_id.get();
                 let records = records.borrow();
                 let geometry = BadgeLayout {
                     width,
@@ -1742,29 +1889,50 @@ impl UnifiedChrome {
                     let Some(record) = records.record(row.id) else {
                         continue;
                     };
+                    let completed = row.completed && records.is_completed(row.id);
+                    let selected = selected_id == Some(row.id);
+                    let style = zone_visual_style(record, completed, selected, &colors);
+                    let x_gutter = (x - style.rail_width - 1.5).max(1.0);
+                    if let Some((wash, alpha)) = style.wash_color {
+                        cr.set_source_rgba(
+                            f64::from(wash.red()),
+                            f64::from(wash.green()),
+                            f64::from(wash.blue()),
+                            alpha,
+                        );
+                        cr.rectangle(x_gutter, row_y, (f64::from(width) - x_gutter).max(0.0), ch + 0.5);
+                        let _ = cr.fill();
+                    }
                     cr.set_source_rgba(
-                        f64::from(accent.red()),
-                        f64::from(accent.green()),
-                        f64::from(accent.blue()),
-                        0.72,
+                        f64::from(style.rail_color.red()),
+                        f64::from(style.rail_color.green()),
+                        f64::from(style.rail_color.blue()),
+                        style.rail_alpha,
                     );
-                    cr.rectangle(x_gutter, row_y, GUTTER_WIDTH, ch + 0.5);
+                    cr.rectangle(x_gutter, row_y, style.rail_width, ch + 0.5);
                     let _ = cr.fill();
                     if !row.heading {
                         continue;
                     }
                     cr.set_source_rgba(
-                        f64::from(accent.red()),
-                        f64::from(accent.green()),
-                        f64::from(accent.blue()),
-                        0.45,
+                        f64::from(style.divider_color.red()),
+                        f64::from(style.divider_color.green()),
+                        f64::from(style.divider_color.blue()),
+                        style.divider_alpha,
                     );
                     cr.rectangle(x_gutter, row_y, (f64::from(width) - x_gutter).max(0.0), 1.0);
                     let _ = cr.fill();
-                    if row.completed && records.is_completed(row.id) {
-                        paint_badge(cr, geometry, row_y, &colors, record, |start| {
-                            row.blank_tail.is_some_and(|clear| clear as i64 <= start)
-                        });
+                    if completed {
+                        let bookmarked = bookmarks.contains(row.id);
+                        paint_badge(
+                            cr,
+                            geometry,
+                            row_y,
+                            style.badge_color,
+                            record,
+                            bookmarked,
+                            |start| row.blank_tail.is_some_and(|clear| clear as i64 <= start),
+                        );
                     }
                 }
             });

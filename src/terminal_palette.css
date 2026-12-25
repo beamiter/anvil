@@ -14,7 +14,8 @@
   border-color: alpha(@INK@, 0.22);
 }
 .workspace-center .chat-command-capsule,
-.workspace-center .block-reference-header {
+.workspace-center .block-reference-header,
+.workspace-center .unified-navigation {
   background: mix(@PAPER@, @INK@, 0.06);
   color: @INK@;
   border-color: alpha(@INK@, 0.2);

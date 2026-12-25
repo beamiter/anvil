@@ -3079,7 +3079,7 @@ impl TermView {
             // could only be reported, or next/previous re-open one record
             // forever.
             if result != RecordNavigationResult::NoMatchingRecord {
-                self.navigated_record_id.set(Some(block_id));
+                self.set_navigated_record_id(Some(block_id));
             }
             if let Some(bar) = &self.unified_navigation {
                 bar.request_refresh();
@@ -3114,7 +3114,7 @@ impl TermView {
         }
         // The selection this just wrote is the stepping cursor for a backend
         // that mounts widgets; the fallback must not shadow it.
-        self.navigated_record_id.set(None);
+        self.set_navigated_record_id(None);
         target.widget.grab_focus();
         scroll_widget_to_block_scroller_top(&target.widget, &self.block_scroll);
         RecordNavigationResult::Navigated
