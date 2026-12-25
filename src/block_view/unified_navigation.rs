@@ -494,8 +494,10 @@ impl NavigationBar {
         };
         self.status.set_text(&status);
         if reading {
+            self.row.add_css_class("reading");
             self.status.add_css_class("reading");
         } else {
+            self.row.remove_css_class("reading");
             self.status.remove_css_class("reading");
         }
         if has_unread {

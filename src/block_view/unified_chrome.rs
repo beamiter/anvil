@@ -158,6 +158,50 @@ impl ZoneChromeRecord {
             base
         }
     }
+
+    /// Ordered from most detailed to most compact so long command lines or
+    /// narrow splits degrade gracefully instead of dropping the outcome pill.
+    pub(super) fn badge_candidates(&self, bookmarked: bool) -> Vec<String> {
+        let mut out = Vec::with_capacity(4);
+        let full = self.badge_with_bookmark(bookmarked);
+        out.push(full);
+        let core = if self.is_background {
+            "bg".to_owned()
+        } else {
+            match self.exit_code {
+                Some(0) => "✓".to_owned(),
+                Some(code) => format!("exit:{code}"),
+                None => "exit:?".to_owned(),
+            }
+        };
+        let medium = if bookmarked {
+            format!("★ {core}")
+        } else {
+            core.clone()
+        };
+        if !out.contains(&medium) {
+            out.push(medium);
+        }
+        let glyph = if self.is_background {
+            "bg".to_owned()
+        } else {
+            match self.exit_code {
+                Some(0) => "✓".to_owned(),
+                Some(_) => "✗".to_owned(),
+                None => "?".to_owned(),
+            }
+        };
+        if bookmarked {
+            let starred = format!("★ {glyph}");
+            if !out.contains(&starred) {
+                out.push(starred);
+            }
+        }
+        if !out.contains(&glyph) {
+            out.push(glyph);
+        }
+        out
+    }
 }
 
 /// One word for a record whose lifecycle is not fully trusted, or `None` when
@@ -1251,7 +1295,7 @@ fn paint_badge(
     color: gtk::gdk::RGBA,
     record: &ZoneChromeRecord,
     bookmarked: bool,
-    blank_from: impl FnOnce(i64) -> bool,
+    mut blank_from: impl FnMut(i64) -> bool,
 ) {
     let BadgeLayout {
         width,
@@ -1260,23 +1304,29 @@ fn paint_badge(
         cell_height,
         columns,
     } = geometry;
-    let badge = record.badge_with_bookmark(bookmarked);
     cr.select_font_face(
         "sans-serif",
         gtk::cairo::FontSlant::Normal,
         gtk::cairo::FontWeight::Bold,
     );
     cr.set_font_size((cell_height * 0.62).clamp(8.5, 13.0));
-    let Ok(extents) = cr.text_extents(&badge) else {
+    let mut chosen = None;
+    for candidate in record.badge_candidates(bookmarked) {
+        let Ok(extents) = cr.text_extents(&candidate) else {
+            continue;
+        };
+        let badge_width = extents.width() + BADGE_PAD_X * 2.0;
+        let badge_height = (extents.height() + BADGE_PAD_Y * 2.0).min(cell_height - 1.0);
+        let badge_x = (f64::from(width) - badge_width - 8.0).max(content_x + cell_width);
+        let start_col = (((badge_x - content_x) / cell_width).floor() as i64).clamp(0, columns);
+        if blank_from(badge_blank_check_start_col(start_col)) {
+            chosen = Some((candidate, extents, badge_width, badge_height, badge_x));
+            break;
+        }
+    }
+    let Some((badge, extents, badge_width, badge_height, badge_x)) = chosen else {
         return;
     };
-    let badge_width = extents.width() + BADGE_PAD_X * 2.0;
-    let badge_height = (extents.height() + BADGE_PAD_Y * 2.0).min(cell_height - 1.0);
-    let badge_x = (f64::from(width) - badge_width - 8.0).max(content_x + cell_width);
-    let start_col = (((badge_x - content_x) / cell_width).floor() as i64).clamp(0, columns);
-    if !blank_from(badge_blank_check_start_col(start_col)) {
-        return;
-    }
     let y = y + (cell_height - badge_height) / 2.0;
     let radius = (badge_height * 0.5).min(6.5);
     rounded_rect_path(
@@ -3643,5 +3693,28 @@ mod tests {
             .expect("the wide-glyph row is retained");
         assert!(!badge_lands_on_blank_cells(conservative.as_str()));
         window.close();
+    }
+
+    #[test]
+    fn badge_candidates_degrade_progressively_without_dropping_outcome() {
+        let failed = ZoneChromeRecord {
+            id: 7,
+            exit_code: Some(2),
+            duration_ms: Some(1_450),
+            is_background: false,
+            lifecycle_health: super::super::BlockLifecycleHealth::Healthy,
+        };
+        assert_eq!(
+            failed.badge_candidates(true),
+            vec!["★ exit:2 · 1.4s", "★ exit:2", "★ ✗", "✗"]
+        );
+        let ok = ZoneChromeRecord {
+            id: 8,
+            exit_code: Some(0),
+            duration_ms: Some(420),
+            is_background: false,
+            lifecycle_health: super::super::BlockLifecycleHealth::Healthy,
+        };
+        assert_eq!(ok.badge_candidates(false), vec!["✓ · 420ms", "✓"]);
     }
 }

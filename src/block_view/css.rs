@@ -423,6 +423,11 @@ fn block_css(config: &Config) -> String {
             border-bottom: 1px solid rgba({fg_r},{fg_g},{fg_b},0.12);
             padding: 3px 8px;
             font-size: 0.90em;
+            transition: background-color 140ms ease, border-color 140ms ease;
+        }}
+        .unified-navigation.reading {{
+            background-color: rgba({acc_r},{acc_g},{acc_b},0.10);
+            border-bottom-color: rgba({acc_r},{acc_g},{acc_b},0.38);
         }}
         .unified-navigation flowboxchild {{
             padding: 0;
