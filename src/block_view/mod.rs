@@ -13991,6 +13991,14 @@ impl TermView {
             config.welcome_theme,
             config.workspace_wallpaper,
         );
+        // Unified's full-bleed shared screen uses translucent shell paper.
+        // Its OSC 11 reset must restore the exact palette in every margin.
+        #[cfg(anvil_shared_terminal)]
+        if unified {
+            if let Some(terminal) = &shared_active {
+                block_onboarding.inset_workspace_to_grid(terminal.screen());
+            }
+        }
 
         // Streaming output would normally repaint away a live-VTE selection.
         // Park the raw feed during that drag and explain the frozen surface only

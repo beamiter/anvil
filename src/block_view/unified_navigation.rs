@@ -299,13 +299,15 @@ impl NavigationBar {
         controls.set_valign(gtk::Align::Center);
         row.append(&controls);
         let mut text_labels = Vec::new();
-        let mut button = |icon, text: &'static str, tooltip: &str| {
+        let mut button = |icon, text: &'static str, label: &str, action: Action| {
             let button = gtk::Button::new();
             button.add_css_class("flat");
             button.set_focusable(true);
             button.set_focus_on_click(false);
-            button.set_tooltip_text(Some(tooltip));
-            button.update_property(&[gtk::accessible::Property::Label(tooltip)]);
+            // Keep the accessible name stable when a binding changes. The
+            // tooltip is refreshed below using the user's actual shortcuts.
+            button.set_tooltip_text(Some(&default_shortcut_tooltip(label, action)));
+            button.update_property(&[gtk::accessible::Property::Label(label)]);
             let contents = gtk::Box::new(gtk::Orientation::Horizontal, 4);
             contents.set_halign(gtk::Align::Center);
             contents.set_valign(gtk::Align::Center);
@@ -332,43 +334,39 @@ impl NavigationBar {
         let previous = button(
             "go-up-symbolic",
             "",
-            &default_shortcut_tooltip("Previous command", Action::PreviousCommand),
+            "Previous command",
+            Action::PreviousCommand,
         );
-        let next = button(
-            "go-down-symbolic",
-            "",
-            &default_shortcut_tooltip("Next command", Action::NextCommand),
-        );
+        let next = button("go-down-symbolic", "", "Next command", Action::NextCommand);
         let find = button(
             "edit-find-symbolic",
             "Find",
-            &default_shortcut_tooltip("Find text in this terminal", Action::ToggleSearch),
+            "Find text in this terminal",
+            Action::ToggleSearch,
         );
         let browse = button(
             "view-list-symbolic",
             "Browse",
-            &default_shortcut_tooltip(
-                "Browse completed commands in this terminal",
-                Action::CrossBlockSearch,
-            ),
+            "Browse completed commands in this terminal",
+            Action::CrossBlockSearch,
         );
         let copy = button(
             "edit-copy-symbolic",
             "",
-            &default_shortcut_tooltip("Copy the current command", Action::CopyCurrentCommand),
+            "Copy the current command",
+            Action::CopyCurrentCommand,
         );
         let compare = button(
             "view-dual-symbolic",
             "",
-            &default_shortcut_tooltip(
-                "Compare output with the previous run of this command in the same folder",
-                Action::CompareCommandOutput,
-            ),
+            "Compare output with the previous run of this command in the same folder",
+            Action::CompareCommandOutput,
         );
         let live = button(
             "go-bottom-symbolic",
             "Live",
-            &default_shortcut_tooltip("Return to live input", Action::ReturnToLive),
+            "Return to live input",
+            Action::ReturnToLive,
         );
         live.add_css_class("unified-navigation-live");
         let root = gtk::Overlay::new();

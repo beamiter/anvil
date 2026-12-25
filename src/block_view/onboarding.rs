@@ -382,6 +382,15 @@ impl WallpaperLayer {
         self.configure(theme, enabled) || changed
     }
 
+    // Terminal margins are palette paper, outside the cell grid. Inset
+    // only the non-measuring decoration, never the PTY surface.
+    fn inset_to_grid(&self, screen: &gtk::TextView) {
+        self.area.set_margin_start(screen.left_margin());
+        self.area.set_margin_end(screen.right_margin());
+        self.area.set_margin_top(screen.top_margin());
+        self.area.set_margin_bottom(screen.bottom_margin());
+    }
+
     /// Shared shell views expose the terminal screen. Use its existing image
     /// overlay so detach, reattach and split operations preserve the same root.
     pub(crate) fn for_screen(
@@ -397,12 +406,7 @@ impl WallpaperLayer {
         layer
             .shell_paper
             .set(Some(Self::shell_background(background, enabled)));
-        // The terminal's margins are palette paper, outside the cell grid.
-        // Inset only the non-measuring decoration, never the PTY surface.
-        layer.area.set_margin_start(screen.left_margin());
-        layer.area.set_margin_end(screen.right_margin());
-        layer.area.set_margin_top(screen.top_margin());
-        layer.area.set_margin_bottom(screen.bottom_margin());
+        layer.inset_to_grid(screen);
 
         // The view already paints the shell paper. Repeating it on each
         // glyph dims the scene twice and masks Find highlights in AT-SPI.
@@ -966,6 +970,13 @@ impl BlockOnboarding {
         self.inner
             .workspace
             .get_or_init(|| WallpaperLayer::install(overlay, theme, enabled));
+    }
+
+    #[cfg(anvil_shared_terminal)]
+    pub(super) fn inset_workspace_to_grid(&self, screen: &gtk::TextView) {
+        if let Some(layer) = self.inner.workspace.get() {
+            layer.inset_to_grid(screen);
+        }
     }
 
     pub(super) fn sync_workspace(&self, theme: WelcomeTheme, enabled: bool) {
