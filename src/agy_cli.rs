@@ -1,5 +1,5 @@
 //! Antigravity CLI launch modes, mirrored across the five frontends while
-//! they use a pinned terminal core. See https://antigravity.google/docs/cli/reference/
+//! they use a pinned terminal core. See <https://antigravity.google/docs/cli/reference/>.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
     Inline,
