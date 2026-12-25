@@ -297,7 +297,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     body.set_margin_end(14);
     body.set_margin_bottom(12);
     let query = gtk::Entry::builder()
-        .placeholder_text("Filter by text or type (URL, Path, Hash, Address, UUID)")
+        .placeholder_text("Filter by keywords, e.g. type:path src")
         .max_length(2048)
         .build();
     query.set_icon_from_icon_name(

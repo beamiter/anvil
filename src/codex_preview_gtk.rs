@@ -209,18 +209,21 @@ impl Hover {
 }
 
 #[derive(Default)]
-struct Clicks(Cell<Option<(usize, usize, u32)>>);
+struct Clicks {
+    first: Cell<Option<(usize, usize, u32)>>,
+    claimed: Cell<bool>,
+}
 
 impl Clicks {
     fn press(&self, row: usize, col: usize, rows: u16, time: u32) -> Option<Action> {
         let double = self
-            .0
+            .first
             .take()
             .is_some_and(|(r, c, at)| (r, c) == (row, col) && time.wrapping_sub(at) <= 450);
         if !double {
             // Let Codex select the tab or focus the sidebar first. Only the
             // footer can have a single-click action, so skip the grid scan.
-            self.0.set(Some((row, col, time)));
+            self.first.set(Some((row, col, time)));
             if row == 0 || row < usize::from(rows.saturating_sub(8)) {
                 return None;
             }
@@ -228,8 +231,15 @@ impl Clicks {
         Some(Action::Click { row, col, double })
     }
 
+    // Keyboard input and scrolling break double clicks, but the release
+    // still belongs to the pane that swallowed its physical mouse press.
+    fn interrupt(&self) {
+        self.first.set(None);
+    }
+
     fn reset(&self) {
-        self.0.set(None);
+        self.interrupt();
+        self.claimed.set(false);
     }
 }
 
@@ -348,7 +358,6 @@ fn install<P: Pty>(
     });
     let pane = Rc::downgrade(pane);
     let root = root.downgrade();
-    let pressed_mouse = Cell::new(false);
     events.connect_event(move |_, event| {
         use gdk::EventType::*;
         if event.event_type() == MotionNotify {
@@ -372,6 +381,9 @@ fn install<P: Pty>(
                 }
             }
             return glib::Propagation::Proceed;
+        }
+        if matches!(event.event_type(), Scroll | KeyPress | LeaveNotify) {
+            clicks.interrupt();
         }
         if matches!(
             event.event_type(),
@@ -432,8 +444,13 @@ fn install<P: Pty>(
             {
                 return glib::Propagation::Stop;
             }
-            ButtonRelease if primary() && pressed_mouse.take() => return glib::Propagation::Stop,
+            ButtonRelease if primary() && clicks.claimed.take() => return glib::Propagation::Stop,
             ButtonPress if plain && primary() => {
+                clicks.claimed.set(false);
+                if !focused(&pane) {
+                    clicks.reset();
+                    return glib::Propagation::Proceed;
+                }
                 if let Some(hit) = ArtifactPress::hit(&pane, event, pid, embedded.as_ref()) {
                     clicks.reset();
                     state.artifact.replace(Some(hit));
@@ -446,7 +463,11 @@ fn install<P: Pty>(
                 clicks.press(row, col, pane.grid_size().1, event.time())
             }
             KeyPress | ButtonPress => {
-                clicks.reset();
+                if primary() {
+                    clicks.reset();
+                } else {
+                    clicks.interrupt();
+                }
                 key.filter(|_| plain)
                     .and_then(|k| k.keyval().to_unicode())
                     .and_then(Action::key)
@@ -519,7 +540,9 @@ fn install<P: Pty>(
         if let Some(key) = key {
             state.pressed.borrow_mut().insert(key.keycode());
         }
-        pressed_mouse.set(matches!(action, Action::Click { .. }));
+        if matches!(action, Action::Click { .. }) {
+            clicks.claimed.set(true);
+        }
         glib::Propagation::Stop
     });
     screen.add_controller(events);
@@ -629,26 +652,11 @@ fn start<P: Pty>(
             };
             pane.write_input(vec![b'p']).ok()?;
             flight.revision = pane.input_revision();
-            if flight.preview.queueable() {
-                // Keep the result private until the same panel is back.
-                staged = Some(target);
-                phase = Phase::Returning;
-                return Some(());
-            }
-            match target {
-                Some(Target::Vim(path, start)) => {
-                    crate::vim9_ide::open_codex_file(&root, pane.screen(), path, start)
-                }
-                Some(Target::System(path)) => {
-                    if let Err(error) = open_system(&path) {
-                        log::warn!("Failed to launch the desktop file viewer: {error}");
-                        pane.screen().error_bell();
-                    }
-                }
-                Some(Target::Notice(message)) => notice(&root, &owner, message),
-                _ => notice(&root, &owner, "Could not read the full Codex file path"),
-            }
-            return None;
+            // The write is not an acknowledgement. Even opening an editor
+            // must wait for this pane to return to the same focused reader.
+            staged = Some(target);
+            phase = Phase::Returning;
+            return Some(());
         }
 
         match flight.preview.restored(&text, pid) {
@@ -664,6 +672,17 @@ fn start<P: Pty>(
         let mut collected = false;
         if let Some(target) = staged.take() {
             message = Some(match target {
+                Some(Target::Vim(path, start)) => {
+                    crate::vim9_ide::open_codex_file(&root, pane.screen(), path, start);
+                    return None;
+                }
+                Some(Target::System(path)) => {
+                    if let Err(error) = open_system(&path) {
+                        log::warn!("Failed to launch the desktop file viewer: {error}");
+                        pane.screen().error_bell();
+                    }
+                    return None;
+                }
                 Some(Target::Collect(excerpt)) => {
                     collected = true;
                     owner.collection.borrow_mut().add(excerpt)
@@ -673,11 +692,12 @@ fn start<P: Pty>(
                     message
                 }
                 Some(Target::Notice(message)) => message,
-                _ => "Could not read the full Codex file path",
+                None => "Could not read the full Codex file path",
             });
         }
         let tick = Instant::now();
-        for _ in 0..8 {
+        let mut completed = 0;
+        loop {
             let action = match phase {
                 Phase::Start(action) => action,
                 Phase::Returning => match flight
@@ -690,7 +710,7 @@ fn start<P: Pty>(
                 Phase::Path => unreachable!(),
             };
             let mut preview = Preview::begin(&text, pid, action)?;
-            if !preview.capture(style) {
+            if !flight.preview.same_job(&preview) || !preview.capture(style) {
                 return None;
             }
             flight.preview = preview;
@@ -709,7 +729,8 @@ fn start<P: Pty>(
                 }
             });
             phase = Phase::Returning;
-            if tick.elapsed() >= Duration::from_millis(5) {
+            completed += 1;
+            if Queue::yield_frame(completed, tick.elapsed()) {
                 break;
             }
         }
@@ -762,6 +783,26 @@ mod tests {
         assert_eq!(clicks.press(5, 18, 40, 950), None);
         clicks.reset();
         assert_eq!(clicks.press(5, 18, 40, 990), None);
+    }
+
+    #[test]
+    fn interrupted_clicks_do_not_pair_or_lose_their_release_until_blur() {
+        let clicks = Clicks::default();
+        assert!(clicks.press(39, 42, 40, 100).is_some());
+        clicks.claimed.set(true);
+        clicks.interrupt();
+        assert!(clicks.claimed.take());
+        assert_eq!(
+            clicks.press(39, 42, 40, 200),
+            Some(Action::Click {
+                row: 39,
+                col: 42,
+                double: false
+            })
+        );
+        clicks.claimed.set(true);
+        clicks.reset();
+        assert!(!clicks.claimed.take());
     }
 
     #[test]

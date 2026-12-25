@@ -13,12 +13,13 @@ use std::{
 const GUIDE: [&str; 4] = [
     "1/4  h More · x Quote · r Code · y Link · e Edit · o Open · f Folder",
     "2/4  h More · a Add · i Check · w Copy all · l Links · n Relocate · g Drop stale",
-    "3/4  h More · Copy without folders: 0 Merge all · 1–8 One excerpt · u Undo · z Clear",
+    "3/4  h More · 0 Copy merged · 1–8 Copy one · 9 Merge slots · u Drop last · z Clear",
     "4/4  v Actions · t Tree · s Files · b Blame · d Diff · Ctrl+X c Chat → /agents",
 ];
 
 const MAX_ITEMS: usize = 8;
 const MAX_BYTES: usize = 64 * 1024;
+const MAX_MERGED_LINES: u32 = 256;
 const EMPTY: &str = "No excerpts. Press a to add visible code.";
 // The WebView receives only fixed notices. The slot number identifies the
 // first problem in collection order without exposing file or source text.
@@ -47,11 +48,11 @@ const VERIFIED: [&str; MAX_ITEMS] = numbered!(
 );
 const DUPLICATE: [&str; MAX_ITEMS] = numbered!(
     "Already collected as excerpt ",
-    " · Press its number to copy · 0 Merge all"
+    " · Press its number to copy · 0 Copy merged"
 );
 const UPDATED: [&str; MAX_ITEMS] = numbered!(
     "Updated excerpt ",
-    " · Press its number to copy · 0 Merge all"
+    " · Press its number to copy · 0 Copy merged"
 );
 const STALE: [&str; MAX_ITEMS] = numbered!(
     "Excerpt ",
@@ -61,6 +62,10 @@ const KEPT: [&str; MAX_ITEMS] = numbered!(
     "Dropped stale excerpts · ",
     "/8 left · w Copy all · l Links only"
 );
+const MERGED: [&str; MAX_ITEMS] = numbered!("Merged and renumbered · ", "/8 slots used");
+const SEPARATE: &str = "No overlapping or adjacent excerpts in the same file. Slots unchanged.";
+const TOO_LONG: &str = "Merged range exceeds 256 lines. Slots unchanged. Press 0 to copy merged.";
+const MERGE_FAILED: &str = "Cannot merge within 64 KiB. Slots unchanged.";
 const CLEARED: &str = "Collection cleared";
 const NO_SLOT: &str = "No excerpt in that slot. Press i to check the collection.";
 const EXPORT_FAILED: &str = "Could not build Markdown within 64 KiB. Clipboard unchanged.";
@@ -105,6 +110,20 @@ impl fmt::Debug for Excerpt {
     }
 }
 
+impl Excerpt {
+    fn from_lines(job: Job, path: PathBuf, src: &str, lines: Lines) -> Option<Self> {
+        let code = source::code_lines(src, lines)?;
+        let markdown = source::format_quote(&code, &path, lines)?;
+        Some(Self {
+            job,
+            path,
+            lines,
+            code,
+            markdown,
+        })
+    }
+}
+
 pub(super) fn capture(preview: &Preview, path: PathBuf) -> Target {
     let verified = || {
         if !path.is_absolute() || !path.is_file() {
@@ -113,15 +132,7 @@ pub(super) fn capture(preview: &Preview, path: PathBuf) -> Target {
         let job = Job::current(preview.foreground)?;
         let source = source::read_source(&path)?;
         let lines = preview.location.as_ref()?.selected(&source)?;
-        let code = source::code_lines(&source, lines)?;
-        let markdown = source::format_quote(&code, &path, lines)?;
-        Some(Target::Collect(Excerpt {
-            job,
-            path,
-            lines,
-            code,
-            markdown,
-        }))
+        Excerpt::from_lines(job, path, &source, lines).map(Target::Collect)
     };
     verified().unwrap_or(Target::Notice(
         "Could not verify complete visible lines. Nothing added.",
@@ -134,24 +145,37 @@ pub(crate) struct Collection {
     guide: Option<(i32, Instant, usize)>,
 }
 
-// Pad both ends so only whole lines match, including an unterminated last
-// line. Restart one byte after the leading newline to detect overlaps.
-fn unique_range(source: &str, code: &str) -> Option<Lines> {
-    if code.trim().is_empty() {
-        return None;
+// Normalize CRLF and pad both ends so only whole lines match, including an
+// unterminated last line. Build this once per file with shifted excerpts.
+fn search_text(source: &str) -> String {
+    let mut text = String::with_capacity(source.len() + 2);
+    text.push('\n');
+    if source.contains("\r\n") {
+        for line in source.lines() {
+            text.push_str(line);
+            text.push('\n');
+        }
+    } else {
+        text.push_str(source);
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
     }
-    let mut text = String::from("\n");
-    for line in source.lines() {
-        text.push_str(line);
-        text.push('\n');
+    text
+}
+
+fn unique_range(text: &str, code: &str, slot: usize) -> Result<Lines, &'static str> {
+    if code.trim().is_empty() {
+        return Err(UNRESOLVED[slot]);
     }
     let needle = format!("\n{code}");
-    let start = text.find(&needle)?;
+    let start = text.find(&needle).ok_or(UNRESOLVED[slot])?;
+    // Restart just after the leading newline to detect overlapping matches.
     if text[start + 1..].contains(&needle) {
-        return None;
+        return Err(AMBIGUOUS[slot]);
     }
     let first = 1 + text[..start].bytes().filter(|b| *b == b'\n').count() as u32;
-    Some(Lines {
+    Ok(Lines {
         first,
         last: first + code.lines().count() as u32 - 1,
     })
@@ -161,59 +185,112 @@ const COLLISION: &str = "Two excerpts resolve to the same range. Nothing moved."
 const TOO_LARGE: &str = "Updated collection exceeds 64 KiB. Nothing moved.";
 const MOVED: &str = "Relocated and verified · w Copy all · l Links only";
 const UNRESOLVED: [&str; MAX_ITEMS] = numbered!(
-    "No unique match for excerpt ",
-    ". Nothing moved. Re-add it or press g to drop stale excerpts."
+    "Cannot locate excerpt ",
+    ". Nothing moved. Check the file or re-add it."
+);
+const AMBIGUOUS: [&str; MAX_ITEMS] = numbered!(
+    "Multiple matches for excerpt ",
+    ". Nothing moved. Re-add with more context."
 );
 
-// Keep file order stable, but read each file in source order. Only join
-// overlapping or adjacent selections: a gap may contain unselected text.
-// This is an export projection. Slot numbers, links and undo stay untouched.
-fn portable(items: &[Excerpt], sources: &HashMap<&PathBuf, Option<String>>) -> Option<String> {
-    let mut text = String::new();
-    let mut file_number = 0;
+// Shared by merged export and explicit slot compaction. Keep files in first
+// appearance order and ranges in source order. Track each group's earliest
+// slot independently so compaction can retain the original collection order.
+fn merged_ranges(items: &[Excerpt]) -> Vec<(usize, Lines)> {
+    let mut groups = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
         let path = &item.path;
         if items[..index].iter().any(|prior| prior.path == *path) {
             continue;
         }
-        file_number += 1;
-        let src = sources.get(path)?.as_deref()?;
-        let mut ranges: Vec<_> = items[index..]
+        let mut ranges: Vec<_> = items
             .iter()
-            .filter(|entry| entry.path == *path)
-            .map(|entry| entry.lines)
+            .enumerate()
+            .filter(|(_, entry)| entry.path == *path)
+            .map(|(slot, entry)| (slot, entry.lines))
             .collect();
-        ranges.sort_unstable_by_key(|lines| lines.first);
+        ranges.sort_unstable_by_key(|(_, lines)| lines.first);
         let mut ranges = ranges.into_iter().peekable();
+        while let Some((mut slot, mut span)) = ranges.next() {
+            // Never fill a gap with unselected source text.
+            while let Some((other, next)) =
+                ranges.next_if(|(_, next)| next.first <= span.last.saturating_add(1))
+            {
+                slot = slot.min(other);
+                span.last = span.last.max(next.last);
+            }
+            groups.push((slot, span));
+        }
+    }
+    groups
+}
+
+type Sources<'a> = HashMap<&'a PathBuf, Option<String>>;
+
+fn portable(items: &[Excerpt], sources: &Sources<'_>) -> Option<String> {
+    let mut text = String::new();
+    let mut file_number = 0;
+    let mut previous = None;
+    for (slot, span) in merged_ranges(items) {
+        let path = &items[slot].path;
+        if previous != Some(path) {
+            file_number += 1;
+            previous = Some(path);
+        }
+        let src = sources.get(path)?.as_deref()?;
         // A code span protects Markdown syntax in filenames. The ordinal
         // distinguishes same-named files without disclosing their parents.
         let name = path.file_name()?.to_str()?;
         let ticks = name.split(|c| c != '`').map(str::len).max().unwrap_or(0);
         let delimiter = "`".repeat(ticks + 1);
-        while let Some(mut span) = ranges.next() {
-            while let Some(next) = ranges.next_if(|next| next.first <= span.last.saturating_add(1))
-            {
-                span.last = span.last.max(next.last);
-            }
-            let code = source::code_lines(src, span)?;
-            let mut label = format!("{name}:{}", span.first);
-            if span.last != span.first {
-                label.push_str(&format!("-{}", span.last));
-            }
-            if !text.is_empty() {
-                text.push_str("\n\n");
-            }
-            if items.len() > 1 {
-                text.push_str(&format!("File {file_number} · "));
-            }
-            text.push_str(&format!("{delimiter} {label} {delimiter}\n\n"));
-            text.push_str(&source::fenced_code(&code, path));
-            if text.len() > MAX_BYTES {
-                return None;
-            }
+        let code = source::code_lines(src, span)?;
+        let mut label = format!("{name}:{}", span.first);
+        if span.last != span.first {
+            label.push_str(&format!("-{}", span.last));
+        }
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        if items.len() > 1 {
+            text.push_str(&format!("File {file_number} · "));
+        }
+        text.push_str(&format!("{delimiter} {label} {delimiter}\n\n"));
+        text.push_str(&source::fenced_code(&code, path));
+        if text.len() > MAX_BYTES {
+            return None;
         }
     }
     Some(text)
+}
+
+// Build the complete replacement from the same snapshots checked by this
+// gesture. No slot is changed if even the last group exceeds a limit.
+fn compact(items: &[Excerpt], sources: &Sources<'_>) -> Result<Vec<Excerpt>, &'static str> {
+    let mut groups = merged_ranges(items);
+    if groups.len() == items.len() {
+        return Err(SEPARATE);
+    }
+    groups.sort_unstable_by_key(|(slot, _)| *slot);
+    let mut merged = Vec::with_capacity(groups.len());
+    let mut bytes = 2 * (groups.len() - 1);
+    for (slot, lines) in groups {
+        if lines.last - lines.first >= MAX_MERGED_LINES {
+            return Err(TOO_LONG);
+        }
+        let item = &items[slot];
+        let src = sources
+            .get(&item.path)
+            .and_then(Option::as_deref)
+            .ok_or(MERGE_FAILED)?;
+        let excerpt =
+            Excerpt::from_lines(item.job, item.path.clone(), src, lines).ok_or(MERGE_FAILED)?;
+        bytes += excerpt.markdown.len();
+        if bytes > MAX_BYTES {
+            return Err(MERGE_FAILED);
+        }
+        merged.push(excerpt);
+    }
+    Ok(merged)
 }
 
 impl Collection {
@@ -228,10 +305,10 @@ impl Collection {
         let mut ranges = Vec::new();
         let mut bytes = 2 * (self.items.len() - 1);
         for (index, item) in self.items.iter().enumerate() {
-            let Some(src) = sources
+            let Some((src, normalized)) = sources
                 .entry(&item.path)
-                .or_insert_with(|| source::read_source(&item.path))
-                .as_deref()
+                .or_insert_with(|| source::read_source(&item.path).map(|src| (src, None)))
+                .as_mut()
             else {
                 return Feedback::Notice(UNRESOLVED[index]);
             };
@@ -239,8 +316,10 @@ impl Collection {
                 bytes += item.markdown.len();
                 item.lines
             } else {
-                let Some(lines) = unique_range(src, &item.code) else {
-                    return Feedback::Notice(UNRESOLVED[index]);
+                let text = normalized.get_or_insert_with(|| search_text(src));
+                let lines = match unique_range(text, &item.code, index) {
+                    Ok(lines) => lines,
+                    Err(notice) => return Feedback::Notice(notice),
                 };
                 let Some(markdown) = source::quote(src, &item.path, lines) else {
                     return Feedback::Notice(UNRESOLVED[index]);
@@ -249,6 +328,13 @@ impl Collection {
                 updates.push((index, lines, markdown));
                 lines
             };
+            // Discard both buffers after the last slot referencing this file.
+            if !self.items[index + 1..]
+                .iter()
+                .any(|next| next.path == item.path)
+            {
+                sources.remove(&item.path);
+            }
             if ranges.contains(&(&item.path, lines)) {
                 return Feedback::Notice(COLLISION);
             }
@@ -291,6 +377,7 @@ impl Collection {
             | Action::Links
             | Action::Portable(_)
             | Action::Check
+            | Action::Merge
             | Action::Prune => Some(self.checked(preview.action)),
             Action::Relocate => Some(self.relocate()),
             Action::Undo => Some(Feedback::Notice(match self.items.pop() {
@@ -319,7 +406,7 @@ impl Collection {
             .iter()
             .position(|item| item.path == excerpt.path && item.lines == excerpt.lines);
         if previous.is_none() && self.items.len() == MAX_ITEMS {
-            return "Collection full. Press u to remove the last excerpt.";
+            return "Collection full. 9 Merge touching ranges · u Drop last";
         }
         let retained: usize = self
             .items
@@ -383,6 +470,14 @@ impl Collection {
             } else {
                 KEPT[self.items.len() - 1]
             });
+        }
+
+        if action == Action::Merge {
+            self.items = match compact(items, &sources) {
+                Ok(merged) => merged,
+                Err(notice) => return Feedback::Notice(notice),
+            };
+            return Feedback::Notice(MERGED[self.items.len() - 1]);
         }
 
         // Build the clipboard payload only after every range passed. Construct
@@ -451,6 +546,77 @@ mod tests {
             lines,
             markdown,
         }
+    }
+
+    #[test]
+    fn merge_frees_slots_without_filling_gaps_or_reordering_early_groups() {
+        let file = Path::new(file!()).canonicalize().unwrap();
+        let other = file.with_file_name("source.rs");
+        let mut items = Collection::default();
+        assert_eq!(items.checked(Action::Merge), Feedback::Notice(EMPTY));
+        for item in [
+            sample_range(&file, 9, 10),
+            sample(&other, 4),
+            sample_range(&file, 1, 2),
+            sample_range(&file, 5, 6),
+            sample_range(&other, 3, 4),
+            sample_range(&file, 7, 9),
+            sample(&file, 2),
+            sample(&file, 3),
+        ] {
+            items.add(item);
+        }
+        let portable = items.checked(Action::Portable(None));
+        assert_eq!(items.items.len(), MAX_ITEMS);
+        assert_eq!(items.checked(Action::Merge), Feedback::Notice(MERGED[2]));
+        assert_eq!(
+            items.items,
+            [
+                sample_range(&file, 5, 10),
+                sample_range(&other, 3, 4),
+                sample_range(&file, 1, 3)
+            ]
+        );
+        assert_eq!(items.checked(Action::Portable(None)), portable);
+        assert_eq!(items.checked(Action::Merge), Feedback::Notice(SEPARATE));
+        assert_eq!(items.checked(Action::Check), Feedback::Notice(VERIFIED[2]));
+        assert_eq!(items.add(sample(&file, 12)), STATUS[3]);
+    }
+
+    #[test]
+    fn merge_checks_all_sources_and_applies_the_line_limit_atomically() {
+        let file = Path::new(file!()).canonicalize().unwrap();
+        let other = file.with_file_name("source.rs");
+        let mut items = Collection::default();
+        for item in [
+            sample(&other, 1),
+            sample(&other, 2),
+            sample_range(&file, 1, MAX_MERGED_LINES),
+            sample(&file, MAX_MERGED_LINES + 1),
+        ] {
+            items.add(item);
+        }
+        let full = items.checked(Action::Bundle);
+        assert!(matches!(full, Feedback::Copy { .. }));
+        assert_eq!(items.checked(Action::Merge), Feedback::Notice(TOO_LONG));
+        assert_eq!(items.checked(Action::Bundle), full);
+        items.items[3].markdown.push('!');
+        assert_eq!(items.checked(Action::Merge), Feedback::Notice(STALE[3]));
+        items.items[3].markdown.pop();
+        assert_eq!(items.checked(Action::Bundle), full);
+        items.items.pop();
+        items.add(sample(&file, MAX_MERGED_LINES));
+        assert_eq!(items.checked(Action::Merge), Feedback::Notice(MERGED[1]));
+        assert_eq!(items.items[1], sample_range(&file, 1, MAX_MERGED_LINES));
+    }
+
+    #[test]
+    fn merged_markdown_budget_counts_labels_and_fences() {
+        let file = Path::new(file!());
+        let items = [sample(file, 1), sample(file, 2)];
+        let text = "a".repeat(MAX_BYTES - 3) + "\nb";
+        let sources = HashMap::from([(&items[0].path, Some(text))]);
+        assert_eq!(compact(&items, &sources), Err(MERGE_FAILED));
     }
 
     #[test]
@@ -538,12 +704,25 @@ mod tests {
     #[test]
     fn relocation_requires_unique_complete_lines_including_overlaps() {
         assert_eq!(
-            unique_range("prefix中文\r\n中文\r\n\tend", "中文\n\tend\n"),
-            Some(Lines { first: 2, last: 3 })
+            unique_range(
+                &search_text("prefix中文\r\n中文\r\n\tend"),
+                "中文\n\tend\n",
+                0
+            ),
+            Ok(Lines { first: 2, last: 3 })
         );
-        assert_eq!(unique_range("prefix中文\n中文!\n", "中文\n"), None);
-        assert_eq!(unique_range("x\nx\nx\n", "x\nx\n"), None);
-        assert_eq!(unique_range(" \n", " \n"), None);
+        assert_eq!(
+            unique_range(&search_text("prefix中文\n中文!\n"), "中文\n", 0),
+            Err(UNRESOLVED[0])
+        );
+        assert_eq!(
+            unique_range(&search_text("x\nx\nx\n"), "x\nx\n", 1),
+            Err(AMBIGUOUS[1])
+        );
+        assert_eq!(
+            unique_range(&search_text(" \n"), " \n", 2),
+            Err(UNRESOLVED[2])
+        );
     }
 
     #[test]

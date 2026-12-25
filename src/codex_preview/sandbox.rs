@@ -1,9 +1,8 @@
 //! Visible local Codex artifact links. The terminal owns gesture validation;
 //! link detection never touches the filesystem or trusts a hidden OSC target.
-use std::path::{Component, Path, PathBuf};
+use crate::artifact_uri::{artifact_path, unsafe_character, visible_uri, INVALID, PREFIX};
+use std::path::{Path, PathBuf};
 
-const PREFIX: &str = "sandbox:/mnt/data/";
-const INVALID: &str = "无法预览：请使用 /mnt/data 下的本地文件链接。";
 const MISSING: &str = "无法预览：本机找不到此文件，或文件不可读。";
 
 /// The index counts Unicode scalars in the displayed text, not bytes or cells.
@@ -18,70 +17,29 @@ pub(crate) fn link_at(line: &str, char_index: usize) -> Option<&str> {
         .take_while(|&i| i <= hit)
         .last()?;
     let prev = line[..start].chars().next_back();
-    if prev.is_some_and(|c| c.is_ascii_alphanumeric() || "/:._-=%".contains(c)) {
+    if prev.is_some_and(|c| {
+        c.is_ascii_alphanumeric()
+            || "/:._-=%".contains(c)
+            || (!c.is_ascii_whitespace() && unsafe_character(c))
+    }) {
         return None;
     }
-    let rest = &line[start..];
-    let path = rest.strip_prefix(PREFIX)?;
-    let wrapped = matches!(prev, Some('(' | '（' | '<'));
-    let mut depth = 0;
-    let mut end = path.len();
-    for (i, c) in path.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' if depth != 0 => depth -= 1,
-            ')' | '）' | '>' | ']' | '】' | '"' | '”' | '\'' | '’' | '↵' | '│' | '┃'
-            | '\u{0060}' => {
-                end = i;
-                break;
-            }
-            _ if c.is_control()
-                || (!wrapped && (c.is_whitespace() || "，；。！？、".contains(c))) =>
-            {
-                end = i;
-                break;
-            }
-            _ => {}
-        }
-    }
-    let name = path[..end]
-        .trim_end_matches(|c: char| c.is_whitespace() || ".,;:!?，。；：！？、".contains(c));
-    let size = PREFIX.len() + name.len();
-    (!name.is_empty() && size <= 4096 && hit < start + size).then_some(&rest[..size])
+    let uri = visible_uri(&line[start..], prev)?;
+    (hit < start + uri.len()).then_some(uri)
 }
 
 fn resolve(root: &Path, uri: &str) -> Result<PathBuf, &'static str> {
-    let raw = uri.strip_prefix(PREFIX).ok_or(INVALID)?;
-    let raw = raw.split_once('#').map_or(raw, |(s, _)| s);
-    if raw.is_empty() || raw.len() > 4096 || raw.contains('?') {
-        return Err(INVALID);
-    }
-    let mut bytes = Vec::with_capacity(raw.len());
-    let mut input = raw.bytes();
-    while let Some(b) = input.next() {
-        if b == b'%' {
-            let mut hex = || {
-                input
-                    .next()
-                    .and_then(|c| (c as char).to_digit(16))
-                    .ok_or(INVALID)
-            };
-            bytes.push((hex()? * 16 + hex()?) as u8);
-        } else {
-            bytes.push(b);
-        }
-    }
-    let value = std::str::from_utf8(&bytes).map_err(|_| INVALID)?;
-    if value.chars().any(char::is_control)
-        || value.contains('\\')
-        || Path::new(value)
-            .components()
-            .any(|c| !matches!(c, Component::Normal(_)))
+    let value = artifact_path(uri)?;
+    let path = root
+        .join(value.as_ref())
+        .canonicalize()
+        .map_err(|_| MISSING)?;
+    if !path.starts_with(root)
+        || !path.is_file()
+        || path
+            .to_str()
+            .is_none_or(|s| s.chars().any(unsafe_character))
     {
-        return Err(INVALID);
-    }
-    let path = root.join(value).canonicalize().map_err(|_| MISSING)?;
-    if !path.starts_with(root) || !path.is_file() {
         return Err(INVALID);
     }
     let ext = path
@@ -135,6 +93,7 @@ pub(crate) fn open(uri: &str) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::artifact_uri::MAX_URI;
 
     #[test]
     fn visible_link_only_with_cjk_emoji_and_adjacent_delimiters() {
@@ -156,6 +115,67 @@ mod tests {
         );
         assert_eq!(link_at("https://x/sandbox:/mnt/data/x.jpg", 25), None);
         assert_eq!(link_at("sandbox:/tmp/image.png", 10), None);
+    }
+
+    #[test]
+    fn nested_brackets_and_quoted_spaces_belong_only_to_the_visible_uri() {
+        let uri = "sandbox:/mnt/data/总结（修订 [第2版]） (A, B).pdf#page=2";
+        for (left, right) in [
+            ("见（", "）。"),
+            ("下载【", "】！"),
+            ("附件 “", "”，请查看"),
+            ("查看「", "」"),
+            ("file: \u{0060}", "\u{0060};"),
+            ("[report](", ")"),
+        ] {
+            let row = format!("{left}{uri}{right}");
+            let first = left.chars().count();
+            let end = first + uri.chars().count();
+            assert_eq!(link_at(&row, first - 1), None);
+            assert_eq!(link_at(&row, first), Some(uri));
+            assert_eq!(link_at(&row, end - 1), Some(uri));
+            assert_eq!(link_at(&row, end), None);
+        }
+        let a = "sandbox:/mnt/data/表（甲 第二版）.csv";
+        let b = "sandbox:/mnt/data/second,part.md";
+        for delimiter in [",", ";", "，", "；", "、", "。"] {
+            let row = format!("{a}{delimiter}{b}.");
+            let boundary = a.chars().count();
+            assert_eq!(link_at(&row, 1), Some(a));
+            assert_eq!(link_at(&row, boundary), None);
+            assert_eq!(link_at(&row, boundary + 1), Some(b));
+        }
+    }
+
+    #[test]
+    fn hover_and_open_reject_malformed_or_invisible_paths_before_io() {
+        for name in [
+            "x%2",
+            "x%gg.md",
+            "%ff.md",
+            "%00.png",
+            "%2Ftmp/x.md",
+            "..%2Fx.md",
+            "x%5cy.pdf",
+            "x.pdf?query",
+            "x\u{202e}.pdf",
+            "x.pdf\u{200b}.txt",
+            "x�.md",
+            "x%E2%80%AE.pdf",
+            "x%EF%BF%B9.png",
+            "x.pdf#%E2%80%8B",
+            "x.pdf\u{7}.png",
+        ] {
+            let uri = format!("{PREFIX}{name}");
+            assert_eq!(link_at(&uri, 1), None, "{name:?}");
+            assert_eq!(artifact_path(&uri), Err(INVALID), "{name:?}");
+        }
+        let long = format!("{PREFIX}{}.md", "x".repeat(MAX_URI));
+        assert_eq!(link_at(&long, 1), None);
+        assert_eq!(artifact_path(&long), Err(INVALID));
+        let encoded = "sandbox:/mnt/data/%23notes%20%2523%3F.txt#L4";
+        assert_eq!(link_at(encoded, 1), Some(encoded));
+        assert_eq!(artifact_path(encoded).unwrap(), "#notes %23?.txt");
     }
 
     #[test]
@@ -186,6 +206,10 @@ mod tests {
         {
             std::os::unix::fs::symlink("/etc/hosts", root.join("escape.md")).unwrap();
             assert_eq!(resolve(&root, "sandbox:/mnt/data/escape.md"), Err(INVALID));
+            let hidden = root.join("s\u{200b}ample.md");
+            std::fs::write(&hidden, b"test").unwrap();
+            std::os::unix::fs::symlink(hidden, root.join("alias.md")).unwrap();
+            assert_eq!(resolve(&root, "sandbox:/mnt/data/alias.md"), Err(INVALID));
         }
         std::fs::remove_dir_all(tmp).unwrap();
     }

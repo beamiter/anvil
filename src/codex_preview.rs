@@ -26,6 +26,7 @@ pub(crate) enum Action {
     Portable(Option<usize>),
     Check,
     Relocate,
+    Merge,
     Prune,
     Undo,
     Clear,
@@ -54,6 +55,7 @@ impl Action {
             '1'..='8' => Some(Self::Portable(Some((ch as u8 - b'1') as usize))),
             'i' => Some(Self::Check),
             'n' => Some(Self::Relocate),
+            '9' => Some(Self::Merge),
             'g' => Some(Self::Prune),
             'u' => Some(Self::Undo),
             'z' => Some(Self::Clear),
@@ -75,6 +77,7 @@ impl Action {
                 | Self::Portable(_)
                 | Self::Check
                 | Self::Relocate
+                | Self::Merge
                 | Self::Prune
                 | Self::Undo
                 | Self::Clear
@@ -99,6 +102,12 @@ pub(crate) struct Queue(std::collections::VecDeque<Action>);
 )]
 impl Queue {
     pub(crate) const LIMIT: usize = 128;
+
+    // Even a local action can recheck several files. Leave room for paint
+    // and focus events between batches without dropping the remaining FIFO.
+    pub(crate) fn yield_frame(completed: usize, elapsed: Duration) -> bool {
+        completed >= 8 || elapsed >= Duration::from_millis(5)
+    }
 
     pub(crate) fn push(&mut self, action: Action) -> bool {
         if !action.queueable() || self.len() >= Self::LIMIT {
@@ -342,6 +351,13 @@ pub(crate) struct Preview {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+enum PathFrame {
+    Other,
+    Visible,
+    Interrupted,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Poll {
     /// The chooser became a focused reader. Send the first path toggle now.
     ShowPath,
@@ -492,8 +508,8 @@ fn matches_name(label: &str, path: &Path) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Chooser {
     row: usize,
-    name: String,
-    folder: String,
+    label: String,
+    directory_row: Option<String>,
 }
 
 impl Chooser {
@@ -519,36 +535,64 @@ impl Chooser {
         if selected.next().is_some() {
             return None;
         }
-        // Wide choosers put the directory beside the filename. In narrower
-        // layouts the second row lets filenames contain consecutive spaces.
-        let (name, folder) = if let Some(dir) = line(row + 1)?.strip_prefix("    ") {
-            (label, dir)
-        } else {
-            label.split_once("  ")?
+        let choice = Self {
+            row,
+            label: label.into(),
+            directory_row: line(row + 1)?.strip_prefix("    ").map(str::to_owned),
         };
-        let name = name.trim_end();
-        if name.is_empty() || folder.trim().is_empty() || desktop_file(Path::new(name), true) {
+        if !choice
+            .labels()
+            .any(|(name, _)| !desktop_file(Path::new(name), true))
+        {
             return None;
         }
-        Some((
-            Self {
-                row,
-                name: name.into(),
-                folder: folder.trim().into(),
-            },
-            divider,
-            header.into(),
-        ))
+        Some((choice, divider, header.into()))
+    }
+
+    // Codex 0.180 stacks the directory in narrow panes. In wide panes
+    // the two-space separator is legal inside either field. Defer choosing
+    // a split until both parts can be checked against the reader's path.
+    fn labels(&self) -> impl Iterator<Item = (&str, &str)> {
+        let label = self.label.as_str();
+        let stacked = self.directory_row.as_deref().map(|dir| (label, dir));
+        let inline = label
+            .match_indices("  ")
+            .map(move |(at, _)| (&label[..at], &label[at + 2..]));
+        stacked
+            .into_iter()
+            .chain(inline.take_while(move |_| stacked.is_none()))
+            .map(|(name, dir)| (name.trim_end(), dir.trim()))
+            .filter(|(name, dir)| !name.is_empty() && !dir.is_empty())
     }
 
     fn matches(&self, path: &Path) -> bool {
-        matches_name(&self.name, path)
-            && (self.folder == "Project root"
-                || self.folder.contains('…')
-                || path
-                    .parent()
-                    .is_some_and(|parent| parent.ends_with(&self.folder)))
-            && !desktop_file(path, true)
+        !desktop_file(path, true)
+            && path.parent().is_some_and(|parent| {
+                self.labels().any(|(name, dir)| {
+                    matches_name(name, path) && Self::matches_folder(dir, parent)
+                })
+            })
+    }
+
+    fn matches_folder(folder: &str, parent: &Path) -> bool {
+        if folder == "Project root" || parent.ends_with(folder) {
+            return true;
+        }
+        // A clipped directory must still agree with the visible parts.
+        // The chooser shows a project-relative path, the reader an absolute one.
+        let Some((start, end)) = folder.split_once('…') else {
+            return false;
+        };
+        if start.is_empty() && end.is_empty() {
+            return false;
+        }
+        let agrees = |dir: &str| {
+            dir.len() > start.len() + end.len() && dir.starts_with(start) && dir.ends_with(end)
+        };
+        agrees("Project root")
+            || parent.to_str().is_some_and(|dir| {
+                agrees(dir) || dir.match_indices('/').any(|(i, _)| agrees(&dir[i + 1..]))
+            })
     }
 
     // The path hint is already visible while Codex is loading a file.
@@ -714,7 +758,7 @@ impl Preview {
         let foreground = foreground_codex(pid)?;
         let body = Body {
             // Local shortcuts only need the already verified sidebar focus.
-            rows: if action.local_only() {
+            rows: if action.local_only() || action == Action::Folder {
                 Vec::new()
             } else {
                 source
@@ -762,20 +806,43 @@ impl Preview {
         self.started.elapsed() > Duration::from_secs(2)
     }
 
-    fn live(&self, pid: i32) -> bool {
-        pid == self.child && !self.expired() && foreground_codex(pid) == Some(self.foreground)
+    pub(crate) fn matches_foreground(&self, group: i32) -> bool {
+        group == self.foreground
     }
 
-    fn path_visible(&self, rows: &[&str]) -> bool {
+    fn live(&self, pid: i32) -> bool {
+        pid == self.child
+            && !self.expired()
+            && foreground_codex(pid).is_some_and(|group| self.matches_foreground(group))
+    }
+
+    pub(crate) fn same_job(&self, other: &Self) -> bool {
+        self.child == other.child && self.matches_foreground(other.foreground)
+    }
+
+    fn path_frame(&self, rows: &[&str]) -> PathFrame {
         let cell = |i: usize| rows.get(i).and_then(|row| panel(row, self.divider));
-        cell(0) == Some(self.header.as_str())
-            && cell(2) == Some("File path")
-            && rows
-                .iter()
-                .rev()
-                .take(2)
-                .filter_map(|row| panel(row, self.divider))
-                .any(|hint| hint.contains("p/esc hide path"))
+        let path_page = cell(2) == Some("File path");
+        // A stale return hint can survive on one footer row while the
+        // other already belongs to chat or search. Cancel in both phases.
+        // In the reader only the last line is guaranteed to be a hint.
+        let mut hide = false;
+        let mut complete = true;
+        for row in rows.iter().rev().take(if path_page { 2 } else { 1 }) {
+            let Some(hint) = panel(row, self.divider) else {
+                complete = false;
+                continue;
+            };
+            if hint.contains("focus sidebar") || hint.contains("esc cancel") {
+                return PathFrame::Interrupted;
+            }
+            hide |= hint.contains("p/esc hide path");
+        }
+        if path_page && complete && hide && cell(0) == Some(self.header.as_str()) {
+            PathFrame::Visible
+        } else {
+            PathFrame::Other
+        }
     }
 
     fn resume_frame(&self, rows: &[&str]) -> Resume {
@@ -790,9 +857,12 @@ impl Preview {
                 Resume::Cancel
             };
         }
-        if self.path_visible(rows) {
-            Resume::Waiting
-        } else if focused_panel(rows, None)
+        match self.path_frame(rows) {
+            PathFrame::Visible => return Resume::Waiting,
+            PathFrame::Interrupted => return Resume::Cancel,
+            PathFrame::Other => {}
+        }
+        if focused_panel(rows, None)
             .is_some_and(|panel| panel.header == self.header && panel.divider == self.divider)
         {
             Resume::Ready
@@ -837,10 +907,7 @@ impl Preview {
             let Some(mut reader) = Self::begin_reader(&rows, pid, Action::Edit) else {
                 return Poll::Cancel;
             };
-            if reader.foreground != self.foreground
-                || reader.divider != self.divider
-                || !reader.capture(style)
-            {
+            if !self.same_job(&reader) || reader.divider != self.divider || !reader.capture(style) {
                 return Poll::Cancel;
             }
             reader.chooser = self.chooser.take();
@@ -853,14 +920,18 @@ impl Preview {
 
     fn poll_frame(&self, screen: &str) -> Poll {
         let rows: Vec<_> = screen.lines().collect();
-        if !self.path_visible(&rows) {
-            return if rows.first().and_then(|row| panel(row, self.divider))
-                == Some(self.header.as_str())
-            {
-                Poll::Waiting
-            } else {
-                Poll::Cancel
-            };
+        match self.path_frame(&rows) {
+            PathFrame::Interrupted => return Poll::Cancel,
+            PathFrame::Other => {
+                return if rows.first().and_then(|row| panel(row, self.divider))
+                    == Some(self.header.as_str())
+                {
+                    Poll::Waiting
+                } else {
+                    Poll::Cancel
+                };
+            }
+            PathFrame::Visible => {}
         }
         if self.action_timed_out() {
             return Poll::Restore(None);
@@ -1095,6 +1166,131 @@ mod tests {
     }
 
     #[test]
+    fn inline_chooser_checks_spaces_in_both_fields_against_the_real_path() {
+        let mut rows = [
+            "                       +  ›",
+            "",
+            " Open in sidebar",
+            " Files  3",
+            " › · 文  档.rs  Project root",
+            "   · plain.rs  Project root",
+            " enter open · esc back · p path …",
+        ];
+        let (choice, _, _) = Chooser::focused(&rows).unwrap();
+        assert!(choice.matches(Path::new("/work/文  档.rs")));
+        assert!(!choice.matches(Path::new("/work/文 档.rs")));
+        rows[4] = " › · my  file.rs  tools  dir/src";
+        let (choice, _, _) = Chooser::focused(&rows).unwrap();
+        assert!(choice.matches(Path::new("/work/tools  dir/src/my  file.rs")));
+        assert!(!choice.matches(Path::new("/work/tools dir/src/my  file.rs")));
+        rows[4] = " › · widget.rs  packages/mobile/… spaces/inner/src";
+        let (choice, _, _) = Chooser::focused(&rows).unwrap();
+        assert!(choice.matches(Path::new(
+            "/work/packages/mobile/application/with spaces/inner/src/widget.rs"
+        )));
+        assert!(!choice.matches(Path::new(
+            "/work/packages/server/application/with spaces/inner/src/widget.rs"
+        )));
+    }
+
+    #[test]
+    fn a_clipped_chooser_folder_still_distinguishes_same_named_files() {
+        let mut choice = Chooser {
+            row: 3,
+            label: "view.rs".into(),
+            directory_row: Some("界面/…/src".into()),
+        };
+        let path = Path::new("/work/界面/mobile/src/view.rs");
+        assert!(choice.matches(path));
+        assert!(!choice.matches(Path::new("/work/旧界面/mobile/src/view.rs")));
+        assert!(!choice.matches(Path::new("/work/界面/mobile/tests/view.rs")));
+        choice.directory_row = Some("…/src".into());
+        assert!(choice.matches(path));
+        choice.directory_row = Some("界面/mo…".into());
+        assert!(choice.matches(path));
+        choice.directory_row = Some("…".into());
+        assert!(!choice.matches(path));
+    }
+
+    #[test]
+    fn external_actions_require_return_to_the_focused_reader_before_timeout() {
+        let mut request = Preview {
+            started: Instant::now(),
+            child: -1,
+            foreground: -1,
+            chooser: None,
+            header: "view.rs ×".into(),
+            divider: None,
+            clicked_tab: None,
+            action: Action::Edit,
+            gutter_click: None,
+            body: None,
+            location: None,
+        };
+        let mut next = request.clone();
+        assert!(request.same_job(&next));
+        next.foreground += 1;
+        assert!(!request.same_job(&next));
+        next = request.clone();
+        next.child += 1;
+        assert!(!request.same_job(&next));
+        for action in [
+            Action::Edit,
+            Action::Open,
+            Action::Folder,
+            Action::Tool(Tool::Tree),
+        ] {
+            request.action = action;
+            assert!(!request.queueable());
+            let mut rows = [
+                " view.rs ×",
+                "",
+                " File path",
+                "",
+                " /src/view.rs",
+                "",
+                " p/esc hide path · c copy path",
+            ];
+            assert_eq!(request.resume_frame(&rows), Resume::Waiting);
+            rows[6] = " ^x s focus sidebar";
+            assert_eq!(request.poll_frame(&rows.join("\n")), Poll::Cancel);
+            rows[6] = " p/esc hide path · c copy path";
+            for hint in [" ^x s focus sidebar", " esc cancel"] {
+                rows[5] = hint;
+                assert_eq!(request.path_frame(&rows), PathFrame::Interrupted);
+                assert_eq!(request.poll_frame(&rows.join("\n")), Poll::Cancel);
+                assert_eq!(request.resume_frame(&rows), Resume::Cancel);
+            }
+            rows[2] = " fn render() {}";
+            rows[5] = "";
+            rows[6] = " esc close · c copy path · p show path";
+            assert_eq!(request.resume_frame(&rows), Resume::Ready);
+            rows[0] = " other.rs ×";
+            assert_eq!(request.resume_frame(&rows), Resume::Cancel);
+            rows[0] = " view.rs ×";
+            request.started = Instant::now() - Duration::from_secs(3);
+            assert!(request.expired());
+            assert_eq!(
+                request.restored(&rows.join("\n"), request.child),
+                Resume::Cancel
+            );
+            request.started = Instant::now();
+        }
+    }
+
+    #[test]
+    fn local_actions_yield_on_either_the_count_or_time_budget() {
+        assert!(!Queue::yield_frame(7, Duration::from_micros(4999)));
+        assert!(Queue::yield_frame(8, Duration::ZERO));
+        assert!(Queue::yield_frame(1, Duration::from_millis(5)));
+        let mut queue = Queue::default();
+        assert!(queue.push(Action::Merge));
+        assert!(queue.push(Action::Portable(None)));
+        assert_eq!(queue.pop_after_capture(true), Some(Action::Merge));
+        assert_eq!(queue.pop(), Some(Action::Portable(None)));
+    }
+
+    #[test]
     fn reuse_a_verified_capture_only_for_immediately_adjacent_adds() {
         use Action::{Add, Bundle, Clear, Undo};
         let mut queue = Queue::default();
@@ -1170,7 +1366,7 @@ mod tests {
     #[test]
     fn collection_gestures_require_a_live_selection_only_for_add() {
         let mut collection = Collection::default();
-        assert_eq!(Action::key('9'), None);
+        assert_eq!(Action::key('９'), None);
         assert_eq!(Action::key('１'), None);
         for (key, action) in [
             ('a', Action::Add),
@@ -1181,6 +1377,7 @@ mod tests {
             ('8', Action::Portable(Some(7))),
             ('i', Action::Check),
             ('n', Action::Relocate),
+            ('9', Action::Merge),
             ('g', Action::Prune),
             ('u', Action::Undo),
             ('z', Action::Clear),

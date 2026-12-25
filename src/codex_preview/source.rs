@@ -3,6 +3,7 @@
 //! unique source match. Never put a guessed range or terminal text on the clipboard.
 use super::{cached_char_width, gutter, reference, Action, Body, Lines, Path, Preview, Target};
 use std::io::Read;
+use std::ops::Range;
 use std::os::unix::fs::OpenOptionsExt;
 
 const MAX_ROWS: usize = 256;
@@ -24,12 +25,13 @@ struct Row {
 pub(super) struct Location {
     rows: Vec<Row>,
     clipped: bool,
-    // Only present for an unnumbered viewport without a highlight.
-    unmarked: Option<Unmarked>,
+    // In a narrow reader keep the unselected rows as evidence only.
+    viewport: Option<Viewport>,
+    highlight: Option<Range<usize>>,
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Unmarked {
+struct Viewport {
     width: usize,
     scrolled: bool,
     more_below: bool,
@@ -90,15 +92,16 @@ impl Preview {
         let scrolled = rows
             .first()
             .is_some_and(|text| text.ends_with('↑') && on_rail(text));
-        let unmarked = (copy || scrolled)
-            && !highlight
+        let narrow = (copy || scrolled || highlight)
             && self.header.ends_with('›')
             && width <= 45
             && !rows
                 .iter()
                 .enumerate()
                 .any(|(i, s)| number(i + 1, s).is_some());
-        let more_below = unmarked
+        let unmarked = narrow && !highlight;
+        let contextual = narrow && highlight && rows.len() <= MAX_ROWS;
+        let more_below = narrow
             && rows
                 .last()
                 .is_some_and(|text| text.ends_with('↓') && on_rail(text));
@@ -125,7 +128,16 @@ impl Preview {
                 ));
             }
             let marked = highlight && style(row, left + indent).is_some_and(|s| s.1);
-            if !marked && (highlight || (!copy && !unmarked)) {
+            if contextual {
+                if marked {
+                    let range = selected.highlight.get_or_insert(index..index);
+                    if range.end != index {
+                        // Multiple disjoint highlights do not identify one selection.
+                        return true;
+                    }
+                    range.end += 1;
+                }
+            } else if !marked && (highlight || (!copy && !unmarked)) {
                 if !selected.rows.is_empty() || (!highlight && first_number.is_some()) {
                     break;
                 }
@@ -164,18 +176,26 @@ impl Preview {
                 marker,
             });
         }
-        if unmarked {
-            while selected.rows.last().is_some_and(|row| row.text.is_empty()) {
-                selected.rows.pop();
-            }
-            let nonblank = selected
-                .rows
-                .iter()
-                .filter(|row| !row.text.trim().is_empty());
-            if nonblank.count() < 2 || (scrolled && selected.rows[0].text.trim().is_empty()) {
+        if unmarked || contextual {
+            if contextual && selected.highlight.is_none() {
                 return true;
             }
-            selected.unmarked = Some(Unmarked {
+            let keep = selected.highlight.as_ref().map_or(0, |range| range.end);
+            while selected.rows.len() > keep
+                && selected.rows.last().is_some_and(|row| row.text.is_empty())
+            {
+                selected.rows.pop();
+            }
+            if unmarked {
+                let nonblank = selected
+                    .rows
+                    .iter()
+                    .filter(|row| !row.text.trim().is_empty());
+                if nonblank.count() < 2 || (scrolled && selected.rows[0].text.trim().is_empty()) {
+                    return true;
+                }
+            }
+            selected.viewport = Some(Viewport {
                 width,
                 scrolled,
                 more_below,
@@ -272,7 +292,7 @@ impl Location {
         let Some(source) = read_source(path) else {
             return (fallback, None);
         };
-        if self.unmarked.is_some() {
+        if self.viewport.is_some() && self.highlight.is_none() {
             // Use the viewport as context for the first row only. Avoid
             // the prefix fallback when the displayed rows disagree.
             return (self.scroll_anchor(&source), None);
@@ -283,7 +303,7 @@ impl Location {
         // A clipped first line is still a useful scroll anchor. Do not infer
         // an end line, column or clipboard payload from a prefix.
         let anchor = || {
-            let start = self.rows.first()?.text.trim();
+            let start = self.selection().first()?.text.trim();
             if start.len() < 8 {
                 return None;
             }
@@ -298,21 +318,96 @@ impl Location {
     }
 
     fn scroll_anchor(&self, source: &str) -> Option<Lines> {
-        let view = self.unmarked.filter(|view| view.scrolled)?;
+        if self.clipped {
+            return None;
+        }
+        let view = self.viewport.filter(|view| view.scrolled)?;
         // Only a bottom rail can account for an unfinished final wrap.
         // consume() must still prove that the next word could not fit.
-        let hit = self.verify_rows(source, view.more_below)?;
+        let hit = self.sample().verify_rows(source, view.more_below)?;
         Some(Lines::single(hit.lines.first))
     }
 
-    fn verify(&self, source: &str) -> Option<Match> {
-        self.verify_rows(source, false)
+    fn selection(&self) -> &[Row] {
+        self.highlight
+            .as_ref()
+            .map_or(&self.rows, |range| &self.rows[range.clone()])
     }
 
-    fn verify_rows(&self, source: &str, allow_partial_last: bool) -> Option<Match> {
-        if self.clipped || self.rows.iter().all(|row| row.text.trim().is_empty()) {
+    fn sample(&self) -> Sample<'_> {
+        Sample {
+            rows: &self.rows,
+            viewport: self.viewport,
+            selected: self.highlight.clone().unwrap_or(0..self.rows.len()),
+        }
+    }
+
+    fn verify(&self, source: &str) -> Option<Match> {
+        let selection = self.selection();
+        if self.clipped || selection.iter().all(|row| row.text.trim().is_empty()) {
             return None;
         }
+        if let Some(range) = &self.highlight {
+            // A unique highlight works even when an unrelated line is clipped.
+            // For a repeated highlight, require the whole viewport to match.
+            let direct = Sample {
+                rows: selection,
+                viewport: None,
+                selected: 0..selection.len(),
+            };
+            if let Some(hit) = direct.verify_rows(source, false) {
+                return Some(hit);
+            }
+            let mut outside = self.rows[..range.start]
+                .iter()
+                .chain(&self.rows[range.end..]);
+            let view = self.viewport?;
+            if !outside.any(|row| !row.text.trim().is_empty())
+                || (view.scrolled && self.rows.first()?.text.trim().is_empty())
+            {
+                return None;
+            }
+            let partial_context = view.more_below && range.end < self.rows.len();
+            return self.sample().verify_rows(source, partial_context);
+        }
+        self.sample().verify_rows(source, false)
+    }
+
+    pub(super) fn copy(&self, path: &Path, action: Action) -> Option<Target> {
+        self.payload(&read_source(path)?, path, action)
+    }
+
+    pub(super) fn selected(&self, source: &str) -> Option<Lines> {
+        Some(self.verify(source)?.lines)
+    }
+
+    fn payload(&self, source: &str, path: &Path, action: Action) -> Option<Target> {
+        let lines = self.selected(source)?;
+        if action == Action::Raw {
+            let mut text = code_lines(source, lines)?;
+            text.pop();
+            return Some(Target::Copy {
+                text,
+                message: "Source code copied",
+            });
+        }
+        Some(Target::Copy {
+            text: quote(source, path, lines)?,
+            message: "Markdown code quote copied",
+        })
+    }
+}
+
+// The selected rows are the only part of a verified sample that can become
+// a Vim target or clipboard payload. The surrounding rows resolve duplicates.
+struct Sample<'a> {
+    rows: &'a [Row],
+    viewport: Option<Viewport>,
+    selected: Range<usize>,
+}
+
+impl Sample<'_> {
+    fn verify_rows(&self, source: &str, allow_partial_last: bool) -> Option<Match> {
         let first = self.rows.first()?;
         if let Some(n) = first.line {
             return self.match_at(source.lines().skip(n as usize - 1), n, false);
@@ -343,18 +438,17 @@ impl Location {
                 }
                 if let Some(found) = self.match_at(starts.clone(), i as u32 + 1, allow_partial_last)
                 {
-                    if hit.replace(found).is_some() {
+                    if hit.replace((found, i as u32 + 1)).is_some() {
                         return None;
                     }
                 }
             }
             starts.next();
         }
-        let hit = hit?;
-        if let Some(view) = self.unmarked {
-            if view.scrolled != (hit.lines.first > 1)
-                || (view.scrolled
-                    && view.possible_continuation(source, &first.text, hit.lines.first))
+        let (hit, start) = hit?;
+        if let Some(view) = self.viewport {
+            if view.scrolled != (start > 1)
+                || (view.scrolled && view.possible_continuation(source, &first.text, start))
             {
                 return None;
             }
@@ -370,6 +464,7 @@ impl Location {
     ) -> Option<Match> {
         let numbered = self.rows.first()?.line.is_some();
         let mut last = first;
+        let mut selected = Lines::single(first);
         let mut line = lines.next()?;
         let mut rest = line;
         let mut column = None;
@@ -391,46 +486,35 @@ impl Location {
                 return None;
             }
             let offset = line.len() - rest.len();
-            let (tail, cursor) = consume(rest, row, self.unmarked.map(|view| view.width))?;
-            if last == first {
+            if i == self.selected.start {
+                if offset != 0 {
+                    return None;
+                }
+                selected.first = last;
+            }
+            let (tail, cursor) = consume(rest, row, self.viewport.map(|view| view.width))?;
+            if self.selected.contains(&i) && last == selected.first {
                 if let Some(byte) = cursor {
                     column = Some(offset + byte + 1);
                 }
             }
+            if i + 1 == self.selected.end {
+                // An unfinished last line is only ever navigation context.
+                if !tail.is_empty() && !(allow_partial_last && i + 1 == self.rows.len()) {
+                    return None;
+                }
+                selected.last = last;
+            }
             rest = tail;
         }
         (rest.is_empty() || allow_partial_last).then_some(Match {
-            lines: Lines { first, last },
+            lines: selected,
             column,
-        })
-    }
-
-    pub(super) fn copy(&self, path: &Path, action: Action) -> Option<Target> {
-        self.payload(&read_source(path)?, path, action)
-    }
-
-    pub(super) fn selected(&self, source: &str) -> Option<Lines> {
-        Some(self.verify(source)?.lines)
-    }
-
-    fn payload(&self, source: &str, path: &Path, action: Action) -> Option<Target> {
-        let lines = self.selected(source)?;
-        if action == Action::Raw {
-            let mut text = code_lines(source, lines)?;
-            text.pop();
-            return Some(Target::Copy {
-                text,
-                message: "Source code copied",
-            });
-        }
-        Some(Target::Copy {
-            text: quote(source, path, lines)?,
-            message: "Markdown code quote copied",
         })
     }
 }
 
-impl Unmarked {
+impl Viewport {
     // A unique whole-line match can also be a fragment of a *different*
     // wrapped line. Reject even a possible fragment: ignore horizontal spacing
     // in this veto so tab expansion and whitespace at a wrap cannot hide it.
@@ -522,9 +606,7 @@ fn consume<'a>(
     let mut cursor = None;
     while !painted.is_empty() {
         let ch = rest.chars().next()?;
-        if row.marker == Some(row.text.len() - painted.len()) {
-            cursor = Some(source.len() - rest.len());
-        }
+        let start = row.text.len() - painted.len();
         if ch == '\t' {
             let count = 8 - x % 8;
             painted = painted.strip_prefix(&"        "[..count])?;
@@ -532,6 +614,13 @@ fn consume<'a>(
         } else {
             painted = painted.strip_prefix(ch)?;
             x += cached_char_width(ch);
+        }
+        // Every cell of an expanded tab maps to the same byte in the source.
+        if row
+            .marker
+            .is_some_and(|byte| (start..row.text.len() - painted.len()).contains(&byte))
+        {
+            cursor = Some(source.len() - rest.len());
         }
         rest = &rest[ch.len_utf8()..];
     }
@@ -698,8 +787,12 @@ mod tests {
             p.poll_frame(&rows.join("\n")),
             super::super::Poll::Restore(None)
         );
-        rows[6] = " esc cancel";
+        // A partial repaint may complete. An explicit search prompt
+        // cancels even the restore-only phase, so no p goes to search.
+        rows[6] = "";
         assert_eq!(p.poll_frame(&rows.join("\n")), super::super::Poll::Waiting);
+        rows[6] = " esc cancel";
+        assert_eq!(p.poll_frame(&rows.join("\n")), super::super::Poll::Cancel);
         p.started -= std::time::Duration::from_secs(3);
         assert!(p.expired());
     }
@@ -840,6 +933,69 @@ mod tests {
     }
 
     #[test]
+    fn narrow_repeated_highlights_use_context_but_export_only_the_selection() {
+        let source = "old()\n\t界id\nreturn\nnext()\n\t界id\nreturn\nend()";
+        let top = format!("{:<22}↑", "next()");
+        let rows = [&top[..], "        界id", "return", "end()", "", ""];
+        let expected = Lines { first: 5, last: 6 };
+        let path = Path::new("/src/main.rs");
+        for action in [
+            Action::Edit,
+            Action::Reference,
+            Action::Raw,
+            Action::Quote,
+            Action::Add,
+        ] {
+            let mut p = preview(action, &rows, true);
+            assert!(p.capture(|r, c| Some((false, r == 2 || r == 3, r == 2 && c == 11))));
+            let loc = p.location.unwrap();
+            let hit = loc.verify(source).unwrap();
+            assert_eq!(hit.lines, expected);
+            assert_eq!(hit.column, Some(5));
+            if matches!(action, Action::Raw | Action::Quote) {
+                let Target::Copy { text, .. } = loc.payload(source, path, action).unwrap() else {
+                    panic!()
+                };
+                if action == Action::Raw {
+                    assert_eq!(text, "\t界id\nreturn");
+                } else {
+                    assert_eq!(text, quote(source, path, expected).unwrap());
+                }
+            }
+            assert!(loc
+                .selected(&source.replace("next()", "changed()"))
+                .is_none());
+            assert!(loc.selected(&format!("{source}\n{source}")).is_none());
+        }
+    }
+
+    #[test]
+    fn context_counts_logical_lines_and_never_extends_a_partial_highlight() {
+        let prefix = "a".repeat(22);
+        let rows = [prefix.as_str(), "界", "return", "tail"];
+        let source = format!("{prefix}界\nreturn\ntail\nreturn");
+        let mut p = preview(Action::Raw, &rows, true);
+        assert!(p.capture(|r, _| Some((false, r == 3, false))));
+        assert_eq!(
+            p.location.unwrap().selected(&source),
+            Some(Lines::single(2))
+        );
+
+        let bottom = format!("{:<22}↓", "long line that wraps");
+        let source = "one\nreturn\nlong line that wraps here\nreturn";
+        for end in [2, 3] {
+            let mut p = preview(Action::Raw, &["one", "return", &bottom], true);
+            assert!(p.capture(|r, _| Some((false, (2..=end).contains(&r), false))));
+            let got = p.location.unwrap().selected(source);
+            assert_eq!(got, (end == 2).then_some(Lines::single(2)));
+        }
+
+        let mut p = preview(Action::Raw, &["first", "middle", "last"], true);
+        assert!(p.capture(|r, _| Some((false, r != 2, false))));
+        assert!(p.location.is_none());
+    }
+
+    #[test]
     fn quotes_restore_wrapped_code_and_keep_fences_literal() {
         let rows = [
             " 1 before",
@@ -896,6 +1052,14 @@ mod tests {
         let mut wrapped = narrow(&["        abc", "xyz"]);
         wrapped.rows[1].marker = Some(1);
         assert_eq!(wrapped.verify("\tabc xyz").unwrap().column, Some(7));
+        for cell in 3..=8 {
+            let mut p = preview(Action::Edit, &["界      ok"], true);
+            assert!(p.capture(|_, c| Some((false, true, c == cell))));
+            assert_eq!(
+                p.location.unwrap().verify("界\tok").unwrap().column,
+                Some(4)
+            );
+        }
     }
 
     #[test]

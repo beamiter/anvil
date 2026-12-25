@@ -154,29 +154,37 @@ impl QuickSelect {
                     self.limited = true;
                     return;
                 }
+                let before = rest;
                 rest = rest.trim_start_matches(separator);
                 let Some(first) = rest.chars().next() else {
                     break;
                 };
-                let value = if quote(first) {
-                    // A quoted path may contain spaces. A missing closing
-                    // quote cannot turn its leading fragment into a match.
-                    let body = &rest[first.len_utf8()..];
-                    let Some((token, after)) = body.split_once(first) else {
-                        break;
+                // Preserve punctuation within visible artifacts. Generic word
+                // splitting would truncate a name at e.g. a full-width '('.
+                let prev = before[..before.len() - rest.len()].chars().next_back();
+                let (value, kind) =
+                    if let Some((uri, after)) = crate::artifact_uri::take(rest, prev) {
+                        rest = after;
+                        (uri, Some("Path"))
+                    } else if quote(first) {
+                        // A quoted path may contain spaces. A missing closing
+                        // quote cannot turn its leading fragment into a match.
+                        let body = &rest[first.len_utf8()..];
+                        let Some((token, after)) = body.split_once(first) else {
+                            break;
+                        };
+                        rest = after;
+                        (token, None)
+                    } else {
+                        let (token, after) = rest.split_at(word_end(rest));
+                        rest = after;
+                        (unquote(token), None)
                     };
-                    rest = after;
-                    token
-                } else {
-                    let (token, after) = rest.split_at(word_end(rest));
-                    rest = after;
-                    unquote(token)
-                };
                 if value.is_empty() || value.len() > MAX_VALUE {
                     self.limited |= value.len() > MAX_VALUE;
                     continue;
                 }
-                let Some(kind) = classify(value) else {
+                let Some(kind) = kind.or_else(|| classify(value)) else {
                     continue;
                 };
                 if value.chars().any(|ch| {
@@ -203,13 +211,20 @@ impl QuickSelect {
     /// stays attached to the original item through filtering and navigation.
     pub fn filter(&mut self, query: &str) {
         self.visible.clear();
-        let needle = query.trim().to_lowercase();
-        self.visible.extend(
-            self.items
-                .iter()
-                .enumerate()
-                .filter_map(|(id, item)| item.search.contains(&needle).then_some(id)),
-        );
+        let query = query.to_lowercase();
+        let mut words: Vec<_> = query.split_whitespace().collect();
+        words.sort_unstable();
+        words.dedup();
+        self.visible
+            .extend(self.items.iter().enumerate().filter_map(|(id, item)| {
+                words
+                    .iter()
+                    .all(|word| match word.strip_prefix("type:") {
+                        Some(kind) => item.kind.eq_ignore_ascii_case(kind),
+                        None => item.search.contains(*word),
+                    })
+                    .then_some(id)
+            }));
     }
 
     pub fn len(&self) -> usize {
@@ -253,7 +268,27 @@ impl QuickSelect {
 fn separator(ch: char) -> bool {
     matches!(
         ch,
-        ' ' | '\t' | '<' | '>' | '|' | '，' | '。' | '；' | '、' | '：' | '（' | '）'
+        ' ' | '\t'
+            | '<'
+            | '>'
+            | '|'
+            | '，'
+            | '。'
+            | '；'
+            | '、'
+            | '：'
+            | '（'
+            | '）'
+            | '【'
+            | '】'
+            | '“'
+            | '”'
+            | '「'
+            | '」'
+            | '《'
+            | '》'
+            | '『'
+            | '』'
     )
 }
 
@@ -266,11 +301,27 @@ fn quote(ch: char) -> bool {
 fn word_end(text: &str) -> usize {
     let mut previous = '\0';
     let mut escaped = false;
+    let mut path = false;
+    let mut nested = Vec::new();
     for (offset, ch) in text.char_indices() {
         let in_word = ch == '\'' && !matches!(previous, '=' | ':' | '(' | '[' | '{' | ',');
-        if (separator(ch) && !(escaped && ch == ' ')) || (quote(ch) && !in_word) {
+        // After a directory separator, CJK brackets can be part of the
+        // filename. Keep paired delimiters but stop at the outer prose wrapper.
+        if path && !ch.is_ascii() && separator(ch) {
+            if nested.last() == Some(&ch) {
+                nested.pop();
+            } else if let Some(close) = crate::artifact_uri::closing_bracket(ch) {
+                if text[offset + ch.len_utf8()..].starts_with(crate::artifact_uri::PREFIX) {
+                    return offset;
+                }
+                nested.push(close);
+            } else {
+                return offset;
+            }
+        } else if (separator(ch) && !(escaped && ch == ' ')) || (quote(ch) && !in_word) {
             return offset;
         }
+        path |= matches!(ch, '/' | '\\');
         escaped = ch == '\\' && !escaped;
         previous = ch;
     }
@@ -314,6 +365,11 @@ fn unquote(token: &str) -> &str {
 }
 
 fn classify(value: &str) -> Option<&'static str> {
+    // Only the bounded URI parser above can admit an artifact. A broken
+    // wrapper or invalid escape must never fall back to a shorter token.
+    if value.starts_with(crate::artifact_uri::PREFIX) {
+        return None;
+    }
     if let Some((scheme, rest)) = value.split_once("://") {
         return (!rest.is_empty()
             && !value.contains(' ')
@@ -343,6 +399,25 @@ fn classify(value: &str) -> Option<&'static str> {
     {
         return Some("Address");
     }
+    // Markdown source links often omit the directory for sibling files.
+    // Keep the complete line anchor, without treating a bare #L42 as a path.
+    if let Some((name, range)) = value.split_once("#L") {
+        let line = |s: &str| {
+            s.parse::<u32>()
+                .ok()
+                .filter(|&n| n > 0 && !s.starts_with('+'))
+        };
+        let (start, end) = range.split_once("-L").unwrap_or((range, range));
+        if std::path::Path::new(name)
+            .extension()
+            .is_some_and(|ext| !ext.is_empty())
+            && !name.contains([':', '=', '#'])
+            && name.parse::<IpAddr>().is_err()
+            && line(start).zip(line(end)).is_some_and(|(a, b)| a <= b)
+        {
+            return Some("Path");
+        }
+    }
     let base = value
         .rsplit_once(':')
         .filter(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()));
@@ -366,6 +441,73 @@ fn classify(value: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_keep_internal_brackets_and_bare_artifacts_stop_at_pipes() {
+        let sample = r#"【./报告【终稿】.pdf】 https://x/a【b】.zip ./图“甲《乙》”.png sandbox:/mnt/data/a.txt|./next "sandbox:/mnt/data/one|two.csv""#;
+        let expected = [
+            "./报告【终稿】.pdf",
+            "https://x/a【b】.zip",
+            "./图“甲《乙》”.png",
+            "sandbox:/mnt/data/a.txt",
+            "./next",
+            "sandbox:/mnt/data/one|two.csv",
+        ];
+        let mut picker = QuickSelect::new();
+        picker.scan(sample);
+        assert_eq!(picker.copy_all().unwrap(), expected.join("\n"));
+    }
+
+    #[test]
+    fn artifact_tokens_match_hover_boundaries_and_reject_invisible_text() {
+        let sample = "附件【sandbox:/mnt/data/报告（第 2 版）.pdf】 [report](sandbox:/mnt/data/report%201.pdf) sandbox:/mnt/data/表（甲）.csv,sandbox:/mnt/data/b.md sandbox:/mnt/data/%E2%80%AE.txt sandbox:/mnt/data/表（坏%zz）.csv \"sandbox:/mnt/data/note 2.txt\" ./next";
+        let expected = [
+            "sandbox:/mnt/data/报告（第 2 版）.pdf",
+            "sandbox:/mnt/data/report%201.pdf",
+            "sandbox:/mnt/data/表（甲）.csv",
+            "sandbox:/mnt/data/b.md",
+            "sandbox:/mnt/data/note 2.txt",
+            "./next",
+        ];
+        let mut picker = QuickSelect::new();
+        picker.scan(sample);
+        assert_eq!(picker.copy_all().unwrap(), expected.join("\n"));
+    }
+
+    #[test]
+    fn source_anchors_and_artifacts_keep_their_visible_spelling() {
+        let sample = "[code](main.rs#L2-L5) README.md#L7 #L8 invalid.rs#L7-L .#L7 127.0.0.1#L7 main.rs#L7#L8 main.rs#L0 main.rs#L7-L2 (sandbox:/mnt/data/报告%201.pdf) sandbox:/mnt/data/ https://docs.test/a#L7";
+        let expected = [
+            "main.rs#L2-L5",
+            "README.md#L7",
+            "sandbox:/mnt/data/报告%201.pdf",
+            "https://docs.test/a#L7",
+        ];
+        let mut picker = QuickSelect::new();
+        picker.scan(sample);
+        assert_eq!(picker.copy_all().unwrap(), expected.join("\n"));
+        picker.filter("type:path");
+        assert_eq!(picker.len(), 3);
+    }
+
+    #[test]
+    fn all_words_and_exact_type_filter_the_same_snapshot_in_any_order() {
+        let mut picker = QuickSelect::new();
+        picker
+            .scan("./src/中文.rs:9 ./src/a.rs:9 https://path.test/src/中文.rs:9 ./tests/中文.rs:9");
+        picker.filter("  中文   :9  TyPe:Path\tSRC ");
+        assert_eq!(picker.copy_all().as_deref(), Some("./src/中文.rs:9"));
+        assert_eq!(picker.copy_row(2), None);
+        picker.filter("src type:url");
+        assert_eq!(
+            picker.copy_at(0).as_deref(),
+            Some("https://path.test/src/中文.rs:9")
+        );
+        picker.filter("type:url type:path");
+        assert_eq!(picker.copy_all(), None);
+        picker.filter("   ");
+        assert_eq!(picker.len(), 4);
+    }
 
     #[test]
     fn concealment_offsets_survive_utf8_newlines_and_a_bounded_tail() {

@@ -11,6 +11,7 @@ mod pane_restore;
 mod welcome_scene;
 
 mod agent_cli;
+mod artifact_uri;
 mod cli_tab;
 #[cfg(test)]
 mod delimited_reference;
