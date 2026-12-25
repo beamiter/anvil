@@ -1078,12 +1078,29 @@ mod tests {
         assert!(source.contains("PaletteRowOutput::Activate(generation, accept.clone())"));
         assert!(source.contains("PaletteMsg::Activate(generation, accept)"));
         assert!(source.contains("rows.push_back(PaletteRowInit { entry, generation })"));
-        assert_eq!(
-            source
-                .matches("generation = model.opening.active.clone()")
-                .count(),
-            3
-        );
+        // Check the signal owners individually. A captured key release can
+        // forward an early edit but must never target a closed dialog.
+        for signal in [
+            "connect_closed[",
+            "connect_search_changed[",
+            "connect_key_pressed[",
+            "connect_key_released[",
+        ] {
+            let handler = source.split_once(signal).unwrap().1;
+            let (captures, body) = handler.split_once("] =>").unwrap();
+            assert!(
+                captures.contains("generation = model.opening.active.clone()"),
+                "{signal}"
+            );
+            let body = body.split_once("},").unwrap().0;
+            assert!(body.contains("generation.get()"), "{signal}");
+            if signal == "connect_key_released[" {
+                assert!(
+                    body.find("if generation.get().is_some()").unwrap()
+                        < body.find("forward_opening_key(controller)").unwrap()
+                );
+            }
+        }
         for message in [
             "sender.input(PaletteMsg::Search(generation))",
             "AcceptSelected(generation)",
