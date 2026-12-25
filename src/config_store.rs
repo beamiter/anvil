@@ -2270,9 +2270,13 @@ mod tests {
         config.apply_terminal_launch();
         assert_eq!(config.terminal_mode, TerminalMode::Vte);
         assert!(!config.vim9.auto_gui);
+        let mut expected = vec![("JTERM_VIM9_AUTO_GUI".to_string(), "0".to_string())];
+        if !crate::host::is_flatpak() {
+            expected.push(("JTERM_JVIDE_TUI".into(), "title-v1".into()));
+        }
         assert_eq!(
             crate::vim9_ide::shell_environment(&["bash".into()], config.vim9.auto_gui),
-            [("JTERM_VIM9_AUTO_GUI".into(), "0".into())]
+            expected
         );
         let mut table: toml::Table = "[vim9]\nauto_gui = true".parse().unwrap();
         apply_config_to_table(&config, &mut table);

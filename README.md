@@ -387,6 +387,16 @@ skips session restore and snapshot saves. Your saved settings and explicit
 `anvil --ide` launches stay unchanged. For the equivalent persistent settings,
 see [Terminal Vim](docs/VIM9_IDE.md#terminal-vim).
 
+With a matching [JVide](https://github.com/beamiter/JVide), run
+`jvide --tui src/main.rs:12` in a local interactive shell. The tab and desktop
+title follow the selected pane's filename and unsaved marker `[+]`. Leaving Vim
+restores the shell title. Renamed and private tabs keep their existing policy.
+Anvil advertises `JTERM_JVIDE_TUI=title-v1` to local interactive shells only,
+excluding remote launches, scripts and Flatpak host crossings. Set
+`let g:jvide_terminal_title = 0` in `~/.vimrc.before` to opt out.
+From a local source file, press `Space vt` to open another Anvil window at
+the project root or run `:JVideTerminal! anvil` for the file's directory.
+
 Session restore keeps the mode of each local pane, including split panes.
 Changing the new-tab default leaves saved panes in their original modes.
 An explicit `anvil --mode shell` overrides the mode for this window, including

@@ -119,6 +119,7 @@ mod tab_navigation;
 mod tab_strip;
 mod task_ops;
 mod terminal;
+mod terminal_vim;
 mod top_bar;
 mod vim9_buffer_labels;
 mod vim9_ide;
@@ -3068,7 +3069,9 @@ impl SimpleComponent for AppModel {
                     );
                     let label =
                         tab_label_for_osc_title(&title, &default, self.tabs[idx].custom_title);
-                    if let Some(title) = label.filter(|_| is_selected_pane) {
+                    if let Some(title) =
+                        label.filter(|title| is_selected_pane && self.tabs[idx].title != *title)
+                    {
                         let filter = self.tab_filter.to_lowercase();
                         let was_visible = filter.is_empty()
                             || self.tabs[idx]
@@ -3076,6 +3079,9 @@ impl SimpleComponent for AppModel {
                                 .to_lowercase()
                                 .contains(&filter);
                         self.tabs[idx].title = title;
+                        if idx == self.active && !self.tabs[idx].private_title {
+                            self.sync_window_title();
+                        }
                         let is_visible = filter.is_empty()
                             || self.tabs[idx]
                                 .display_title()
@@ -3695,7 +3701,11 @@ fn main() {
     // spawn path builds the child environment from this snapshot, so a capture
     // after any of those would leak frontend-private variables to the shell.
     // A failure here is an initialization-ordering bug, not a runtime error.
-    if let Err(error) = child_env::capture_inherited_environment() {
+    // A nested frontend owns its own PTYs. Never inherit a parent pane's
+    // JVide capability into remote commands, native editors or task runners.
+    if let Err(error) =
+        child_env::capture_inherited_environment_with_scrub(&[crate::terminal_vim::CAPABILITY], &[])
+    {
         eprintln!("anvil: {error}");
         std::process::exit(1);
     }

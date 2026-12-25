@@ -65,6 +65,21 @@ impl AppModel {
         }
     }
 
+    /// Keep the desktop title in step with the active tab without polling
+    /// the foreground process, cwd or Git on every OSC title change.
+    pub(crate) fn sync_window_title(&self) {
+        let tab = self.tabs.get(self.active);
+        let title = jterm_core::title_bar::compose(&jterm_core::title_bar::Snapshot {
+            app: "Anvil",
+            title: tab.map(|tab| tab.display_title()).unwrap_or_default(),
+            private: tab.is_some_and(|tab| tab.private_title),
+            ..Default::default()
+        });
+        if self.window.title().as_deref() != Some(title.window_title.as_str()) {
+            self.window.set_title(Some(&title.window_title));
+        }
+    }
+
     /// Recompute the focused pane's snapshot and redraw the bar. Cheap enough
     /// for the 1 Hz tick. Git metadata is requested only for a visible reader.
     pub(crate) fn refresh_bottom_bar(&self) {
@@ -80,20 +95,7 @@ impl AppModel {
             .and_then(Pane::local_cwd)
             .map(std::path::PathBuf::from);
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-        let title = jterm_core::title_bar::compose(&jterm_core::title_bar::Snapshot {
-            app: "Anvil",
-            title: tab.map(|tab| tab.display_title()).unwrap_or_default(),
-            cwd: cwd.as_deref(),
-            home: home.as_deref(),
-            mode: pane.map_or("block", |pane| pane.terminal.mode().as_str()),
-            tab_index: self.active,
-            tab_count: self.tabs.len(),
-            pane_count: tab.map_or(0, |tab| tab.panes.len()),
-            private,
-        });
-        if self.window.title().as_deref() != Some(title.window_title.as_str()) {
-            self.window.set_title(Some(&title.window_title));
-        }
+        self.sync_window_title();
         let presentation = pane.map_or(TerminalMode::Block, |pane| pane.terminal.mode());
         let window_presented = window_is_presented(self.window.upcast_ref());
         let bottom_bar_visible = window_presented && self.bottom_bar.is_mapped();

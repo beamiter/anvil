@@ -454,17 +454,17 @@ pub(crate) fn launch(request: Vim9EntryRequest) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Prepare automatic Vim entry only for local interactive shell panes. The
-/// shim preserves shell cwd/arguments and is independent of buffer rendering.
+/// Advertise terminal features independently of automatic GUI Vim entry.
 pub(crate) fn shell_environment(argv: &[String], enabled: bool) -> Vec<(String, String)> {
-    if !enabled {
-        // A nested terminal may inherit another terminal's shim or Bash
-        // function. Explicit opt-out must also disable that inherited route.
-        return vec![("JTERM_VIM9_AUTO_GUI".into(), "0".into())];
-    }
-    if crate::host::is_flatpak() || !jterm_core::vim9::shell_argv_eligible(argv) {
-        return Vec::new();
-    }
+    crate::terminal_vim::shell_environment(
+        argv,
+        enabled,
+        !crate::host::is_flatpak(),
+        automatic_vim_environment,
+    )
+}
+
+fn automatic_vim_environment() -> Vec<(String, String)> {
     let prepared = std::env::current_exe()
         .and_then(|program| jterm_core::vim9::Vim9ShellIntegration::prepare(&program));
     match prepared {
