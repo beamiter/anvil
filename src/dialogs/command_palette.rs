@@ -15,6 +15,78 @@ use crate::keybindings::{Action, KeybindingMap};
 use crate::palette::{self as palette_data, Accept, Entry, PaletteMode, Query};
 use crate::workflows::Workflow;
 
+// During its first two ticks AdwDialog can own keyboard focus before
+// the sheet's children are mapped. GTK visits mapped capture controllers
+// but skips the unmapped target. Forward the original event to the focused
+// editor only in that gap, retaining its IM context and native bindings.
+fn forward_opening_key(controller: &gtk::EventControllerKey) -> bool {
+    let Some(dialog) = controller.widget() else {
+        return false;
+    };
+    let Some(focus) = dialog.root().and_then(|r| r.focus()) else {
+        return false;
+    };
+    if focus.is_mapped()
+        || !focus.is_ancestor(&dialog)
+        || focus.ancestor(gtk::SearchEntry::static_type()).is_none()
+    {
+        return false;
+    }
+    use gtk::gdk::{EventType, KeyEvent};
+    let Some(event) = controller.current_event() else {
+        return false;
+    };
+    // Let the editor and its IM context consume the original key first.
+    // Unmapped shortcut controllers can decline editing bindings even
+    // when plain text has already reached this same focused GtkText.
+    if controller.forward(&focus) {
+        return true;
+    }
+    if event.event_type() != EventType::KeyPress {
+        return false;
+    }
+    let (Some(key), Some(text)) = (
+        event.downcast_ref::<KeyEvent>(),
+        focus.downcast_ref::<gtk::Text>(),
+    ) else {
+        return false;
+    };
+    // The unmapped widget's shortcut controller can also miss cursor
+    // motion. Emit GtkText actions so GTK owns bidi, word boundaries and
+    // selection. Never simulate text or consume unrelated accelerators.
+    use gtk::gdk::{Key, ModifierType};
+    use gtk::{DeleteType, MovementStep};
+    let modifiers = event.modifier_state() & gtk::accelerator_get_default_mod_mask();
+    let ctrl = ModifierType::CONTROL_MASK;
+    let shift = ModifierType::SHIFT_MASK;
+    let extend = modifiers.contains(shift);
+    let key = key.keyval();
+    match key {
+        Key::a | Key::A if modifiers == ctrl => text.select_region(0, -1),
+        Key::BackSpace if modifiers.is_empty() || modifiers == shift => text.emit_backspace(),
+        Key::Delete if modifiers.is_empty() => text.emit_delete_from_cursor(DeleteType::Chars, 1),
+        Key::BackSpace | Key::Delete if modifiers == ctrl => {
+            let direction = if key == Key::BackSpace { -1 } else { 1 };
+            text.emit_delete_from_cursor(DeleteType::WordEnds, direction);
+        }
+        Key::Left | Key::Right if (ctrl | shift).contains(modifiers) => {
+            let step = if modifiers.contains(ctrl) {
+                MovementStep::Words
+            } else {
+                MovementStep::VisualPositions
+            };
+            let direction = if key == Key::Left { -1 } else { 1 };
+            text.emit_move_cursor(step, direction, extend);
+        }
+        Key::Home | Key::End if shift.contains(modifiers) => {
+            let direction = if key == Key::Home { -1 } else { 1 };
+            text.emit_move_cursor(MovementStep::DisplayLineEnds, direction, extend);
+        }
+        _ => return false,
+    }
+    true
+}
+
 #[derive(Debug)]
 struct PaletteRowInit {
     entry: Entry,
@@ -121,6 +193,7 @@ pub(crate) enum PaletteMsg {
 #[derive(Debug)]
 pub(crate) enum PaletteOutput {
     Action(Action),
+    OpenCliTab(Action, Option<u64>),
     QuickSelect(Option<u64>),
     AsciiOrganismHello(Option<u64>),
     InspectAsciiOrganism(Option<u64>),
@@ -347,7 +420,7 @@ impl Component for PaletteModel {
             add_controller = gtk::EventControllerKey {
                 set_name: Some("anvil-palette-keyboard"),
                 set_propagation_phase: gtk::PropagationPhase::Capture,
-                connect_key_pressed[sender, generation = model.opening.active.clone(), keybindings = model.keybindings.clone()] => move |_, key, _, state| {
+                connect_key_pressed[sender, generation = model.opening.active.clone(), keybindings = model.keybindings.clone()] => move |controller, key, _, state| {
                     let Some(generation) = generation.get() else {
                         return gtk::glib::Propagation::Proceed;
                     };
@@ -380,7 +453,12 @@ impl Component for PaletteModel {
                         sender.input(message);
                         gtk::glib::Propagation::Stop
                     } else {
-                        gtk::glib::Propagation::Proceed
+                        forward_opening_key(controller).into()
+                    }
+                },
+                connect_key_released[generation = model.opening.active.clone()] => move |controller, _, _, _| {
+                    if generation.get().is_some() {
+                        forward_opening_key(controller);
                     }
                 },
             },
@@ -466,7 +544,13 @@ impl Component for PaletteModel {
                 self.rebuild_rows();
                 self.select_first(widgets);
                 root.present(Some(&self.parent));
-                widgets.filter_entry.grab_focus();
+                if widgets.filter_entry.grab_focus() {
+                    // The window remembers SearchEntry's internal GtkText.
+                    // AdwDialog grabs focus again when the sheet opens. Aim
+                    // that grab at SearchEntry, whose focus implementation
+                    // preserves the query and selection typed during mapping.
+                    root.set_focus(Some(&widgets.filter_entry));
+                }
 
                 if history_path.is_none() && live_history.is_empty() {
                     widgets.history_status.set_visible(false);
@@ -500,9 +584,20 @@ impl Component for PaletteModel {
                 if self.opening.accepts(generation) && root.parent().is_some() {
                     match result {
                         Ok(snapshot) => {
+                            // Do not destroy and recreate the entire command list
+                            // while the dialog is mapping if history cannot
+                            // change any of the rows the user is typing into.
+                            let refresh = history_affects_rows(
+                                &self.query,
+                                self.mode,
+                                self.history_snapshot.len(),
+                                snapshot.len(),
+                            );
                             self.history_snapshot = snapshot;
                             widgets.history_status.set_visible(false);
-                            self.rebuild_preserving_selection(widgets);
+                            if refresh {
+                                self.rebuild_preserving_selection(widgets);
+                            }
                         }
                         Err(error) => {
                             log::error!("palette history worker failed: {error}");
@@ -677,10 +772,13 @@ impl PaletteModel {
         widgets: &PaletteModelWidgets,
     ) {
         let workflow_target = self.workflow_target;
-        crate::enter_ownership::claim_held();
-        self.close_opening(widgets);
-        root.force_close();
         let output = match accept {
+            Accept::Action(
+                action @ (Action::OpenCodexCli
+                | Action::OpenAgyCli
+                | Action::ResumeCodexCli
+                | Action::ResumeAgyCli),
+            ) => PaletteOutput::OpenCliTab(action, workflow_target),
             Accept::Action(Action::QuickSelect) => PaletteOutput::QuickSelect(workflow_target),
             Accept::Action(Action::AsciiOrganismHello) => {
                 PaletteOutput::AsciiOrganismHello(workflow_target)
@@ -699,6 +797,16 @@ impl PaletteModel {
             Accept::AskAi(query) => PaletteOutput::AskAi(query),
             Accept::RunWorkflow(path) => PaletteOutput::RunWorkflow(path, workflow_target),
         };
+        if matches!(output, PaletteOutput::OpenCliTab(..)) {
+            // No draft is inserted. Keep repeats of the confirming key out
+            // of the new PTY without claiming a future press if the release
+            // arrived before this queued palette action.
+            crate::enter_ownership::claim_pressed();
+        } else {
+            crate::enter_ownership::claim_held();
+        }
+        self.close_opening(widgets);
+        root.force_close();
         let _ = sender.output(output);
     }
 }
@@ -732,6 +840,14 @@ fn title(mode: PaletteMode) -> &'static str {
         PaletteMode::Ai => "Ask AI",
         PaletteMode::Workflows => "Workflows",
     }
+}
+
+fn history_affects_rows(query: &str, mode: PaletteMode, old: usize, new: usize) -> bool {
+    (old != 0 || new != 0)
+        && matches!(
+            Query::parse(query, mode).mode,
+            PaletteMode::All | PaletteMode::History
+        )
 }
 
 fn query_uses_workflows(query: &str, default_mode: PaletteMode) -> bool {
@@ -813,6 +929,13 @@ pub(crate) fn exercise_companion_presentation_palette(
                 })
         };
         wait_for("filter ready", deadline, &filter_ready);
+        // Type before the sheet has settled. A second grab on GtkText
+        // would select the prefix and the next character would erase it.
+        {
+            let widgets = palette.widgets();
+            widgets.filter_entry.set_text("codex");
+            widgets.filter_entry.set_position(-1);
+        }
         // Toggle explicitly focuses the filter before AdwDialog's second map
         // tick opens the sheet. Two actual after-paint frames occur after those
         // update-phase ticks, unlike mapped/focus alone or a fixed sleep.
@@ -847,6 +970,10 @@ pub(crate) fn exercise_companion_presentation_palette(
             "dialog did not complete two native paints"
         );
         assert!(filter_ready(), "dialog lost filter focus before the key");
+        let widgets = palette.widgets();
+        assert_eq!(widgets.filter_entry.text().as_str(), "codex");
+        assert_eq!(widgets.filter_entry.position(), 5);
+        assert!(widgets.filter_entry.selection_bounds().is_none());
     };
     let key = |keyval: u32| {
         let controllers = palette.widget().observe_controllers();
@@ -1004,6 +1131,18 @@ mod tests {
                 < accept.find("self.close_opening(widgets)").unwrap()
         );
         assert!(accept.contains("PaletteOutput::RunWorkflow(path, workflow_target)"));
+        assert!(accept.contains("PaletteOutput::OpenCliTab(action, workflow_target)"));
+    }
+
+    #[test]
+    fn history_load_skips_unchanged_empty_and_unrelated_command_lists() {
+        use super::{history_affects_rows, PaletteMode};
+        assert!(!history_affects_rows("", PaletteMode::All, 0, 0));
+        assert!(!history_affects_rows("> codex", PaletteMode::All, 0, 3));
+        assert!(!history_affects_rows("agy", PaletteMode::Commands, 0, 3));
+        assert!(history_affects_rows("@ agy", PaletteMode::Commands, 0, 3));
+        assert!(history_affects_rows("codex", PaletteMode::All, 1, 0));
+        assert!(history_affects_rows("", PaletteMode::History, 2, 2));
     }
 
     #[test]

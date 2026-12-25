@@ -85,6 +85,39 @@ impl AppModel {
         Some((self.active_pane_id()?, Rc::downgrade(&view)))
     }
 
+    pub(crate) fn open_cli_tab(
+        &mut self,
+        action: Action,
+        target: Option<u64>,
+        sender: &ComponentSender<AppModel>,
+    ) {
+        if !hello_target_is_current(target, self.active_pane_id())
+            || self.clipboard_terminal().is_none()
+        {
+            self.show_toast("The original terminal pane is no longer active. Nothing started.");
+            return;
+        }
+        let child = self.tabs.get(self.active).and_then(|tab| {
+            let pane = tab.panes.get(tab.active_pane)?;
+            if self.workspace_stack.visible_child_name().as_deref() != Some("terminal")
+                || tab.private_title
+                || pane.cwd_external
+                || tab.remote.as_ref().is_some_and(|r| r.pane_id == pane.id)
+            {
+                return None;
+            }
+            #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+            if let TermCtl::Shared(view) = &pane.terminal {
+                return view.pane()?.runtime()?.child_pid();
+            }
+            Some(pane.probe.shell_pid.get())
+        });
+        match crate::cli_tab::prepare(action, self.safe_mode, child) {
+            Ok((cwd, argv)) => self.add_explicit_tab(Some(cwd), Rc::new(argv), sender),
+            Err(message) => self.show_toast(message),
+        }
+    }
+
     pub(crate) fn open_quick_select(&self, target: Option<u64>) {
         let Some(terminal) = self.clipboard_terminal().filter(|_| {
             target.is_some()
@@ -690,6 +723,11 @@ impl AppModel {
                     "AI context for a finished block",
                 );
             }
+            Action::OpenCodexCli
+            | Action::OpenAgyCli
+            | Action::ResumeCodexCli
+            | Action::ResumeAgyCli => self.open_cli_tab(action, self.active_pane_id(), sender),
+            Action::OpenCodexIde => sender.input(AppMsg::OpenCodexIde),
             Action::OpenAgentSessions => self.open_agent_sessions(),
             Action::OpenCodexSessions => {
                 self.session_sidebar.show_codex_sessions();

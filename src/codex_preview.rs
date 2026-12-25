@@ -506,9 +506,19 @@ fn focused_panel(rows: &[&str], click: Option<(usize, usize)>) -> Option<Focused
         .collect::<Option<Vec<_>>>()?;
     let gap = bottom.iter().rposition(|row| row.is_empty())?;
     let separator = first + gap;
-    let hints = bottom[gap + 1..].join(" ");
+    let header = panel(rows.first()?, divider)?;
+    let footer = &bottom[gap + 1..];
+    let hints = footer.join(" ");
+    // At 20–24 columns the zoomed 0.179 reader elides "p show path".
+    // Only this exact two-row layout still has a verifiable return page.
+    // Below 20 even "p/esc hide path" disappears, so never send p there.
+    let compact = divider.is_none()
+        && footer == ["esc close", "c copy path …"]
+        && header.ends_with(" +  ›")
+        // panel() trims one leading and two trailing cells.
+        && (20..=24).contains(&(width(header) - overflow_margin(header) + 3));
     if !hints.contains("c copy path")
-        || !hints.contains("p show path")
+        || (!compact && !hints.contains("p show path"))
         || hints.contains("focus sidebar")
         || hints.contains("hide path")
         || hints.contains("esc cancel")
@@ -523,7 +533,6 @@ fn focused_panel(rows: &[&str], click: Option<(usize, usize)>) -> Option<Focused
     {
         return None;
     }
-    let header = panel(rows.first()?, divider)?;
     if !header.contains('×') {
         return None;
     }
@@ -1015,6 +1024,62 @@ mod tests {
             preview.hints,
             "esc clear highlight c copy path · p show path …"
         );
+    }
+
+    #[test]
+    fn zoomed_reader_accepts_only_the_confirmed_two_row_compact_footer() {
+        // Codex 0.179.0. At 19 columns the return hint becomes just "…".
+        let mut rows = [
+            " hello.rs  ×  +  ›",
+            " one",
+            " two",
+            "",
+            " esc close",
+            " c copy path …",
+        ];
+        for title in [" hello.rs  ×  +  ›", " hello.rs   ×     +  ›"] {
+            rows[0] = title;
+            let preview = focused_panel(&rows, None).unwrap();
+            assert_eq!(preview.separator, 3);
+            assert_eq!(preview.divider, None);
+            assert_eq!(
+                focused_panel(&rows, Some((0, 1)))
+                    .unwrap()
+                    .clicked_tab
+                    .as_deref(),
+                Some("hello.rs")
+            );
+        }
+        for title in [
+            " hello.rs ×  +  ›",
+            " hello.rs   ×      +  ›",
+            " hello.rs ×      +",
+            " hello.rs   ×     +",
+        ] {
+            rows[0] = title;
+            assert!(focused_panel(&rows, None).is_none(), "{title:?}");
+        }
+        rows[0] = " hello.rs  ×  +  ›";
+        for (first, second) in [
+            (" Find: x", " c copy path …"),
+            (" esc clear highlight", " c copy path …"),
+            (" esc close", " c copy path"),
+            (" esc close", " c copy path · …"),
+            (" esc close · c copy path …", " ↑/↓ read …"),
+            ("", " c copy path …"),
+            ("", " ^x s focus sidebar"),
+            ("", " v mark · enter/q close"),
+            ("", " p/esc hide path …"),
+        ] {
+            rows[4] = first;
+            rows[5] = second;
+            assert!(focused_panel(&rows, None).is_none(), "{first:?} {second:?}");
+        }
+        let divided = rows.map(|line| format!("chat│{line}"));
+        let mut divided = divided.each_ref().map(String::as_str);
+        divided[4] = "chat│ esc close";
+        divided[5] = "chat│ c copy path …";
+        assert!(focused_panel(&divided, None).is_none());
     }
 
     #[test]

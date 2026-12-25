@@ -121,6 +121,61 @@ impl Pty for Transport {
     }
 }
 
+// The pinned GTK pane supplies plain paging for direct inline tasks. A shell
+// can start agy later, so check the actual foreground at the page gesture.
+#[cfg(target_os = "linux")]
+fn install_agy_paging(widget: &gtk::Widget, terminal: &Rc<EmbeddedTerminal<Transport>>) {
+    use gtk::{gdk::Key, glib::Propagation, EventControllerKey, PropagationPhase};
+    use jterm_core::process::{foreground_pgid_via_stat, read_proc_cmdline};
+
+    if std::env::var_os("JTERM_AGENT_SCROLLBACK").is_some_and(|value| value == "0") {
+        return;
+    }
+    let weak = Rc::downgrade(terminal);
+    let keys = EventControllerKey::new();
+    keys.set_propagation_phase(PropagationPhase::Capture);
+    keys.connect_key_pressed(move |_, key, _, modifiers| {
+        let direction = match key {
+            Key::Page_Up | Key::KP_Page_Up => -1,
+            Key::Page_Down | Key::KP_Page_Down => 1,
+            _ => return Propagation::Proceed,
+        };
+        let Some(terminal) = weak.upgrade() else {
+            return Propagation::Proceed;
+        };
+        let pane = terminal.pane();
+        if modifiers.intersects(gtk::accelerator_get_default_mod_mask())
+            || !pane.screen().has_focus()
+            || !terminal.inspect(|t| {
+                !t.alternate_screen_active()
+                    && !t.publication_held()
+                    && t.mouse_report_profile().is_none()
+                    && t.history_rows() != 0
+            })
+        {
+            return Propagation::Proceed;
+        }
+        let Some(transport) = pane.pty() else {
+            return Propagation::Proceed;
+        };
+        let child = transport.pty.pid_i32();
+        let Some(pid) = foreground_pgid_via_stat(child).filter(|pid| *pid > 1) else {
+            return Propagation::Proceed;
+        };
+        if !std::fs::read_link(format!("/proc/{pid}/exe"))
+            .is_ok_and(|exe| exe.file_name().is_some_and(|name| name == "agy"))
+            || !read_proc_cmdline(pid).is_some_and(|args| crate::immersive_command::agy_argv(&args))
+            || foreground_pgid_via_stat(child) != Some(pid)
+        {
+            return Propagation::Proceed;
+        }
+        let rows = pane.grid_size().1.saturating_sub(1).max(1);
+        pane.scroll(direction * i64::from(rows));
+        Propagation::Stop
+    });
+    widget.add_controller(keys);
+}
+
 impl SharedActiveTerminal {
     pub(super) fn new(config: &Config, pty: Rc<OwnedPty>) -> Result<Rc<Self>, String> {
         let input = Rc::new(OnceCell::new());
@@ -150,6 +205,8 @@ impl SharedActiveTerminal {
             .pane()
             .set_history_row_limit(config.terminal_scrollback_lines as usize);
         terminal.enable_transcript_sources();
+        #[cfg(target_os = "linux")]
+        install_agy_paging(&widget, &terminal);
         terminal
             .pane()
             .screen()

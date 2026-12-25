@@ -202,9 +202,15 @@ impl InlineResize {
                         .is_ok_and(|command| crate::agent_cli::is_inline_session(&command)))
                 || jterm_core::process::tty_foreground_pgid(pty.master_fd_raw())
                     .filter(|pid| *pid != pty.pid_i32())
-                    .and_then(jterm_core::process::process_comm)
-                    .as_deref()
-                    .is_some_and(crate::immersive_command::reading_agent_command))
+                    .is_some_and(
+                        |pid| match jterm_core::process::process_comm(pid).as_deref() {
+                            // The bare process name cannot distinguish print mode or Agent View.
+                            Some("agy") => jterm_core::process::read_proc_cmdline(pid)
+                                .is_some_and(|args| crate::agent_cli::is_inline_launch(&args)),
+                            Some(command) => crate::agent_cli::is_inline_session(command),
+                            None => false,
+                        },
+                    ))
     }
 
     /// A deferred sample keeps the frame-clock observer running. It samples

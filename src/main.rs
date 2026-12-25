@@ -11,6 +11,7 @@ mod pane_restore;
 mod welcome_scene;
 
 mod agent_cli;
+mod cli_tab;
 #[cfg(test)]
 mod delimited_reference;
 mod gtk_presentation;
@@ -1671,6 +1672,9 @@ impl SimpleComponent for AppModel {
             })
             .forward(sender.input_sender(), |output| match output {
                 dialogs::command_palette::PaletteOutput::Action(action) => AppMsg::Action(action),
+                dialogs::command_palette::PaletteOutput::OpenCliTab(action, pane_id) => {
+                    AppMsg::OpenCliTab(action, pane_id)
+                }
                 dialogs::command_palette::PaletteOutput::QuickSelect(pane_id) => {
                     AppMsg::QuickSelect(pane_id)
                 }
@@ -2562,7 +2566,17 @@ impl SimpleComponent for AppModel {
             }
             AppMsg::WorkspaceAction(action) => self.workspace_action(action, &sender),
             AppMsg::OpenCodexIde => {
-                let cwd = self.active_cwd();
+                // Keep the project picker available without suggesting a
+                // directory from a private tab or a remote pane.
+                let cwd = self.tabs.get(self.active).and_then(|tab| {
+                    let pane = tab.panes.get(tab.active_pane)?;
+                    if tab.private_title
+                        || tab.remote.as_ref().is_some_and(|r| r.pane_id == pane.id)
+                    {
+                        return None;
+                    }
+                    self.active_cwd()
+                });
                 crate::block_view::open_codex_ide(self.window.upcast_ref(), cwd.as_deref());
             }
             AppMsg::FocusShell => {
@@ -3534,6 +3548,7 @@ impl SimpleComponent for AppModel {
             AppMsg::PaletteRunWorkflow(path, pane_id) => {
                 self.run_workflow_from_path(path, pane_id, &sender);
             }
+            AppMsg::OpenCliTab(action, pane_id) => self.open_cli_tab(action, pane_id, &sender),
             AppMsg::QuickSelect(pane_id) => self.open_quick_select(pane_id),
             AppMsg::AsciiOrganismHello(pane_id) => self.greet_ascii_organism(pane_id),
             AppMsg::InspectAsciiOrganism(pane_id) => self.inspect_ascii_organism(pane_id),

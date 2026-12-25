@@ -1,11 +1,15 @@
 //! Conservative command-line classification for the space-saving Blocks bar.
 //! No subprocesses or shell evaluation. Keep paging and the reader in sync.
 
+#[path = "agy_cli.rs"]
+mod agy_cli;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Surface {
     Immersive,
     Codex,
     Claude,
+    Antigravity,
 }
 
 pub(crate) fn immersive_block_command(command: &str) -> bool {
@@ -15,12 +19,19 @@ pub(crate) fn immersive_block_command(command: &str) -> bool {
 pub(crate) fn reading_agent_command(command: &str) -> bool {
     matches!(
         classify_command(command),
-        Some(Surface::Codex | Surface::Claude)
+        Some(Surface::Codex | Surface::Claude | Surface::Antigravity)
     )
 }
 
 pub(crate) fn reading_agent_argv(argv: &[String]) -> bool {
-    matches!(classify(argv), Some(Surface::Codex | Surface::Claude))
+    matches!(
+        classify(argv),
+        Some(Surface::Codex | Surface::Claude | Surface::Antigravity)
+    )
+}
+
+pub(crate) fn agy_argv(argv: &[String]) -> bool {
+    classify(argv) == Some(Surface::Antigravity)
 }
 
 fn classify_command(command: &str) -> Option<Surface> {
@@ -133,6 +144,13 @@ fn classify(words: &[String]) -> Option<Surface> {
             }
         }
     };
+    if name == "agy" && !package_launcher {
+        return match agy_cli::mode(args)? {
+            agy_cli::Mode::Inline => Some(Surface::Antigravity),
+            // Agent View runs its own multi-session navigator.
+            agy_cli::Mode::AgentView => Some(Surface::Immersive),
+        };
+    }
     if name == "codex" {
         return codex_surface(args);
     }
@@ -391,6 +409,43 @@ mod tests {
 #[cfg(test)]
 mod reading_tests {
     use super::reading_agent_command as reads;
+    #[test]
+    fn agy_reads_only_interactive_conversations_in_shell_and_direct_launches() {
+        for (command, immersive, reads) in [
+            ("agy", true, true),
+            ("env LANG=C '/opt/my tools/agy' -c", true, true),
+            ("command agy --conversation abc", true, true),
+            ("agy -resume=abc", true, true),
+            ("agy --continue --print='task'", false, false),
+            ("agy agentview --needs-you=true my query", true, false),
+            ("agy -i '检查 --print | less'", true, true),
+            ("agy --no-server agentview --needs-you", true, false),
+            ("agy --hub", false, false),
+            ("agy --prompt=task", false, false),
+            ("agy --continue -p hello", false, false),
+            ("agy models", false, false),
+            ("echo agy", false, false),
+            ("npx agy", false, false),
+            ("ssh host agy", false, false),
+        ] {
+            let argv = super::shell_words(command).unwrap();
+            assert_eq!(
+                super::immersive_block_command(command),
+                immersive,
+                "{command}"
+            );
+            assert_eq!(super::reading_agent_command(command), reads, "{command}");
+            assert_eq!(super::reading_agent_argv(&argv), reads, "{command}");
+            assert_eq!(super::agy_argv(&argv), reads, "{command}");
+        }
+        assert!(!reads("agy | less"));
+        assert!(!reads("agy -i 'unfinished"));
+        assert!(!reads(&format!(
+            "agy -i {}",
+            "x".repeat(super::MAX_COMMAND_BYTES)
+        )));
+    }
+
     #[test]
     fn only_interactive_agent_executables_own_session_paging() {
         for command in [

@@ -4,13 +4,16 @@ use super::{gtk, RenderedEntry};
 use gtk::gdk::{Key, ModifierType};
 use gtk::prelude::*;
 use gtk::{glib, pango};
-use regex::{Regex, RegexBuilder};
+use regex::Regex;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
 
 #[path = "codex_navigation.rs"]
 mod navigation;
+#[path = "codex_turn_find.rs"]
+mod turn_find;
+use turn_find::Turn;
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Hit {
@@ -115,11 +118,8 @@ fn literal(text: &str) -> Result<Option<Regex>, ()> {
     if text.len() > 4096 {
         return Err(());
     }
-    RegexBuilder::new(&regex::escape(text))
-        .case_insensitive(true)
-        .build()
-        .map(Some)
-        .map_err(|_| ())
+    let (turn, term) = Turn::parse(text);
+    turn.pattern(term).map(Some).ok_or(())
 }
 
 fn cursor(ids: &[u64], selected: Option<u64>, step: i32) -> Option<usize> {
@@ -188,7 +188,10 @@ impl MessageFind {
         let entry = gtk::SearchEntry::new();
         entry.set_hexpand(true);
         entry.set_width_chars(8);
-        entry.set_placeholder_text(Some("查找已加载的消息与操作详情…"));
+        entry.set_placeholder_text(Some("查找消息 · #3 或 #last 路径"));
+        entry.set_tooltip_text(Some(
+            "用 #3 限定第 3 问，用 #last 限定最新一问，空格后可加关键词。Alt+Enter 定位原文。",
+        ));
         entry.update_property(&[gtk::accessible::Property::Label("查找消息内容")]);
         let scope = gtk::DropDown::from_strings(&SCOPES);
         scope.add_css_class("codex-scope");
@@ -277,9 +280,31 @@ impl MessageFind {
             });
             find.scope_focus.set(Some(pending));
         });
+        // A stream or a prepended page may replace the selected question
+        // between pointer down and up. Never follow its replacement.
+        let pressed = Rc::new(Cell::new(None));
+        let press = gtk::GestureClick::new();
+        press.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(&find);
+        let armed = pressed.clone();
+        press.connect_pressed(move |gesture, _, _, _| {
+            if let Some(find) = weak.upgrade() {
+                armed.set(find.active.borrow().as_ref().map(|(id, _)| *id));
+            }
+            gesture.set_state(gtk::EventSequenceState::Denied);
+        });
+        find.locate.add_controller(press);
         let weak = Rc::downgrade(&find);
         find.locate.connect_clicked(move |_| {
             if let Some(find) = weak.upgrade() {
+                if pressed.take().is_some_and(|id| {
+                    find.active
+                        .borrow()
+                        .as_ref()
+                        .is_none_or(|(now, _)| *now != id)
+                }) {
+                    return;
+                }
                 find.locate_result();
             }
         });
@@ -475,8 +500,13 @@ impl MessageFind {
         }
         let reveal = !self.navigation.reading_search.get();
         let rows = self.rows.borrow();
-        let ids: Vec<_> = rows
+        // Rows are indexed independently as they stream. Resolve the turn
+        // against the current order after the complete update is available.
+        let (turn, _) = Turn::parse(&self.entry.text());
+        let bounds = turn.bounds(&rows, |row| row.question.is_some());
+        let ids: Vec<_> = rows[bounds]
             .iter()
+            .filter(|row| turn == Turn::All || row.id != 0)
             .filter(|row| row.hit.is_some())
             .map(|row| row.id)
             .collect();
@@ -858,6 +888,14 @@ mod tests {
             )
         };
         append(0, "user", "unconfirmed", "");
+        find.entry.set_text("#last");
+        assert_eq!(selected(), Some(4));
+        assert_eq!(find.count.text(), "1 / 1 条");
+        find.entry.set_text("#1 hello 界");
+        assert_eq!(selected(), Some(4));
+        find.scope.set_selected(2);
+        assert_eq!(selected(), None);
+        find.scope.set_selected(0);
         find.entry.set_text("unconfirmed");
         assert_eq!(selected(), Some(0));
         assert!(!find.locate.is_sensitive() && alt_enter());

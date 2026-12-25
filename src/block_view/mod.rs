@@ -14765,21 +14765,30 @@ impl TermView {
                                     terminal.cell_metrics(),
                                 )
                             };
-                        if applied.get() == Some(sample(&holder, &scroll, terminal))
-                            || pending.replace(true)
-                        {
+                        let observed = sample(&holder, &scroll, terminal);
+                        if applied.get() == Some(observed) || pending.replace(true) {
                             return;
                         }
+                        // A mapped, already sized surface has just supplied the
+                        // first observation. Reuse it, but never confirm a size
+                        // twice in one frame or across a frame-clock change.
+                        // Keep the full settle for the initial map.
+                        let initial = if applied.get().is_some() && holder.is_mapped() {
+                            holder
+                                .frame_clock()
+                                .map(|clock| (clock.downgrade(), clock.frame_counter(), observed))
+                        } else {
+                            None
+                        };
                         let scroll = scroll.downgrade();
                         let active = Rc::downgrade(&active_block);
                         let sent = sent.clone();
                         let pending = pending.clone();
                         let applied = applied.clone();
-                        let previous = Cell::new(None);
-                        // GTK can allocate the viewport before the sidebars and
-                        // toolbar finish reflowing. A temporary grid can discard
-                        // terminal text, so confirm the allocation on another frame.
-                        holder.add_tick_callback(move |holder, _| {
+                        // A toolbar or sidebar reflow can still change the grid.
+                        // Publish only after two matching frames.
+                        let previous = RefCell::new(initial);
+                        holder.add_tick_callback(move |holder, clock| {
                             let (Some(scroll), Some(active)) = (scroll.upgrade(), active.upgrade())
                             else {
                                 pending.set(false);
@@ -14793,7 +14802,13 @@ impl TermView {
                                 return glib::ControlFlow::Break;
                             };
                             let current = sample(holder, &scroll, terminal);
-                            if previous.replace(Some(current)) != Some(current) {
+                            let frame = clock.frame_counter();
+                            let prior = previous.replace(Some((clock.downgrade(), frame, current)));
+                            if !prior.is_some_and(|(source, at, size)| {
+                                size == current
+                                    && at < frame
+                                    && source.upgrade().as_ref() == Some(clock)
+                            }) {
                                 return glib::ControlFlow::Continue;
                             }
                             pending.set(false);

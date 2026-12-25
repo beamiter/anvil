@@ -43,6 +43,12 @@ Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取�
 项目、搜索词、置顶和活动筛选会保留。再点一次 **Codex CLI**，恢复之前的会话类型和提供方。
 筛选不会启动或恢复会话。要自定义快捷键，绑定 `open_codex_sessions`。
 
+在可见的本地终端中按 `Ctrl+Shift+P`，搜索 `open codex`、`agy` 或 `antigravity`，选择 **Open Codex CLI in new tab** 或 **Open agy CLI in new tab**。新标签在当前终端的本地工作目录启动对应的交互式 CLI，原标签的输入保持不变。
+这两个命令默认不占用快捷键。可在 `[keybindings]` 中使用 `open_codex_cli` 和 `open_agy_cli`，也可使用跨终端别名 `"agent:launch:codex"` 和 `"agent:launch:agy"`。
+程序须已安装在桌面环境 `PATH` 的绝对路径中。私密标签、远程会话、安全模式或无法确认本地目录时不会启动。
+
+若想继续最近一次对话，在命令面板搜 `resume codex` 或 `resume agy`。**Resume Codex CLI in new tab** 和 **Resume agy CLI in new tab** 分别在当前本地目录运行 `codex resume --last` 和 `agy --continue`。由 CLI 按自身规则选择会话，可能要求登录或提示没有记录。不会自动发送草稿。可绑定 `agent:resume:codex` 和 `agent:resume:agy`，也可使用 `resume_codex_cli` 和 `resume_agy_cli`。
+
 默认左侧会话导航统一列出本地 Codex / Claude CLI、共享 API 对话和 Agent 任务；单击在中央打开真实会话。支持项目/搜索筛选、置顶、共享草稿、托管 CLI 的 Ctrl+] 断开与跨端重连，API / 原生 Agent 使用 Enter 换行、Ctrl+Enter 发送。API / 原生任务由共享 host 托管，关闭视图不重发请求；会话详情提供精确历史搜索、版本化 Context、审阅后新建 handoff、Changes / Run 证据和显式依赖队列。详见 [Agent Workspace 使用与架构](docs/AGENT_WORKSPACE.md)。 交付组合入口 **Missions** 使用共享 host 保存五仓计划、候选版本与验证证据，并接入已有 Needs-you；详见 [Mission 交付组合与验证边界](docs/AGENT_WORKSPACE_V3.md)。
 
 在会话侧栏打开远端工作区，连接已验证的 SSH 主机后，在 **Project working set** 输入
@@ -1862,6 +1868,7 @@ Node installations managed by NVM when a desktop launcher supplies a minimal
 ### Codex IDE 的对话导航、查找与草稿
 
 点击左侧活动栏搜索下方的 **Codex IDE** 对话图标，选择并确认本机项目目录。折叠标签侧栏后，该入口仍可使用。
+也可按 `Ctrl+Shift+P`，输入 `codex ide`，选择 **Show Codex IDE**。可自定义快捷键 `open_codex_ide`。搜索 `codex cli` 则定位到 CLI 会话列表。
 项目标题栏的 **提问目录** 显示已加载、已确认的提问总数。打开目录，按编号和摘要直接跳到某一问，
 也可以用 **上一问** 和 **下一问** 逐条定位。上滚阅读或定位到提问后，
 流式回复不会把你拉回底部。出现 **有新消息 ↓** 时点击该按钮，或随时用 **回到最新** 恢复跟随。
@@ -1885,6 +1892,9 @@ Node installations managed by NVM when a desktop launcher supplies a minimal
 
 列表只使用已加载、已确认的提问和已收录路径对应的文件变更记录。没有对应提问的早期记录会略过，可尝试加载更早的对话。
 浏览不会读取磁盘或修改已选位置、草稿和已阅进度。要标阅或批注最新变更，请切回 **变更记录**。
+
+输入 `#3` 可只看第 3 问。输入 `#3 src/` 则只匹配该问的文件路径，即使提问正文含有 `src/`。编号跟随当前提问目录，加载更早记录后可能变化。用 `##3` 搜索字面内容 `#3`。
+筛选只命中部分路径时，点 **审查匹配** 可将该问跨页匹配的文件加入只读审查草稿，排除筛选隐藏的文件。
 
 点 **整组审查**，可将该问的全部收录路径一次追加到只读审查草稿，包括其他页和筛选隐藏的路径。按钮数字表示文件总数。
 草稿保留原文，追加提问编号、审查要求和路径，不带入提问正文或差异，不自动发送。相同请求已在草稿中或追加后超限时不重复写入。
@@ -1953,6 +1963,10 @@ Node installations managed by NVM when a desktop launcher supplies a minimal
 选 **变更** 可直接在已加载的文件变更记录和差异预览中搜索，跳过普通回复和命令输出。
 用 `Enter` / `Shift+Enter` 或 `F3` / `Shift+F3` 前后定位。切换范围或加载更早记录后，仍匹配的当前消息会保持选中。
 
+输入 `#3` 可逐条查看第 3 问及其回复和操作。输入 `#3 src/main.rs` 只在这一问中查找路径。
+用 `#last` 或 `#last 失败` 跟踪最近一条已确认的提问，还可以配合 **变更** 等范围缩小结果。
+编号和已加载的提问目录一致，加载更早记录后可能变化。用 `##3` 或 `##last` 查找字面内容。
+
 点 **定位原文** 或在查找框按 `Alt+Enter`，即可退出查找、暂停跟随并停在命中处。定位到操作时，该操作会保持展开。
 清空查询或按 `Esc` 关闭查找会还原阅读位置和临时展开的操作。关闭查找或切换会话后，范围恢复为 **全部**。
 查找不会发送草稿、处理审批或中断回合。
@@ -1971,6 +1985,17 @@ Node installations managed by NVM when a desktop launcher supplies a minimal
 如果会话中出现 **发送未确认**，点 **复制原文** 可以取回文字，保留原有空格和换行。复制不含提示或附件，也不会重发。仅有图片时请从草稿中找回附件。
 使用输入法时，按住 `Esc` 取消组字不会中断任务。若要中断，请先松开再单独按一次 `Esc`。
 归档前需先处理当前会话的草稿。关闭窗口时如有未发送的草稿，会提示确认。草稿不写入磁盘。
+
+### Antigravity CLI 主屏阅读
+
+在本地终端运行 `agy` 开始对话。用 `agy --continue`（或 `agy -c`）继续最近的会话，
+用 `agy --resume <ID>` 或 `agy --conversation <ID>` 恢复指定会话。带初始问题启动可用
+`agy -i "解释这个项目的测试入口"`。在 Block 或 Chat 的主屏对话中，有历史输出时，
+用滚轮或 `PageUp` / `PageDown` 翻阅。
+切到备用屏后，翻页由 agy 处理。未登录时，agy 1.6.4 会先显示登录选项。
+可以用上下键移动，按两次 `Ctrl+C` 退出。`agy agentview --needs-you` 使用原生会话导航。
+`agy -p`、`--print`、`--prompt`、`--hub` 和管理子命令均不启用对话阅读。
+用 `JTERM_AGENT_SCROLLBACK=0` 启动终端可关闭主屏阅读适配。
 
 ### Claude / Codex CLI 会话滚动
 
@@ -2001,7 +2026,8 @@ Node installations managed by NVM when a desktop launcher supplies a minimal
 
 本机前台运行 Codex CLI 时，鼠标移到回复中的 `sandbox:/mnt/data/…` 路径上会显示手形指针。单击路径即可用系统默认应用打开图片、报告、表格或 ZIP 文件，无需按 Ctrl。拖选文字不会打开文件。文件必须仍在本机的 `/mnt/data` 目录内，远程会话和指向目录外的符号链接不会触发打开。
 
-在本地全屏 Codex 中，单击文件链接即可预览。按 `Ctrl+X` 再按 `s` 聚焦侧栏。当底栏同时显示 `c copy path` 和 `p show path` 时，可以使用下表中的快捷键。已在 Codex CLI 0.179.0 验证。提示被截断时，按 `Ctrl+X` 再按 `z` 放大预览。
+在本地全屏 Codex 中，单击文件链接即可预览。按 `Ctrl+X` 再按 `s` 聚焦侧栏。当底栏同时显示 `c copy path` 和 `p show path` 时，可以使用下表中的快捷键。
+按 `Ctrl+X` 再按 `z` 放大预览。在 Codex CLI 0.179.0 中，即使窗口仅有 20–24 列，只要放大后底部两行分别显示 `esc close` 和 `c copy path …`，快捷键仍可用。窗口更窄时请先加宽。没有路径视图的旧版（如 0.172.0-alpha.2）保留原生按键。
 
 | 操作 | 效果 |
 | --- | --- |
@@ -2028,9 +2054,11 @@ Node installations managed by NVM when a desktop launcher supplies a minimal
 
 五个插件快捷键和 `e` 采用相同的文件规则，沿用 `~/.vimrc`。缺少对应命令时仍可直接编辑。Git 视图需要已跟踪的文件。
 Vim9 优先定位到高亮首行，临时标出可见的高亮范围。开始插入或切换文件时，标记自动消失。没有高亮时，滚动后定位到首个可见行号。
-如果 Codex 标出了具体字符，Vim9 会在核对原文后跳到该列。窄栏隐藏行号时会匹配连续多行，包括折行。无法确定行号时由 Vim 自行恢复，`y` 只复制文件链接。
+如果 Codex 标出了具体字符，Vim9 会在核对原文后跳到该列。窄栏隐藏行号时，滚动到首行右侧出现 `↑`。即使首行在文件中重复，`e` 和 `y` 也会用后续可见行核对位置。唯一匹配时直接定位到首行，底部带 `↓` 的未完折行也可用于定位。无法确认时由 Vim 自行恢复，`y` 只复制文件链接。
 
-`x` 和 `r` 优先复制当前可见的高亮代码。没有高亮时，复制从首个可见行号开始的代码。窄栏隐藏行号时，优先使用可唯一定位的高亮内容。没有高亮时，可在文件顶端复制至少两个非空屏幕行，要求可见内容与文件开头唯一匹配。
+`x` 和 `r` 优先复制当前可见的高亮代码。没有高亮时，复制从首个可见行号开始的代码。窄栏隐藏行号时，优先使用可唯一定位的高亮内容。
+既没有行号也没有高亮时，至少显示两个非空屏幕行，且可见内容须在原文中唯一匹配。在文件顶端，匹配须从第一行开始。
+滚动后，确认首行右侧有 `↑`，并让首行从一条完整的非空代码行开始，即可用 `x`、`r` 复制或按 `a` 收集。若首行可能是折行的后半段，请加宽预览以显示行号。
 复制前会核对本地 UTF-8 原文，文件上限为 1 MiB，选区上限为 256 个屏幕行和 64 KiB 源码。如果最后一行没显示完整、内容已变或路径指向符号链接，剪贴板保持不变。
 
 **跨文件收集**　在实现文件和测试文件的预览中各按一次 `a`。想让 Codex 定位这两处代码时按 `l`，需要附上代码时按 `w`。两种格式都包含本地绝对路径，对外分享前请检查。

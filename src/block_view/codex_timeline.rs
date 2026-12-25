@@ -53,6 +53,21 @@ fn single_line(input: &str) -> String {
     result
 }
 
+// A question number is a whole first word. After selecting a question,
+// narrow by path even when the prompt itself names that file.
+fn question_filter(query: &str) -> (Option<usize>, &str) {
+    let (head, rest) = query.split_once(char::is_whitespace).unwrap_or((query, ""));
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    if let Some(number) = head.strip_prefix('#').filter(|s| digits(s)) {
+        // Overflow, like #0, can never select a loaded question.
+        (Some(number.parse().unwrap_or(0)), rest.trim_start())
+    } else if head.strip_prefix("##").is_some_and(digits) {
+        (None, &query[1..])
+    } else {
+        (None, query)
+    }
+}
+
 impl Timeline {
     // Limit native widgets by location, not by question. A large group
     // can continue on the next page with the same heading and counts.
@@ -135,25 +150,25 @@ impl Timeline {
         Self(turns)
     }
 
-    // Resolve by question, never by filtered page or by the current version
-    // of a path. Only paths may cross from the transcript into this draft.
+    // Resolve the entire selection before pagination. Never fall back to a
+    // whole-group draft when a filtered action has gone stale.
     pub fn review_draft(
         &self,
         question: u64,
+        filter: Option<&str>,
         request: &str,
         draft: &str,
     ) -> Result<String, &'static str> {
-        let turn = self
-            .0
-            .iter()
-            .find(|t| t.question_id == question)
-            .ok_or("提问已更新，请重新选择。")?;
+        let group = self
+            .filter(filter.unwrap_or_default())
+            .into_iter()
+            .find(|g| g.question_id == question && (filter.is_none() || g.matches < g.total))
+            .ok_or("提问或筛选已更新，请重新选择。")?;
         let mut body = format!(
             "第 {} 问 · {} 个变更文件\n\n{request}\n",
-            turn.number,
-            turn.files.len()
+            group.number, group.matches
         );
-        for (path, _) in &turn.files {
+        for (path, _) in group.files {
             if path
                 .chars()
                 .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
@@ -166,7 +181,7 @@ impl Timeline {
             let pad = if ticks == 0 { "" } else { " " };
             body.push_str(&format!("\n- {fence}{pad}{path}{pad}{fence}"));
             if body.len() > 128 * 1024 {
-                return Err("整组超过 128 KiB，草稿未更改。");
+                return Err("审查请求超过 128 KiB，草稿未更改。");
             }
         }
         // A single empty line at either edge still bounds a paragraph.
@@ -185,15 +200,17 @@ impl Timeline {
 
     pub fn filter(&self, query: &str) -> Vec<Group<'_>> {
         let query = query.trim().to_lowercase();
-        let prompt = single_line(&query);
+        let (number, query) = question_filter(&query);
+        let prompt = single_line(query);
         self.0
             .iter()
+            .filter(|turn| number.is_none_or(|n| n == turn.number))
             .filter_map(|turn| {
-                let all = query.is_empty() || turn.search.contains(&prompt);
+                let all = query.is_empty() || (number.is_none() && turn.search.contains(&prompt));
                 let files: Vec<_> = turn
                     .files
                     .iter()
-                    .filter(|(path, _)| all || path.to_lowercase().contains(&query))
+                    .filter(|(path, _)| all || path.to_lowercase().contains(query))
                     .map(|(path, id)| (path.as_str(), *id))
                     .collect();
                 (!files.is_empty()).then_some(Group {
@@ -298,6 +315,63 @@ mod tests {
     }
 
     #[test]
+    fn numbered_questions_are_exact_and_only_filter_paths_after_the_number() {
+        let paths = ["src/a.rs".into(), "使用  说明.md".into()];
+        let timeline = Timeline::collect(
+            [
+                question(95, "Issue #3 and #3rd"),
+                change(96, &paths[..1]),
+                question(97, "No changes"),
+                question(1, "Check src/a.rs"),
+                change(2, &paths),
+            ]
+            .into_iter(),
+            |p| Some(p.into()),
+        );
+        assert_eq!(timeline.filter("#3")[0].files.len(), 2);
+        assert_eq!(
+            timeline.filter("  #03\t SRC/A.RS  ")[0].files,
+            [("src/a.rs", 2)]
+        );
+        assert_eq!(
+            timeline.filter("#3 使用  说明")[0].files,
+            [("使用  说明.md", 2)]
+        );
+        assert_eq!(timeline.filter("##3")[0].question_id, 95);
+        assert_eq!(timeline.filter("#3rd")[0].question_id, 95);
+        for query in [
+            "#3 使用 说明",
+            "#3 check",
+            "#0",
+            "#2",
+            "#33",
+            "#9999999999999999999999",
+        ] {
+            assert!(timeline.filter(query).is_empty());
+        }
+    }
+
+    #[test]
+    fn review_matches_spans_pages_without_leaking_hidden_paths_or_query_text() {
+        let paths = ["a.rs".into(), "private.md".into(), "b.rs".into()];
+        let timeline = Timeline::collect(
+            [question(10, "hidden"), change(11, &paths)].into_iter(),
+            |p| Some(p.into()),
+        );
+        let query = "#1 .RS";
+        let page = timeline.page(query, 1, 1);
+        assert_eq!(page.groups[0].files, [("a.rs", 11)]);
+        let review = |filter, draft| timeline.review_draft(10, Some(filter), "审查", draft);
+        let body = review(query, "").unwrap();
+        assert_eq!(body, "第 1 问 · 2 个变更文件\n\n审查\n\n- `b.rs`\n- `a.rs`");
+        assert!(review(query, &body).is_err());
+        assert_eq!(review(".rs", "").unwrap(), body);
+        for stale in ["", "#1", "hidden", "none", "#2 .rs"] {
+            assert!(review(stale, "").is_err());
+        }
+    }
+
+    #[test]
     fn pages_by_location_and_keeps_original_numbers_after_filtering() {
         let paths = ["a.rs".into(), "b.md".into(), "c.rs".into(), "d.rs".into()];
         let timeline = Timeline::collect(
@@ -363,7 +437,7 @@ mod tests {
         let selected = &history.page(".rs", 1, 1).groups[0];
         assert_eq!(selected.total, 3);
         let group = history
-            .review_draft(selected.question_id, "请审查", "保留")
+            .review_draft(selected.question_id, None, "请审查", "保留")
             .unwrap();
         assert_eq!(
             group,
@@ -375,15 +449,15 @@ mod tests {
             format!("\n{group}"),
             format!("\n{group}\n").replace('\n', "\r\n"),
         ] {
-            assert!(history.review_draft(90, "请审查", &draft).is_err());
+            assert!(history.review_draft(90, None, "请审查", &draft).is_err());
         }
         assert!(history
-            .review_draft(90, "请审查", &format!("{group}\n- `more.rs`"))
+            .review_draft(90, None, "请审查", &format!("{group}\n- `more.rs`"))
             .is_ok());
         assert!(history
-            .review_draft(90, "请审查", &format!("{group} revised"))
+            .review_draft(90, None, "请审查", &format!("{group} revised"))
             .is_ok());
-        assert!(history.review_draft(999, "请审查", "").is_err());
+        assert!(history.review_draft(999, None, "请审查", "").is_err());
     }
 
     #[test]
@@ -398,7 +472,7 @@ mod tests {
                 Timeline::collect([question(1, "q"), change(2, &paths)].into_iter(), |p| {
                     Some(p.into())
                 });
-            assert!(history.review_draft(1, "review", "").is_err());
+            assert!(history.review_draft(1, None, "review", "").is_err());
         }
     }
 }

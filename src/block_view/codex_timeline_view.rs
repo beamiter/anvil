@@ -49,13 +49,30 @@ impl FileMenu {
         jump
     }
 
-    fn timeline_review(self: &Rc<Self>, group: &super::timeline::Group<'_>) -> gtk::Button {
-        let button = gtk::Button::with_label(&format!("整组审查 {}", group.total));
+    fn timeline_review(
+        self: &Rc<Self>,
+        group: &super::timeline::Group<'_>,
+        matches_only: bool,
+    ) -> gtk::Button {
+        let (label, hint) = if matches_only {
+            (
+                format!("审查匹配 {}", group.matches),
+                format!(
+                    "只把第 {} 问匹配的 {} 个文件加入只读审查草稿，跨页汇总，不发送",
+                    group.number, group.matches
+                ),
+            )
+        } else {
+            (
+                format!("整组审查 {}", group.total),
+                format!(
+                    "把第 {} 问全部 {} 个文件加入只读审查草稿，包含其他页和筛选隐藏的路径，不发送",
+                    group.number, group.total
+                ),
+            )
+        };
+        let button = gtk::Button::with_label(&label);
         button.add_css_class("codex-chip");
-        let hint = format!(
-            "把第 {} 问全部 {} 个文件加入只读审查草稿，包含其他页和筛选隐藏的路径，不发送",
-            group.number, group.total
-        );
         button.set_tooltip_text(Some(&hint));
         button.update_property(&[gtk::accessible::Property::Label(&hint)]);
         self.editor
@@ -64,6 +81,7 @@ impl FileMenu {
             .build();
         let weak = Rc::downgrade(self);
         let question = group.question_id;
+        let filter = matches_only.then(|| self.timeline_filter.text());
         button.connect_clicked(move |button| {
             let Some(files) = weak.upgrade() else { return };
             if !files.browsing()
@@ -71,6 +89,9 @@ impl FileMenu {
                 || !button.is_ancestor(&files.list)
                 || !button.is_sensitive()
                 || !files.editor.is_sensitive()
+                || filter
+                    .as_ref()
+                    .is_some_and(|q| *q != files.timeline_filter.text())
             {
                 return;
             }
@@ -80,7 +101,7 @@ impl FileMenu {
                 .index
                 .borrow()
                 .timeline(&files.project, &files.find.rows.borrow())
-                .review_draft(question, super::REVIEW, &draft);
+                .review_draft(question, filter.as_deref(), super::REVIEW, &draft);
             match addition {
                 Ok(body) => {
                     files.button.popdown();
@@ -157,7 +178,7 @@ impl FileMenu {
         for group in result.groups {
             let title = format!("第 {} 问 · {}", group.number, group.preview);
             // Keep the title independent of the action widths. In a narrow
-            // popover, fallback glyphs can make the two buttons wider than
+            // popover, fallback glyphs can make the buttons wider than
             // the space left for even a short question.
             let header = gtk::Box::new(gtk::Orientation::Vertical, 4);
             let heading = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -178,7 +199,10 @@ impl FileMenu {
             header.append(&heading);
             let controls = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             controls.set_halign(gtk::Align::End);
-            controls.append(&self.timeline_review(&group));
+            controls.append(&self.timeline_review(&group, false));
+            if group.matches < group.total {
+                controls.append(&self.timeline_review(&group, true));
+            }
             controls.append(&self.timeline_jump(
                 "看提问",
                 &format!("定位到{title}"),
@@ -426,6 +450,25 @@ pub(super) fn check_timeline(
     assert!(menu.summary.text().contains("已有"));
     buffer.undo();
     assert_eq!(text(), original);
+    let matching = || {
+        review()
+            .next_sibling()
+            .and_downcast::<gtk::Button>()
+            .unwrap()
+    };
+    let retired_match = matching();
+    assert_eq!(retired_match.label().as_deref(), Some("审查匹配 1"));
+    menu.timeline_filter.set_text("#1 a.rs");
+    retired_match.emit_clicked();
+    assert_eq!(text(), original);
+    matching().emit_clicked();
+    let subset = text();
+    assert!(subset.contains("第 1 问 · 1 个变更文件") && subset.contains("`src/a.rs`"));
+    assert!(!subset.contains("src/b.rs"));
+    buffer.undo();
+    assert_eq!(text(), original);
+    menu.button.popup();
+    menu.timeline_filter.set_text("b.rs");
     // A hidden path changes the draft even if the filtered row and count
     // stay identical. A new change ID also retires both old controls.
     for replace_id in [false, true] {

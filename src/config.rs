@@ -77,6 +77,10 @@ impl crate::keybindings::Action {
 
     pub(crate) fn available_in_safe_mode(self) -> bool {
         self.new_tab_mode().is_none()
+            && !matches!(
+                self,
+                Self::OpenCodexCli | Self::OpenAgyCli | Self::ResumeCodexCli | Self::ResumeAgyCli
+            )
     }
 }
 

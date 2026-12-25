@@ -1277,6 +1277,12 @@ impl AppModel {
         } else {
             mode_override.unwrap_or_else(|| self.config.borrow().terminal_mode)
         };
+        // An interactive CLI uses the configured presentation, even when
+        // its new tab has a short, recognizable title.
+        let command_title = match &command {
+            Some(CommandTab::Explicit) => crate::cli_tab::title(&shell_argv),
+            _ => command_title,
+        };
         let shared_kind = match &command {
             None => Some(SharedPaneKind::ConfiguredShell),
             Some(CommandTab::Task {

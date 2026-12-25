@@ -446,6 +446,11 @@ mod tests {
         let state = Rc::new(Cell::new(BlockState::Idle));
         let direct = NativeTranscriptScroll::new(state.clone(), true);
         let shell = NativeTranscriptScroll::new(state.clone(), false);
+        state.set(BlockState::CollectingOutput);
+        assert!(shell.owns_session("agy --continue"));
+        assert!(!shell.owns_session("agy --print hello"));
+        state.set(BlockState::AltScreen);
+        assert!(!shell.owns_session("agy --continue"));
         for owner in [BlockState::Idle, BlockState::RawFallback] {
             state.set(owner);
             assert!(direct.owns_session(""));

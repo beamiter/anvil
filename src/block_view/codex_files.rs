@@ -634,8 +634,10 @@ impl FileMenu {
         note_filter.set_visible(false);
         note_filter.set_hexpand(true);
         let timeline_filter = gtk::SearchEntry::new();
-        timeline_filter.set_placeholder_text(Some("按提问正文或路径筛选…"));
-        timeline_filter.update_property(&[gtk::accessible::Property::Label("筛选提问正文或路径")]);
+        timeline_filter.set_placeholder_text(Some("提问、路径或 #3 src/…"));
+        timeline_filter.update_property(&[gtk::accessible::Property::Label(
+            "筛选提问正文或路径，用 #3 限定第 3 问，后接空格和路径",
+        )]);
         timeline_filter.set_visible(false);
         timeline_filter.set_hexpand(true);
         let search = gtk::Box::new(gtk::Orientation::Horizontal, 6);
