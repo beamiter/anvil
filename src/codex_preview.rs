@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
+    /// Let Codex open the selected sidebar file before requesting its path.
+    Enter,
     Open,
     Edit,
     Folder,
@@ -329,6 +331,7 @@ pub(crate) struct Preview {
     started: Instant,
     child: i32,
     foreground: i32,
+    chooser: Option<Chooser>,
     header: String,
     divider: Option<usize>,
     clicked_tab: Option<String>,
@@ -340,6 +343,8 @@ pub(crate) struct Preview {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Poll {
+    /// The chooser became a focused reader. Send the first path toggle now.
+    ShowPath,
     Waiting,
     Cancel,
     /// Toggle the path view back even when the path is incomplete or invalid.
@@ -482,6 +487,87 @@ fn matches_name(label: &str, path: &Path) -> bool {
         })
 }
 
+// Codex 0.180 uses the same Enter hint for side chats and files. The label
+// is only a cross-check. The reader supplies the actual path after Enter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Chooser {
+    row: usize,
+    name: String,
+    folder: String,
+}
+
+impl Chooser {
+    fn focused(rows: &[&str]) -> Option<(Self, Option<usize>, String)> {
+        let footer = *rows.last()?;
+        let divider = footer.rsplit_once('│').map(|(left, _)| width(left));
+        let hint = panel(footer, divider)?;
+        if !hint.starts_with("enter open · esc back · p path")
+            && !matches!(hint, "enter open · esc back …" | "enter open …")
+        {
+            return None;
+        }
+        let line = |i: usize| panel(rows.get(i)?, divider);
+        let header = line(0)?;
+        // Scrolling can move both the title and the Files heading offscreen.
+        if !header.ends_with("+  ›") || (line(2)? != "Open in sidebar" && !line(1)?.ends_with('↑'))
+        {
+            return None;
+        }
+        let mut selected = (1..rows.len() - 1)
+            .filter_map(|row| line(row)?.strip_prefix("› · ").map(|label| (row, label)));
+        let (row, label) = selected.next()?;
+        if selected.next().is_some() {
+            return None;
+        }
+        // Wide choosers put the directory beside the filename. In narrower
+        // layouts the second row lets filenames contain consecutive spaces.
+        let (name, folder) = if let Some(dir) = line(row + 1)?.strip_prefix("    ") {
+            (label, dir)
+        } else {
+            label.split_once("  ")?
+        };
+        let name = name.trim_end();
+        if name.is_empty() || folder.trim().is_empty() || desktop_file(Path::new(name), true) {
+            return None;
+        }
+        Some((
+            Self {
+                row,
+                name: name.into(),
+                folder: folder.trim().into(),
+            },
+            divider,
+            header.into(),
+        ))
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        matches_name(&self.name, path)
+            && (self.folder == "Project root"
+                || self.folder.contains('…')
+                || path
+                    .parent()
+                    .is_some_and(|parent| parent.ends_with(&self.folder)))
+            && !desktop_file(path, true)
+    }
+
+    // The path hint is already visible while Codex is loading a file.
+    // Wait for the actual reader before capturing its location or sending p.
+    fn opening(rows: &[&str], divider: Option<usize>) -> bool {
+        rows.first()
+            .and_then(|row| panel(row, divider))
+            .is_some_and(|header| header.contains('×'))
+            && rows
+                .get(1)
+                .and_then(|row| panel(row, divider))
+                .is_some_and(|line| line.ends_with(" Opening…"))
+            && rows
+                .last()
+                .and_then(|row| panel(row, divider))
+                .is_some_and(|hint| hint.starts_with("c copy path · p show path"))
+    }
+}
+
 struct FocusedPanel {
     divider: Option<usize>,
     header: String,
@@ -563,6 +649,22 @@ fn focused_panel(rows: &[&str], click: Option<(usize, usize)>) -> Option<Focused
 impl Preview {
     pub(crate) fn begin(screen: &str, pid: i32, action: Action) -> Option<Self> {
         let rows: Vec<_> = screen.lines().collect();
+        if action == Action::Enter {
+            let (chooser, divider, header) = Chooser::focused(&rows)?;
+            return Some(Self {
+                started: Instant::now(),
+                child: pid,
+                foreground: foreground_codex(pid)?,
+                chooser: Some(chooser),
+                header,
+                divider,
+                clicked_tab: None,
+                action,
+                gutter_click: None,
+                body: None,
+                location: None,
+            });
+        }
         let mut gutter_click = None;
         let click = match action {
             Action::Click {
@@ -620,6 +722,7 @@ impl Preview {
             started: Instant::now(),
             child: pid,
             foreground,
+            chooser: None,
             header,
             clicked_tab,
             divider,
@@ -628,6 +731,14 @@ impl Preview {
             body: Some(body),
             location: None,
         })
+    }
+
+    pub(crate) fn initial_byte(&self) -> u8 {
+        if self.action == Action::Enter {
+            b'\r'
+        } else {
+            b'p'
+        }
     }
 
     pub(crate) fn queueable(&self) -> bool {
@@ -662,6 +773,17 @@ impl Preview {
     }
 
     fn resume_frame(&self, rows: &[&str]) -> Resume {
+        if self.action == Action::Enter {
+            return if Chooser::focused(rows).is_some_and(|(choice, divider, header)| {
+                self.chooser.as_ref() == Some(&choice)
+                    && self.divider == divider
+                    && self.header == header
+            }) {
+                Resume::Ready
+            } else {
+                Resume::Cancel
+            };
+        }
         if self.path_visible(rows) {
             Resume::Waiting
         } else if focused_panel(rows, None)
@@ -690,9 +812,35 @@ impl Preview {
         self.queueable() && self.restored(screen, pid) != Resume::Cancel
     }
 
-    pub(crate) fn poll(&self, screen: &str, pid: i32) -> Poll {
+    pub(crate) fn poll(
+        &mut self,
+        screen: &str,
+        pid: i32,
+        style: impl Fn(usize, usize) -> Option<(bool, bool, bool)>,
+    ) -> Poll {
         if !self.live(pid) {
             return Poll::Cancel;
+        }
+        if self.action == Action::Enter {
+            // Wait for Codex to do the open. Never send p to a chooser,
+            // composer, search field or unrelated panel after the Enter.
+            let rows: Vec<_> = screen.lines().collect();
+            if self.resume_frame(&rows) == Resume::Ready || Chooser::opening(&rows, self.divider) {
+                return Poll::Waiting;
+            }
+            let Some(mut reader) = Self::begin(screen, pid, Action::Edit) else {
+                return Poll::Cancel;
+            };
+            if reader.foreground != self.foreground
+                || reader.divider != self.divider
+                || !reader.capture(style)
+            {
+                return Poll::Cancel;
+            }
+            reader.chooser = self.chooser.take();
+            reader.started = self.started;
+            *self = reader;
+            return Poll::ShowPath;
         }
         self.poll_frame(screen)
     }
@@ -712,9 +860,13 @@ impl Preview {
             return Poll::Restore(None);
         }
         let path = path_view(&rows, self.divider).filter(|path| {
-            self.clicked_tab
-                .as_deref()
-                .is_none_or(|tab| matches_name(tab, path))
+            self.chooser
+                .as_ref()
+                .is_none_or(|choice| choice.matches(path))
+                && self
+                    .clicked_tab
+                    .as_deref()
+                    .is_none_or(|tab| matches_name(tab, path))
         });
         Poll::Restore(path.and_then(|path| {
             if self.action == Action::Add {
@@ -750,7 +902,11 @@ fn path_view(rows: &[&str], divider: Option<usize>) -> Option<PathBuf> {
 }
 
 fn target(path: PathBuf, action: Action, location: Option<&Location>) -> Option<Target> {
-    if action.local_only() || action == Action::Add || !path.is_absolute() || !path.is_file() {
+    if action.local_only()
+        || matches!(action, Action::Add | Action::Enter)
+        || !path.is_absolute()
+        || !path.is_file()
+    {
         return None;
     }
     if action == Action::Folder {
@@ -860,6 +1016,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn enter_requires_a_focused_file_not_a_chat_or_a_preview() {
+        let mut rows = [
+            "会话│                +  ›",
+            "    │",
+            "    │ Open in sidebar",
+            "    │",
+            "    │   + New side chat",
+            "    │ Files  2",
+            "    │ › · 文 档.rs",
+            "    │     src",
+            "    │ enter open · esc back · p path …",
+        ];
+        let (choice, divider, _) = Chooser::focused(&rows).unwrap();
+        assert_eq!(divider, Some(4));
+        assert_eq!(choice.row, 6);
+        assert!(choice.matches(Path::new("/work/src/文 档.rs")));
+        assert!(!choice.matches(Path::new("/work/tests/文 档.rs")));
+        assert!(!choice.matches(Path::new("/work/src/demo.rs")));
+        assert!(!Action::Enter.queueable());
+        assert!(focused_panel(&rows, None).is_none());
+        for footer in [
+            "    │ back · ^x s focus sidebar · open · path",
+            "    │ esc close · c copy path · p show path",
+            "    │ f3 next · esc cancel",
+        ] {
+            rows[8] = footer;
+            assert!(Chooser::focused(&rows).is_none());
+        }
+        rows[8] = "    │ enter open · esc back …";
+        assert!(Chooser::focused(&rows).is_some());
+        for other in [
+            "    │ › + New side chat",
+            "    │ › · logo.png",
+            "    │   · demo.rs",
+        ] {
+            rows[6] = other;
+            assert!(Chooser::focused(&rows).is_none());
+        }
+    }
+
+    #[test]
+    fn scrolled_chooser_checks_the_name_and_waits_for_the_reader() {
+        let mut rows = [
+            " main.rs ×                           +  ›",
+            "   · previous.rs  src                   ↑",
+            " › · appl…n.TSX  Project root",
+            "",
+            " enter open · esc back · p path · ↑/↓ move …",
+        ];
+        let (choice, divider, _) = Chooser::focused(&rows).unwrap();
+        assert!(choice.matches(Path::new("/work/application.TSX")));
+        assert!(!choice.matches(Path::new("/work/another.TSX")));
+        rows[0] = " main.rs × appl…n.TSX ×              +  ›";
+        rows[1] = " ◌ Opening…";
+        rows[2] = "";
+        rows[4] = " c copy path · p show path";
+        assert!(Chooser::opening(&rows, divider));
+        assert!(focused_panel(&rows, None).is_none());
+        rows[1] = " export const App = () => <div />;";
+        rows[4] = " esc close · c copy path · p show path";
+        assert!(!Chooser::opening(&rows, divider));
+        assert!(focused_panel(&rows, None).is_some());
+    }
+
+    #[test]
     fn reuse_a_verified_capture_only_for_immediately_adjacent_adds() {
         use Action::{Add, Bundle, Clear, Undo};
         let mut queue = Queue::default();
@@ -958,6 +1179,7 @@ mod tests {
                 started: Instant::now(),
                 child: -1,
                 foreground: -1,
+                chooser: None,
                 header: String::new(),
                 divider: None,
                 clicked_tab: None,
@@ -1153,6 +1375,7 @@ mod tests {
             started: Instant::now(),
             child: -1,
             foreground: -1,
+            chooser: None,
             header: String::new(),
             divider: Some(20),
             clicked_tab: None,

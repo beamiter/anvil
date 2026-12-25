@@ -447,9 +447,10 @@ fn install<P: Pty>(
             }
             KeyPress | ButtonPress => {
                 clicks.reset();
-                key.filter(|_| plain)
-                    .and_then(|k| k.keyval().to_unicode())
-                    .and_then(Action::key)
+                key.filter(|_| plain).and_then(|k| match k.keyval() {
+                    gdk::Key::Return | gdk::Key::KP_Enter => Some(Action::Enter),
+                    key => key.to_unicode().and_then(Action::key),
+                })
             }
             _ => None,
         };
@@ -470,9 +471,13 @@ fn install<P: Pty>(
             let buffer = pane.screen().buffer();
             let footer = buffer.iter_at_line((buffer.line_count() - 8).max(0));
             if !footer.is_some_and(|start| {
-                buffer
-                    .text(&start, &buffer.end_iter(), false)
-                    .contains("c copy path")
+                buffer.text(&start, &buffer.end_iter(), false).contains(
+                    if action == Action::Enter {
+                        "enter open"
+                    } else {
+                        "c copy path"
+                    },
+                )
             }) {
                 return glib::Propagation::Proceed;
             }
@@ -608,8 +613,21 @@ fn start<P: Pty>(
         else {
             return Some(());
         };
+        let style = |row: usize, col: usize| {
+            let cell = frame.rows().get(row)?.cells.get(col)?;
+            Some((
+                cell.flags.dim(),
+                cell.background != Color::Default,
+                cell.flags.inverse(),
+            ))
+        };
         if matches!(phase, Phase::Path) {
-            let target = match flight.preview.poll(&text, pid) {
+            let target = match flight.preview.poll(&text, pid, style) {
+                Poll::ShowPath => {
+                    pane.write_input(vec![b'p']).ok()?;
+                    flight.revision = pane.input_revision();
+                    return Some(());
+                }
                 Poll::Cancel => return None,
                 Poll::Waiting => return Some(()),
                 Poll::Restore(target) => target,
@@ -677,20 +695,13 @@ fn start<P: Pty>(
                 Phase::Path => unreachable!(),
             };
             let mut preview = Preview::begin(&text, pid, action)?;
-            if !preview.capture(|row, col| {
-                let cell = frame.rows().get(row)?.cells.get(col)?;
-                Some((
-                    cell.flags.dim(),
-                    cell.background != Color::Default,
-                    cell.flags.inverse(),
-                ))
-            }) {
+            if !preview.capture(style) {
                 return None;
             }
             flight.preview = preview;
             flight.verified = None;
             let Some(feedback) = owner.collection.borrow_mut().local(&flight.preview) else {
-                pane.write_input(vec![b'p']).ok()?;
+                pane.write_input(vec![flight.preview.initial_byte()]).ok()?;
                 flight.revision = pane.input_revision();
                 phase = Phase::Path;
                 break;

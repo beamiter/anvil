@@ -47,6 +47,16 @@ impl Preview {
 
     /// Read styles before the reversible path toggle replaces the source.
     pub(crate) fn capture(&mut self, style: impl Fn(usize, usize) -> Option<Style>) -> bool {
+        if self.action == Action::Enter {
+            let left = self.divider.map_or(1, |x| x + 2);
+            // Codex uses a colored background or reverse video according to
+            // the terminal theme. Verify the selected marker on the live grid.
+            return self
+                .chooser
+                .as_ref()
+                .and_then(|choice| style(choice.row, left))
+                .is_some_and(|(_, background, inverse)| background || inverse);
+        }
         let Some(Body { rows, highlight }) = self.body.take() else {
             return false;
         };
@@ -591,6 +601,7 @@ mod tests {
             started: Instant::now(),
             child: -1,
             foreground: -1,
+            chooser: None,
             header: "main.rs ×         +  ›".into(),
             divider: None,
             clicked_tab: None,
