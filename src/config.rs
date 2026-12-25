@@ -1158,11 +1158,14 @@ fn normalize_ai_provider(value: &str) -> Option<&'static str> {
 // File config
 // ---------------------------------------------------------------------------
 
-pub(crate) fn config_file_path() -> PathBuf {
-    let override_path = std::env::var_os("ANVIL_CONFIG")
+pub(crate) fn config_file_override() -> Option<PathBuf> {
+    std::env::var_os("ANVIL_CONFIG")
         .filter(|path| !path.is_empty())
-        .map(PathBuf::from);
-    resolve_config_file_path(override_path, glib::user_config_dir())
+        .map(PathBuf::from)
+}
+
+pub(crate) fn config_file_path() -> PathBuf {
+    resolve_config_file_path(config_file_override(), glib::user_config_dir())
 }
 
 fn resolve_config_file_path(override_path: Option<PathBuf>, user_config_dir: PathBuf) -> PathBuf {

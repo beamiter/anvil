@@ -2136,6 +2136,14 @@ impl SimpleComponent for AppModel {
                     "Configuration has {} validation error(s). Run `anvil --check-config`; invalid values kept safe defaults.",
                     validation.errors()
                 ));
+            } else if !validation.exists() {
+                // First launch normally uses built-in defaults. Only an explicit
+                // --config / ANVIL_CONFIG path needs attention if absent.
+                if config::config_file_override().is_some() {
+                    model.show_toast(
+                        "Requested configuration file not found. Using built-in defaults.",
+                    );
+                }
             } else if validation.warnings() > 0 {
                 model.show_toast(format!(
                     "Configuration loaded with {} warning(s). Run `anvil --check-config` for details.",

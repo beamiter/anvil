@@ -53,6 +53,7 @@ elif [[ ! -r /etc/dbus-1/session.conf ]]; then
 fi
 
 tests=(
+    dialogs::command_palette::tests::opening_editor_selects_to_bounds_and_routes_clipboard_once
     workspace_context_ui::tests::eva_review_requires_a_saved_clean_context_revision
     block_view::blocks::tests::completed_output_keeps_full_capture_and_restores_projection_notices
     block_view::blocks::tests::completed_output_uses_shared_documents_for_blink_edits_and_empty_control_streams

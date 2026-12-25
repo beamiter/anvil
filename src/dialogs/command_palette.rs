@@ -51,18 +51,27 @@ fn forward_opening_key(controller: &gtk::EventControllerKey) -> bool {
     ) else {
         return false;
     };
-    // The unmapped widget's shortcut controller can also miss cursor
-    // motion. Emit GtkText actions so GTK owns bidi, word boundaries and
-    // selection. Never simulate text or consume unrelated accelerators.
+    let modifiers = event.modifier_state() & gtk::accelerator_get_default_mod_mask();
+    apply_opening_edit(text, key.keyval(), modifiers)
+}
+
+// Only called after the focused, unmapped search editor declined the event.
+// Use native actions so GTK owns the selection, clipboard, and word boundaries.
+fn apply_opening_edit(
+    text: &gtk::Text,
+    key: gtk::gdk::Key,
+    modifiers: gtk::gdk::ModifierType,
+) -> bool {
     use gtk::gdk::{Key, ModifierType};
     use gtk::{DeleteType, MovementStep};
-    let modifiers = event.modifier_state() & gtk::accelerator_get_default_mod_mask();
     let ctrl = ModifierType::CONTROL_MASK;
     let shift = ModifierType::SHIFT_MASK;
     let extend = modifiers.contains(shift);
-    let key = key.keyval();
     match key {
         Key::a | Key::A if modifiers == ctrl => text.select_region(0, -1),
+        Key::c | Key::C if modifiers == ctrl => text.emit_copy_clipboard(),
+        Key::x | Key::X if modifiers == ctrl => text.emit_cut_clipboard(),
+        Key::v | Key::V if modifiers == ctrl => text.emit_paste_clipboard(),
         Key::BackSpace if modifiers.is_empty() || modifiers == shift => text.emit_backspace(),
         Key::Delete if modifiers.is_empty() => text.emit_delete_from_cursor(DeleteType::Chars, 1),
         Key::BackSpace | Key::Delete if modifiers == ctrl => {
@@ -77,6 +86,11 @@ fn forward_opening_key(controller: &gtk::EventControllerKey) -> bool {
             };
             let direction = if key == Key::Left { -1 } else { 1 };
             text.emit_move_cursor(step, direction, extend);
+        }
+        // Ctrl+Home/End alone navigate results in the dialog controller.
+        Key::Home | Key::End if modifiers == (ctrl | shift) => {
+            let direction = if key == Key::Home { -1 } else { 1 };
+            text.emit_move_cursor(MovementStep::BufferEnds, direction, true);
         }
         Key::Home | Key::End if shift.contains(modifiers) => {
             let direction = if key == Key::Home { -1 } else { 1 };
@@ -1044,6 +1058,48 @@ pub(crate) fn exercise_companion_presentation_palette(
 #[cfg(test)]
 mod tests {
     use super::{HistoryLoadRequest, HistoryLoadState, PaletteOpeningGeneration};
+
+    #[test]
+    #[ignore = "requires DISPLAY; run on its own GTK main thread"]
+    fn opening_editor_selects_to_bounds_and_routes_clipboard_once() {
+        use gtk::gdk::{Key, ModifierType};
+        use gtk::prelude::*;
+        use relm4::gtk;
+
+        gtk::init().unwrap();
+        let entry = gtk::Text::new();
+        let ctrl = ModifierType::CONTROL_MASK;
+        let shift = ModifierType::SHIFT_MASK;
+        let edit = |key, state| super::apply_opening_edit(&entry, key, state);
+        entry.set_text("中 codex");
+        for (key, bounds) in [(Key::Home, (0, 2)), (Key::End, (2, 7))] {
+            entry.set_position(2);
+            assert!(edit(key, ctrl | shift));
+            assert_eq!(entry.selection_bounds(), Some(bounds));
+            assert!(!edit(key, ctrl));
+        }
+        // Observe the native actions without reading or writing the clipboard.
+        for (key, signal) in [
+            (Key::c, "copy-clipboard"),
+            (Key::x, "cut-clipboard"),
+            (Key::v, "paste-clipboard"),
+        ] {
+            let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+            let count = calls.clone();
+            entry.connect_local(signal, false, move |args| {
+                count.set(count.get() + 1);
+                args[0]
+                    .get::<gtk::Text>()
+                    .unwrap()
+                    .stop_signal_emission_by_name(signal);
+                None
+            });
+            assert!(!edit(key, ctrl | shift));
+            assert!(!edit(key, ModifierType::ALT_MASK));
+            assert!(edit(key, ctrl));
+            assert_eq!(calls.get(), 1);
+        }
+    }
 
     #[test]
     fn palette_factory_messages_remain_send_safe() {
