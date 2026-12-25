@@ -290,7 +290,9 @@ impl NavigationBar {
         controls.set_selection_mode(gtk::SelectionMode::None);
         controls.set_activate_on_single_click(false);
         controls.set_focusable(false);
-        controls.set_homogeneous(false);
+        // GTK 4.14 can give alternating buttons zero or negative widths in a
+        // non-homogeneous FlowBox, even with all seven on the same line.
+        controls.set_homogeneous(true);
         controls.set_min_children_per_line(7);
         controls.set_max_children_per_line(7);
         controls.set_column_spacing(2);
@@ -308,7 +310,9 @@ impl NavigationBar {
             // tooltip is refreshed below using the user's actual shortcuts.
             button.set_tooltip_text(Some(&default_shortcut_tooltip(label, action)));
             button.update_property(&[gtk::accessible::Property::Label(label)]);
-            let contents = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            // Equal slots multiply this gap by seven. Keep the labelled row
+            // narrow enough to resize through 360 px before captions hide.
+            let contents = gtk::Box::new(gtk::Orientation::Horizontal, 1);
             contents.set_halign(gtk::Align::Center);
             contents.set_valign(gtk::Align::Center);
             contents.append(&gtk::Image::from_icon_name(icon));
@@ -646,8 +650,6 @@ impl TermView {
     pub(crate) fn set_unified_navigation_split(&self, split: bool) {
         if let Some(bar) = &self.unified_navigation {
             if bar.split.replace(split) != split {
-                // Equal slots keep wrapped icon rows aligned as captions hide.
-                bar.controls.set_homogeneous(split);
                 bar.controls
                     .set_min_children_per_line(if split { 1 } else { 7 });
                 bar.request_refresh();
