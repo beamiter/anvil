@@ -283,17 +283,17 @@ impl NavigationBar {
         command.set_xalign(0.0);
         summary_row.append(&command);
 
-        // Allow buttons to size to their natural width and wrap cleanly in both
-        // narrow single panes and narrow splits without widening the terminal.
+        // GTK can measure an unconstrained FlowBox at one button per line,
+        // reserving seven rows even in a wide window. Only splits need wrapping.
         let controls = gtk::FlowBox::new();
         controls.set_accessible_role(gtk::AccessibleRole::Group);
         controls.set_selection_mode(gtk::SelectionMode::None);
         controls.set_activate_on_single_click(false);
         controls.set_focusable(false);
         controls.set_homogeneous(false);
-        controls.set_min_children_per_line(1);
+        controls.set_min_children_per_line(7);
         controls.set_max_children_per_line(7);
-        controls.set_column_spacing(4);
+        controls.set_column_spacing(2);
         controls.set_row_spacing(2);
         controls.set_halign(gtk::Align::End);
         controls.set_valign(gtk::Align::Center);
@@ -457,7 +457,8 @@ impl NavigationBar {
         let inline_width = self.summary_row.measure(horizontal, -1).0
             + self.controls.measure(horizontal, -1).1
             + self.row.spacing();
-        let stacked = should_stack_navigation_row(allocated_width, inline_width);
+        let stacked =
+            self.split.get() && should_stack_navigation_row(allocated_width, inline_width);
         self.row.set_orientation(if stacked {
             gtk::Orientation::Vertical
         } else {
@@ -645,6 +646,10 @@ impl TermView {
     pub(crate) fn set_unified_navigation_split(&self, split: bool) {
         if let Some(bar) = &self.unified_navigation {
             if bar.split.replace(split) != split {
+                // Equal slots keep wrapped icon rows aligned as captions hide.
+                bar.controls.set_homogeneous(split);
+                bar.controls
+                    .set_min_children_per_line(if split { 1 } else { 7 });
                 bar.request_refresh();
             }
         }

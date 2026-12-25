@@ -436,7 +436,7 @@ fn block_css(config: &Config) -> String {
             color: {fg_hex};
             min-width: 24px;
             min-height: 24px;
-            padding: 2px 6px;
+            padding: 2px 4px;
             border-radius: 6px;
             border: 1px solid transparent;
             transition: background-color 110ms ease, color 110ms ease, border-color 110ms ease;

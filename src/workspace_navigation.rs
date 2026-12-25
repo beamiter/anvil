@@ -177,8 +177,8 @@ impl Row {
 
     fn kind(&self) -> jterm_core::agent_workspace::ConversationKind {
         use jterm_core::agent_workspace::ConversationKind;
-        self.source.as_ref().map_or_else(
-            || match self.action {
+        self.source.as_ref().map_or(
+            match self.action {
                 Action::Cli(_) => ConversationKind::Cli,
                 Action::Task(..) | Action::ExternalTask(_) => ConversationKind::Task,
                 _ => ConversationKind::Api,

@@ -10338,10 +10338,11 @@ impl RenderBackend for BlockBackend {
                 .map(|source| source.execution.clone());
             (Some(std::sync::Arc::new(document)), None)
         };
-        let output_plain = finished_document.as_ref().map_or_else(
-            || payload.output_plain.as_str(),
-            |document| &document.archive.text,
-        );
+        let output_plain = finished_document
+            .as_ref()
+            .map_or(payload.output_plain.as_str(), |document| {
+                &document.archive.text
+            });
         let plain_output_bytes = output_plain.len();
         let block_cwd = record.cwd.as_deref();
         let truncation_limit = self.config_for_cb.borrow().truncation_threshold_lines as usize;
