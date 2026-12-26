@@ -28,13 +28,15 @@ pub(crate) fn closing_bracket(c: char) -> Option<char> {
 // brackets, not the start or end of another link.
 pub(crate) fn markdown_body(text: &str) -> Option<&str> {
     let label = text.strip_prefix('[')?;
-    let label = &label[..label.floor_char_boundary(MAX_URI.min(label.len()))];
+    // Bound only the label lookup. The caller needs the entire remainder
+    // to consume the destination and keep subsequent tokens intact.
+    let window = &label[..label.floor_char_boundary(MAX_URI.min(label.len()))];
     let mut escaped = false;
-    for (i, c) in label.char_indices() {
+    for (i, c) in window.char_indices() {
         if !escaped {
             match c {
                 '[' => return None,
-                ']' => return label[i..].strip_prefix("]("),
+                ']' => return window[i..].starts_with("](").then(|| &label[i + 2..]),
                 _ => {}
             }
         }

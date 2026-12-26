@@ -1,4 +1,6 @@
 //! Pure presentation policy shared by the native GTK views and their tests.
+use std::cell::RefCell;
+
 const MAX_ROWS: usize = 256;
 const MAX_COLUMNS: usize = 2048;
 
@@ -10,14 +12,56 @@ pub(crate) fn capture_start(cursor_row: i64) -> i64 {
     cursor_row.saturating_sub((CAPTURE_ROWS - 1) as i64).max(0)
 }
 
-pub(crate) fn bounded_lines(text: &str) -> Vec<String> {
-    let lines: Vec<_> = text
+// Keep at most one small capture per visible overlay. Compare the exact
+// decoded text, not a hash or cursor position: a modal prompt can replace
+// a row in place. A resize can also move that prompt out of the live rows.
+const MAX_CACHED_BYTES: usize = 128 * 1024;
+
+#[derive(Default)]
+pub(crate) struct CaptureCache {
+    previous: RefCell<Option<(String, usize)>>,
+}
+
+impl CaptureCache {
+    pub fn clear(&self) {
+        self.previous.take();
+    }
+
+    pub fn changed_rows(&self, text: String, visible_rows: usize) -> Option<(Vec<String>, bool)> {
+        let mut previous = self.previous.borrow_mut();
+        if previous
+            .as_ref()
+            .is_some_and(|(old, height)| *height == visible_rows && *old == text)
+        {
+            return None;
+        }
+        let rows = bounded_lines(&text);
+        let dialog = visible_dialog(&rows, visible_rows);
+        // Move the snapshot into the cache without allocating a second copy.
+        // Oversized captures still render and invalidate the previous one.
+        *previous = (text.capacity() <= MAX_CACHED_BYTES).then_some((text, visible_rows));
+        Some((rows, dialog))
+    }
+}
+
+fn bounded_lines(text: &str) -> Vec<String> {
+    let mut lines: Vec<_> = text
         .lines()
         .rev()
         .take(MAX_ROWS)
-        .map(|line| line.chars().take(MAX_COLUMNS).collect::<String>())
+        .map(|line| {
+            // A short byte length also bounds the scalar count. Copy once
+            // instead of growing a new String character by character.
+            if line.len() > MAX_COLUMNS {
+                if let Some((end, _)) = line.char_indices().nth(MAX_COLUMNS) {
+                    return line[..end].to_owned();
+                }
+            }
+            line.to_owned()
+        })
         .collect();
-    lines.into_iter().rev().collect()
+    lines.reverse();
+    lines
 }
 
 fn prompt_body(line: &str) -> Option<&str> {
@@ -110,10 +154,17 @@ fn completion_open(live: &[String]) -> bool {
         })
 }
 
+// Check only the leading ASCII words. A terminal row can contain a long
+// CJK command after the question, or a multibyte scalar across the cut.
+fn strip_ascii_prefix<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
+    let (head, rest) = line.split_at_checked(prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then_some(rest)
+}
+
 /// The shared projection checks the latest 18 rows. A long command can put
 /// its question higher on screen. Check only the live rows up to the cursor,
 /// before trimming the shell banner or separating a multi-line draft.
-pub(crate) fn visible_dialog(rows: &[String], visible_rows: usize) -> bool {
+fn visible_dialog(rows: &[String], visible_rows: usize) -> bool {
     let live = &rows[rows.len().saturating_sub(visible_rows)..];
     if completion_open(live) {
         return true;
@@ -142,15 +193,13 @@ pub(crate) fn visible_dialog(rows: &[String], visible_rows: usize) -> bool {
         {
             return true;
         }
-        let lower = question.to_ascii_lowercase();
         ["would you like to ", "do you want to "]
             .iter()
-            .any(|prefix| {
-                lower.strip_prefix(prefix).is_some_and(|action| {
-                    ["run ", "allow ", "apply ", "proceed", "edit "]
-                        .iter()
-                        .any(|verb| action.starts_with(verb))
-                })
+            .find_map(|prefix| strip_ascii_prefix(question, prefix))
+            .is_some_and(|action| {
+                ["run ", "allow ", "apply ", "proceed", "edit "]
+                    .iter()
+                    .any(|verb| strip_ascii_prefix(action, verb).is_some())
             })
     })
 }
@@ -165,6 +214,48 @@ pub(crate) fn can_send(ready: bool, running: bool, approval: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn identical_captures_skip_projection_until_input_or_viewport_changes() {
+        let cache = CaptureCache::default();
+        let capture = "• Ran ls\n是否允许此操作？\n  details\n› next";
+        assert!(cache.changed_rows(capture.into(), 3).unwrap().1);
+        assert!(cache.changed_rows(capture.into(), 3).is_none());
+        assert!(!cache.changed_rows(capture.into(), 2).unwrap().1);
+        assert!(cache.changed_rows(capture.into(), 2).is_none());
+        let edited = capture.replace("next", "edit");
+        assert!(cache.changed_rows(edited.clone(), 2).is_some());
+        assert!(cache.changed_rows(edited.clone(), 2).is_none());
+        cache.clear();
+        assert!(cache.changed_rows(edited, 2).is_some());
+
+        // An in-place edit can change the dialog without changing its length.
+        let normal = capture.replace("是否允许", "即将执行");
+        assert!(!cache.changed_rows(normal, 3).unwrap().1);
+        assert!(cache.changed_rows(capture.into(), 3).unwrap().1);
+    }
+
+    #[test]
+    fn oversized_captures_render_but_are_never_retained() {
+        let cache = CaptureCache::default();
+        assert!(cache.changed_rows("› hi".into(), 1).is_some());
+        for _ in 0..2 {
+            let (rows, _) = cache
+                .changed_rows("a".repeat(MAX_CACHED_BYTES + 1), 1)
+                .unwrap();
+            assert_eq!(rows, ["a".repeat(MAX_COLUMNS)]);
+        }
+        assert!(cache.changed_rows("› hi".into(), 1).is_some());
+    }
+
+    #[test]
+    fn capture_limit_counts_scalars_not_utf8_bytes() {
+        let row = format!("{}🌍", "界".repeat(MAX_COLUMNS - 1));
+        assert_eq!(
+            bounded_lines(&format!("{row}尾\r\n{row}")),
+            [row.clone(), row]
+        );
+    }
+
     #[test]
     fn approvals_and_raw_choice_leave_original_terminal_visible() {
         assert!(show_summary(1, false, false));
@@ -285,6 +376,7 @@ mod tests {
         for question in [
             "是否允许以下命令？",
             "│ Would you like to run the following command?",
+            "┃ DO YOU WANT TO ApPlY 这些修改？",
         ] {
             let text = format!(
                 "• Ran ls\n{question}\n{}› next",
@@ -294,6 +386,10 @@ mod tests {
             assert!(visible_dialog(&lines, 40));
             assert!(!visible_dialog(&lines, 35));
         }
+        assert!(!visible_dialog(
+            &bounded_lines("A 普通输出里出现中文和 emoji 🌏\n› next"),
+            40
+        ));
         assert!(!visible_dialog(
             &bounded_lines("• Would you like to run the example?\n› next"),
             40

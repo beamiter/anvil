@@ -14888,8 +14888,11 @@ impl TermView {
                 codex_compact::install(
                     &scroll_overlay,
                     move || {
-                        let pty = pty.upgrade()?;
-                        if !pty.foreground_is_codex() || state.get() == BlockState::AltScreen {
+                        // A fullscreen app cannot show the summary. Skip the
+                        // foreground process lookup while it owns the grid.
+                        if state.get() == BlockState::AltScreen
+                            || !pty.upgrade()?.foreground_is_codex()
+                        {
                             return None;
                         }
                         terminal.upgrade()?.codex_snapshot()

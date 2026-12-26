@@ -788,9 +788,11 @@ to copy. `Alt+1` through `Alt+9` copy the corresponding filtered item.
 Use space-separated keywords in any order. For example, `type:path src .rs`
 matches only paths containing both `src` and `.rs`. Line anchors such as
 `lib.rs#L7-L9` and visible `sandbox:/mnt/data/…` paths are copied as displayed.
-Use `type:path,url src` to find both paths and URLs containing `src`. Keep
-comma-separated types in one word. Separate `type:` terms must all match.
-An empty or unknown type leaves nothing to copy.
+Use `type:path,url src` or `类型：路径，网址 src` to find paths and URLs containing
+`src`. Prefix a type list with `-` to exclude it, e.g. `-type:address,hash`.
+Chinese labels are `路径`, `网址` (or `链接`), `地址`, `哈希` and `标识符` (UUID).
+Use `,`, `，` or `、` without spaces inside a list. Separate terms must all
+match. An empty or unknown type displays `Invalid type` and disables copying.
 Adjacent Markdown links appear as separate entries. For example, when the
 terminal displays `[source](./src/file name.rs#L1-L2)`, type `type:path file`,
 select the entry and press `Enter` to copy `./src/file name.rs#L1-L2`.

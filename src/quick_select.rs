@@ -51,6 +51,7 @@ pub(crate) struct QuickSelect {
     visible: Vec<usize>,
     remaining: usize,
     limited: bool,
+    invalid_type: bool,
 }
 
 impl QuickSelect {
@@ -61,6 +62,7 @@ impl QuickSelect {
             visible: Vec::new(),
             remaining: MAX_BYTES,
             limited: false,
+            invalid_type: false,
         }
     }
 
@@ -197,37 +199,45 @@ impl QuickSelect {
     /// stays attached to the original item through filtering and navigation.
     pub fn filter(&mut self, query: &str) {
         self.visible.clear();
+        self.invalid_type = false;
+        if query.trim().is_empty() {
+            self.visible.extend(0..self.items.len());
+            return;
+        }
         let query = query.to_lowercase();
-        // Commas are alternatives within one type term. Separate terms
-        // still intersect. Reject incomplete lists before allowing bulk copy.
-        const KINDS: [&str; 5] = ["Address", "Hash", "Path", "URL", "UUID"];
-        let mut allowed = KINDS.to_vec();
+        // Each term narrows the current set, including exclusions. Parse all
+        // labels before complementing a group so a typo can never widen a copy.
+        let mut allowed = ALL_KINDS;
         let mut words = Vec::new();
         for token in query.split_whitespace() {
-            let Some(list) = token.strip_prefix("type:") else {
+            let exclude = token.starts_with('-');
+            let Some(("type" | "类型", list)) = token
+                .strip_prefix('-')
+                .unwrap_or(token)
+                .split_once([':', '：'])
+            else {
                 words.push(token);
                 continue;
             };
-            let mut group = HashSet::new();
-            for label in list.split(',') {
-                let Some(kind) = KINDS
-                    .into_iter()
-                    .find(|kind| kind.eq_ignore_ascii_case(label))
-                else {
+            let mut group = 0;
+            for label in list.split([',', '，', '、']) {
+                let Some(bit) = kind_bit(label) else {
+                    self.invalid_type = true;
                     return;
                 };
-                group.insert(kind);
+                group |= bit;
             }
-            allowed.retain(|kind| group.contains(kind));
-            if allowed.is_empty() {
-                return;
-            }
+            allowed &= if exclude { !group } else { group };
+        }
+        if allowed == 0 {
+            return;
         }
         words.sort_unstable();
         words.dedup();
         self.visible
             .extend(self.items.iter().enumerate().filter_map(|(id, item)| {
-                (allowed.contains(&item.kind)
+                ((allowed == ALL_KINDS
+                    || kind_bit(item.kind).is_some_and(|bit| allowed & bit != 0))
                     && words.iter().all(|word| item.search.contains(*word)))
                 .then_some(id)
             }));
@@ -241,12 +251,19 @@ impl QuickSelect {
         self.visible.iter().map(|&id| (id, &self.items[id]))
     }
 
+    pub fn invalid_type(&self) -> bool {
+        self.invalid_type
+    }
+
     pub fn status(&self) -> String {
         let scope = if self.limited {
             " · Limited snapshot"
         } else {
             ""
         };
+        if self.invalid_type() {
+            return format!("Invalid type · Use path, url, address, hash or uuid{scope}");
+        }
         format!("{} of {}{scope}", self.len(), self.items.len())
     }
 
@@ -268,6 +285,21 @@ impl QuickSelect {
                 .collect::<Vec<_>>()
                 .join("\n")
         })
+    }
+}
+
+// The snapshot has five fixed kinds. Keep their union and intersection
+// on the stack, even when the user pastes a long list of duplicate labels.
+const ALL_KINDS: u8 = 0b11111;
+
+fn kind_bit(label: &str) -> Option<u8> {
+    match label {
+        "Path" | "path" | "路径" => Some(1),
+        "URL" | "url" | "网址" | "链接" => Some(2),
+        "Address" | "address" | "地址" => Some(4),
+        "Hash" | "hash" | "哈希" => Some(8),
+        "UUID" | "uuid" | "标识符" => Some(16),
+        _ => None,
     }
 }
 
@@ -509,6 +541,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn markdown_label_limit_never_splits_later_paths_on_a_long_line() {
+        for target in ["./intro.md", "sandbox:/mnt/data/intro.md"] {
+            let link = format!("[说明]({target})");
+            // The old label window ended inside 中, making "./src" copyable.
+            let padding = " ".repeat(crate::artifact_uri::MAX_URI - link.len() - "./src".len());
+            let line = format!("{link}{padding}./src中文.rs ./last");
+            let mut picker = QuickSelect::new();
+            picker.scan(&line);
+            assert_eq!(
+                picker.copy_all().unwrap(),
+                format!("{target}\n./src中文.rs\n./last")
+            );
+            assert!(!picker.limited);
+        }
+    }
+
+    #[test]
     fn inline_links_are_separate_even_inside_prose_and_invalid_targets_are_atomic() {
         let sample = "查看[报告](sandbox:/mnt/data/report v2.pdf \"下载报告\")或其他 [源码](./src/file name.rs#L1-L2)[索引](docs/info.md#L2) [link](sandbox:/mnt/data/bad%xx /tmp/real) ./safe sandbox:/mnt/data/a.pdf【sandbox:/mnt/data/b.pdf】 sandbox:/mnt/data/O'Brien.pdf [nested](./x(1)/a b.rs) [site](https://example.test/a_(b))";
         let expected = [
@@ -628,6 +677,42 @@ mod tests {
         }
         picker.filter("");
         assert_eq!(picker.len(), 5);
+    }
+
+    #[test]
+    fn localized_types_and_exclusions_narrow_the_original_snapshot() {
+        let mut picker = QuickSelect::new();
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        picker.scan(&format!(
+            "./src/-v https://e.test/src 127.0.0.1 deadbeef {uuid}"
+        ));
+        picker.filter("类型：路径，网址、URL src -type:Url");
+        assert_eq!(picker.copy_all().as_deref(), Some("./src/-v"));
+        assert_eq!(picker.copy_row(1), None);
+        picker.filter("-类型:路径,链接 -type：哈希");
+        assert_eq!(picker.copy_all().unwrap(), format!("127.0.0.1\n{uuid}"));
+        picker.filter("type:地址、标识符 -类型：地址");
+        assert_eq!(picker.copy_at(0).as_deref(), Some(uuid));
+        picker.filter("-v");
+        assert_eq!(picker.copy_all().as_deref(), Some("./src/-v"));
+        picker.filter("-type:path type:path");
+        assert_eq!(picker.copy_all(), None);
+        assert!(!picker.invalid_type());
+        for invalid in [
+            "-type:",
+            "-类型：地址，",
+            "type:url -type:path,typo",
+            "类型：、路径",
+        ] {
+            picker.filter(invalid);
+            assert!(picker.invalid_type());
+            assert!(picker.status().contains("Invalid"));
+            assert_eq!(picker.copy_row(1), None);
+            assert_eq!(picker.copy_all(), None);
+        }
+        picker.filter("");
+        assert_eq!(picker.len(), 5);
+        assert!(!picker.invalid_type());
     }
 
     #[test]

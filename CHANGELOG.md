@@ -5,6 +5,14 @@ versioning for tagged releases while it remains experimental.
 
 ## Unreleased
 
+- Quick Select keeps paths intact after Markdown links on long lines. Use
+  `类型：路径，网址` to include paths and URLs or `-type:hash,uuid` to exclude
+  IDs. Navigation keys stay with the input method during composition.
+
+- Skip repeated Codex activity summaries and link scans while the Chat
+  transcript and visible rows stay unchanged. Draft edits, approval prompts,
+  viewport changes and raw-terminal toggles still refresh the overlay.
+
 - In the native Vim editor, coast after a Wayland touchpad flick, keep drag
   selection on the displayed rows and follow the preedit caret for Chinese
   input. Cursor strokes respect fractional scaling and the Normal mode block

@@ -8,9 +8,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::codex_presentation::{
-    bounded_lines, interactive_prompt, show_summary, split_input, visible_dialog,
-};
+use crate::codex_presentation::{interactive_prompt, show_summary, split_input, CaptureCache};
 
 fn text_widget(text: &str) -> gtk::Box {
     let body = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -126,6 +124,7 @@ pub(super) fn install(
     let last: Rc<RefCell<Option<Conversation>>> = Rc::new(RefCell::new(None));
     let expanded: Rc<RefCell<HashSet<u64>>> = Rc::new(RefCell::new(HashSet::new()));
     let eligible = Rc::new(Cell::new(false));
+    let capture = Rc::new(CaptureCache::default());
     {
         let scroll = scroll.downgrade();
         let presentation = presentation.downgrade();
@@ -134,7 +133,9 @@ pub(super) fn install(
         let prompt = prompt.downgrade();
         let last = last.clone();
         let focus_terminal = focus_terminal.clone();
+        let capture = capture.clone();
         raw.connect_toggled(move |raw| {
+            capture.clear();
             last.borrow_mut().take();
             if let (Some(scroll), Some(presentation)) = (scroll.upgrade(), presentation.upgrade()) {
                 if presentation.is_visible() && raw.has_focus() {
@@ -155,6 +156,7 @@ pub(super) fn install(
         });
     }
     let weak = presentation.downgrade();
+    let mut had_session = false;
     glib::timeout_add_local(Duration::from_millis(250), move || {
         let Some(presentation) = weak.upgrade() else {
             return glib::ControlFlow::Break;
@@ -163,17 +165,27 @@ pub(super) fn install(
             .parent()
             .is_some_and(|parent| parent.is_mapped())
         {
+            capture.clear();
             return glib::ControlFlow::Continue;
         }
         let Some((text, visible_rows)) = snapshot() else {
+            // Ordinary shells also own this timer. Reset GTK only once
+            // when the foreground session or primary grid goes away.
+            if !had_session {
+                return glib::ControlFlow::Continue;
+            }
+            had_session = false;
+            capture.clear();
             presentation.set_visible(false);
             last.borrow_mut().take();
             expanded.borrow_mut().clear();
             raw.set_active(false);
             return glib::ControlFlow::Continue;
         };
-        let rows = bounded_lines(&text);
-        let dialog = visible_dialog(&rows, visible_rows);
+        had_session = true;
+        let Some((rows, dialog)) = capture.changed_rows(text, visible_rows) else {
+            return glib::ControlFlow::Continue;
+        };
         let (lines, input_text) = split_input(rows);
         // The capture extends through the right edge of the cursor row.
         let draft_text = input_text.trim_end();
