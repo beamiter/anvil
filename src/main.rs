@@ -3702,9 +3702,9 @@ fn main() {
     // after any of those would leak frontend-private variables to the shell.
     // A failure here is an initialization-ordering bug, not a runtime error.
     // A nested frontend owns its own PTYs. Never inherit a parent pane's
-    // JVide capability into remote commands, native editors or task runners.
+    // JVide hints into remote commands, native editors or task runners.
     if let Err(error) =
-        child_env::capture_inherited_environment_with_scrub(&[crate::terminal_vim::CAPABILITY], &[])
+        child_env::capture_inherited_environment_with_scrub(crate::terminal_vim::PANE_HINTS, &[])
     {
         eprintln!("anvil: {error}");
         std::process::exit(1);

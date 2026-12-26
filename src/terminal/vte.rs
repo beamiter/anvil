@@ -114,7 +114,7 @@ pub(crate) fn spawn_shell(
     cwd_token: &str,
     initial_commands: &[String],
     env_extra: &[(String, String)],
-    auto_gui: bool,
+    config: &Config,
     probe: PaneProbe,
     sender: ComponentSender<VteTerminal>,
     on_launch_failed: impl Fn() + 'static,
@@ -134,7 +134,7 @@ pub(crate) fn spawn_shell(
     // immediately removes the token from its exported environment.
     let argv_vec = crate::agent_cli::inline_argv(&argv_vec);
     let vim_environment = if env_extra.is_empty() {
-        crate::vim9_ide::shell_environment(argv_owned, auto_gui)
+        crate::vim9_ide::shell_environment(argv_owned, config)
     } else {
         Vec::new()
     };
@@ -363,7 +363,7 @@ impl Component for VteTerminal {
             &init.cwd_token,
             init.initial_commands.as_slice(),
             &init.env_extra,
-            init.config.borrow().vim9.auto_gui,
+            &init.config.borrow(),
             init.probe.clone(),
             sender.clone(),
             {

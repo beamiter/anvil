@@ -17,14 +17,20 @@ fn terminal_vim_is_local_and_independent_of_the_gui_shim() {
     let interactive = ["/bin/bash".into(), "-il".into()];
     let disable = ("JTERM_VIM9_AUTO_GUI".to_owned(), "0".to_owned());
     let title = ("JTERM_JVIDE_TUI".to_owned(), "title-v1".to_owned());
+    let background = ("JTERM_JVIDE_BACKGROUND".to_owned(), "light".to_owned());
+    let paper = (249, 248, 246);
+    assert_eq!(
+        terminal_vim::PANE_HINTS,
+        [title.0.as_str(), background.0.as_str()]
+    );
     let shim = ("JTERM_VIM9_FRONTEND".to_owned(), "/bin/host".to_owned());
     assert_eq!(
-        shell_environment(&interactive, false, true, || unreachable!()),
-        [disable.clone(), title.clone()]
+        shell_environment(&interactive, false, true, paper, || unreachable!()),
+        [disable.clone(), title.clone(), background.clone()]
     );
     assert_eq!(
-        shell_environment(&interactive, true, true, || vec![shim.clone()]),
-        [shim, title.clone()]
+        shell_environment(&interactive, true, true, paper, || vec![shim.clone()]),
+        [shim, title.clone(), background.clone()]
     );
     for argv in [
         interactive.to_vec(),
@@ -38,8 +44,8 @@ fn terminal_vim_is_local_and_independent_of_the_gui_shim() {
     ] {
         // Explicit --tui still works when automatic entry cannot be prepared.
         assert_eq!(
-            shell_environment(&argv, true, true, Vec::new),
-            [title.clone()]
+            shell_environment(&argv, true, true, paper, Vec::new),
+            [title.clone(), background.clone()]
         );
     }
     for (argv, local) in [
@@ -48,11 +54,32 @@ fn terminal_vim_is_local_and_independent_of_the_gui_shim() {
         (vec!["sh".into(), "-c".into(), "pwd".into()], true),
         (vec!["vim".into(), "file".into()], true),
     ] {
-        assert!(shell_environment(&argv, true, local, || unreachable!()).is_empty());
+        assert!(shell_environment(&argv, true, local, paper, || unreachable!()).is_empty());
         assert_eq!(
-            shell_environment(&argv, false, local, || unreachable!()),
+            shell_environment(&argv, false, local, paper, || unreachable!()),
             [disable.clone()]
         );
+    }
+}
+
+#[test]
+fn jvide_background_matches_the_terminal_color_report() {
+    use jterm_engine::{colors::TerminalDefaultColors, terminal::Terminal};
+    let argv = ["bash".to_owned()];
+    for (rgb, scheme, report) in [
+        ((127, 127, 127), "dark", b"\x1b[?997;1n"),
+        ((128, 128, 128), "light", b"\x1b[?997;2n"),
+        ((0, 190, 0), "light", b"\x1b[?997;2n"),
+        ((255, 0, 255), "dark", b"\x1b[?997;1n"),
+    ] {
+        let mut pane = Terminal::new(2, 8).unwrap();
+        pane.set_color_defaults(TerminalDefaultColors {
+            background: rgb,
+            ..Default::default()
+        });
+        assert_eq!(pane.feed(b"\x1b[?996n").unwrap(), report);
+        let vim = terminal_vim::shell_environment(&argv, false, true, rgb, || unreachable!());
+        assert!(vim.contains(&("JTERM_JVIDE_BACKGROUND".into(), scheme.into())));
     }
 }
 

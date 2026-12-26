@@ -13613,7 +13613,7 @@ impl TermView {
         // also gets it right for the Flatpak bridge, where "the parent has no
         // LESS" is the wrong question to ask about the host session.
         let vim_environment = if env_overrides.is_empty() {
-            crate::vim9_ide::shell_environment(shell_argv, config.vim9.auto_gui)
+            crate::vim9_ide::shell_environment(shell_argv, config)
         } else {
             Vec::new()
         };

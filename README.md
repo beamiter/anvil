@@ -394,8 +394,17 @@ restores the shell title. Renamed and private tabs keep their existing policy.
 Anvil advertises `JTERM_JVIDE_TUI=title-v1` to local interactive shells only,
 excluding remote launches, scripts and Flatpak host crossings. Set
 `let g:jvide_terminal_title = 0` in `~/.vimrc.before` to opt out.
+
+When a local interactive shell starts, Anvil sets `JTERM_JVIDE_BACKGROUND`
+to `light` or `dark` based on the pane's background color. JVide uses this
+hint at startup. To keep a fixed background, set `let g:vimrc_background = 'dark'`
+or `set background=light` in `~/.vimrc.before`. After a theme change, open
+a fresh shell to pick up the new hint.
+
 From a local source file, press `Space vt` to open another Anvil window at
 the project root or run `:JVideTerminal! anvil` for the file's directory.
+Use `Space vT` (`:JVideTerminals`) to choose a host. Tab switches between
+the two directories, Enter opens a shell and Esc returns to the file.
 
 Session restore keeps the mode of each local pane, including split panes.
 Changing the new-tab default leaves saved panes in their original modes.

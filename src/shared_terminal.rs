@@ -71,11 +71,7 @@ impl SharedTerminal {
             {
                 let mut launch = argv.to_vec();
                 let environment = || {
-                    Self::runtime_environment(
-                        argv,
-                        config.borrow().vim9.auto_gui,
-                        &jterm_gtk_view::CHILD_ENV,
-                    )
+                    Self::runtime_environment(argv, &config.borrow(), &jterm_gtk_view::CHILD_ENV)
                 };
                 let runtime = if crate::host::is_flatpak() {
                     launch = crate::host::wrap_argv(argv, cwd, &jterm_gtk_view::CHILD_ENV);
@@ -119,7 +115,7 @@ impl SharedTerminal {
                     || {
                         Self::runtime_environment(
                             argv,
-                            config.borrow().vim9.auto_gui,
+                            &config.borrow(),
                             &jterm_gtk_view::CHILD_ENV,
                         )
                     },
@@ -133,7 +129,7 @@ impl SharedTerminal {
                         || {
                             Self::runtime_environment(
                                 argv,
-                                config.borrow().vim9.auto_gui,
+                                &config.borrow(),
                                 &jterm_gtk_view::CHILD_ENV,
                             )
                         },
@@ -147,7 +143,7 @@ impl SharedTerminal {
                     None => RuntimeShell::spawn_explicit_command(argv, cwd, host_bridge, || {
                         Self::runtime_environment(
                             argv,
-                            config.borrow().vim9.auto_gui,
+                            &config.borrow(),
                             &jterm_gtk_view::CHILD_ENV,
                         )
                     })?,
@@ -223,13 +219,7 @@ impl SharedTerminal {
             cwd,
             Some(session_id),
             crate::host::working_directory_available,
-            || {
-                Self::runtime_environment(
-                    argv,
-                    config.borrow().vim9.auto_gui,
-                    &crate::pty::GRAPHICS_CHILD_ENV,
-                )
-            },
+            || Self::runtime_environment(argv, &config.borrow(), &crate::pty::GRAPHICS_CHILD_ENV),
         )
         .map(Some);
         #[cfg(anvil_vte_oracle)]
@@ -239,13 +229,7 @@ impl SharedTerminal {
             session_id,
             crate::host::is_flatpak(),
             crate::host::working_directory_available,
-            || {
-                Self::runtime_environment(
-                    argv,
-                    config.borrow().vim9.auto_gui,
-                    &crate::pty::GRAPHICS_CHILD_ENV,
-                )
-            },
+            || Self::runtime_environment(argv, &config.borrow(), &crate::pty::GRAPHICS_CHILD_ENV),
         );
         Self::from_runtime(config, argv, result, false, false)
     }
@@ -261,7 +245,7 @@ impl SharedTerminal {
         #[cfg(not(anvil_vte_oracle))]
         let result = Self::runtime_environment(
             argv,
-            config.borrow().vim9.auto_gui,
+            &config.borrow(),
             &jterm_gtk_view::INTERACTIVE_CHILD_ENV,
         )
         .and_then(|environment| RuntimeShell::spawn_program(&launch, local_directory, environment))
@@ -270,7 +254,7 @@ impl SharedTerminal {
         let result = RuntimeShell::spawn_hosted_attachment(&launch, local_directory, || {
             Self::runtime_environment(
                 argv,
-                config.borrow().vim9.auto_gui,
+                &config.borrow(),
                 &jterm_gtk_view::INTERACTIVE_CHILD_ENV,
             )
         });
@@ -294,21 +278,16 @@ impl SharedTerminal {
             return Self::open_host_command(config, &launch, cwd);
         }
         #[cfg(not(anvil_vte_oracle))]
-        let result = Self::runtime_environment(
-            argv,
-            config.borrow().vim9.auto_gui,
-            &crate::pty::GRAPHICS_CHILD_ENV,
-        )
-        .and_then(|environment| RuntimeShell::spawn_pane_command(&launch, cwd, None, environment))
-        .map(Some);
+        let result =
+            Self::runtime_environment(argv, &config.borrow(), &crate::pty::GRAPHICS_CHILD_ENV)
+                .and_then(|environment| {
+                    RuntimeShell::spawn_pane_command(&launch, cwd, None, environment)
+                })
+                .map(Some);
         #[cfg(anvil_vte_oracle)]
         let result =
             RuntimeShell::spawn_explicit_command(&launch, cwd, crate::host::is_flatpak(), || {
-                Self::runtime_environment(
-                    argv,
-                    config.borrow().vim9.auto_gui,
-                    &crate::pty::GRAPHICS_CHILD_ENV,
-                )
+                Self::runtime_environment(argv, &config.borrow(), &crate::pty::GRAPHICS_CHILD_ENV)
             });
         Self::from_runtime(config, &launch, result, false, false)
     }
@@ -327,7 +306,7 @@ impl SharedTerminal {
         let home = std::env::var("HOME").ok();
         let cwd = cwd.or(home.as_deref());
         let vim = if env_extra.is_empty() {
-            crate::vim9_ide::shell_environment(argv, config.borrow().vim9.auto_gui)
+            crate::vim9_ide::shell_environment(argv, &config.borrow())
         } else {
             Vec::new()
         };
@@ -372,14 +351,14 @@ impl SharedTerminal {
         let environment = &crate::pty::GRAPHICS_CHILD_ENV;
         let launch = crate::host::wrap_argv(argv, cwd, environment);
         #[cfg(not(anvil_vte_oracle))]
-        let result = Self::runtime_environment(argv, config.borrow().vim9.auto_gui, environment)
+        let result = Self::runtime_environment(argv, &config.borrow(), environment)
             .and_then(|environment| {
                 RuntimeShell::spawn_pane_command(&launch, Some("/"), None, environment)
             })
             .map(Some);
         #[cfg(anvil_vte_oracle)]
         let result = RuntimeShell::spawn_explicit_command(&launch, Some("/"), false, || {
-            Self::runtime_environment(argv, config.borrow().vim9.auto_gui, environment)
+            Self::runtime_environment(argv, &config.borrow(), environment)
         });
         Self::from_runtime(config, &launch, result, false, false)
     }
@@ -537,10 +516,10 @@ impl SharedTerminal {
     #[cfg(target_os = "linux")]
     fn runtime_environment(
         argv: &[String],
-        auto_gui: bool,
+        config: &Config,
         terminal_env: &[(&str, &str)],
     ) -> Result<Vec<std::ffi::CString>, String> {
-        let vim = crate::vim9_ide::shell_environment(argv, auto_gui);
+        let vim = crate::vim9_ide::shell_environment(argv, config);
         let extra = terminal_env
             .iter()
             .copied()

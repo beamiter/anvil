@@ -2270,12 +2270,15 @@ mod tests {
         config.apply_terminal_launch();
         assert_eq!(config.terminal_mode, TerminalMode::Vte);
         assert!(!config.vim9.auto_gui);
+        // Override the background independently of the preset name.
+        config.background = "#fafafa".parse().unwrap();
         let mut expected = vec![("JTERM_VIM9_AUTO_GUI".to_string(), "0".to_string())];
         if !crate::host::is_flatpak() {
             expected.push(("JTERM_JVIDE_TUI".into(), "title-v1".into()));
+            expected.push(("JTERM_JVIDE_BACKGROUND".into(), "light".into()));
         }
         assert_eq!(
-            crate::vim9_ide::shell_environment(&["bash".into()], config.vim9.auto_gui),
+            crate::vim9_ide::shell_environment(&["bash".into()], &config),
             expected
         );
         let mut table: toml::Table = "[vim9]\nauto_gui = true".parse().unwrap();

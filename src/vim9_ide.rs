@@ -455,11 +455,18 @@ pub(crate) fn launch(request: Vim9EntryRequest) -> std::io::Result<()> {
 }
 
 /// Advertise terminal features independently of automatic GUI Vim entry.
-pub(crate) fn shell_environment(argv: &[String], enabled: bool) -> Vec<(String, String)> {
+pub(crate) fn shell_environment(
+    argv: &[String],
+    config: &crate::config::Config,
+) -> Vec<(String, String)> {
+    // Use the same channel rounding as jterm_gtk_view's pane theme.
+    let bg = config.background;
+    let [r, g, b] = [bg.red(), bg.green(), bg.blue()].map(|v| (v * 255.0).round() as u8);
     crate::terminal_vim::shell_environment(
         argv,
-        enabled,
+        config.vim9.auto_gui,
         !crate::host::is_flatpak(),
+        (r, g, b),
         automatic_vim_environment,
     )
 }
