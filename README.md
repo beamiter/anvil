@@ -781,6 +781,9 @@ to copy. `Alt+1` through `Alt+9` copy the corresponding filtered item.
 Use space-separated keywords in any order. For example, `type:path src .rs`
 matches only paths containing both `src` and `.rs`. Line anchors such as
 `lib.rs#L7-L9` and visible `sandbox:/mnt/data/…` paths are copied as displayed.
+Use `type:path,url src` to find both paths and URLs containing `src`. Keep
+comma-separated types in one word. Separate `type:` terms must all match.
+An empty or unknown type leaves nothing to copy.
 Adjacent Markdown links appear as separate entries. For example, when the
 terminal displays `[source](./src/file name.rs#L1-L2)`, type `type:path file`,
 select the entry and press `Enter` to copy `./src/file name.rs#L1-L2`.

@@ -198,18 +198,38 @@ impl QuickSelect {
     pub fn filter(&mut self, query: &str) {
         self.visible.clear();
         let query = query.to_lowercase();
-        let mut words: Vec<_> = query.split_whitespace().collect();
+        // Commas are alternatives within one type term. Separate terms
+        // still intersect. Reject incomplete lists before allowing bulk copy.
+        const KINDS: [&str; 5] = ["Address", "Hash", "Path", "URL", "UUID"];
+        let mut allowed = KINDS.to_vec();
+        let mut words = Vec::new();
+        for token in query.split_whitespace() {
+            let Some(list) = token.strip_prefix("type:") else {
+                words.push(token);
+                continue;
+            };
+            let mut group = HashSet::new();
+            for label in list.split(',') {
+                let Some(kind) = KINDS
+                    .into_iter()
+                    .find(|kind| kind.eq_ignore_ascii_case(label))
+                else {
+                    return;
+                };
+                group.insert(kind);
+            }
+            allowed.retain(|kind| group.contains(kind));
+            if allowed.is_empty() {
+                return;
+            }
+        }
         words.sort_unstable();
         words.dedup();
         self.visible
             .extend(self.items.iter().enumerate().filter_map(|(id, item)| {
-                words
-                    .iter()
-                    .all(|word| match word.strip_prefix("type:") {
-                        Some(kind) => item.kind.eq_ignore_ascii_case(kind),
-                        None => item.search.contains(*word),
-                    })
-                    .then_some(id)
+                (allowed.contains(&item.kind)
+                    && words.iter().all(|word| item.search.contains(*word)))
+                .then_some(id)
             }));
     }
 
@@ -588,6 +608,26 @@ mod tests {
         assert_eq!(picker.copy_all(), None);
         picker.filter("   ");
         assert_eq!(picker.len(), 4);
+    }
+
+    #[test]
+    fn type_lists_preserve_snapshot_order_and_intersect_without_widening_on_a_typo() {
+        let mut picker = QuickSelect::new();
+        picker.scan("./src/中文 https://e.test/src ./src/b 127.0.0.1 deadbeef");
+        picker.filter("TyPe:URL,Path,url src");
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("./src/中文\nhttps://e.test/src\n./src/b")
+        );
+        picker.filter("type:address,path type:hash,address");
+        assert_eq!(picker.copy_at(0).as_deref(), Some("127.0.0.1"));
+        assert_eq!(picker.len(), 1);
+        for query in ["type:path,", "type:,url", "type:path,,url", "type:url,typo"] {
+            picker.filter(query);
+            assert_eq!(picker.copy_all(), None);
+        }
+        picker.filter("");
+        assert_eq!(picker.len(), 5);
     }
 
     #[test]
