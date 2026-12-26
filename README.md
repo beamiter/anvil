@@ -814,6 +814,14 @@ and URL queries and fragments. Copying keeps the original text intact.
 You can also use `扩展名` for `ext`. Empty list entries and wildcards such
 as `*.rs` disable copying until corrected.
 
+Use `name:main.rs` or `文件名：main.rs` to match the complete filename,
+ignoring case. For example, this finds `src/Main.RS:7:2` and keeps the
+line and column when you copy it. An asterisk matches zero or more
+characters. Try `ext:rs -name:*.test.*` to exclude test files, or
+`name:"annual report*.pdf"` for names with spaces. An empty pattern,
+unpaired quotes, directory separators or `?` disable copying. To search
+for the literal text `name:main.rs`, type `"name:main.rs"`.
+
 Adjacent Markdown links appear as separate entries. For example, when the
 terminal displays `[source](./src/file name.rs#L1-L2)`, type `type:path file`,
 select the entry and press `Enter` to copy `./src/file name.rs#L1-L2`.

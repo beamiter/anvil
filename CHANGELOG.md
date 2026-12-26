@@ -5,6 +5,10 @@ versioning for tagged releases while it remains experimental.
 
 ## Unreleased
 
+- Match complete filenames in Quick Select with `name:main.rs` or
+  `文件名：*.pdf`. Copying still preserves the original location.
+- Keep looking for whole words in cross-block search when an earlier
+  partial match would hide a valid match or a longer regex alternative.
 - Find commands with Chinese phrases such as `跨块搜索` and `左右分屏` in
   the command palette.
 - Paint scattered Find highlights in batches so you can keep navigating

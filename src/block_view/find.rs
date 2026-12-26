@@ -886,7 +886,13 @@ fn cross_block_pattern(pattern: &str, options: CrossBlockSearchOptions) -> Strin
 fn vte_cross_block_pattern(pattern: &str, options: CrossBlockSearchOptions) -> String {
     let pattern = cross_block_pattern(pattern, options);
     if options.whole_word {
-        format!(r"(?<![\p{{L}}\p{{N}}_])(?:{pattern})(?![\p{{L}}\p{{N}}_])")
+        let pattern = if options.regex {
+            super::prepared_search::whole_word_body(&pattern).unwrap_or(pattern)
+        } else {
+            pattern
+        };
+        let word = r"[\p{L}\p{M}\p{N}\p{Pc}\x{200C}\x{200D}]";
+        format!(r"(?<!{word})(?:{pattern})(?!{word})")
     } else {
         pattern
     }
@@ -3647,7 +3653,8 @@ mod tests {
             2
         );
         let vte_pattern = vte_cross_block_pattern("test", options);
-        assert_eq!(vte_pattern, r"(?<![\p{L}\p{N}_])(?:test)(?![\p{L}\p{N}_])");
+        let word = r"[\p{L}\p{M}\p{N}\p{Pc}\x{200C}\x{200D}]";
+        assert_eq!(vte_pattern, format!(r"(?<!{word})(?:test)(?!{word})"));
         assert!(vte4::Regex::for_search(&vte_pattern, VTE_SEARCH_FLAGS).is_ok());
 
         let unicode_pattern = cross_block_pattern("测试", options);

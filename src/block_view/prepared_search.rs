@@ -27,6 +27,41 @@ pub(super) struct PreparedSearch {
     compilations: usize,
 }
 
+// Validate the query on its own before nesting it. Printing the parsed AST
+// also removes trailing verbose-mode comments that could swallow a wrapper.
+pub(super) fn whole_word_body(pattern: &str) -> Result<String, String> {
+    regex_syntax::ast::parse::Parser::new()
+        .parse(pattern)
+        .map(|ast| ast.to_string())
+        .map_err(|error| error.to_string())
+}
+
+fn compile(
+    query: &str,
+    options: PatternOptions,
+    size_limit: usize,
+) -> Result<regex::Regex, String> {
+    let mut pattern = if !options.regex {
+        regex::escape(query)
+    } else if options.whole_word {
+        whole_word_body(query)?
+    } else {
+        query.to_owned()
+    };
+    if options.whole_word {
+        // Enforce the boundary while choosing a branch and starting offset.
+        // Rejecting matches after find_iter has advanced can skip a later
+        // valid start inside the rejected range (xfoo.foo.foo).
+        pattern = format!(r"\b{{start-half}}(?:{pattern})\b{{end-half}}");
+    }
+    regex::RegexBuilder::new(&pattern)
+        .case_insensitive(!options.case_sensitive)
+        .multi_line(true)
+        .size_limit(size_limit)
+        .build()
+        .map_err(|error| error.to_string())
+}
+
 impl PreparedSearch {
     pub(super) fn prepare(
         &mut self,
@@ -47,17 +82,7 @@ impl PreparedSearch {
             // Release the old automaton before building the replacement, so
             // rapid edits do not temporarily retain two compiled expressions.
             self.entry = None;
-            let pattern = if options.regex {
-                query.to_owned()
-            } else {
-                regex::escape(query)
-            };
-            let compiled = regex::RegexBuilder::new(&pattern)
-                .case_insensitive(!options.case_sensitive)
-                .multi_line(true)
-                .size_limit(size_limit)
-                .build()
-                .map_err(|error| error.to_string());
+            let compiled = compile(query, options, size_limit);
             #[cfg(test)]
             {
                 self.compilations += 1;
@@ -134,8 +159,6 @@ mod tests {
             ..regex
         };
         cache.prepare("a.b", words, SIZE_LIMIT).unwrap();
-        // Whole-word boundaries are applied by the scanner, but changing that
-        // intent must still produce the matching query identity.
         assert_eq!(cache.entry.as_ref().unwrap().options, words);
         cache.prepare("next", words, SIZE_LIMIT).unwrap();
         assert_eq!(cache.entry.as_ref().unwrap().query, "next");

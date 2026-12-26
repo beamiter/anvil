@@ -14,6 +14,9 @@ pub(crate) struct Item {
     pub kind: &'static str,
     pub value: Arc<str>,
     search: String,
+    // Offsets in the immutable lowercased value. Derive only on a filename
+    // or extension query, then reuse for every edit of the same snapshot.
+    filename: Option<std::ops::Range<usize>>,
 }
 
 impl Item {
@@ -50,6 +53,7 @@ enum FilterError {
     Type,
     Phrase,
     Extension,
+    Filename,
 }
 
 struct ExtensionGroup<'a> {
@@ -87,26 +91,30 @@ impl<'a> ExtensionGroup<'a> {
 }
 
 // Inspect only the lowercased search key. Never rewrite what gets copied.
-fn extension_leaf<'a>(kind: &str, value: &'a str) -> &'a str {
-    match kind {
+fn filename_range(kind: &str, value: &str) -> std::ops::Range<usize> {
+    let path = match kind {
         "URL" => {
             // A dotted host or query value is not a filename.
             let path = value.split(['?', '#']).next().unwrap_or_default();
-            path.split_once("://")
-                .and_then(|(_, rest)| rest.rsplit_once('/'))
-                .map_or("", |(_, leaf)| leaf)
+            if !path
+                .split_once("://")
+                .is_some_and(|(_, rest)| rest.contains('/'))
+            {
+                return 0..0;
+            }
+            path
         }
         "Path" if value.starts_with(crate::artifact_uri::PREFIX) => {
             // A fragment may itself contain a slash or a dotted name.
-            let path = value.split_once('#').map_or(value, |(path, _)| path);
-            path.rsplit('/').next().unwrap_or_default()
+            value.split_once('#').map_or(value, |(path, _)| path)
         }
         "Path" => {
             let mut leaf = value.rsplit(['/', '\\']).next().unwrap_or_default();
+            let start = value.len() - leaf.len();
             let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
             if let Some((name, range)) = leaf.rsplit_once("#l") {
                 if source_range(range, "-l") {
-                    return name;
+                    return start..start + name.len();
                 }
             }
             // Compiler locations end in :line or :line:column.
@@ -116,10 +124,46 @@ fn extension_leaf<'a>(kind: &str, value: &'a str) -> &'a str {
                 };
                 leaf = name;
             }
-            leaf
+            return start..start + leaf.len();
         }
-        _ => "",
+        _ => return 0..0,
+    };
+    let start = path.rfind('/').map_or(0, |slash| slash + 1);
+    start..path.len()
+}
+
+// Anchor both ends before consuming the middle fragments from left to
+// right. '*' is the only metacharacter. No regex or backtracking is needed.
+fn filename_matches(leaf: &str, pattern: &str) -> bool {
+    if leaf.is_empty() {
+        return false;
     }
+    let Some((prefix, rest)) = pattern.split_once('*') else {
+        return leaf == pattern;
+    };
+    let (middle, suffix) = rest.rsplit_once('*').unwrap_or(("", rest));
+    let Some(mut text) = leaf
+        .strip_prefix(prefix)
+        .and_then(|s| s.strip_suffix(suffix))
+    else {
+        return false;
+    };
+    for fragment in middle.split('*').filter(|part| !part.is_empty()) {
+        let Some((_, after)) = text.split_once(fragment) else {
+            return false;
+        };
+        text = after;
+    }
+    true
+}
+
+// Both standalone phrases and name:"two words" consume one entire term.
+fn quoted_term(text: &str) -> Option<(&str, &str)> {
+    let first = text.chars().next()?;
+    let close = crate::artifact_uri::closing_bracket(first).unwrap_or(first);
+    let (phrase, after) = text[first.len_utf8()..].split_once(close)?;
+    (!phrase.trim().is_empty() && (after.is_empty() || after.starts_with(char::is_whitespace)))
+        .then_some((phrase, after.trim_start()))
 }
 
 pub(crate) struct QuickSelect {
@@ -277,6 +321,7 @@ impl QuickSelect {
                 self.items.push(Item {
                     kind,
                     search,
+                    filename: None,
                     value,
                 });
             }
@@ -305,25 +350,19 @@ impl QuickSelect {
         let mut words = Vec::new();
         let mut phrases = Vec::new();
         let mut extensions = Vec::new();
+        let mut names = Vec::new();
         let mut rest = query.trim_start();
         while let Some(first) = rest.chars().next() {
             if matches!(first, '"' | '“' | '「' | '『') {
-                let close = crate::artifact_uri::closing_bracket(first).unwrap_or(first);
-                let Some((phrase, after)) = rest[first.len_utf8()..].split_once(close) else {
+                let Some((phrase, after)) = quoted_term(rest) else {
                     self.error = Some(FilterError::Phrase);
                     return;
                 };
-                // Require a complete standalone phrase before enabling copy.
-                if phrase.trim().is_empty()
-                    || !(after.is_empty() || after.starts_with(char::is_whitespace))
-                {
-                    self.error = Some(FilterError::Phrase);
-                    return;
-                }
                 phrases.push(phrase);
-                rest = after.trim_start();
+                rest = after;
                 continue;
             }
+            let input = rest;
             let (token, after) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
             rest = after.trim_start();
             let exclude = token.starts_with('-');
@@ -335,6 +374,27 @@ impl QuickSelect {
                 words.push(token);
                 continue;
             };
+            if matches!(field, "name" | "文件名") {
+                let pattern = if list.starts_with(['"', '“', '「', '『']) {
+                    let Some((pattern, tail)) = quoted_term(&input[token.len() - list.len()..])
+                    else {
+                        self.error = Some(FilterError::Filename);
+                        return;
+                    };
+                    rest = tail;
+                    pattern
+                } else {
+                    list
+                };
+                if pattern.is_empty()
+                    || pattern.contains(['/', '\\', '?', '"', '“', '”', '「', '」', '『', '』'])
+                {
+                    self.error = Some(FilterError::Filename);
+                    return;
+                }
+                names.push((pattern, exclude));
+                continue;
+            }
             if matches!(field, "ext" | "后缀" | "扩展名") {
                 let Some(group) = ExtensionGroup::parse(list, exclude) else {
                     self.error = Some(FilterError::Extension);
@@ -365,19 +425,29 @@ impl QuickSelect {
         phrases.sort_unstable();
         phrases.dedup();
         self.visible
-            .extend(self.items.iter().enumerate().filter_map(|(id, item)| {
+            .extend(self.items.iter_mut().enumerate().filter_map(|(id, item)| {
+                if allowed != ALL_KINDS
+                    && !kind_bit(item.kind).is_some_and(|bit| allowed & bit != 0)
+                {
+                    return None;
+                }
                 // The search key starts with the ASCII category and a space.
                 // Quoted terms match only text that would reach the clipboard.
                 let value = &item.search[item.kind.len() + 1..];
-                if !extensions.is_empty() {
-                    let leaf = extension_leaf(item.kind, value);
-                    if !extensions.iter().all(|group| group.matches(leaf)) {
+                if !extensions.is_empty() || !names.is_empty() {
+                    let range = item
+                        .filename
+                        .get_or_insert_with(|| filename_range(item.kind, value));
+                    let leaf = &value[range.clone()];
+                    if !extensions.iter().all(|group| group.matches(leaf))
+                        || names
+                            .iter()
+                            .any(|&(pattern, exclude)| filename_matches(leaf, pattern) == exclude)
+                    {
                         return None;
                     }
                 }
-                ((allowed == ALL_KINDS
-                    || kind_bit(item.kind).is_some_and(|bit| allowed & bit != 0))
-                    && words.iter().all(|word| item.search.contains(*word))
+                (words.iter().all(|word| item.search.contains(*word))
                     && phrases.iter().all(|phrase| value.contains(*phrase)))
                 .then_some(id)
             }));
@@ -393,6 +463,7 @@ impl QuickSelect {
 
     pub fn filter_error(&self) -> Option<&'static str> {
         match self.error? {
+            FilterError::Filename => Some("Invalid filename"),
             FilterError::Type => Some("Invalid type"),
             FilterError::Phrase => Some("Invalid phrase"),
             FilterError::Extension => Some("Invalid extension"),
@@ -401,6 +472,9 @@ impl QuickSelect {
 
     pub fn filter_hint(&self) -> Option<&'static str> {
         match self.error? {
+            FilterError::Filename => {
+                Some("Try name:main.rs or -文件名：*.test.* · Only * is a wildcard")
+            }
             FilterError::Type => Some("Try type:path,url or -类型：地址、哈希"),
             FilterError::Extension => Some("Try ext:rs,md or -后缀：tar.gz"),
             FilterError::Phrase => Some("Use paired quotes around a phrase, e.g. “年度 报告”"),
@@ -752,6 +826,78 @@ mod tests {
         let mut picker = QuickSelect::new();
         picker.scan(text);
         assert_eq!(picker.copy_all().unwrap(), expected.join("\n"));
+    }
+
+    #[test]
+    fn filename_filters_anchor_wildcards_and_copy_original_values() {
+        let mut picker = QuickSelect::new();
+        let source = r#"src/Main.RS:7:2 ./main.rs/sub.rs ./spec.test.rs README.md#L2-L7 “C:\My Files\年度 报告.PDF” https://主机/Main.rs?file=other.rs#L7 https://main.rs?file=/Main.rs sandbox:/mnt/data/年度.pdf#ref/other.rs ./Main.rs/ 127.0.0.1 deadbeef ./.env ./name:main.rs ./İ.rs"#;
+        picker.scan(source);
+        for (query, expected) in [
+            (
+                "NAME:main.rs",
+                "src/Main.RS:7:2\nhttps://主机/Main.rs?file=other.rs#L7",
+            ),
+            ("name:main.rs -类型：链接", "src/Main.RS:7:2"),
+            ("文件名：年* 报告 ext:pdf", r"C:\My Files\年度 报告.PDF"),
+            ("文件名：“年度 报告.*”", r"C:\My Files\年度 报告.PDF"),
+            (
+                "name:\"年度 报告.pdf\" type:path",
+                r"C:\My Files\年度 报告.PDF",
+            ),
+            (
+                "name:年**度* -name:「* 报告*」",
+                "sandbox:/mnt/data/年度.pdf#ref/other.rs",
+            ),
+            ("name:r*me*md", "README.md#L2-L7"),
+            ("name:*ub* name:*.rs", "./main.rs/sub.rs"),
+            ("name:.*", "./.env"),
+            ("name:i\u{307}.*", "./İ.rs"),
+            ("type:address,hash -name:*", "127.0.0.1\ndeadbeef"),
+            ("「name:main.rs」", "./name:main.rs"),
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.copy_all().as_deref(), Some(expected), "{query}");
+        }
+        for query in [
+            "name:main",
+            "name:other.rs",
+            "name:*.rs*rs",
+            "name:main.rs*.rs",
+            "name:deadbeef",
+            "name:*.pdf -文件名：年*",
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.copy_all(), None, "{query}");
+            assert_eq!(picker.filter_error(), None);
+        }
+    }
+
+    #[test]
+    fn invalid_filename_patterns_block_all_copy_paths_until_corrected() {
+        let mut picker = QuickSelect::new();
+        picker.scan("./main.rs ./spec.test.rs");
+        for query in [
+            "name:",
+            "-文件名：",
+            "name:「」",
+            "-name:『  』",
+            "name:src/*.rs",
+            r"-name:a\b",
+            "type:url -name:?",
+            "name:\"foo",
+            "-name:“年度 报告",
+            "name:「x」rs",
+            "name:foo”",
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.filter_error(), Some("Invalid filename"), "{query}");
+            assert_eq!(picker.copy_row(0), None);
+            assert_eq!(picker.copy_at(0), None);
+            assert_eq!(picker.copy_all(), None);
+        }
+        picker.filter("ext:rs -name:*.test.*");
+        assert_eq!(picker.copy_all().as_deref(), Some("./main.rs"));
     }
 
     #[test]
