@@ -50,6 +50,7 @@ pub(super) struct CompiledPattern {
 #[derive(Debug)]
 struct NumericPattern {
     body: String,
+    ascii_literal: Option<Box<str>>,
     case_sensitive: bool,
     size_limit: usize,
     compiled: OnceCell<Result<regex::Regex, String>>,
@@ -71,6 +72,9 @@ impl CompiledPattern {
 
 pub(super) trait LinePattern {
     fn fast(&self) -> &regex::Regex;
+    fn ascii_literal(&self) -> Option<(&str, bool)> {
+        None
+    }
     fn numeric(&self) -> Option<&regex::Regex> {
         None
     }
@@ -86,6 +90,11 @@ impl LinePattern for regex::Regex {
 impl LinePattern for CompiledPattern {
     fn fast(&self) -> &regex::Regex {
         &self.fast
+    }
+
+    fn ascii_literal(&self) -> Option<(&str, bool)> {
+        let pattern = self.numeric.as_ref()?;
+        Some((pattern.ascii_literal.as_deref()?, pattern.case_sensitive))
     }
 
     fn numeric(&self) -> Option<&regex::Regex> {
@@ -129,6 +138,12 @@ fn compile(
         let fast = build(&wrapped, options.case_sensitive, size_limit)?;
         let numeric = NumericPattern {
             body: pattern,
+            // Bound work for repeated prefixes. Only plain regex text has
+            // the same semantics as a byte-for-byte literal on ASCII lines.
+            ascii_literal: ((1..=64).contains(&query.len())
+                && query.is_ascii()
+                && (!options.regex || !query.chars().any(regex_syntax::is_meta_character)))
+            .then(|| Box::from(query)),
             case_sensitive: options.case_sensitive,
             size_limit,
             compiled: OnceCell::new(),

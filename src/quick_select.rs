@@ -117,6 +117,9 @@ fn filename_range(kind: &str, value: &str) -> std::ops::Range<usize> {
                     return start..start + name.len();
                 }
             }
+            if let Some(name) = diagnostic_name(leaf) {
+                return start..start + name.len();
+            }
             // Compiler locations end in :line or :line:column.
             for _ in 0..2 {
                 let Some((name, _)) = leaf.rsplit_once(':').filter(|(_, n)| digits(n)) else {
@@ -271,7 +274,8 @@ impl QuickSelect {
                 self.mark_limited();
                 continue;
             }
-            let mut rest = line.strip_suffix('\r').unwrap_or(line);
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            let mut rest = line;
             while !rest.is_empty() {
                 if self.items.len() == MAX_ITEMS {
                     self.limited = true;
@@ -285,7 +289,9 @@ impl QuickSelect {
                 // Preserve punctuation within visible artifacts. Generic word
                 // splitting would truncate a name at e.g. a full-width '('.
                 let prev = before[..before.len() - rest.len()].chars().next_back();
-                let Some((value, kind, after)) = next_token(rest, first, prev) else {
+                let Some((value, kind, after)) =
+                    next_token(rest, first, prev, before.len() == line.len())
+                else {
                     break;
                 };
                 rest = after;
@@ -587,8 +593,14 @@ fn next_token(
     text: &str,
     first: char,
     prev: Option<char>,
+    line_start: bool,
 ) -> Option<(&str, Option<&'static str>, &str)> {
     use crate::artifact_uri::{take, visible_uri, wrapped_body};
+    if line_start && prev.is_none_or(char::is_whitespace) {
+        if let Some((path, after)) = windows_diagnostic(text) {
+            return Some((path, Some("Path"), after));
+        }
+    }
     if let Some((uri, after)) = take(text, prev) {
         return Some((uri, Some("Path"), after));
     }
@@ -604,7 +616,8 @@ fn next_token(
     if quote(first) {
         // An unterminated quote must not turn a prefix into a match.
         let (token, after) = text[first.len_utf8()..].split_once(first)?;
-        return Some((token, None, after));
+        let kind = diagnostic_kind(token, followed_by_colon(after));
+        return Some((token, kind, after));
     }
     // The generic separator pass consumed an opening CJK quote. Treat
     // only path-led text as a single filename, leaving quoted prose and
@@ -612,15 +625,68 @@ fn next_token(
     if let Some(left @ ('“' | '「' | '『')) = prev {
         let right = crate::artifact_uri::closing_bracket(left)?;
         let head = text.split(separator).next()?;
-        let drive = windows_drive(head);
-        if drive || path_tail(head).is_some() {
+        let windows = windows_path(head);
+        if windows || path_tail(head).is_some() {
             // A Windows directory can end with a backslash before the quote.
-            let (token, after) = wrapped_target(text, left, right, !drive)?;
+            let (token, after) = wrapped_target(text, left, right, !windows)?;
             return Some((token, None, after));
         }
     }
     let (token, after) = text.split_at(word_end(text));
-    Some((unquote(token), None, after))
+    let value = unquote(token);
+    let kind = diagnostic_kind(value, token.ends_with("):") || followed_by_colon(after));
+    Some((value, kind, after))
+}
+
+fn followed_by_colon(after: &str) -> bool {
+    after.trim_start().starts_with([':', '：'])
+}
+
+// A bare dotted call like console.log(1) is ambiguous. Require a diagnostic
+// colon for sibling files. Leave absolute paths and URIs to classify.
+fn diagnostic_kind(value: &str, colon: bool) -> Option<&'static str> {
+    (value.ends_with(')')
+        && !value.starts_with(r"\\")
+        && !value.contains(['/', ':', '='])
+        && (colon || value.contains('\\'))
+        && diagnostic_name(value.rsplit('\\').next()?).is_some())
+    .then_some("Path")
+}
+
+// Compilers often leave Windows paths with spaces unquoted. Only look
+// ahead once, at the beginning of a line, up to the diagnostic colon.
+fn windows_diagnostic(text: &str) -> Option<(&str, &str)> {
+    // Parallel MSBuild jobs prefix each diagnostic with e.g. "12>".
+    let text = text
+        .trim_start_matches(|c: char| c.is_ascii_digit())
+        .strip_prefix('>')
+        .map_or(text, str::trim_start);
+    if !windows_path(text) {
+        return None;
+    }
+    let rest = text.get(2..)?;
+    let (path, after) = text.split_at(2 + rest.find([':', '：'])?);
+    let path = path.trim_end();
+    // Prefer separate entries when the first word is already a file
+    // or a complete location followed by a second diagnostic.
+    if let Some((first, _)) = path.split_once(' ') {
+        let leaf = first.rsplit(['/', '\\']).next()?;
+        if leaf
+            .rsplit_once('.')
+            .is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
+        {
+            return None;
+        }
+    }
+    if path.contains(['\t', '|', '"', '<', '>', '*', '?'])
+        || [" /", " \\", " ./", " .\\", " ../", " ..\\", "\\ ", "/ "]
+            .iter()
+            .any(|s| path.contains(s))
+    {
+        return None;
+    }
+    diagnostic_name(path.rsplit(['/', '\\']).next()?)?;
+    Some((path, after.strip_prefix([':', '：'])?))
 }
 
 // Consume one complete destination, leaving any adjacent link for the
@@ -683,7 +749,9 @@ fn word_end(text: &str) -> usize {
             } else {
                 return offset;
             }
-        } else if (separator(ch) && !(escaped && ch == ' ')) || (quote(ch) && !in_word) {
+        } else if (separator(ch) && !(escaped && ch == ' ' && !windows_path(text)))
+            || (quote(ch) && !in_word)
+        {
             return offset;
         }
         path |= matches!(ch, '/' | '\\');
@@ -726,8 +794,39 @@ fn unquote(token: &str) -> &str {
     value
 }
 
-fn windows_drive(value: &str) -> bool {
-    value.as_bytes().get(1..3) == Some(b":\\") && value.as_bytes()[0].is_ascii_alphabetic()
+// MSVC, Roslyn and tsc print file.ext(line[,column]). Reject malformed
+// positions as a whole so filename filters never strip a partial suffix.
+fn diagnostic_name(leaf: &str) -> Option<&str> {
+    let (name, location) = leaf.strip_suffix(')')?.rsplit_once('(')?;
+    let (stem, extension) = name.rsplit_once('.')?;
+    if stem.is_empty()
+        || name.contains([':', '#', '?', '='])
+        || !extension.bytes().any(|b| b.is_ascii_alphabetic())
+        || !extension
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
+    {
+        return None;
+    }
+    let valid = |s: &str| !s.starts_with('+') && s.parse::<u32>().is_ok_and(|n| n != 0);
+    let (line, column) = location.split_once(',').unwrap_or((location, "1"));
+    (valid(line) && valid(column)).then_some(name)
+}
+
+fn windows_path(value: &str) -> bool {
+    if let Some(unc) = value.strip_prefix(r"\\") {
+        return unc.split_once('\\').is_some_and(|(host, share)| {
+            !host.is_empty()
+                && !host.contains(['/', ':', ' ', '\t'])
+                && !matches!(host, "?" | ".")
+                && !share.is_empty()
+                && !share.starts_with('\\')
+        });
+    }
+    matches!(
+        value.as_bytes(),
+        [b'a'..=b'z' | b'A'..=b'Z', b':', b'\\' | b'/', ..]
+    ) && value.as_bytes().get(1..4) != Some(b"://")
 }
 
 // Dates and fractions in prose are not path prefixes. A quoted directory
@@ -749,6 +848,10 @@ fn source_range(range: &str, separator: &str) -> bool {
 }
 
 fn classify(value: &str) -> Option<&'static str> {
+    // Device namespaces are not UNC file shares.
+    if value.starts_with(r"\\.\") || value.starts_with(r"\\?\") {
+        return None;
+    }
     // Only the bounded URI parser above can admit an artifact. A broken
     // wrapper or invalid escape must never fall back to a shorter token.
     if value.starts_with(crate::artifact_uri::PREFIX) {
@@ -805,7 +908,7 @@ fn classify(value: &str) -> Option<&'static str> {
     }
     if base.is_some_and(|(path, _)| path.contains('.') && !path.starts_with(':'))
         || path_tail(value).is_some_and(|name| !name.is_empty())
-        || windows_drive(value)
+        || windows_path(value)
     {
         return Some("Path");
     }
@@ -815,6 +918,105 @@ fn classify(value: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_diagnostics_keep_spaces_without_swallowing_neighbours() {
+        let cases = [
+            (
+                r"12>C:\Program Files\src\foo.cs(3): error",
+                r"C:\Program Files\src\foo.cs(3)",
+            ),
+            (
+                r"C:\one.cs(1) Program.cs(8,3): error",
+                "C:\\one.cs(1)\nProgram.cs(8,3)",
+            ),
+            (
+                r"C:\file.txt src/next.rs(3): error",
+                "C:\\file.txt\nsrc/next.rs(3)",
+            ),
+            (
+                r"\\.\pipe\bad.cs:3 \\?\UNC/srv/share/bad.cs(7) ./ok",
+                "./ok",
+            ),
+            (
+                r"C:/Program Files/src/Foo.cs(12,7): error",
+                "C:/Program Files/src/Foo.cs(12,7)",
+            ),
+            (
+                r"  \\server\share\My Project\主程序.cs(8,3) : error",
+                r"\\server\share\My Project\主程序.cs(8,3)",
+            ),
+            (
+                r"C:\Program Files (x86)\App\main.cpp(42)：错误",
+                r"C:\Program Files (x86)\App\main.cpp(42)",
+            ),
+            (
+                r#" "src\My Lib.cs(3,1)" "Program.cs(8,3)": error"#,
+                "src\\My Lib.cs(3,1)\nProgram.cs(8,3)",
+            ),
+            (
+                r"\\server\share\ ./next C:\dir\ ./end",
+                "\\\\server\\share\\\n./next\nC:\\dir\\\n./end",
+            ),
+            (
+                r"C:\other ./src/next.rs(3): error",
+                "C:\\other\n./src/next.rs(3)",
+            ),
+            (
+                r"\\.\pipe\bad.cs(7) \\?\UNC\srv\share\bad.cs(7) ./ok",
+                "./ok",
+            ),
+        ];
+        for (text, expected) in cases {
+            let mut picker = QuickSelect::new();
+            picker.scan(text);
+            assert_eq!(picker.copy_all().as_deref(), Some(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn compiler_locations_preserve_coordinates_and_require_a_valid_suffix() {
+        let text = concat!(
+            r"Program.cs(8,3): error index.ts(5,6) : note 主程序.cs(23)：错误 ",
+            r"src\Lib.cs(3,1) C:/src/Main.cpp(42) 「C:/项目 甲/源.cpp(12,7)」 ",
+            r"\\server\share\readme.txt console.log(1) Math.min(1,2) 192.0.2.1(8): ",
+            r"bad.cs(0): bad.cs(1,0): bad.cs(+1): bad.cs(2,): bad.cs(1,2,3): ",
+            r"bad.cs(4294967296): report(2026): .cs(7): c://invalid ",
+            r"./x.cs(0) ./x.cs(2,3,4) ./x.cs(backup) https://host/x.cs(7) ./src/值.cs(4294967295,9)",
+        );
+        let expected = [
+            "Program.cs(8,3)",
+            "index.ts(5,6)",
+            "主程序.cs(23)",
+            r"src\Lib.cs(3,1)",
+            "C:/src/Main.cpp(42)",
+            "C:/项目 甲/源.cpp(12,7)",
+            r"\\server\share\readme.txt",
+            "./x.cs(0)",
+            "./x.cs(2,3,4)",
+            "./x.cs(backup)",
+            "https://host/x.cs(7)",
+            "./src/值.cs(4294967295,9)",
+        ];
+        let mut picker = QuickSelect::new();
+        picker.scan(text);
+        assert_eq!(picker.copy_all(), Some(expected.join("\n")));
+        for (query, indices) in [
+            ("name:main.cpp", &[4][..]),
+            ("文件名：源.cpp", &[5]),
+            ("ext:cs", &[0, 2, 3, 11]),
+            ("后缀：cpp，ts", &[1, 4, 5]),
+            ("name:x.cs(*)", &[7, 8, 9, 10]),
+        ] {
+            picker.filter(query);
+            let values: Vec<_> = indices.iter().map(|&i| expected[i]).collect();
+            assert_eq!(
+                picker.copy_json(),
+                Some(serde_json::to_string(&values).unwrap()),
+                "{query}"
+            );
+        }
+    }
 
     #[test]
     fn paired_cjk_quotes_keep_path_spaces_and_do_not_join_neighbors() {

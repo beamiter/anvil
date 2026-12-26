@@ -16,9 +16,13 @@ pub(super) fn line_matches<'a>(
     whole_word: bool,
 ) -> impl Iterator<Item = Range<usize>> + 'a {
     let mut fast = expression.fast().find_iter(line);
+    let mut ascii: Option<AsciiMatches<'_>> = None;
     let mut numeric: Option<NumericMatches<'_>> = None;
     let mut last_end = None;
     std::iter::from_fn(move || loop {
+        if let Some(matches) = &mut ascii {
+            return matches.next();
+        }
         if let Some(matches) = &mut numeric {
             return matches.next();
         }
@@ -33,6 +37,21 @@ pub(super) fn line_matches<'a>(
                     .next()
                     .is_some_and(is_word_character))
         {
+            // Let the regex engine skip rows with no hit. Once it finds
+            // a whole word, repeated literals on ASCII rows need neither
+            // Unicode folding nor the numeric-neighbour fallback.
+            if whole_word && last_end.is_none() {
+                if let Some((word, sensitive)) =
+                    expression.ascii_literal().filter(|_| line.is_ascii())
+                {
+                    ascii = Some(AsciiMatches {
+                        line: line.as_bytes(),
+                        word: word.as_bytes(),
+                        sensitive,
+                        next: range.end,
+                    });
+                }
+            }
             last_end = Some(range.end);
             return Some(range);
         }
@@ -50,6 +69,50 @@ pub(super) fn line_matches<'a>(
             });
         }
     })
+}
+
+struct AsciiMatches<'a> {
+    line: &'a [u8],
+    word: &'a [u8],
+    sensitive: bool,
+    next: usize,
+}
+
+impl Iterator for AsciiMatches<'_> {
+    type Item = Range<usize>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let first = self.word[0];
+        let is_word = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
+        loop {
+            let tail = &self.line[self.next..];
+            let skip = if self.sensitive || !first.is_ascii_alphabetic() {
+                memchr::memchr(first, tail)?
+            } else {
+                memchr::memchr2(first.to_ascii_lowercase(), first.to_ascii_uppercase(), tail)?
+            };
+            let start = self.next + skip;
+            let end = start + self.word.len();
+            let found = self.line.get(start..end)?;
+            // Only accepted hits consume the entire word. A rejected
+            // candidate can contain another valid start, e.g. xfoo.foo.foo.
+            self.next = start + 1;
+            if self.line[..start].last().is_some_and(is_word)
+                || self.line.get(end).is_some_and(is_word)
+            {
+                continue;
+            }
+            let matches = if self.sensitive {
+                found == self.word
+            } else {
+                found.eq_ignore_ascii_case(self.word)
+            };
+            if matches {
+                self.next = end;
+                return Some(start..end);
+            }
+        }
+    }
 }
 
 struct NumericMatches<'a> {

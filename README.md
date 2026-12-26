@@ -814,6 +814,14 @@ and URL queries and fragments. Copying keeps the original text intact.
 You can also use `扩展名` for `ext`. Empty list entries and wildcards such
 as `*.rs` disable copying until corrected.
 
+For compiler output such as `Program.cs(8,3): error`, filter by
+`name:program.cs` or `ext:cs` to copy `Program.cs(8,3)` with its coordinates.
+A bare filename needs a colon after the position to distinguish it from
+an ordinary function call. Drive paths such as `C:/src/Main.cpp(42)` and
+UNC paths such as `\\server\share\Main.cpp` also work. At the start of a
+diagnostic line, `C:\My Project\Main.cpp(42): error` can contain spaces.
+Elsewhere, quote the entire path when it contains spaces.
+
 Press `Shift+Enter` or choose **Copy JSON** to copy all filtered values
 as a JSON array of strings in display order. Even a single match keeps
 its brackets, for example `["./src/main.rs:7:2"]`. Empty results and

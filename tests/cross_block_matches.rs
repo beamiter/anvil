@@ -136,3 +136,54 @@ fn numeric_recovery_keeps_anchors_punctuation_and_empty_match_progress() {
     assert_eq!(hit.selected, 3..5);
     assert!(activation(&empty, "² ²", true, 2, 10).is_none());
 }
+
+#[test]
+fn repeated_ascii_words_preserve_case_boundaries_and_overlapping_starts() {
+    use cross_block_matches::line_matches;
+    use prepared_search::LinePattern;
+    for (query, regex, line) in [
+        ("foo", true, "foo Foo _foo foo_ foo2 2foo fOO foo"),
+        (
+            "foo.foo",
+            false,
+            "foo.foo xfoo.foo.foo FOO.FOO fooXfoo foo.fo",
+        ),
+        ("++", false, "++ +++++ ++x x+++ +"),
+        ("K", true, "K k K K² k\u{301} K"),
+        ("s", true, "s s ſ xS S"),
+        ("", false, " ! # !!"),
+        ("f.o", true, "foo Foo f.o f0o"),
+        ("(?i)foo", true, "foo Foo FOO foo"),
+    ] {
+        for case_sensitive in [true, false] {
+            let mut cache = PreparedSearch::default();
+            let re = cache
+                .prepare(
+                    query,
+                    PatternOptions {
+                        regex,
+                        whole_word: true,
+                        case_sensitive,
+                    },
+                    2 * 1024 * 1024,
+                )
+                .unwrap();
+            let expected = line_matches(re.fast(), line, true).collect::<Vec<_>>();
+            assert_eq!(
+                line_matches(re, line, true).collect::<Vec<_>>(),
+                expected,
+                "{query:?}, {line:?}, case_sensitive={case_sensitive}"
+            );
+        }
+    }
+}
+
+#[test]
+fn repeated_ascii_jumps_keep_crlf_offsets_and_original_paint_budget() {
+    let re = whole_word("foo.foo", false);
+    let text = "foo.foo xfoo.foo.foo FOO.FOO\r\nfoo.foo foo.foo";
+    let last = activation(&re, text, true, 4, 2).unwrap();
+    assert_eq!(last.highlights, vec![0..7, 13..20]);
+    assert_eq!(last.selected, text.len() - 7..text.len());
+    assert!(activation(&re, text, true, 5, 2).is_none());
+}
