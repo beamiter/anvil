@@ -4,6 +4,8 @@
 //! expression again. The cache owns one query, including a failed compilation;
 //! it never owns terminal output or changes the scan's cursor/generation rules.
 
+use std::{cell::OnceCell, rc::Rc};
+
 pub(super) const MAX_QUERY_BYTES: usize = 8 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -17,7 +19,7 @@ struct Entry {
     query: String,
     options: PatternOptions,
     size_limit: usize,
-    compiled: Result<regex::Regex, String>,
+    compiled: Result<CompiledPattern, String>,
 }
 
 #[derive(Default)]
@@ -36,30 +38,106 @@ pub(super) fn whole_word_body(pattern: &str) -> Result<String, String> {
         .map_err(|error| error.to_string())
 }
 
+/// The ordinary engine treats decimal digits as word characters, but not
+/// superscripts and fractions. Only a rejected numeric neighbour needs the
+/// more expensive context captures. Share the result with GTK activation.
+#[derive(Clone, Debug)]
+pub(super) struct CompiledPattern {
+    fast: regex::Regex,
+    numeric: Option<Rc<NumericPattern>>,
+}
+
+#[derive(Debug)]
+struct NumericPattern {
+    body: String,
+    case_sensitive: bool,
+    size_limit: usize,
+    compiled: OnceCell<Result<regex::Regex, String>>,
+}
+
+impl CompiledPattern {
+    pub(super) fn check_numeric_budget(&self) -> Result<(), String> {
+        if let Some(Err(error)) = self.numeric.as_ref().and_then(|n| n.compiled.get()) {
+            return Err(error.clone());
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_match(&self, text: &str) -> bool {
+        self.fast.is_match(text)
+    }
+}
+
+pub(super) trait LinePattern {
+    fn fast(&self) -> &regex::Regex;
+    fn numeric(&self) -> Option<&regex::Regex> {
+        None
+    }
+}
+
+#[cfg(test)]
+impl LinePattern for regex::Regex {
+    fn fast(&self) -> &regex::Regex {
+        self
+    }
+}
+
+impl LinePattern for CompiledPattern {
+    fn fast(&self) -> &regex::Regex {
+        &self.fast
+    }
+
+    fn numeric(&self) -> Option<&regex::Regex> {
+        let numeric = self.numeric.as_ref()?;
+        numeric
+            .compiled
+            .get_or_init(|| {
+                // Group one is the user's match. The two optional line edges
+                // consume at most one scalar each and never enter the selection.
+                let pattern = format!(r"(?:\A|[^\w\p{{N}}])({})(?:\z|[^\w\p{{N}}])", numeric.body);
+                build(&pattern, numeric.case_sensitive, numeric.size_limit)
+            })
+            .as_ref()
+            .ok()
+    }
+}
+
+fn build(pattern: &str, case_sensitive: bool, size_limit: usize) -> Result<regex::Regex, String> {
+    regex::RegexBuilder::new(pattern)
+        .case_insensitive(!case_sensitive)
+        .multi_line(true)
+        .size_limit(size_limit)
+        .build()
+        .map_err(|error| error.to_string())
+}
+
 fn compile(
     query: &str,
     options: PatternOptions,
     size_limit: usize,
-) -> Result<regex::Regex, String> {
-    let mut pattern = if !options.regex {
+) -> Result<CompiledPattern, String> {
+    let pattern = if !options.regex {
         regex::escape(query)
     } else if options.whole_word {
         whole_word_body(query)?
     } else {
         query.to_owned()
     };
-    if options.whole_word {
-        // Enforce the boundary while choosing a branch and starting offset.
-        // Rejecting matches after find_iter has advanced can skip a later
-        // valid start inside the rejected range (xfoo.foo.foo).
-        pattern = format!(r"\b{{start-half}}(?:{pattern})\b{{end-half}}");
-    }
-    regex::RegexBuilder::new(&pattern)
-        .case_insensitive(!options.case_sensitive)
-        .multi_line(true)
-        .size_limit(size_limit)
-        .build()
-        .map_err(|error| error.to_string())
+    let (fast, numeric) = if options.whole_word {
+        let wrapped = format!(r"\b{{start-half}}(?:{pattern})\b{{end-half}}");
+        let fast = build(&wrapped, options.case_sensitive, size_limit)?;
+        let numeric = NumericPattern {
+            body: pattern,
+            case_sensitive: options.case_sensitive,
+            size_limit,
+            compiled: OnceCell::new(),
+        };
+        (fast, Some(Rc::new(numeric)))
+    } else {
+        (build(&pattern, options.case_sensitive, size_limit)?, None)
+    };
+    Ok(CompiledPattern { fast, numeric })
 }
 
 impl PreparedSearch {
@@ -68,7 +146,7 @@ impl PreparedSearch {
         query: &str,
         options: PatternOptions,
         size_limit: usize,
-    ) -> Result<&regex::Regex, String> {
+    ) -> Result<&CompiledPattern, String> {
         // Apply the admission cap here as well as in the dialog: direct callers
         // and future entry points must never allocate or compile an unbounded
         // pattern. An oversized query is not retained in the cache.
@@ -224,5 +302,39 @@ mod tests {
         assert_eq!(cache.compilations, 2);
         assert!(cache.prepare("[a-z]+", options, 1).is_err());
         assert_eq!(cache.compilations, 2);
+    }
+
+    #[test]
+    fn numeric_boundaries_are_lazy_shared_and_bounded() {
+        let options = PatternOptions {
+            whole_word: true,
+            ..PatternOptions::default()
+        };
+        let mut cache = PreparedSearch::default();
+        let expression = cache.prepare("foo", options, SIZE_LIMIT).unwrap();
+        let jump = expression.clone();
+        for text in ["foo", "foo foo", "超foo", "普通中文"] {
+            let _ = super::super::cross_block_matches::line_hit(expression, text, true);
+        }
+        assert!(expression
+            .numeric
+            .as_ref()
+            .unwrap()
+            .compiled
+            .get()
+            .is_none());
+        assert!(super::super::cross_block_matches::line_hit(expression, "foo²", true).is_none());
+        assert!(std::ptr::eq(
+            expression.numeric().unwrap(),
+            jump.numeric().unwrap()
+        ));
+        let constrained = cache.prepare("foo", options, 4096).unwrap();
+        assert!(constrained.numeric().is_none());
+        assert!(constrained.check_numeric_budget().is_err());
+        assert!(cache
+            .prepare("foo", options, SIZE_LIMIT)
+            .unwrap()
+            .numeric()
+            .is_some());
     }
 }

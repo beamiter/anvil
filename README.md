@@ -814,6 +814,11 @@ and URL queries and fragments. Copying keeps the original text intact.
 You can also use `扩展名` for `ext`. Empty list entries and wildcards such
 as `*.rs` disable copying until corrected.
 
+Press `Shift+Enter` or choose **Copy JSON** to copy all filtered values
+as a JSON array of strings in display order. Even a single match keeps
+its brackets, for example `["./src/main.rs:7:2"]`. Empty results and
+invalid filters leave the clipboard unchanged.
+
 Use `name:main.rs` or `文件名：main.rs` to match the complete filename,
 ignoring case. For example, this finds `src/Main.RS:7:2` and keeps the
 line and column when you copy it. An asterisk matches zero or more

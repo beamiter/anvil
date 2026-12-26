@@ -35,7 +35,7 @@ mod prepared_search;
 use cross_block_matches::line_hit;
 use prepared_search::{PatternOptions, PreparedSearch};
 
-fn whole_word(query: &str, regex: bool) -> regex::Regex {
+fn whole_word(query: &str, regex: bool) -> prepared_search::CompiledPattern {
     PreparedSearch::default()
         .prepare(
             query,
@@ -96,4 +96,43 @@ fn whole_word_respects_combining_marks_and_regex_syntax() {
     assert!(cache
         .prepare("foo)|(?:bar", options, 2 * 1024 * 1024)
         .is_err());
+}
+
+#[test]
+fn numeric_neighbours_do_not_mask_later_overlapping_literals() {
+    let expression = whole_word("foo.foo", false);
+    for number in ["²", "¾", "①", "𝋀"] {
+        let line = format!("{number}foo.foo.foo foo.foo");
+        assert_eq!(line_hit(&expression, &line, true), Some((line.clone(), 2)));
+        let document = format!("{line}\r\nfoo.foo");
+        let first = activation(&expression, &document, true, 0, 1).unwrap();
+        assert_eq!(first.selected, number.len() + 4..number.len() + 11);
+        let third = activation(&expression, &document, true, 2, 1).unwrap();
+        assert_eq!(third.selected, line.len() + 2..document.len());
+        assert_eq!(first.highlights, third.highlights);
+    }
+}
+
+#[test]
+fn numeric_suffix_retries_a_longer_branch_and_reuses_delimiters() {
+    let expression = whole_word("foo|foo²|foo¾", true);
+    let line = "foo,FOO²,foo¾ foo Xfoo²";
+    let hit = activation(&expression, line, true, 2, 8).unwrap();
+    assert_eq!(hit.highlights, vec![0..3, 4..9, 10..15, 16..19]);
+    assert_eq!(&line[hit.selected], "foo¾");
+    assert_eq!(line_hit(&expression, line, true).unwrap().1, 4);
+}
+
+#[test]
+fn numeric_recovery_keeps_anchors_punctuation_and_empty_match_progress() {
+    let expression = whole_word(r"\A!|!|!²", true);
+    let hit = activation(&expression, "!!²", true, 1, 4).unwrap();
+    assert_eq!(hit.selected, 1..4);
+    let anchored = whole_word(r"\A!|!|\A!²", true);
+    assert!(activation(&anchored, "!!²", true, 1, 4).is_none());
+    let empty = whole_word(r"(?:|²)", true);
+    let hit = activation(&empty, "² ²", true, 1, 10).unwrap();
+    assert_eq!(hit.highlights, vec![0..2, 3..5]);
+    assert_eq!(hit.selected, 3..5);
+    assert!(activation(&empty, "² ²", true, 2, 10).is_none());
 }

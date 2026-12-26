@@ -1,6 +1,7 @@
 //! Cross-block results are line based. Preserve the same match order when
 //! mapping a palette row back into a completed GTK document.
 
+use super::prepared_search::LinePattern;
 use std::ops::Range;
 
 const PREVIEW_CHARS: usize = 240;
@@ -10,14 +11,20 @@ fn is_word_character(character: char) -> bool {
 }
 
 pub(super) fn line_matches<'a>(
-    expression: &'a regex::Regex,
+    expression: &'a dyn LinePattern,
     line: &'a str,
     whole_word: bool,
 ) -> impl Iterator<Item = Range<usize>> + 'a {
-    expression.find_iter(line).filter_map(move |found| {
-        let range = found.range();
-        if whole_word
-            && (line[..range.start]
+    let mut fast = expression.fast().find_iter(line);
+    let mut numeric: Option<NumericMatches<'_>> = None;
+    let mut last_end = None;
+    std::iter::from_fn(move || loop {
+        if let Some(matches) = &mut numeric {
+            return matches.next();
+        }
+        let range = fast.next()?.range();
+        if !whole_word
+            || !(line[..range.start]
                 .chars()
                 .next_back()
                 .is_some_and(is_word_character)
@@ -26,15 +33,81 @@ pub(super) fn line_matches<'a>(
                     .next()
                     .is_some_and(is_word_character))
         {
-            return None;
+            last_end = Some(range.end);
+            return Some(range);
         }
-        Some(range)
+
+        // The fast search can choose a short alternative before a fraction
+        // or skip a later start inside a rejected match. Switch only once per
+        // line and start at this candidate, keeping the original anchor context.
+        if let Some(regex) = expression.numeric() {
+            numeric = Some(NumericMatches {
+                regex,
+                line,
+                locations: regex.capture_locations(),
+                next: range.start,
+                last_end,
+            });
+        }
     })
+}
+
+struct NumericMatches<'a> {
+    regex: &'a regex::Regex,
+    line: &'a str,
+    locations: regex::CaptureLocations,
+    next: usize,
+    last_end: Option<usize>,
+}
+
+impl Iterator for NumericMatches<'_> {
+    type Item = Range<usize>;
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.next <= self.line.len() {
+            // Reuse one delimiter as left context, even between two hits.
+            let from = self.next
+                - self.line[..self.next]
+                    .chars()
+                    .next_back()
+                    .map_or(0, char::len_utf8);
+            self.regex
+                .captures_read_at(&mut self.locations, self.line, from)?;
+            let (a, b) = self.locations.get(1)?;
+            let range = if a < self.next {
+                // Only possible when replaying the first scalar re-matches
+                // position zero via \A. Mask that anchor once for this line,
+                // keeping the original first scalar as the left delimiter.
+                debug_assert_eq!(from, 0);
+                let guarded = format!("x{}", self.line);
+                self.regex
+                    .captures_read_at(&mut self.locations, &guarded, 1)?;
+                let (a, b) = self.locations.get(1)?;
+                a - 1..b - 1
+            } else {
+                a..b
+            };
+            self.next = range.end;
+            if range.is_empty() {
+                // Match regex::find_iter's UTF-8 advancement and suppression
+                // of an empty match immediately following a non-empty one.
+                self.next += self.line[range.end..]
+                    .chars()
+                    .next()
+                    .map_or(1, char::len_utf8);
+                if self.last_end == Some(range.end) {
+                    continue;
+                }
+            }
+            self.last_end = Some(range.end);
+            return Some(range);
+        }
+        None
+    }
 }
 
 /// One row per matching line, but the jump cursor counts every match.
 pub(super) fn line_hit(
-    expression: &regex::Regex,
+    expression: &dyn LinePattern,
     line: &str,
     whole_word: bool,
 ) -> Option<(String, usize)> {
@@ -75,7 +148,7 @@ pub(super) struct Activation {
 
 #[cfg(any(test, anvil_shared_terminal))]
 pub(super) fn activation(
-    expression: &regex::Regex,
+    expression: &dyn LinePattern,
     text: &str,
     whole_word: bool,
     occurrence: usize,

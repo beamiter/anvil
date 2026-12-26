@@ -330,18 +330,21 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
         .wrap(true)
         .build();
     status.add_css_class("dim-label");
+    let json = gtk::Button::with_label("Copy JSON");
+    json.set_tooltip_text(Some("Copy filtered values as a JSON array (Shift+Enter)"));
     let all = gtk::Button::with_label("Copy matches");
     all.set_tooltip_text(Some("Copy all filtered results, one per line (Ctrl+Enter)"));
     let copy = gtk::Button::with_label("Copy");
     copy.add_css_class("suggested-action");
     footer.append(&status);
+    footer.append(&json);
     footer.append(&all);
     footer.append(&copy);
     body.append(&query);
     body.append(&scroll);
     body.append(&footer);
     let help = gtk::Label::builder()
-        .label("↑ ↓  Navigate     Enter  Copy     Ctrl+Enter  Copy matches     Esc  Cancel")
+        .label("↑ ↓  Navigate    Enter  Copy    Ctrl+Enter  Copy matches    Shift+Enter  JSON    Esc  Cancel")
         .wrap(true)
         .build();
     help.add_css_class("caption");
@@ -352,6 +355,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     let snapshot = Rc::new(RefCell::new(QuickSelect::new()));
     copy.set_sensitive(false);
     all.set_sensitive(false);
+    json.set_sensitive(false);
     source.resolve({
         let scroll = scroll.clone();
         let query = query.clone();
@@ -359,6 +363,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
         let snapshot = snapshot.clone();
         let copy = copy.clone();
         let all = all.clone();
+        let json = json.clone();
         move |picker| {
             // Allocate each row once. Its immutable index identifies the original
             // value even across a query edit between pointer press and release.
@@ -419,6 +424,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
                 status.set_text(&snapshot.status());
                 copy.set_sensitive(snapshot.len() != 0);
                 all.set_sensitive(snapshot.len() != 0);
+                json.set_sensitive(snapshot.len() != 0);
                 scroll.vadjustment().set_value(0.0);
             };
             filter(&query.text());
@@ -469,6 +475,11 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
         }
     });
     copy.connect_clicked(move |_| selected());
+    json.connect_clicked({
+        let finish = finish.clone();
+        let snapshot = snapshot.clone();
+        move |_| finish(snapshot.borrow().copy_json())
+    });
     all.connect_clicked({
         let finish = finish.clone();
         let snapshot = snapshot.clone();
@@ -496,6 +507,8 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
                 return false.into();
             };
             finish(snapshot.borrow().copy_at(number as usize - 1));
+        } else if mods == ModifierType::SHIFT_MASK && matches!(key, Key::Return | Key::KP_Enter) {
+            finish(snapshot.borrow().copy_json());
         } else if mods == ModifierType::CONTROL_MASK && matches!(key, Key::Return | Key::KP_Enter) {
             finish(snapshot.borrow().copy_all());
         } else {

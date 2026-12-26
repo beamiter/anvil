@@ -504,6 +504,19 @@ impl QuickSelect {
         self.copy_row(*self.visible.get(position)?)
     }
 
+    /// Only original, visible values belong in the JSON array. Do not
+    /// overwrite the clipboard with [] while a filter is incomplete.
+    pub fn copy_json(&self) -> Option<String> {
+        if self.visible.is_empty() {
+            return None;
+        }
+        let values: Vec<&str> = self
+            .results()
+            .map(|(_, item)| item.value.as_ref())
+            .collect();
+        serde_json::to_string(&values).ok()
+    }
+
     pub fn copy_all(&self) -> Option<String> {
         let separators = self.visible.len().checked_sub(1)?;
         let bytes = self
@@ -826,6 +839,52 @@ mod tests {
         let mut picker = QuickSelect::new();
         picker.scan(text);
         assert_eq!(picker.copy_all().unwrap(), expected.join("\n"));
+    }
+
+    #[test]
+    fn json_copy_exports_only_filtered_originals_in_display_order() {
+        let mut picker = QuickSelect::new();
+        assert!(picker.copy_json().is_none());
+        picker.scan(
+            r#"“C:\My Files\工具.RS” ./lib.rs:12:4 https://site/x.rs?v=1 ./lib.rs:12:4 127.0.0.1"#,
+        );
+        picker.filter("类型：路径 文件名：*.rs");
+        assert_eq!(
+            picker.copy_json().as_deref(),
+            Some(r#"["C:\\My Files\\工具.RS","./lib.rs:12:4"]"#)
+        );
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("C:\\My Files\\工具.RS\n./lib.rs:12:4")
+        );
+        picker.filter("type:url");
+        assert_eq!(
+            picker.copy_json().as_deref(),
+            Some(r#"["https://site/x.rs?v=1"]"#)
+        );
+        for query in ["type:uuid", "type:", "name:?", "ext:*", "“unfinished"] {
+            picker.filter(query);
+            assert_eq!(picker.copy_json(), None, "{query}");
+        }
+    }
+
+    #[test]
+    fn json_copy_round_trips_a_full_snapshot_without_truncating_escapes() {
+        let mut picker = QuickSelect::new();
+        // A quoted filename in the grid may itself contain an ASCII quote.
+        picker.scan("“./report \"final\" 计划.md”");
+        assert_eq!(
+            picker.copy_json().as_deref(),
+            Some(r#"["./report \"final\" 计划.md"]"#)
+        );
+        for id in 0..MAX_ITEMS {
+            picker.scan(&format!(r"C:\{}\{id}.rs", "a\\".repeat(250)));
+        }
+        assert_eq!(picker.len(), MAX_ITEMS);
+        let encoded = picker.copy_json().unwrap();
+        let values: Vec<String> = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(values.len(), MAX_ITEMS);
+        assert_eq!(values.join("\n"), picker.copy_all().unwrap());
     }
 
     #[test]
