@@ -5,6 +5,10 @@ versioning for tagged releases while it remains experimental.
 
 ## Unreleased
 
+- Find commands with Chinese phrases such as `跨块搜索` and `左右分屏` in
+  the command palette.
+- Paint scattered Find highlights in batches so you can keep navigating
+  while large result sets finish drawing. Changing the query cancels pending work.
 - Filter Quick Select by file extension with `ext:rs,md` or `后缀：rs、md`.
   Paths and URLs keep their original spelling when copied.
 - Cross-block search paints adjacent hits together. Each hit still has its

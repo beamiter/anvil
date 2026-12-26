@@ -1989,7 +1989,7 @@ impl TermView {
                     let buffer = document.buffer();
                     buffer.place_cursor(&buffer.start_iter());
                 }
-                jterm_gtk_view::paint_finished_text_matches(&document, spans.into_iter());
+                super::document_highlights::paint(&document, spans);
                 document
             })
             .collect();
@@ -3213,7 +3213,7 @@ impl TermView {
             if !jterm_gtk_view::select_finished_text_bytes(command, hit.selected) {
                 return false;
             }
-            jterm_gtk_view::paint_finished_text_matches(command, hit.highlights.into_iter());
+            super::document_highlights::paint(command, hit.highlights);
             let mut state = self.find_state.borrow_mut();
             if !state.highlighted_commands.contains(command) {
                 state.highlighted_commands.push(command.clone());
@@ -3327,7 +3327,7 @@ pub(super) fn clear_find_state(
     }
     #[cfg(anvil_shared_terminal)]
     for command in state.highlighted_commands {
-        jterm_gtk_view::clear_finished_text_matches(&command);
+        super::document_highlights::clear(&command);
         super::TerminalTextSurface::Document(command).clear_selection();
     }
     #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]

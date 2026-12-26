@@ -56,6 +56,8 @@ pub(crate) use codex_ide_ui::choose_project as open_codex_ide;
 mod command_row;
 mod cross_block_matches;
 mod cross_selection;
+#[cfg(anvil_shared_terminal)]
+mod document_highlights;
 #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
 mod ordered_reader;
 mod text_surface;
