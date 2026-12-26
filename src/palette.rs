@@ -295,7 +295,19 @@ fn preferred_agent_action(query: &str) -> Option<Action> {
         return None;
     }
     let lower = query.to_ascii_lowercase();
-    let mut words = lower.split_ascii_whitespace();
+    // Chinese verbs may touch the product name. Feed only the leading
+    // verb into the same exact grammar, leaving the search text intact.
+    let text = lower.trim_start_matches(' ');
+    let (verb, rest) = [
+        ("打开", "open"),
+        ("新建", "new"),
+        ("恢复", "resume"),
+        ("继续", "resume"),
+    ]
+    .into_iter()
+    .find_map(|(prefix, verb)| text.strip_prefix(prefix).map(|rest| (Some(verb), rest)))
+    .unwrap_or((None, text));
+    let mut words = verb.into_iter().chain(rest.split_ascii_whitespace());
     let first = words.next()?;
     let second = words.next().unwrap_or("");
     let third = words.next();
@@ -606,6 +618,11 @@ mod tests {
     fn agent_queries_prefer_the_requested_action_in_either_word_order() {
         let defaults = KeybindingMap::from_defaults();
         for (text, action) in [
+            ("新建Codex CLI", Action::OpenCodexCli),
+            ("恢复 Codex", Action::ResumeCodexCli),
+            ("打开 AGY", Action::OpenAgyCli),
+            ("继续Antigravity CLI", Action::ResumeAgyCli),
+            ("打开Codex IDE", Action::OpenCodexIde),
             ("new codex", Action::OpenCodexCli),
             (">Codex  Open", Action::OpenCodexCli),
             ("codex cli resume", Action::ResumeCodexCli),
@@ -637,6 +654,11 @@ mod tests {
     #[test]
     fn exact_agent_queries_never_infer_arguments_or_override_other_sources() {
         for text in [
+            "新建",
+            "打开 Codex IDE extra",
+            "继续 agy --continue",
+            "恢复codex 项目",
+            "恢复\ncodex",
             "codex resume uuid",
             "codex resume --last prompt",
             "agy --continue extra",
