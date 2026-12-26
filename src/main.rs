@@ -54,6 +54,7 @@ mod enter_ownership;
 mod file_drop;
 mod file_tree;
 mod file_tree_ops;
+mod find_input;
 mod font;
 mod font_groups;
 mod git_meta_ui;

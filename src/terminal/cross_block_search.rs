@@ -1457,8 +1457,13 @@ pub(super) fn toggle(
         let row_bookmark_buttons = row_bookmark_buttons.clone();
         let bookmarked_toggle = bookmarked_toggle.clone();
         let bookmark_changed_callback = bookmark_changed_callback.clone();
+        let find_input = crate::find_input::FindInput::default();
+        find_input.bind(&filter_entry);
         key_controller.connect_key_pressed(move |_, key, _, state| {
             use gtk::gdk::{Key, ModifierType};
+            if find_input.composing() {
+                return gtk::glib::Propagation::Proceed;
+            }
             if key == Key::Escape {
                 dialog.force_close();
                 return gtk::glib::Propagation::Stop;

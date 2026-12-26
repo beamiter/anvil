@@ -45,13 +45,19 @@ impl GridLine {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FilterError {
+    Type,
+    Phrase,
+}
+
 pub(crate) struct QuickSelect {
     items: Vec<Item>,
     seen: HashSet<Arc<str>>,
     visible: Vec<usize>,
     remaining: usize,
     limited: bool,
-    invalid_type: bool,
+    error: Option<FilterError>,
 }
 
 impl QuickSelect {
@@ -62,7 +68,7 @@ impl QuickSelect {
             visible: Vec::new(),
             remaining: MAX_BYTES,
             limited: false,
-            invalid_type: false,
+            error: None,
         }
     }
 
@@ -199,7 +205,7 @@ impl QuickSelect {
     /// stays attached to the original item through filtering and navigation.
     pub fn filter(&mut self, query: &str) {
         self.visible.clear();
-        self.invalid_type = false;
+        self.error = None;
         if query.trim().is_empty() {
             self.visible.extend(0..self.items.len());
             return;
@@ -209,7 +215,28 @@ impl QuickSelect {
         // labels before complementing a group so a typo can never widen a copy.
         let mut allowed = ALL_KINDS;
         let mut words = Vec::new();
-        for token in query.split_whitespace() {
+        let mut phrases = Vec::new();
+        let mut rest = query.trim_start();
+        while let Some(first) = rest.chars().next() {
+            if matches!(first, '"' | '“' | '「' | '『') {
+                let close = crate::artifact_uri::closing_bracket(first).unwrap_or(first);
+                let Some((phrase, after)) = rest[first.len_utf8()..].split_once(close) else {
+                    self.error = Some(FilterError::Phrase);
+                    return;
+                };
+                // Require a complete standalone phrase before enabling copy.
+                if phrase.trim().is_empty()
+                    || !(after.is_empty() || after.starts_with(char::is_whitespace))
+                {
+                    self.error = Some(FilterError::Phrase);
+                    return;
+                }
+                phrases.push(phrase);
+                rest = after.trim_start();
+                continue;
+            }
+            let (token, after) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+            rest = after.trim_start();
             let exclude = token.starts_with('-');
             let Some(("type" | "类型", list)) = token
                 .strip_prefix('-')
@@ -222,7 +249,7 @@ impl QuickSelect {
             let mut group = 0;
             for label in list.split([',', '，', '、']) {
                 let Some(bit) = kind_bit(label) else {
-                    self.invalid_type = true;
+                    self.error = Some(FilterError::Type);
                     return;
                 };
                 group |= bit;
@@ -234,11 +261,17 @@ impl QuickSelect {
         }
         words.sort_unstable();
         words.dedup();
+        phrases.sort_unstable();
+        phrases.dedup();
         self.visible
             .extend(self.items.iter().enumerate().filter_map(|(id, item)| {
+                // The search key starts with the ASCII category and a space.
+                // Quoted terms match only text that would reach the clipboard.
+                let value = &item.search[item.kind.len() + 1..];
                 ((allowed == ALL_KINDS
                     || kind_bit(item.kind).is_some_and(|bit| allowed & bit != 0))
-                    && words.iter().all(|word| item.search.contains(*word)))
+                    && words.iter().all(|word| item.search.contains(*word))
+                    && phrases.iter().all(|phrase| value.contains(*phrase)))
                 .then_some(id)
             }));
     }
@@ -251,8 +284,18 @@ impl QuickSelect {
         self.visible.iter().map(|&id| (id, &self.items[id]))
     }
 
-    pub fn invalid_type(&self) -> bool {
-        self.invalid_type
+    pub fn filter_error(&self) -> Option<&'static str> {
+        match self.error? {
+            FilterError::Type => Some("Invalid type"),
+            FilterError::Phrase => Some("Invalid phrase"),
+        }
+    }
+
+    pub fn filter_hint(&self) -> Option<&'static str> {
+        match self.error? {
+            FilterError::Type => Some("Try type:path,url or -类型：地址、哈希"),
+            FilterError::Phrase => Some("Use paired quotes around a phrase, e.g. “年度 报告”"),
+        }
     }
 
     pub fn status(&self) -> String {
@@ -261,8 +304,8 @@ impl QuickSelect {
         } else {
             ""
         };
-        if self.invalid_type() {
-            return format!("Invalid type · Use path, url, address, hash or uuid{scope}");
+        if let Some(error) = self.filter_error() {
+            return format!("{error}{scope}");
         }
         format!("{} of {}{scope}", self.len(), self.items.len())
     }
@@ -347,7 +390,7 @@ fn next_token(
         return Some((uri, Some("Path"), after));
     }
     if let Some((left, right, body)) = wrapped_body(text, prev) {
-        let (target, after) = wrapped_target(body, left, right)?;
+        let (target, after) = wrapped_target(body, left, right, true)?;
         let target = crate::artifact_uri::markdown_destination(target);
         if let Some(inner) = target.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
             let kind = (visible_uri(&body[1..], Some('<'), false) == Some(inner)).then_some("Path");
@@ -360,13 +403,31 @@ fn next_token(
         let (token, after) = text[first.len_utf8()..].split_once(first)?;
         return Some((token, None, after));
     }
+    // The generic separator pass consumed an opening CJK quote. Treat
+    // only path-led text as a single filename, leaving quoted prose and
+    // Markdown to the normal tokenizer. Never fall back to a clipped name.
+    if let Some(left @ ('“' | '「' | '『')) = prev {
+        let right = crate::artifact_uri::closing_bracket(left)?;
+        let head = text.split(separator).next()?;
+        let drive = windows_drive(head);
+        if drive || path_tail(head).is_some() {
+            // A Windows directory can end with a backslash before the quote.
+            let (token, after) = wrapped_target(text, left, right, !drive)?;
+            return Some((token, None, after));
+        }
+    }
     let (token, after) = text.split_at(word_end(text));
     Some((unquote(token), None, after))
 }
 
 // Consume one complete destination, leaving any adjacent link for the
 // next iteration. Balanced parentheses and escaped delimiters are data.
-fn wrapped_target(body: &str, left: char, right: char) -> Option<(&str, &str)> {
+fn wrapped_target(
+    body: &str,
+    left: char,
+    right: char,
+    backslash_escapes: bool,
+) -> Option<(&str, &str)> {
     let mut depth = 0;
     let mut escaped = false;
     for (i, c) in body.char_indices() {
@@ -380,7 +441,7 @@ fn wrapped_target(body: &str, left: char, right: char) -> Option<(&str, &str)> {
                 depth += 1;
             }
         }
-        escaped = c == '\\' && !escaped;
+        escaped = backslash_escapes && c == '\\' && !escaped;
     }
     None
 }
@@ -462,6 +523,18 @@ fn unquote(token: &str) -> &str {
     value
 }
 
+fn windows_drive(value: &str) -> bool {
+    value.as_bytes().get(1..3) == Some(b":\\") && value.as_bytes()[0].is_ascii_alphabetic()
+}
+
+// Dates and fractions in prose are not path prefixes. A quoted directory
+// prefix may end at the slash when the filename starts with a space.
+fn path_tail(value: &str) -> Option<&str> {
+    let (dir, tail) = value.split_once('/')?;
+    (!dir.contains(['=', ':']) && !value.bytes().all(|b| b.is_ascii_digit() || b == b'/'))
+        .then_some(tail)
+}
+
 fn classify(value: &str) -> Option<&'static str> {
     // Only the bounded URI parser above can admit an artifact. A broken
     // wrapper or invalid escape must never fall back to a shorter token.
@@ -524,12 +597,8 @@ fn classify(value: &str) -> Option<&'static str> {
         return None;
     }
     if base.is_some_and(|(path, _)| path.contains('.') && !path.starts_with(':'))
-        || value.split_once('/').is_some_and(|(dir, name)| {
-            !name.is_empty()
-                && !dir.contains(['=', ':'])
-                && !value.bytes().all(|b| b.is_ascii_digit() || b == b'/')
-        })
-        || (value.as_bytes().get(1..3) == Some(b":\\") && value.as_bytes()[0].is_ascii_alphabetic())
+        || path_tail(value).is_some_and(|name| !name.is_empty())
+        || windows_drive(value)
     {
         return Some("Path");
     }
@@ -539,6 +608,63 @@ fn classify(value: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paired_cjk_quotes_keep_path_spaces_and_do_not_join_neighbors() {
+        let text = concat!(
+            r#"报告：“./本月 报告（终稿）.pdf”「src/示例 1.rs:9」『C:\My Files\图.png』，./next "#,
+            r#"「C:\」 “C:\My Files\” ./later “2026/12/26 ./note” “说明 ./normal” "#,
+            r#"“"./A B" ./last” “./坏� /tmp/leak” “./open suffix"#,
+        );
+        let expected = [
+            "./本月 报告（终稿）.pdf",
+            "src/示例 1.rs:9",
+            r"C:\My Files\图.png",
+            "./next",
+            r"C:\",
+            r"C:\My Files\",
+            "./later",
+            "./note",
+            "./normal",
+            "./A B",
+            "./last",
+        ];
+        let mut picker = QuickSelect::new();
+        picker.scan(text);
+        assert_eq!(picker.copy_all().unwrap(), expected.join("\n"));
+    }
+
+    #[test]
+    fn quoted_filters_match_contiguous_values_and_never_copy_partial_queries() {
+        let mut picker = QuickSelect::new();
+        picker.scan(r#""./SRC/年度 报告 1.pdf" "./src/报告 年度.pdf" "./src/年度  报告.pdf" "./type:path" ./plain"#);
+        picker.filter("类型：路径 “年度 报告” src");
+        assert_eq!(picker.copy_all().as_deref(), Some("./SRC/年度 报告 1.pdf"));
+        picker.filter(r#""src/年度" 「年度  报告」 -type:url"#);
+        assert_eq!(picker.copy_all().as_deref(), Some("./src/年度  报告.pdf"));
+        picker.filter(r#""type:path""#);
+        assert_eq!(picker.copy_all().as_deref(), Some("./type:path"));
+        picker.filter("「path ./plain」"); // A category label is not part of a value.
+        assert_eq!(picker.copy_all(), None);
+        picker.filter("报告 年度");
+        assert_eq!(picker.len(), 3);
+        for bad in [
+            r#"""#,
+            r#""""#,
+            "类型：路径 “年度",
+            "「报告”",
+            "『  』",
+            "“src”pdf",
+        ] {
+            picker.filter(bad);
+            assert_eq!(picker.copy_row(0), None);
+            assert_eq!(picker.copy_all(), None);
+            assert!(picker.status().contains("Invalid phrase"));
+        }
+        picker.filter("『plain』");
+        assert_eq!(picker.copy_at(0).as_deref(), Some("./plain"));
+        assert!(!picker.status().contains("Invalid"));
+    }
 
     #[test]
     fn markdown_label_limit_never_splits_later_paths_on_a_long_line() {
@@ -697,7 +823,7 @@ mod tests {
         assert_eq!(picker.copy_all().as_deref(), Some("./src/-v"));
         picker.filter("-type:path type:path");
         assert_eq!(picker.copy_all(), None);
-        assert!(!picker.invalid_type());
+        assert_eq!(picker.filter_error(), None);
         for invalid in [
             "-type:",
             "-类型：地址，",
@@ -705,14 +831,14 @@ mod tests {
             "类型：、路径",
         ] {
             picker.filter(invalid);
-            assert!(picker.invalid_type());
+            assert_eq!(picker.filter_error(), Some("Invalid type"));
             assert!(picker.status().contains("Invalid"));
             assert_eq!(picker.copy_row(1), None);
             assert_eq!(picker.copy_all(), None);
         }
         picker.filter("");
         assert_eq!(picker.len(), 5);
-        assert!(!picker.invalid_type());
+        assert_eq!(picker.filter_error(), None);
     }
 
     #[test]

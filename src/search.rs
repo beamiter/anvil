@@ -244,11 +244,18 @@ impl Component for SearchModel {
                         connect_search_changed[sender] => move |entry| {
                             sender.input(SearchMsg::Changed(entry.text().to_string()));
                         },
-                        connect_activate => SearchMsg::Next,
+                        connect_activate[sender, find_input] => move |_| {
+                            if !find_input.composing() {
+                                sender.input(SearchMsg::Next);
+                            }
+                        },
 
                         add_controller = gtk::EventControllerKey {
                             set_propagation_phase: gtk::PropagationPhase::Capture,
-                            connect_key_pressed[sender] => move |_, key, _, state| {
+                            connect_key_pressed[sender, find_input] => move |_, key, _, state| {
+                                if find_input.composing() {
+                                    return gtk::glib::Propagation::Proceed;
+                                }
                                 if let Some(reverse) = find_f3_reverse(key, state) {
                                     sender.input(if reverse { SearchMsg::Previous } else { SearchMsg::Next });
                                     gtk::glib::Propagation::Stop
@@ -352,8 +359,8 @@ impl Component for SearchModel {
 
             add_controller = gtk::EventControllerKey {
                 set_propagation_phase: gtk::PropagationPhase::Capture,
-                connect_key_pressed[sender] => move |_, key, _, _| {
-                    if key == gtk::gdk::Key::Escape {
+                connect_key_pressed[sender, find_input] => move |_, key, _, _| {
+                    if key == gtk::gdk::Key::Escape && !find_input.composing() {
                         sender.input(SearchMsg::Close);
                         gtk::glib::Propagation::Stop
                     } else {
@@ -377,7 +384,9 @@ impl Component for SearchModel {
             repaint_after_remap: false,
         };
         let search_root = root.clone();
+        let find_input = crate::find_input::FindInput::default();
         let widgets = view_output!();
+        find_input.bind(&widgets.entry);
         search_root.set_visible(search_root.is_search_mode());
         search_root.connect_search_mode_enabled_notify(|bar| bar.set_visible(bar.is_search_mode()));
         ComponentParts { model, widgets }

@@ -409,8 +409,8 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
                         }
                     }
                 }
-                empty.set_text(if snapshot.invalid_type() {
-                    "Try type:path,url or -类型：地址、哈希"
+                empty.set_text(if let Some(hint) = snapshot.filter_hint() {
+                    hint
                 } else if rows.is_empty() {
                     "No copyable values in this terminal snapshot"
                 } else {
@@ -457,16 +457,13 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     };
     // Candidate selection belongs to the IME. In particular, arrows and
     // Escape must reach GtkText before the dialog navigates or dismisses.
-    let composing = Rc::new(Cell::new(false));
-    if let Some(text) = query.delegate().and_downcast::<gtk::Text>() {
-        let active = composing.clone();
-        text.connect_preedit_changed(move |_, value| active.set(!value.is_empty()));
-    }
+    let find_input = crate::find_input::FindInput::default();
+    find_input.bind(&query);
     query.connect_activate({
         let selected = selected.clone();
-        let composing = composing.clone();
+        let find_input = find_input.clone();
         move |_| {
-            if !composing.get() {
+            if !find_input.composing() {
                 selected();
             }
         }
@@ -481,7 +478,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let weak_dialog = dialog.downgrade();
     keys.connect_key_pressed(move |_, key, _, state| {
-        if composing.get() {
+        if find_input.composing() {
             return false.into();
         }
         let Some(dialog) = weak_dialog.upgrade() else {
