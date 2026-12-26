@@ -95,13 +95,25 @@ pub(super) fn activation(
         line_matches(expression, line, whole_word)
             .map(move |range| base + range.start..base + range.end)
     });
-    let highlights: Vec<_> = matches.by_ref().take(paint_limit).collect();
-    let selected = highlights
-        .get(occurrence)
-        .cloned()
-        .or_else(|| matches.nth(occurrence - highlights.len()))?;
+    // GTK can paint adjacent hits with one tag. Count the original matches
+    // for both the paint budget and the jump, even inside a merged span.
+    let mut highlights: Vec<Range<usize>> = Vec::new();
+    let mut selected = None;
+    for (ordinal, range) in matches.by_ref().take(paint_limit).enumerate() {
+        if ordinal == occurrence {
+            selected = Some(range.clone());
+        }
+        if let Some(last) = highlights.last_mut().filter(|last| last.end == range.start) {
+            last.end = range.end;
+        } else {
+            highlights.push(range);
+        }
+    }
+    if occurrence >= paint_limit {
+        selected = matches.nth(occurrence - paint_limit);
+    }
     Some(Activation {
-        selected,
+        selected: selected?,
         highlights,
     })
 }

@@ -5,6 +5,11 @@ versioning for tagged releases while it remains experimental.
 
 ## Unreleased
 
+- Filter Quick Select by file extension with `ext:rs,md` or `后缀：rs、md`.
+  Paths and URLs keep their original spelling when copied.
+- Cross-block search paints adjacent hits together. Each hit still has its
+  own jump target, even beyond the highlight limit.
+
 - Quick Select preserves spaces in paths enclosed by Chinese quotes. Use
   `type:path "monthly report"` to match the words together in a filename.
 

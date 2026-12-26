@@ -800,6 +800,14 @@ Quoted phrases search only the value you would copy, ignoring case. Use
 double quotes, `“”`, `「」` or `『』` and separate terms with spaces. Empty or
 unfinished phrases display `Invalid phrase` and disable copying.
 
+Use `ext:rs,md` or `后缀：rs、md` to filter paths and URLs by filename.
+For example, `type:path ext:rs -ext:test.rs` excludes files ending in
+`.test.rs`. An initial dot is optional. Compound extensions such as `tar.gz`
+work, and `.env` alone has no extension. The filter skips source locations
+and URL queries and fragments. Copying keeps the original text intact.
+You can also use `扩展名` for `ext`. Empty list entries and wildcards such
+as `*.rs` disable copying until corrected.
+
 Adjacent Markdown links appear as separate entries. For example, when the
 terminal displays `[source](./src/file name.rs#L1-L2)`, type `type:path file`,
 select the entry and press `Enter` to copy `./src/file name.rs#L1-L2`.

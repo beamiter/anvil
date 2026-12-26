@@ -49,6 +49,77 @@ impl GridLine {
 enum FilterError {
     Type,
     Phrase,
+    Extension,
+}
+
+struct ExtensionGroup<'a> {
+    exclude: bool,
+    suffixes: Vec<&'a str>,
+}
+
+impl<'a> ExtensionGroup<'a> {
+    fn parse(list: &'a str, exclude: bool) -> Option<Self> {
+        let mut suffixes = Vec::new();
+        for label in list.split([',', '，', '、']) {
+            let suffix = label.strip_prefix('.').unwrap_or(label);
+            // Lowercasing can add combining accents, including the dot of İ.
+            if !suffix.split('.').all(|part| {
+                part.chars().any(char::is_alphanumeric)
+                    && part.chars().all(|ch| {
+                        ch.is_alphanumeric()
+                            || matches!(ch, '_' | '-' | '+' | '\u{0300}'..='\u{036f}')
+                    })
+            }) {
+                return None;
+            }
+            suffixes.push(suffix);
+        }
+        Some(Self { exclude, suffixes })
+    }
+
+    fn matches(&self, leaf: &str) -> bool {
+        // ".env" alone has no stem. "a.env" and ".local.env" do.
+        self.suffixes.iter().any(|suffix| {
+            leaf.strip_suffix(suffix)
+                .is_some_and(|stem| stem.len() > 1 && stem.ends_with('.'))
+        }) != self.exclude
+    }
+}
+
+// Inspect only the lowercased search key. Never rewrite what gets copied.
+fn extension_leaf<'a>(kind: &str, value: &'a str) -> &'a str {
+    match kind {
+        "URL" => {
+            // A dotted host or query value is not a filename.
+            let path = value.split(['?', '#']).next().unwrap_or_default();
+            path.split_once("://")
+                .and_then(|(_, rest)| rest.rsplit_once('/'))
+                .map_or("", |(_, leaf)| leaf)
+        }
+        "Path" if value.starts_with(crate::artifact_uri::PREFIX) => {
+            // A fragment may itself contain a slash or a dotted name.
+            let path = value.split_once('#').map_or(value, |(path, _)| path);
+            path.rsplit('/').next().unwrap_or_default()
+        }
+        "Path" => {
+            let mut leaf = value.rsplit(['/', '\\']).next().unwrap_or_default();
+            let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+            if let Some((name, range)) = leaf.rsplit_once("#l") {
+                if source_range(range, "-l") {
+                    return name;
+                }
+            }
+            // Compiler locations end in :line or :line:column.
+            for _ in 0..2 {
+                let Some((name, _)) = leaf.rsplit_once(':').filter(|(_, n)| digits(n)) else {
+                    break;
+                };
+                leaf = name;
+            }
+            leaf
+        }
+        _ => "",
+    }
 }
 
 pub(crate) struct QuickSelect {
@@ -189,12 +260,23 @@ impl QuickSelect {
                 {
                     continue;
                 }
+                // Allocate the complete key once for ASCII paths and URLs.
+                // Unicode lowercase mappings can expand, e.g. dotted I.
+                let mut search = String::with_capacity(kind.len() + 1 + value.len());
+                search.push_str(kind);
+                search.push(' ');
+                search.push_str(value);
+                if search.is_ascii() {
+                    search.make_ascii_lowercase();
+                } else {
+                    search = search.to_lowercase();
+                }
                 let value: Arc<str> = value.into();
                 self.seen.insert(value.clone());
                 self.visible.push(self.items.len());
                 self.items.push(Item {
                     kind,
-                    search: format!("{kind} {value}").to_lowercase(),
+                    search,
                     value,
                 });
             }
@@ -210,12 +292,19 @@ impl QuickSelect {
             self.visible.extend(0..self.items.len());
             return;
         }
-        let query = query.to_lowercase();
+        let lowercase;
+        let query = if query.is_ascii() && !query.bytes().any(|b| b.is_ascii_uppercase()) {
+            query
+        } else {
+            lowercase = query.to_lowercase();
+            &lowercase
+        };
         // Each term narrows the current set, including exclusions. Parse all
         // labels before complementing a group so a typo can never widen a copy.
         let mut allowed = ALL_KINDS;
         let mut words = Vec::new();
         let mut phrases = Vec::new();
+        let mut extensions = Vec::new();
         let mut rest = query.trim_start();
         while let Some(first) = rest.chars().next() {
             if matches!(first, '"' | '“' | '「' | '『') {
@@ -238,7 +327,7 @@ impl QuickSelect {
             let (token, after) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
             rest = after.trim_start();
             let exclude = token.starts_with('-');
-            let Some(("type" | "类型", list)) = token
+            let Some((field, list)) = token
                 .strip_prefix('-')
                 .unwrap_or(token)
                 .split_once([':', '：'])
@@ -246,6 +335,18 @@ impl QuickSelect {
                 words.push(token);
                 continue;
             };
+            if matches!(field, "ext" | "后缀" | "扩展名") {
+                let Some(group) = ExtensionGroup::parse(list, exclude) else {
+                    self.error = Some(FilterError::Extension);
+                    return;
+                };
+                extensions.push(group);
+                continue;
+            }
+            if !matches!(field, "type" | "类型") {
+                words.push(token);
+                continue;
+            }
             let mut group = 0;
             for label in list.split([',', '，', '、']) {
                 let Some(bit) = kind_bit(label) else {
@@ -268,6 +369,12 @@ impl QuickSelect {
                 // The search key starts with the ASCII category and a space.
                 // Quoted terms match only text that would reach the clipboard.
                 let value = &item.search[item.kind.len() + 1..];
+                if !extensions.is_empty() {
+                    let leaf = extension_leaf(item.kind, value);
+                    if !extensions.iter().all(|group| group.matches(leaf)) {
+                        return None;
+                    }
+                }
                 ((allowed == ALL_KINDS
                     || kind_bit(item.kind).is_some_and(|bit| allowed & bit != 0))
                     && words.iter().all(|word| item.search.contains(*word))
@@ -288,12 +395,14 @@ impl QuickSelect {
         match self.error? {
             FilterError::Type => Some("Invalid type"),
             FilterError::Phrase => Some("Invalid phrase"),
+            FilterError::Extension => Some("Invalid extension"),
         }
     }
 
     pub fn filter_hint(&self) -> Option<&'static str> {
         match self.error? {
             FilterError::Type => Some("Try type:path,url or -类型：地址、哈希"),
+            FilterError::Extension => Some("Try ext:rs,md or -后缀：tar.gz"),
             FilterError::Phrase => Some("Use paired quotes around a phrase, e.g. “年度 报告”"),
         }
     }
@@ -322,12 +431,19 @@ impl QuickSelect {
     }
 
     pub fn copy_all(&self) -> Option<String> {
-        (!self.visible.is_empty()).then(|| {
-            self.results()
-                .map(|(_, item)| item.value.as_ref())
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
+        let separators = self.visible.len().checked_sub(1)?;
+        let bytes = self
+            .results()
+            .map(|(_, item)| item.value.len())
+            .sum::<usize>();
+        let mut text = String::with_capacity(bytes + separators);
+        for (pos, (_, item)) in self.results().enumerate() {
+            if pos != 0 {
+                text.push('\n');
+            }
+            text.push_str(&item.value);
+        }
+        Some(text)
     }
 }
 
@@ -535,6 +651,16 @@ fn path_tail(value: &str) -> Option<&str> {
         .then_some(tail)
 }
 
+fn source_range(range: &str, separator: &str) -> bool {
+    let line = |s: &str| {
+        s.parse::<u32>()
+            .ok()
+            .filter(|&n| n > 0 && !s.starts_with('+'))
+    };
+    let (start, end) = range.split_once(separator).unwrap_or((range, range));
+    line(start).zip(line(end)).is_some_and(|(a, b)| a <= b)
+}
+
 fn classify(value: &str) -> Option<&'static str> {
     // Only the bounded URI parser above can admit an artifact. A broken
     // wrapper or invalid escape must never fall back to a shorter token.
@@ -573,18 +699,12 @@ fn classify(value: &str) -> Option<&'static str> {
     // Markdown source links often omit the directory for sibling files.
     // Keep the complete line anchor, without treating a bare #L42 as a path.
     if let Some((name, range)) = value.split_once("#L") {
-        let line = |s: &str| {
-            s.parse::<u32>()
-                .ok()
-                .filter(|&n| n > 0 && !s.starts_with('+'))
-        };
-        let (start, end) = range.split_once("-L").unwrap_or((range, range));
         if std::path::Path::new(name)
             .extension()
             .is_some_and(|ext| !ext.is_empty())
             && !name.contains([':', '=', '#'])
             && name.parse::<IpAddr>().is_err()
-            && line(start).zip(line(end)).is_some_and(|(a, b)| a <= b)
+            && source_range(range, "-L")
         {
             return Some("Path");
         }
@@ -632,6 +752,126 @@ mod tests {
         let mut picker = QuickSelect::new();
         picker.scan(text);
         assert_eq!(picker.copy_all().unwrap(), expected.join("\n"));
+    }
+
+    #[test]
+    fn extension_groups_use_the_leaf_but_copy_the_original_location() {
+        let mut picker = QuickSelect::new();
+        picker.scan(concat!(
+            r#"src/main.RS:12:4 README.md#L2-L7 “C:\My Files\mod.rs” ./spec.test.rs "#,
+            r#"https://host.rs/release/A.TAR.GZ?src=code.rs#L7 ./src.rs/other "#,
+            r#"https://host.rs?src=/fake.rs ./.rs ./note.rs.bak 127.0.0.1 deadbeef "#,
+            r#"sandbox:/mnt/data/table%201.CSV ./日志.记录 ./ext:rs "#,
+            r#"./file.rs#not-a-line ./file.rs:next ./file.rs/ ./dir#part/a.rs"#,
+        ));
+        picker.filter("后缀：.RS、md -ext:test.rs");
+        assert_eq!(
+            picker.copy_all().unwrap(),
+            "src/main.RS:12:4\nREADME.md#L2-L7\nC:\\My Files\\mod.rs\n./dir#part/a.rs"
+        );
+        picker.filter("ext:rs ext:test.rs,md");
+        assert_eq!(picker.copy_at(0).as_deref(), Some("./spec.test.rs"));
+        assert_eq!(picker.len(), 1);
+        picker.filter("扩展名：tar.gz,CSV，记录 -类型：路径");
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("https://host.rs/release/A.TAR.GZ?src=code.rs#L7")
+        );
+        picker.filter("ext:gz type:url");
+        assert_eq!(picker.len(), 1);
+        picker.filter("type:Path 扩展名:csv,记录");
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("sandbox:/mnt/data/table%201.CSV\n./日志.记录")
+        );
+        picker.filter("type:address,hash -ext:1,rs");
+        assert_eq!(picker.copy_all().as_deref(), Some("127.0.0.1\ndeadbeef"));
+        picker.filter("ext:.rs “my files”");
+        assert_eq!(picker.copy_all().as_deref(), Some(r"C:\My Files\mod.rs"));
+        picker.filter("「ext:rs」");
+        assert_eq!(picker.copy_all().as_deref(), Some("./ext:rs"));
+    }
+
+    #[test]
+    fn artifact_fragments_neither_supply_nor_hide_an_extension() {
+        let mut picker = QuickSelect::new();
+        picker.scan("sandbox:/mnt/data/table.csv#ref/new.rs sandbox:/mnt/data/报告.pdf#page=3 ./dir#part/file.rs");
+        picker.filter("ext:rs");
+        assert_eq!(picker.copy_all().as_deref(), Some("./dir#part/file.rs"));
+        picker.filter("ext:pdf,csv");
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("sandbox:/mnt/data/table.csv#ref/new.rs\nsandbox:/mnt/data/报告.pdf#page=3")
+        );
+    }
+
+    #[test]
+    fn extension_filters_handle_combining_marks_and_only_valid_line_ranges() {
+        let mut picker = QuickSelect::new();
+        picker.scan(
+            "./sample.İ ./note.e\u{301} ./x.rs#L0 ./x.rs#L5-L2 ./x.rs#L4294967296 ./x.rs#L2-L5",
+        );
+        picker.filter("ext:İ,e\u{301}");
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("./sample.İ\n./note.e\u{301}")
+        );
+        picker.filter("ext:rs");
+        assert_eq!(picker.copy_all().as_deref(), Some("./x.rs#L2-L5"));
+    }
+
+    #[test]
+    fn folded_search_keys_never_change_the_copied_spelling() {
+        let mut picker = QuickSelect::new();
+        picker.scan("src/İSTANBUL.rs ./ΣΟΣ-1.RS https://EXAMPLE.TEST/MOD.RS");
+        picker.filter("type:path ext:rs");
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("src/İSTANBUL.rs\n./ΣΟΣ-1.RS")
+        );
+        for (query, expected) in [
+            ("i\u{307}st", "src/İSTANBUL.rs"),
+            ("“σος”", "./ΣΟΣ-1.RS"),
+            ("url mod", "https://EXAMPLE.TEST/MOD.RS"),
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.copy_all().as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn malformed_extension_exclusions_cannot_widen_a_copy() {
+        let mut picker = QuickSelect::new();
+        picker.scan("./src/main.rs ./tests/foo.test.rs ./main.c++");
+        for invalid in [
+            "ext:",
+            "-后缀：",
+            "ext:.",
+            "-ext:rs,",
+            "ext:rs..ts",
+            "-ext:..rs",
+            "ext:tar.gz、，gz",
+            "-ext:*.ts",
+            "ext:/rs",
+            "type:url -扩展名：rs,",
+            "ext:rs:42",
+        ] {
+            picker.filter(invalid);
+            assert_eq!(
+                picker.filter_error(),
+                Some("Invalid extension"),
+                "{invalid}"
+            );
+            assert_eq!(picker.copy_row(0), None);
+            assert_eq!(picker.copy_at(0), None);
+            assert_eq!(picker.copy_all(), None);
+        }
+        picker.filter("Ext:RS,c++ -后缀：test.rs");
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("./src/main.rs\n./main.c++")
+        );
+        assert_eq!(picker.filter_error(), None);
     }
 
     #[test]
