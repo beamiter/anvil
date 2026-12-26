@@ -76,6 +76,7 @@ mod eva_companion_clip;
 mod eva_companion_paint;
 mod eva_task_attention;
 mod jsh_ops;
+mod jvide_title;
 #[path = "../vendor/jwm-remote/gtk.rs"]
 mod jwm_remote_gtk;
 #[cfg(anvil_shared_terminal)]
@@ -3055,8 +3056,9 @@ impl SimpleComponent for AppModel {
             AppMsg::RefreshSessionChrome => self.refresh_bottom_bar(),
             AppMsg::TitleChanged(pane_id, title) => {
                 if let Some((idx, pane_index)) = self.find_pane(pane_id) {
+                    let title = crate::jvide_title::for_display(&title);
                     self.tabs[idx].panes[pane_index].title =
-                        (!title.is_empty()).then(|| title.clone());
+                        (!title.is_empty()).then(|| title.to_owned());
                     self.refresh_pane_header_title(idx, pane_index);
                     let id = self.tabs[idx].id;
                     // A tab shows its selected pane. A background pane in a
@@ -3068,7 +3070,7 @@ impl SimpleComponent for AppModel {
                         self.tabs[idx].panes[pane_index].cwd.as_deref(),
                     );
                     let label =
-                        tab_label_for_osc_title(&title, &default, self.tabs[idx].custom_title);
+                        tab_label_for_osc_title(title, &default, self.tabs[idx].custom_title);
                     if let Some(title) =
                         label.filter(|title| is_selected_pane && self.tabs[idx].title != *title)
                     {

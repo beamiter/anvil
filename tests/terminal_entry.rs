@@ -8,6 +8,8 @@ mod onboarding;
 #[path = "../vendor/welcome_scene.rs"]
 mod welcome_scene;
 
+#[path = "../src/jvide_title.rs"]
+mod jvide_title;
 #[path = "../src/terminal_vim.rs"]
 mod terminal_vim;
 
@@ -80,6 +82,25 @@ fn jvide_background_matches_the_terminal_color_report() {
         assert_eq!(pane.feed(b"\x1b[?996n").unwrap(), report);
         let vim = terminal_vim::shell_environment(&argv, false, true, rgb, || unreachable!());
         assert!(vim.contains(&("JTERM_JVIDE_BACKGROUND".into(), scheme.into())));
+    }
+}
+
+#[test]
+fn jvide_title_masks_only_the_display_label() {
+    let mut pane = jterm_engine::terminal::Terminal::new(5, 20).unwrap();
+    pane.enable_window_updates();
+    for (raw, display) in [
+        ("JVide · 结算.py", "JVide · 结算.py"),
+        ("JVide [+] · id_ed25519", "JVide"),
+        ("JVide · client.PEM", "JVide"),
+        ("JVide [+] · 结算.py", "JVide [+] · 结算.py"),
+        ("Shell", "Shell"),
+    ] {
+        let osc = format!("\x1b]2;{raw}\x07");
+        assert!(pane.feed(osc.as_bytes()).unwrap().is_empty());
+        let reported = pane.take_window_updates().title.unwrap();
+        assert_eq!(reported, raw);
+        assert_eq!(jvide_title::for_display(&reported), display);
     }
 }
 

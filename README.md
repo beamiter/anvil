@@ -294,6 +294,7 @@ production input.
 ```bash
 make run       # debug build and launch
 make test      # cargo test --all-targets
+cargo test --locked --test terminal_entry jvide_title  # OSC title stack and privacy
 make test-display # isolated GTK/VTE regressions under Xvfb
 make check     # cargo check --all-targets
 make build     # release build
@@ -399,6 +400,12 @@ Clearing a custom tab name restores the current file title right away.
 Anvil advertises `JTERM_JVIDE_TUI=title-v1` to local interactive shells only,
 excluding remote launches, scripts and Flatpak host crossings. Set
 `let g:jvide_terminal_title = 0` in `~/.vimrc.before` to opt out.
+
+Anvil checks automatic JVide titles before displaying them. For a dotfile,
+a credential such as `id_ed25519` or a key such as `client.pem`, the label
+shows only `JVide`. A path, hidden formatting character or filename longer
+than 48 Unicode characters in the received title also hides the name and
+edit marker. This filter leaves other programs' titles and manual names alone.
 
 When a local interactive shell starts, Anvil sets `JTERM_JVIDE_BACKGROUND`
 to `light` or `dark` based on the pane's background color. With the default

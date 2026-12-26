@@ -1,0 +1,96 @@
+//! Display-only guard for JVide's title-v1 OSC labels. Check before the
+//! shared title cleaner strips controls, and never inspect custom tab names.
+//! A matching label does not identify an editor, a session or a local path.
+
+pub(crate) fn for_display(reported: &str) -> &str {
+    let label = reported.trim_start();
+    let Some(name) = label
+        .strip_prefix("JVide · ")
+        .or_else(|| label.strip_prefix("JVide [+] · "))
+    else {
+        return reported;
+    };
+    if public_file(name) {
+        reported
+    } else {
+        "JVide"
+    }
+}
+
+// Match the basename policy in JVide/config/core/terminal_title.vim.
+// Count Unicode scalars, including combining marks, not UTF-8 bytes.
+pub(crate) fn public_file(name: &str) -> bool {
+    if name.chars().take(49).count() > 48
+        || name.contains('/')
+        || name.chars().any(|ch| {
+            ch.is_control()
+                || jterm_core::review_input::is_terminal_visual_spoofing_character(ch)
+                || matches!(ch, '\u{fffc}'..='\u{ffff}' | '\u{e0000}'..)
+        })
+    {
+        return false;
+    }
+    let name = name.trim();
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !["credentials", "id_rsa", "id_ed25519"]
+            .iter()
+            .any(|private| name.eq_ignore_ascii_case(private))
+        && !name.rsplit_once('.').is_some_and(|(_, extension)| {
+            ["key", "pem", "p12", "pfx", "kdbx"]
+                .iter()
+                .any(|private| extension.eq_ignore_ascii_case(private))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_invalid_jvide_filenames_lose_their_name_and_edit_marker() {
+        for prefix in ["JVide · ", "JVide [+] · "] {
+            for name in [
+                "",
+                " ",
+                ".env",
+                " .hidden",
+                "dir/name",
+                "Id_Rsa",
+                "ID_ED25519",
+                "Credentials",
+                "a.key",
+                "cert.PEM ",
+                "a.p12",
+                "a.pFx",
+                "a.kdbx",
+                "x\n.py",
+                "x\u{202e}.py",
+                "x\u{200b}.py",
+                "x\u{fff9}.py",
+                &"文".repeat(49),
+            ] {
+                assert_eq!(for_display(&format!("{prefix}{name}")), "JVide");
+            }
+            for name in [
+                "结算 明细.py",
+                "Cafe\u{301}.rs",
+                "key",
+                "cert.pem.txt",
+                &"文".repeat(48),
+            ] {
+                let label = format!("{prefix}{name}");
+                assert_eq!(for_display(&label), label);
+            }
+        }
+        for other in [
+            "",
+            "JVide",
+            "shell · .env",
+            "build JVide · id_rsa",
+            "~/dir/name",
+        ] {
+            assert_eq!(for_display(other), other);
+        }
+    }
+}
