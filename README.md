@@ -388,23 +388,29 @@ skips session restore and snapshot saves. Your saved settings and explicit
 see [Terminal Vim](docs/VIM9_IDE.md#terminal-vim).
 
 With a matching [JVide](https://github.com/beamiter/JVide), run
-`jvide --tui src/main.rs:12` in a local interactive shell. The tab and desktop
-title follow the selected pane's filename and unsaved marker `[+]`. Leaving Vim
-restores the shell title. Renamed and private tabs keep their existing policy.
+`jvide --tui src/main.rs:12` in a local interactive shell. The tab, desktop title,
+workspace header and open session menu follow the selected pane's filename and
+unsaved marker `[+]` as you edit. The menu keeps its selection when the name
+changes. Leaving Vim restores the shell title. Private tabs remain masked.
+Clearing a custom tab name restores the current file title right away.
 Anvil advertises `JTERM_JVIDE_TUI=title-v1` to local interactive shells only,
 excluding remote launches, scripts and Flatpak host crossings. Set
 `let g:jvide_terminal_title = 0` in `~/.vimrc.before` to opt out.
 
 When a local interactive shell starts, Anvil sets `JTERM_JVIDE_BACKGROUND`
-to `light` or `dark` based on the pane's background color. JVide uses this
-hint at startup. To keep a fixed background, set `let g:vimrc_background = 'dark'`
-or `set background=light` in `~/.vimrc.before`. After a theme change, open
-a fresh shell to pick up the new hint.
+to `light` or `dark` based on the pane's background color. With the default
+Spacemacs theme, JVide also checks the actual background via OSC 11 at
+startup and when focus returns on Vim builds supporting `v:termosc` and
+`TermResponseAll`. With older Vim builds, start a new shell after a theme
+change. To keep a fixed background, set `let g:vimrc_background = 'dark'`
+or `set background=light` in `~/.vimrc.before`.
 
 From a local source file, press `Space vt` to open another Anvil window at
 the project root or run `:JVideTerminal! anvil` for the file's directory.
 Use `Space vT` (`:JVideTerminals`) to choose a host. Tab switches between
-the two directories, Enter opens a shell and Esc returns to the file.
+the two directories, Enter opens a new window and Esc cancels. Press `s` in
+the chooser to open a local shell inside Vim at the selected directory.
+`F8` hides or restores that shell while keeping unsaved edits in place.
 
 Session restore keeps the mode of each local pane, including split panes.
 Changing the new-tab default leaves saved panes in their original modes.

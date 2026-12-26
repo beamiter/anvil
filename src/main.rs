@@ -3079,6 +3079,8 @@ impl SimpleComponent for AppModel {
                                 .to_lowercase()
                                 .contains(&filter);
                         self.tabs[idx].title = title;
+                        self.shell
+                            .sync_workspace_entry_title(id, self.tabs[idx].display_title());
                         if idx == self.active && !self.tabs[idx].private_title {
                             self.sync_window_title();
                         }
@@ -3298,18 +3300,19 @@ impl SimpleComponent for AppModel {
                 if let Some(idx) = self.index_of(id) {
                     let trimmed = title.trim();
                     if trimmed.is_empty() {
+                        // The pane kept receiving OSC titles while the rename
+                        // was pinned. Restore the current file and dirty marker
+                        // immediately, even if Vim has no further edits.
                         self.tabs[idx].custom_title = false;
-                        let number = idx as u32 + 1;
-                        let cwd = self.tabs[idx]
-                            .panes
-                            .get(self.tabs[idx].active_pane)
-                            .and_then(|p| p.cwd.clone());
-                        self.tabs[idx].title = default_tab_title(number, cwd.as_deref());
+                        self.tabs[idx].title =
+                            workspace_ops::automatic_tab_title(&self.tabs[idx], idx)
+                                .unwrap_or_else(|| default_tab_title(idx as u32 + 1, None));
                     } else {
                         self.tabs[idx].title = trimmed.to_string();
                         self.tabs[idx].custom_title = true;
                     }
                     self.rebuild_tab_strip(&sender);
+                    self.refresh_bottom_bar();
                 }
             }
             AppMsg::ReorderTab(src_id, to_idx) => self.reorder_tab(src_id, to_idx, &sender),

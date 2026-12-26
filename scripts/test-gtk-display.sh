@@ -163,6 +163,7 @@ tests=(
     block_view::chat::tests::chat_native_activation_never_rebinds_a_delayed_stop
     block_view::chat::tests::chat_native_activation_never_rebinds_send_to_a_new_prompt
     font::tests::context_menu_tracks_live_theme_and_font_without_parent_emphasis
+    workspace_shell::tests::jvide_titles_keep_the_menu_button_and_its_selection
     workspace_shell::tests::workspace_popups_follow_launcher_palette_without_composer_style_leaks
     workspace_shell::tests::workspace_dialog_themes_its_sheet_without_painting_over_the_workspace
     workspace_shell::tests::native_sidebar_drags_keep_preferences_and_terminal_draft_through_responsive_clamps

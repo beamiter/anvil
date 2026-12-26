@@ -65,14 +65,17 @@ impl AppModel {
         }
     }
 
-    /// Keep the desktop title in step with the active tab without polling
+    /// Keep the desktop and canvas titles in step with the active tab without polling
     /// the foreground process, cwd or Git on every OSC title change.
     pub(crate) fn sync_window_title(&self) {
         let tab = self.tabs.get(self.active);
+        let label = tab.map(|tab| tab.display_title()).unwrap_or_default();
+        let private = tab.is_some_and(|tab| tab.private_title);
+        self.shell.sync_canvas_title(label, private);
         let title = jterm_core::title_bar::compose(&jterm_core::title_bar::Snapshot {
             app: "Anvil",
-            title: tab.map(|tab| tab.display_title()).unwrap_or_default(),
-            private: tab.is_some_and(|tab| tab.private_title),
+            title: label,
+            private,
             ..Default::default()
         });
         if self.window.title().as_deref() != Some(title.window_title.as_str()) {
@@ -106,16 +109,7 @@ impl AppModel {
                     .and_then(crate::git_meta_ui::read_cached_and_refresh)
             })
             .flatten();
-        // The canvas breadcrumb names the tab, not the whole window title.
-        let canvas_title = if private {
-            "Private session".to_string()
-        } else {
-            tab.map(|tab| tab.display_title().to_string())
-                .filter(|title| !title.trim().is_empty())
-                .unwrap_or_else(|| "Terminal".to_string())
-        };
         self.shell.sync(
-            &canvas_title,
             pane.and_then(|pane| pane.cwd.as_deref())
                 .unwrap_or("Directory not reported"),
             presentation,

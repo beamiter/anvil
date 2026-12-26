@@ -822,15 +822,18 @@ fn plan_pane_into_tab(
     })
 }
 
-fn automatic_tab_title(tab: &Tab, index: usize) -> Option<String> {
+fn pane_tab_title(pane: &Pane, index: usize) -> String {
+    jterm_core::title_bar::tab_label(
+        pane.title.as_deref().unwrap_or_default(),
+        &default_tab_title(index as u32 + 1, pane.cwd.as_deref()),
+    )
+}
+
+pub(super) fn automatic_tab_title(tab: &Tab, index: usize) -> Option<String> {
     if tab.custom_title {
         return None;
     }
-    let pane = tab.panes.get(tab.active_pane)?;
-    Some(jterm_core::title_bar::tab_label(
-        pane.title.as_deref().unwrap_or_default(),
-        &default_tab_title(index as u32 + 1, pane.cwd.as_deref()),
-    ))
+    Some(pane_tab_title(tab.panes.get(tab.active_pane)?, index))
 }
 
 fn restored_leaf_mode(configured: TerminalMode, remote_integrated: bool) -> TerminalMode {
@@ -2685,16 +2688,9 @@ impl AppModel {
         let Some(tab) = self.tabs.get(ti) else {
             return;
         };
-        if tab.custom_title {
-            return;
-        }
-        let Some(pane) = tab.panes.get(tab.active_pane) else {
+        let Some(title) = automatic_tab_title(tab, ti) else {
             return;
         };
-        let title = jterm_core::title_bar::tab_label(
-            pane.title.as_deref().unwrap_or_default(),
-            &default_tab_title(ti as u32 + 1, pane.cwd.as_deref()),
-        );
         if tab.title == title {
             return;
         }
@@ -3929,9 +3925,8 @@ impl AppModel {
         holder.set_vexpand(true);
         holder.append(&mw);
         self.stack.add_named(&holder, Some(&new_id.to_string()));
-        let number = self.tabs.len() as u32 + 1;
         let (title, custom_title) = remote.as_ref().map_or_else(
-            || (default_tab_title(number, moved.cwd.as_deref()), false),
+            || (pane_tab_title(&moved, self.tabs.len()), false),
             |conn| (conn.host.name.clone(), true),
         );
         let new_tab = Tab {

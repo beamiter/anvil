@@ -186,7 +186,6 @@ pub(crate) struct TabRow {
     pub(crate) id: u64,
     target_index: usize,
     title: String,
-    real_title: String,
     active: bool,
     bell: bool,
     activity: bool,
@@ -334,25 +333,22 @@ impl FactoryComponent for TabRow {
 
                 add_controller = gtk::GestureClick {
                     set_propagation_phase: gtk::PropagationPhase::Capture,
-                    connect_pressed[sender, select_button, close_icon, id = self.id] =>
-                        move |gesture, _, x, y| {
-                            if close_hit(&select_button, &close_icon, x, y) {
-                                gesture.set_state(gtk::EventSequenceState::Claimed);
-                                let _ = sender.output(TabRowOutput::Close(id));
-                            }
-                        },
-                },
-
-                add_controller = gtk::GestureClick {
                     set_button: gtk::gdk::BUTTON_PRIMARY,
                     connect_pressed[
                         sender,
                         select_button,
+                        close_icon,
                         id = self.id,
                         action_state = self.action_state.clone()
                     ] =>
-                        move |_, presses, _, _| {
-                            if presses == 2 {
+                        move |gesture, presses, x, y| {
+                            if close_hit(&select_button, &close_icon, x, y) {
+                                gesture.set_state(gtk::EventSequenceState::Claimed);
+                                let _ = sender.output(TabRowOutput::Close(id));
+                            } else if presses == 2 {
+                                // Stop the toggle's second click from handing
+                                // keyboard focus back to the running editor.
+                                gesture.set_state(gtk::EventSequenceState::Claimed);
                                 let title = action_state.borrow().real_title.clone();
                                 show_rename(&select_button, id, &title, sender.clone());
                             }
@@ -571,10 +567,7 @@ impl FactoryComponent for TabRow {
 
     fn update(&mut self, msg: Self::Input, _sender: FactorySender<Self>) {
         match msg {
-            TabRowMsg::SetTitles { title, real_title } => {
-                self.action_state.borrow_mut().real_title = real_title;
-                self.title = title;
-            }
+            TabRowMsg::SetTitles { title, real_title } => self.set_titles(title, real_title),
             TabRowMsg::Sync(init) => self.sync_from(init),
         }
     }
@@ -618,7 +611,6 @@ impl TabRow {
             id: init.id,
             target_index: init.target_index,
             title: init.title,
-            real_title: init.real_title,
             active: init.active,
             bell: init.bell,
             activity: init.activity,
@@ -634,11 +626,16 @@ impl TabRow {
         }
     }
 
+    fn set_titles(&mut self, title: String, real_title: String) {
+        self.action_state.borrow_mut().real_title = real_title;
+        self.title = title;
+    }
+
     pub(crate) fn matches_init(&self, init: &TabRowInit) -> bool {
         self.id == init.id
             && self.target_index == init.target_index
             && self.title == init.title
-            && self.real_title == init.real_title
+            && self.action_state.borrow().real_title == init.real_title
             && self.active == init.active
             && self.bell == init.bell
             && self.activity == init.activity
@@ -657,7 +654,6 @@ impl TabRow {
         *self.action_state.borrow_mut() = TabRowActionState::from_init(&init);
         self.target_index = init.target_index;
         self.title = init.title;
-        self.real_title = init.real_title;
         self.active = init.active;
         self.bell = init.bell;
         self.activity = init.activity;
@@ -724,16 +720,23 @@ fn show_rename(button: &gtk::ToggleButton, id: u64, title: &str, sender: Factory
     popover.set_parent(button);
     let entry = gtk::Entry::new();
     entry.set_text(title);
-    entry.select_region(0, -1);
     popover.set_child(Some(&entry));
-    let popover_for_entry = popover.clone();
+    let popover_for_entry = popover.downgrade();
     entry.connect_activate(move |entry| {
         let _ = sender.output(TabRowOutput::Rename(id, entry.text().to_string()));
-        popover_for_entry.popdown();
+        if let Some(popover) = popover_for_entry.upgrade() {
+            popover.popdown();
+        }
     });
     popover.connect_closed(|popover| popover.unparent());
     popover.popup();
-    entry.grab_focus();
+    // The toggle grabs focus as the double-click finishes, even when
+    // capture claimed the press. Give the mapped entry the final focus.
+    gtk::glib::idle_add_local_once(move || {
+        if entry.is_mapped() && entry.grab_focus() {
+            entry.select_region(0, -1);
+        }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -924,6 +927,20 @@ mod tests {
         assert!(actions.marked);
         assert_eq!(actions.remote_hosts.len(), 2);
         assert_eq!(actions.tab_width, 240);
+    }
+
+    #[test]
+    fn private_row_reconciles_with_the_latest_osc_title() {
+        let mut initial = init();
+        initial.private_title = true;
+        initial.title = "Private".into();
+        let mut row = TabRow::from_init(initial.clone());
+        let mut latest = initial.clone();
+        latest.real_title = "JVide [+] · 茶.py".into();
+        row.set_titles(latest.title.clone(), latest.real_title.clone());
+        assert!(row.matches_init(&latest));
+        assert!(!row.matches_init(&initial));
+        assert_eq!(row.title, "Private");
     }
 
     #[test]

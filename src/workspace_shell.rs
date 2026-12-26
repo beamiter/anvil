@@ -36,6 +36,30 @@ struct WorkspaceMenuEntry {
     title_label: gtk::Label,
 }
 
+impl WorkspaceMenuEntry {
+    fn sync_title(&mut self, title: &str) {
+        if self.title == title {
+            return;
+        }
+        title.clone_into(&mut self.title);
+        self.title_label.set_text(title);
+        self.button.set_tooltip_text(Some(title));
+        self.button
+            .update_property(&[gtk::accessible::Property::Label(title)]);
+    }
+}
+
+fn canvas_heading(title: &str, private: bool) -> String {
+    let label = if private {
+        "Private session"
+    } else if title.trim().is_empty() {
+        "Terminal"
+    } else {
+        title
+    };
+    format!("Workspace  /  {label}")
+}
+
 pub(crate) struct Chrome {
     pub top: gtk::Overlay,
     pub rail: gtk::Box,
@@ -1811,6 +1835,15 @@ impl Chrome {
         }
     }
 
+    /// OSC changes can arrive between session refreshes. Keep the same menu
+    /// button under the pointer even if Vim has just saved or changed files.
+    pub(crate) fn sync_workspace_entry_title(&self, tab_id: u64, title: &str) {
+        let mut rows = self.workspace_entries.borrow_mut();
+        if let Some(row) = rows.iter_mut().find(|row| row.tab_id == tab_id) {
+            row.sync_title(title);
+        }
+    }
+
     pub(crate) fn sync_workspace_entries(&self, entries: &[(u64, String, bool)]) {
         let mut rows = self.workspace_entries.borrow_mut();
         if rows.len() == entries.len()
@@ -1822,13 +1855,7 @@ impl Chrome {
             // OSC title changes are frequent. Keep the buttons so a user
             // traversing or clicking the open picker retains the same target.
             for (row, (_, title, selected)) in rows.iter_mut().zip(entries) {
-                if row.title != *title {
-                    row.title.clone_from(title);
-                    row.title_label.set_text(title);
-                    row.button.set_tooltip_text(Some(title));
-                    row.button
-                        .update_property(&[gtk::accessible::Property::Label(title)]);
-                }
+                row.sync_title(title);
                 if row.selected != *selected {
                     row.selected = *selected;
                     if *selected {
@@ -2120,23 +2147,29 @@ impl Chrome {
         set_tooltip_if_changed(&self.search, &tooltip);
     }
 
-    pub(crate) fn sync(&self, title: &str, path: &str, mode: TerminalMode, private: bool) {
+    pub(crate) fn sync_canvas_title(&self, title: &str, private: bool) {
+        let heading = if jterm_core::reference_conversation::fixture_enabled() {
+            jterm_core::reference_conversation::acceptance_fixture().title
+        } else {
+            canvas_heading(title, private)
+        };
+        if self.title.label().as_str() != heading {
+            self.title.set_label(&heading);
+        }
+        set_tooltip_if_changed(&self.title, &heading);
+    }
+
+    pub(crate) fn sync(&self, path: &str, mode: TerminalMode, private: bool) {
         if log::log_enabled!(target: "anvil::workspace_shell", log::Level::Debug) {
             if let Some(bounds) = self.search.compute_bounds(&self.top) {
                 log::debug!(target: "anvil::workspace_shell", "launcher_geometry x={} y={} width={} height={}", bounds.x(), bounds.y(), bounds.width(), bounds.height());
             }
         }
         let path = if private { "Private session" } else { path };
-        // Same breadcrumb as Forge's canvas header.
-        let heading = if jterm_core::reference_conversation::fixture_enabled() {
+        if jterm_core::reference_conversation::fixture_enabled() {
             self.mode
                 .set_label(jterm_core::reference_conversation::FIXTURE_LABEL);
-            jterm_core::reference_conversation::acceptance_fixture().title
-        } else {
-            format!("Workspace  /  {title}")
-        };
-        self.title.set_label(&heading);
-        set_tooltip_if_changed(&self.title, &heading);
+        }
         self.path.set_label(path);
         set_tooltip_if_changed(&self.path, path);
         self.workspace_name.set_label(if private {
@@ -3669,6 +3702,41 @@ fn collect_native_geometry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canvas_follows_jvide_edits_and_hides_private_files() {
+        for title in ["JVide · 茶.py", "JVide [+] · 茶.py", "Shell"] {
+            assert_eq!(
+                canvas_heading(title, false),
+                format!("Workspace  /  {title}")
+            );
+            assert_eq!(canvas_heading(title, true), "Workspace  /  Private session");
+        }
+        assert_eq!(canvas_heading("  ", false), "Workspace  /  Terminal");
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GTK display; retained session menu button"]
+    fn jvide_titles_keep_the_menu_button_and_its_selection() {
+        gtk::init().expect("GTK display");
+        let button = gtk::Button::new();
+        let label = gtk::Label::new(Some("Shell"));
+        button.set_child(Some(&label));
+        let mut row = WorkspaceMenuEntry {
+            tab_id: 7,
+            title: "Shell".to_string(),
+            selected: true,
+            button: button.clone(),
+            title_label: label.clone(),
+        };
+        for title in ["JVide · 茶.py", "JVide [+] · 茶.py", "Private", "Shell"] {
+            row.sync_title(title);
+            assert_eq!(row.button, button);
+            assert!(row.selected);
+            assert_eq!(label.text(), title);
+            assert_eq!(button.tooltip_text().as_deref(), Some(title));
+        }
+    }
 
     #[test]
     fn workspace_and_files_rail_use_their_visibility_actions() {
