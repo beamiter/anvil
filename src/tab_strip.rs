@@ -213,6 +213,16 @@ struct TabRowActionState {
 }
 
 impl TabRowActionState {
+    // Keep the live OSC title for later reveal, but don't copy it into
+    // the visible rename entry while the user has hidden tab details.
+    fn rename_text(&self) -> &str {
+        if self.private_title {
+            ""
+        } else {
+            &self.real_title
+        }
+    }
+
     fn from_init(init: &TabRowInit) -> Self {
         Self {
             target_index: init.target_index,
@@ -275,7 +285,8 @@ impl FactoryComponent for TabRow {
                     gtk::Label {
                         #[watch]
                         set_label: &self.title,
-                        set_ellipsize: gtk::pango::EllipsizeMode::End,
+                        #[watch]
+                        set_ellipsize: crate::workspace_shell::title_ellipsize(&self.title),
                         set_single_line_mode: true,
                         set_xalign: 0.0,
                         set_hexpand: true,
@@ -349,7 +360,7 @@ impl FactoryComponent for TabRow {
                                 // Stop the toggle's second click from handing
                                 // keyboard focus back to the running editor.
                                 gesture.set_state(gtk::EventSequenceState::Claimed);
-                                let title = action_state.borrow().real_title.clone();
+                                let title = action_state.borrow().rename_text().to_owned();
                                 show_rename(&select_button, id, &title, sender.clone());
                             }
                         },
@@ -370,7 +381,7 @@ impl FactoryComponent for TabRow {
                             x,
                             y,
                             id,
-                            &state.real_title,
+                            state.rename_text(),
                             state.marked,
                             state.pinned,
                             state.private_title,
@@ -924,6 +935,7 @@ mod tests {
         let actions = row.action_state.borrow();
         assert_eq!(actions.target_index, 4);
         assert_eq!(actions.real_title, "remote");
+        assert_eq!(actions.rename_text(), "remote");
         assert!(actions.marked);
         assert_eq!(actions.remote_hosts.len(), 2);
         assert_eq!(actions.tab_width, 240);
@@ -941,6 +953,7 @@ mod tests {
         assert!(row.matches_init(&latest));
         assert!(!row.matches_init(&initial));
         assert_eq!(row.title, "Private");
+        assert_eq!(row.action_state.borrow().rename_text(), "");
     }
 
     #[test]

@@ -267,6 +267,8 @@ impl PaneFrame {
 
     pub(crate) fn set_title_and_cwd(&self, title: &str, cwd: Option<&str>) {
         self.title.set_text(title);
+        self.title
+            .set_ellipsize(crate::workspace_shell::title_ellipsize(title));
         match cwd {
             // The title is usually the directory's last component; repeating
             // the whole path only earns its space when it differs.

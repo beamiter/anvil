@@ -28,6 +28,17 @@ fn set_tooltip_if_changed(widget: &impl IsA<gtk::Widget>, text: &str) {
     }
 }
 
+/// Keep the extension of long editor filenames visible. Pango measures
+/// the actual font and clips on grapheme boundaries as the window resizes.
+/// This only changes presentation of the already public title.
+pub(crate) fn title_ellipsize(title: &str) -> gtk::pango::EllipsizeMode {
+    if title.starts_with("JVide · ") || title.starts_with("JVide [+] · ") {
+        gtk::pango::EllipsizeMode::Middle
+    } else {
+        gtk::pango::EllipsizeMode::End
+    }
+}
+
 struct WorkspaceMenuEntry {
     tab_id: u64,
     title: String,
@@ -43,6 +54,7 @@ impl WorkspaceMenuEntry {
         }
         title.clone_into(&mut self.title);
         self.title_label.set_text(title);
+        self.title_label.set_ellipsize(title_ellipsize(title));
         self.button.set_tooltip_text(Some(title));
         self.button
             .update_property(&[gtk::accessible::Property::Label(title)]);
@@ -555,7 +567,7 @@ fn action_row_with_title(
     let title = label(text, "shell-navigation-title");
     title.set_hexpand(true);
     title.set_width_chars(1);
-    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    title.set_ellipsize(title_ellipsize(text));
     row.set_tooltip_text(Some(text));
     content.append(&title);
     row.set_child(Some(&content));
@@ -2155,6 +2167,7 @@ impl Chrome {
         };
         if self.title.label().as_str() != heading {
             self.title.set_label(&heading);
+            self.title.set_ellipsize(title_ellipsize(title));
         }
         set_tooltip_if_changed(&self.title, &heading);
     }
@@ -3704,6 +3717,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn jvide_title_keeps_the_suffix_until_the_shell_returns() {
+        use gtk::pango::EllipsizeMode::{End, Middle};
+        for label in ["JVide · 结算.py", "JVide [+] · 结算.py"] {
+            assert_eq!(title_ellipsize(label), Middle);
+        }
+        for label in ["JVide", "Private", "Shell", "Job JVide · foo"] {
+            assert_eq!(title_ellipsize(label), End);
+        }
+    }
+
+    #[test]
     fn canvas_follows_jvide_edits_and_hides_private_files() {
         for title in ["JVide · 茶.py", "JVide [+] · 茶.py", "Shell"] {
             assert_eq!(
@@ -3734,6 +3758,7 @@ mod tests {
             assert_eq!(row.button, button);
             assert!(row.selected);
             assert_eq!(label.text(), title);
+            assert_eq!(label.ellipsize(), title_ellipsize(title));
             assert_eq!(button.tooltip_text().as_deref(), Some(title));
         }
     }

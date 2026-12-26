@@ -391,7 +391,10 @@ With a matching [JVide](https://github.com/beamiter/JVide), run
 `jvide --tui src/main.rs:12` in a local interactive shell. The tab, desktop title,
 workspace header and open session menu follow the selected pane's filename and
 unsaved marker `[+]` as you edit. The menu keeps its selection when the name
-changes. Leaving Vim restores the shell title. Private tabs remain masked.
+changes. Narrow tabs, split headers and menu rows shorten long JVide titles
+in the middle so you can still distinguish filename extensions. Leaving Vim
+restores the shell title. Private tabs keep file details out of the rename
+field as well.
 Clearing a custom tab name restores the current file title right away.
 Anvil advertises `JTERM_JVIDE_TUI=title-v1` to local interactive shells only,
 excluding remote launches, scripts and Flatpak host crossings. Set
