@@ -295,9 +295,9 @@ fn preferred_agent_action(query: &str) -> Option<Action> {
         return None;
     }
     let lower = query.to_ascii_lowercase();
-    // Chinese verbs may touch the product name. Feed only the leading
-    // verb into the same exact grammar, leaving the search text intact.
-    let text = lower.trim_start_matches(' ');
+    // A Chinese verb can touch either end of the product name. Move only
+    // one verb to the front so the exact grammar still rejects extra words.
+    let text = lower.trim_matches(' ');
     let (verb, rest) = [
         ("打开", "open"),
         ("新建", "new"),
@@ -305,7 +305,11 @@ fn preferred_agent_action(query: &str) -> Option<Action> {
         ("继续", "resume"),
     ]
     .into_iter()
-    .find_map(|(prefix, verb)| text.strip_prefix(prefix).map(|rest| (Some(verb), rest)))
+    .find_map(|(word, verb)| {
+        text.strip_prefix(word)
+            .or_else(|| text.strip_suffix(word))
+            .map(|rest| (Some(verb), rest))
+    })
     .unwrap_or((None, text));
     let mut words = verb.into_iter().chain(rest.split_ascii_whitespace());
     let first = words.next()?;
@@ -327,7 +331,7 @@ fn preferred_agent_action(query: &str) -> Option<Action> {
     match (provider, verb) {
         ("codex", "" | "sidebar") => Some(Action::OpenCodexSessions),
         ("codex", "new" | "open") => Some(Action::OpenCodexCli),
-        ("codex", "resume" | "--last") => Some(Action::ResumeCodexCli),
+        ("codex", "resume" | "continue" | "--last") => Some(Action::ResumeCodexCli),
         ("agy" | "antigravity", "" | "new" | "open") => Some(Action::OpenAgyCli),
         ("agy" | "antigravity", "resume" | "continue" | "--continue") => Some(Action::ResumeAgyCli),
         _ => None,
@@ -623,6 +627,13 @@ mod tests {
             ("打开 AGY", Action::OpenAgyCli),
             ("继续Antigravity CLI", Action::ResumeAgyCli),
             ("打开Codex IDE", Action::OpenCodexIde),
+            ("Codex CLI新建", Action::OpenCodexCli),
+            ("AGY 打开", Action::OpenAgyCli),
+            ("Codex继续", Action::ResumeCodexCli),
+            ("Antigravity CLI 恢复", Action::ResumeAgyCli),
+            ("Codex IDE打开", Action::OpenCodexIde),
+            ("continue codex", Action::ResumeCodexCli),
+            ("codex cli continue", Action::ResumeCodexCli),
             ("new codex", Action::OpenCodexCli),
             (">Codex  Open", Action::OpenCodexCli),
             ("codex cli resume", Action::ResumeCodexCli),
@@ -655,6 +666,12 @@ mod tests {
     fn exact_agent_queries_never_infer_arguments_or_override_other_sources() {
         for text in [
             "新建",
+            "新建Codex继续",
+            "Codex IDE恢复",
+            "Codex --continue",
+            "agy --continue打开",
+            "Codex\n新建",
+            "Codex CLI 新建 项目",
             "打开 Codex IDE extra",
             "继续 agy --continue",
             "恢复codex 项目",
