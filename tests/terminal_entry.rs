@@ -57,7 +57,7 @@ fn terminal_vim_is_local_and_independent_of_the_gui_shim() {
         assert!(shell_environment(&argv, true, local, paper, || unreachable!()).is_empty());
         assert_eq!(
             shell_environment(&argv, false, local, paper, || unreachable!()),
-            [disable.clone()]
+            std::slice::from_ref(&disable)
         );
     }
 }
