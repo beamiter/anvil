@@ -287,6 +287,41 @@ pub(crate) fn load_history_snapshot(
     snapshot
 }
 
+// Recognize complete action names independently of the word order in a
+// translated label or description. Select existing actions only. Never treat
+// arbitrary arguments, session IDs or prompts as a request to launch.
+fn preferred_agent_action(query: &str) -> Option<Action> {
+    if query.chars().any(char::is_control) {
+        return None;
+    }
+    let lower = query.to_ascii_lowercase();
+    let mut words = lower.split_ascii_whitespace();
+    let first = words.next()?;
+    let second = words.next().unwrap_or("");
+    let third = words.next();
+    if words.next().is_some() {
+        return None;
+    }
+    let (provider, verb) = match (first, second, third) {
+        ("codex", "resume", Some("--last")) => return Some(Action::ResumeCodexCli),
+        ("codex", "ide", None) | ("open", "codex", Some("ide")) => {
+            return Some(Action::OpenCodexIde)
+        }
+        ("new" | "open" | "resume" | "continue", provider, None | Some("cli")) => (provider, first),
+        (provider, "cli", verb) => (provider, verb.unwrap_or("")),
+        (provider, verb, None) => (provider, verb),
+        _ => return None,
+    };
+    match (provider, verb) {
+        ("codex", "" | "sidebar") => Some(Action::OpenCodexSessions),
+        ("codex", "new" | "open") => Some(Action::OpenCodexCli),
+        ("codex", "resume" | "--last") => Some(Action::ResumeCodexCli),
+        ("agy" | "antigravity", "" | "new" | "open") => Some(Action::OpenAgyCli),
+        ("agy" | "antigravity", "resume" | "continue" | "--continue") => Some(Action::ResumeAgyCli),
+        _ => None,
+    }
+}
+
 /// Run the query against all enabled sources, score, sort, and return up to
 /// `limit` entries. This function is deliberately pure with respect to history
 /// storage: callers supply the snapshot captured when their UI opened.
@@ -307,6 +342,7 @@ pub(crate) fn gather(
     let mut out: Vec<Entry> = Vec::new();
 
     if matches!(query.mode, PaletteMode::All | PaletteMode::Commands) {
+        let preferred = preferred_agent_action(&query.text);
         for (action, binding) in kbmap.all_bound_actions() {
             // Launch only from a search. Skim gives the shorter launch label a
             // one-point edge for "codex cli". Prefer browsing on near ties.
@@ -321,7 +357,7 @@ pub(crate) fn gather(
                 continue;
             }
             let label = action.name().to_string();
-            let entry = Entry {
+            let mut entry = Entry {
                 tier: 0,
                 score: if launch { -2 * FUZZY_SCORE_WEIGHT } else { 0 },
                 label,
@@ -352,7 +388,12 @@ pub(crate) fn gather(
                 search_extra: None,
                 accept: Accept::Action(action),
             };
-            push_if_match(&matcher, &query.text, entry, &mut out);
+            if preferred == Some(action) {
+                entry.score = i64::MAX;
+                out.push(entry);
+            } else {
+                push_if_match(&matcher, &query.text, entry, &mut out);
+            }
         }
     }
 
@@ -558,6 +599,61 @@ mod tests {
                 entries.first().map(|entry| &entry.accept),
                 Some(&Accept::Action(action))
             );
+        }
+    }
+
+    #[test]
+    fn agent_queries_prefer_the_requested_action_in_either_word_order() {
+        let defaults = KeybindingMap::from_defaults();
+        for (text, action) in [
+            ("new codex", Action::OpenCodexCli),
+            (">Codex  Open", Action::OpenCodexCli),
+            ("codex cli resume", Action::ResumeCodexCli),
+            ("codex resume --last", Action::ResumeCodexCli),
+            ("codex --last", Action::ResumeCodexCli),
+            ("agy resume", Action::ResumeAgyCli),
+            ("agy --continue", Action::ResumeAgyCli),
+            ("continue Antigravity", Action::ResumeAgyCli),
+            ("Open Antigravity CLI", Action::OpenAgyCli),
+            ("new agy", Action::OpenAgyCli),
+            ("codex cli", Action::OpenCodexSessions),
+            ("open codex ide", Action::OpenCodexIde),
+        ] {
+            let entries = gather(
+                &Query::parse(text, PaletteMode::All),
+                &defaults,
+                &[],
+                &[],
+                1,
+            );
+            assert_eq!(
+                entries.first().map(|e| &e.accept),
+                Some(&Accept::Action(action)),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_agent_queries_never_infer_arguments_or_override_other_sources() {
+        for text in [
+            "codex resume uuid",
+            "codex resume --last prompt",
+            "agy --continue extra",
+            "new\ncodex",
+            "codex\u{202e} ide",
+            "resume c",
+            "codex ide new",
+        ] {
+            assert_eq!(preferred_agent_action(text), None, "{text:?}");
+        }
+        let defaults = KeybindingMap::from_defaults();
+        for prefix in ["@", "?", ":"] {
+            let q = Query::parse(&format!("{prefix}new codex"), PaletteMode::All);
+            let entries = gather(&q, &defaults, &[], &[], 12);
+            assert!(!entries
+                .iter()
+                .any(|e| matches!(e.accept, Accept::Action(_))));
         }
     }
 
