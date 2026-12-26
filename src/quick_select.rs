@@ -162,24 +162,10 @@ impl QuickSelect {
                 // Preserve punctuation within visible artifacts. Generic word
                 // splitting would truncate a name at e.g. a full-width '('.
                 let prev = before[..before.len() - rest.len()].chars().next_back();
-                let (value, kind) =
-                    if let Some((uri, after)) = crate::artifact_uri::take(rest, prev) {
-                        rest = after;
-                        (uri, Some("Path"))
-                    } else if quote(first) {
-                        // A quoted path may contain spaces. A missing closing
-                        // quote cannot turn its leading fragment into a match.
-                        let body = &rest[first.len_utf8()..];
-                        let Some((token, after)) = body.split_once(first) else {
-                            break;
-                        };
-                        rest = after;
-                        (token, None)
-                    } else {
-                        let (token, after) = rest.split_at(word_end(rest));
-                        rest = after;
-                        (unquote(token), None)
-                    };
+                let Some((value, kind, after)) = next_token(rest, first, prev) else {
+                    break;
+                };
+                rest = after;
                 if value.is_empty() || value.len() > MAX_VALUE {
                     self.limited |= value.len() > MAX_VALUE;
                     continue;
@@ -296,6 +282,57 @@ fn quote(ch: char) -> bool {
     matches!(ch, '"' | '\'' | '\x60')
 }
 
+// A token that failed artifact validation must still consume its whole
+// wrapper. The classifier below rejects the full invalid URI, without
+// offering an apparent path from the middle of the destination.
+fn next_token(
+    text: &str,
+    first: char,
+    prev: Option<char>,
+) -> Option<(&str, Option<&'static str>, &str)> {
+    use crate::artifact_uri::{take, visible_uri, wrapped_body};
+    if let Some((uri, after)) = take(text, prev) {
+        return Some((uri, Some("Path"), after));
+    }
+    if let Some((left, right, body)) = wrapped_body(text, prev) {
+        let (target, after) = wrapped_target(body, left, right)?;
+        let target = crate::artifact_uri::markdown_destination(target);
+        if let Some(inner) = target.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+            let kind = (visible_uri(&body[1..], Some('<'), false) == Some(inner)).then_some("Path");
+            return Some((inner, kind, after));
+        }
+        return Some((target, None, after));
+    }
+    if quote(first) {
+        // An unterminated quote must not turn a prefix into a match.
+        let (token, after) = text[first.len_utf8()..].split_once(first)?;
+        return Some((token, None, after));
+    }
+    let (token, after) = text.split_at(word_end(text));
+    Some((unquote(token), None, after))
+}
+
+// Consume one complete destination, leaving any adjacent link for the
+// next iteration. Balanced parentheses and escaped delimiters are data.
+fn wrapped_target(body: &str, left: char, right: char) -> Option<(&str, &str)> {
+    let mut depth = 0;
+    let mut escaped = false;
+    for (i, c) in body.char_indices() {
+        if !escaped {
+            if c == right {
+                if depth == 0 {
+                    return Some((&body[..i], &body[i + c.len_utf8()..]));
+                }
+                depth -= 1;
+            } else if c == left {
+                depth += 1;
+            }
+        }
+        escaped = c == '\\' && !escaped;
+    }
+    None
+}
+
 /// Shell quoting is recognized at token boundaries. An apostrophe in
 /// "can't open" or in a filename must not swallow the rest of the line.
 fn word_end(text: &str) -> usize {
@@ -304,6 +341,18 @@ fn word_end(text: &str) -> usize {
     let mut path = false;
     let mut nested = Vec::new();
     for (offset, ch) in text.char_indices() {
+        // Only scan a potential label at an unescaped opening bracket.
+        // This keeps runs of escaped brackets linear in the input size.
+        if offset > 0
+            && !escaped
+            && matches!(ch, '[' | '(')
+            && (text[offset + 1..].starts_with(crate::artifact_uri::PREFIX)
+                || (!path
+                    && ch == '['
+                    && crate::artifact_uri::markdown_body(&text[offset..]).is_some()))
+        {
+            return offset;
+        }
         let in_word = ch == '\'' && !matches!(previous, '=' | ':' | '(' | '[' | '{' | ',');
         // After a directory separator, CJK brackets can be part of the
         // filename. Keep paired delimiters but stop at the outer prose wrapper.
@@ -332,9 +381,6 @@ fn word_end(text: &str) -> usize {
 /// query, anchor, balanced URL parentheses or IPv6 brackets are data.
 fn unquote(token: &str) -> &str {
     let mut value = token.trim_start_matches(['(', '{']);
-    if let Some((_, target)) = value.split_once("](") {
-        value = target;
-    }
     if let Some((key, rhs)) = value.split_once('=') {
         if key
             .bytes()
@@ -441,6 +487,41 @@ fn classify(value: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_links_are_separate_even_inside_prose_and_invalid_targets_are_atomic() {
+        let sample = "查看[报告](sandbox:/mnt/data/report v2.pdf \"下载报告\")或其他 [源码](./src/file name.rs#L1-L2)[索引](docs/info.md#L2) [link](sandbox:/mnt/data/bad%xx /tmp/real) ./safe sandbox:/mnt/data/a.pdf【sandbox:/mnt/data/b.pdf】 sandbox:/mnt/data/O'Brien.pdf [nested](./x(1)/a b.rs) [site](https://example.test/a_(b))";
+        let expected = [
+            "sandbox:/mnt/data/report v2.pdf",
+            "./src/file name.rs#L1-L2",
+            "docs/info.md#L2",
+            "./safe",
+            "sandbox:/mnt/data/a.pdf",
+            "sandbox:/mnt/data/b.pdf",
+            "sandbox:/mnt/data/O'Brien.pdf",
+            "./x(1)/a b.rs",
+            "https://example.test/a_(b)",
+        ];
+        let mut picker = QuickSelect::new();
+        picker.scan(sample);
+        assert_eq!(picker.copy_all().unwrap(), expected.join("\n"));
+    }
+
+    #[test]
+    fn wrappers_consume_invalid_artifacts_without_leaking_inner_paths() {
+        let sample = r"【sandbox:/mnt/data/bad%zz /tmp/false】 [docs](<./d/file one.md>) [artifact](<sandbox:/mnt/data/valid link.md>) ./src/file[1](2).rs [docs](https://docs.test/a 'help') 详见[节\[1\]](./section1.rs) ./ok";
+        let expected = [
+            "./d/file one.md",
+            "sandbox:/mnt/data/valid link.md",
+            "./src/file[1](2).rs",
+            "https://docs.test/a",
+            "./section1.rs",
+            "./ok",
+        ];
+        let mut picker = QuickSelect::new();
+        picker.scan(sample);
+        assert_eq!(picker.copy_all().unwrap(), expected.join("\n"));
+    }
 
     #[test]
     fn paths_keep_internal_brackets_and_bare_artifacts_stop_at_pipes() {

@@ -24,7 +24,10 @@ pub(crate) fn link_at(line: &str, char_index: usize) -> Option<&str> {
     }) {
         return None;
     }
-    let uri = visible_uri(&line[start..], prev)?;
+    let markdown = line[..start]
+        .strip_suffix("](")
+        .is_some_and(|label| label.contains('['));
+    let uri = visible_uri(&line[start..], prev, markdown)?;
     (hit < start + uri.len()).then_some(uri)
 }
 
@@ -144,6 +147,20 @@ mod tests {
             assert_eq!(link_at(&row, 1), Some(a));
             assert_eq!(link_at(&row, boundary), None);
             assert_eq!(link_at(&row, boundary + 1), Some(b));
+        }
+    }
+
+    #[test]
+    fn markdown_titles_do_not_extend_a_link_or_change_literal_quoted_filenames() {
+        let uri = "sandbox:/mnt/data/report v2.pdf";
+        for title in ["\"下载报告\"", "'50%'", "\"下载(1)\""] {
+            let row = format!("[报告]({uri} {title})");
+            assert_eq!(link_at(&row, 5), Some(uri));
+            assert_eq!(link_at(&row, 5 + uri.len() + 1), None);
+            let literal = format!("{uri} {title}");
+            if !title.contains('%') {
+                assert_eq!(link_at(&format!("({literal})"), 1), Some(literal.as_str()));
+            }
         }
     }
 
