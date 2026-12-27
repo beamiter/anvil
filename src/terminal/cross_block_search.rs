@@ -2099,17 +2099,24 @@ pub(super) fn toggle(
             let outcome = jump_outcome(view.navigate_to_search_hit(&hit, &pattern, options));
             match outcome {
                 JumpOutcome::Close => {
-                    // The surface has already scrolled and taken focus. A
-                    // highlight that cannot be set is not a reason to strand
-                    // this modal over it.
                     if !pattern.is_empty() && !view.is_unified() {
-                        view.focus_match_in_block(
+                        let highlighted = view.focus_match_in_block(
                             hit.block_id,
                             &pattern,
                             options,
                             hit.is_output,
                             hit.occurrence,
                         );
+                        // A filtered card may hide this line or leave several
+                        // possible origins for it. Keep the chosen row intact,
+                        // including during Shift+Enter review.
+                        if hit.is_output && !highlighted {
+                            status_label.set_text(
+                                "Highlight unavailable. Clear any output filter or refine the query.",
+                            );
+                            filter_entry.grab_focus();
+                            return JumpOutcome::KeepOpen;
+                        }
                     }
                 }
                 JumpOutcome::KeepOpen => status_label.set_text(jump_unavailable_status()),

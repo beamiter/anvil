@@ -184,6 +184,8 @@ jwm-remote terminal serve --apps anvil --allow-lan
 已完成的文本卡片用下划线标出当前匹配。Unified 会核对整段命令或输出，
 核对成功后直接显示选中的命中行，并高亮这一行的首个匹配。长输出超过核对预算、
 内容变化或原文已丢失时，仍可按保留情况跳到命令开头或查看快照。
+搜索会检查卡片的原始输出。若筛选隐藏了命中行，或同样的文字可能对应多行，
+面板会保留当前结果，便于清除输出筛选后重试。
 搜索框有文字时，`Home` 和 `End` 移动输入光标。输入查询并选中结果后，点 **Copy match**
 或按默认的 `Ctrl+Shift+C` 可复制完整命中行，包括预览中省略的文字。快捷键优先复制
 搜索框中选中的文字。命中行不做脱敏，分享前请检查。搜索尚未完成、命中行可能不完整
@@ -764,6 +766,9 @@ Completed text cards underline the current match. In Unified, Anvil verifies
 the entire command or output before showing the selected line and highlighting
 its first match. If the text changed, expired or exceeds the verification
 budget, Anvil uses the command heading or a retained snapshot when available.
+Search scans the original output even when a card has a filter. If the filter
+hides the matching row or leaves its identity ambiguous, the palette stays
+open on that result so you can clear the filter and try again.
 
 Cross-block search combines `Aa` (case sensitive), `.*` (regular expression),
 and `W` (Unicode whole word) controls. `Ctrl+I` / `Ctrl+R` / `Ctrl+W` toggle

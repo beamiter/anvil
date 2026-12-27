@@ -35,6 +35,7 @@ use jterm_core::kitty_keyboard::{
 use jterm_core::terminal_report::{classify_terminal_report, TerminalReport};
 #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
 use jterm_core::wheel::WheelAccumulator;
+use jterm_core::{cross_block_matches, prepared_search};
 #[cfg(all(anvil_shared_terminal, test))]
 use jterm_gtk_view::authenticated_boundaries::private_command_id as command_id_uses_shell_token;
 #[cfg(anvil_shared_terminal)]
@@ -54,7 +55,6 @@ mod codex_compact;
 mod codex_ide_ui;
 pub(crate) use codex_ide_ui::choose_project as open_codex_ide;
 mod command_row;
-mod cross_block_matches;
 mod cross_selection;
 #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
 mod ordered_reader;
@@ -76,7 +76,6 @@ mod onboarding;
 mod output_compare;
 mod paste_feedback;
 mod paste_order;
-mod prepared_search;
 mod resize_presentation;
 use resize_presentation::InlineResize;
 mod review;

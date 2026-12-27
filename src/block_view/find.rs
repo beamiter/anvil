@@ -1494,6 +1494,8 @@ fn pattern_search_hits_with_budget<'a>(
                 .as_ref()
                 .filter(|m| m.on_output == is_output)
                 .map_or((0, 0), |m| (m.next_line, m.occurrence));
+            let mut search =
+                super::cross_block_matches::OutputSearch::new(surface, re, options.whole_word);
             for (ln_idx, line) in super::cross_block_matches::lines_from(surface, start_line) {
                 if !must_advance && scan_budget.exhausted() {
                     return (
@@ -1508,16 +1510,21 @@ fn pattern_search_hits_with_budget<'a>(
                         }),
                     );
                 }
+                // A forced resume owes exactly one line. Keep lookahead
+                // inside this slice and only use it on output surfaces.
+                let probe_bytes = if is_output && !must_advance {
+                    scan_budget.remaining_bytes()
+                } else {
+                    0
+                };
                 must_advance = false;
                 scan_budget.consume_bytes(line.len());
                 let hit = if filters.one_per_block {
-                    // No later row in this record needs a match count. Avoid
-                    // enumerating thousands of matches on a single long line.
-                    super::cross_block_matches::line_matches(re, line, options.whole_word)
-                        .next()
-                        .map(|first| (super::cross_block_matches::snippet(line, first), 1))
+                    search
+                        .first_hit(line, probe_bytes)
+                        .map(|preview| (preview, 1))
                 } else {
-                    super::cross_block_matches::line_hit(re, line, options.whole_word)
+                    search.hit(line, probe_bytes)
                 };
                 if let Some((line_text, matches)) = hit {
                     // Only matching records need a title. Reuse the first
@@ -3464,13 +3471,36 @@ impl TermView {
             };
             let buffer = command.buffer();
             let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
-            let Some(hit) = super::cross_block_matches::activation(
-                &expression,
-                &text,
-                options.whole_word,
-                occurrence,
-                FIND_MATCH_LIMIT,
-            ) else {
+            let hit = if is_output {
+                // Recheck the original index after GTK access. Never hold a
+                // history borrow while selecting or painting the result.
+                let records = self.render_backend.records();
+                let Some(retained) = records
+                    .iter()
+                    .nth(block_index)
+                    .filter(|record| record.id() == block_id)
+                    .and_then(BackendRecordRef::output)
+                else {
+                    return false;
+                };
+                super::cross_block_matches::output_activation(
+                    &expression,
+                    retained,
+                    &text,
+                    options.whole_word,
+                    occurrence,
+                    FIND_MATCH_LIMIT,
+                )
+            } else {
+                super::cross_block_matches::activation(
+                    &expression,
+                    &text,
+                    options.whole_word,
+                    occurrence,
+                    FIND_MATCH_LIMIT,
+                )
+            };
+            let Some(hit) = hit else {
                 return false;
             };
             let cursor = self.find_state.borrow().document_cursor.clone();

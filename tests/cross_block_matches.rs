@@ -1,6 +1,5 @@
 //! Exercise the production scanner without a display or the VTE oracle.
-#[path = "../src/block_view/cross_block_matches.rs"]
-mod cross_block_matches;
+use jterm_core::{cross_block_matches, prepared_search};
 
 use cross_block_matches::activation;
 
@@ -30,10 +29,51 @@ fn dense_hits_respect_the_original_paint_budget_and_allow_later_jumps() {
     assert!(unpainted.highlights.is_empty());
 }
 
-#[path = "../src/block_view/prepared_search.rs"]
-mod prepared_search;
 use cross_block_matches::line_hit;
 use prepared_search::{PatternOptions, PreparedSearch};
+
+#[test]
+fn output_windows_match_individual_lines_at_every_kind_of_boundary() {
+    use cross_block_matches::{lines_from, OutputSearch};
+
+    let text = format!(
+        "{}Key ſuccess\r\n\n{}kEy KEY\n.[]+\\x\n{}\n𐐀\r\nend",
+        "x\n".repeat(2047),
+        "界🙂\r\n".repeat(637),
+        "Key".repeat(4096),
+    );
+    for (query, regex, whole_word) in [
+        ("key", false, false),
+        ("success", false, false),
+        ("𐐨", false, false),
+        (r".[]+\x", false, false),
+        ("🙂\r\n界", false, false),
+        ("key", false, true),
+        (r"\Akey|^$|end\z", true, false),
+        (r"(?i:key)|\b", true, true),
+        ("", true, false),
+    ] {
+        for case_sensitive in [true, false] {
+            let options = PatternOptions {
+                regex,
+                whole_word,
+                case_sensitive,
+            };
+            let mut prepared = PreparedSearch::default();
+            let re = prepared.prepare(query, options, 2 * 1024 * 1024).unwrap();
+            for (start, budget) in [(0, 4096), (5, 257), (2046, 8192), (2240, 1024)] {
+                let mut scan = OutputSearch::new(&text, re, whole_word);
+                for (index, line) in lines_from(&text, start) {
+                    assert_eq!(
+                        scan.hit(line, budget),
+                        line_hit(re, line, whole_word),
+                        "{query:?} {options:?} row {index}, resume {start}, remaining {budget}"
+                    );
+                }
+            }
+        }
+    }
+}
 
 fn whole_word(query: &str, regex: bool) -> prepared_search::CompiledPattern {
     PreparedSearch::default()
@@ -86,7 +126,7 @@ fn whole_word_respects_combining_marks_and_regex_syntax() {
     let re = whole_word("e", false);
     assert!(line_hit(&re, "e\u{301} e² e_ e号", true).is_none());
     let re = whole_word("(?x)foo | foobar # comment", true);
-    assert!(re.is_match("foobar"));
+    assert!(prepared_search::LinePattern::fast(&re).is_match("foobar"));
     let options = PatternOptions {
         regex: true,
         whole_word: true,
@@ -286,5 +326,31 @@ fn resuming_lines_matches_str_lines_across_split_scalars_and_crlf() {
                 rows.len()
             );
         }
+    }
+}
+
+#[test]
+fn dense_resume_seeks_the_exact_source_row_at_every_break() {
+    use cross_block_matches::lines_from;
+
+    // Include empty halves, UTF-8 scalars and CRLF split at a midpoint,
+    // then move the same bytes around without changing the total length.
+    let sparse = "x".repeat(2047);
+    let dense = "\n".repeat(4095);
+    let mixed = "甲\n\r\n🙂\n".repeat(127);
+    for text in [
+        format!("{sparse}🙂\n{dense}\r\n{mixed}tail\r"),
+        format!("{dense}\r\n{mixed}{sparse}🙂\ntail\r"),
+    ] {
+        for (index, expected) in text.lines().enumerate() {
+            let (row, actual) = lines_from(&text, index).next().unwrap();
+            assert_eq!((row, actual), (index, expected));
+            // Equal text alone cannot distinguish adjacent blank rows.
+            assert!(
+                std::ptr::eq(actual, expected),
+                "wrong offset for row {index}"
+            );
+        }
+        assert!(lines_from(&text, text.lines().count()).next().is_none());
     }
 }
