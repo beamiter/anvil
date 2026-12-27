@@ -139,6 +139,13 @@ jobs:
           dbus-run-session -- xvfb-run -a --server-args='-screen 0 1440x1100x24 -nolisten tcp' \
             env PYTHONPATH="$core/crates/jterm_gtk_view/tests" \
             /usr/bin/python3 -B scripts/test-workspace-focus-native.py target/release/anvil
+      - name: Compare retained runs from Block, Chat and Unified search
+        if: ${{ !cancelled() }}
+        run: |
+          core=$(python3 scripts/shared-core-path.py)
+          dbus-run-session -- xvfb-run -a --server-args='-screen 0 1440x1100x24 -nolisten tcp' \
+            env PYTHONPATH="$core/crates/jterm_gtk_view/tests" \
+            /usr/bin/python3 -B scripts/test-search-compare-native.py target/release/anvil
       - name: Verify native selection between completed and running terminal surfaces
         if: ${{ !cancelled() }}
         run: |
