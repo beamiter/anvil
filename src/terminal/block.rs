@@ -122,11 +122,12 @@ fn preview_session_export(
     content.set_margin_bottom(16);
     content.set_margin_start(16);
     content.set_margin_end(16);
+    let options = gtk::Box::new(gtk::Orientation::Vertical, 8);
     const FULL_HELP: &str =
         "Review up to 64 KiB before saving. Retained output may already be truncated or unavailable.";
     let explanation = gtk::Label::new(Some(FULL_HELP));
     explanation.set_wrap(true);
-    content.append(&explanation);
+    options.append(&explanation);
     let mode = gtk::DropDown::from_strings(&[
         "All completed records",
         "Block IDs",
@@ -135,15 +136,16 @@ fn preview_session_export(
         "Failed commands",
         &bookmark_label,
         "Exit codes",
+        "Command duration",
     ]);
     if visual_selection.is_some() {
         mode.set_selected(3);
     }
     mode.update_property(&[gtk::accessible::Property::Label("Export range")]);
-    content.append(&mode);
+    options.append(&mode);
     let hint = gtk::Label::new(None);
     hint.set_wrap(true);
-    content.append(&hint);
+    options.append(&hint);
     // GtkEntry silently truncates pasted text. Reserve one extra character
     // so even a syntactically valid prefix is rejected before capture.
     const ID_LIST_LIMIT: i32 = 25_000;
@@ -168,10 +170,19 @@ fn preview_session_export(
     exit_code.update_property(&[gtk::accessible::Property::Label(
         "Exit codes (0–255), e.g. 1,101,126-127",
     )]);
-    content.append(&ids);
-    content.append(&start);
-    content.append(&end);
-    content.append(&exit_code);
+    let duration = gtk::Entry::builder()
+        .placeholder_text("2s, 500ms..2s or ..1.5s")
+        .truncate_multiline(false)
+        .max_length((crate::duration_filter::DURATION_FILTER_LIMIT + 1) as i32)
+        .build();
+    duration.update_property(&[gtk::accessible::Property::Label(
+        "Command duration, e.g. 500ms..2s",
+    )]);
+    options.append(&ids);
+    options.append(&start);
+    options.append(&end);
+    options.append(&exit_code);
+    options.append(&duration);
     let summary = gtk::CheckButton::with_label("Command summary only");
     summary.set_tooltip_text(Some("Keep IDs, commands, capture flags and exit status. Leave out output, prompts and directory fields."));
     summary.connect_toggled(move |summary| {
@@ -181,10 +192,26 @@ fn preview_session_export(
             FULL_HELP
         });
     });
-    content.append(&summary);
+    options.append(&summary);
     let original =
         gtk::CheckButton::with_label("Export ORIGINAL text, including secrets and private paths");
-    content.append(&original);
+    if let Some(label) = original.last_child().and_downcast::<gtk::Label>() {
+        label.set_wrap(true);
+    }
+    options.append(&original);
+    // Let the range controls scroll on small displays without pushing
+    // warnings, validation errors or actions below the review window.
+    let viewport = gtk::Viewport::builder()
+        .scroll_to_focus(true)
+        .child(&options)
+        .build();
+    let settings = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .min_content_height(88)
+        .propagate_natural_height(true)
+        .child(&viewport)
+        .build();
+    content.append(&settings);
     let warning = gtk::Label::new(Some(crate::block_view::export_policy::WARNING));
     warning.set_wrap(true);
     content.append(&warning);
@@ -194,6 +221,7 @@ fn preview_session_export(
     // Show only the fields that constrain the selected range.
     let show_range = {
         let exit_code = exit_code.clone();
+        let duration = duration.clone();
         let (ids, start, end, status) = (ids.clone(), start.clone(), end.clone(), status.clone());
         move |mode: &gtk::DropDown| {
             let index = mode.selected();
@@ -201,6 +229,7 @@ fn preview_session_export(
             start.set_visible(index == 2);
             end.set_visible(index == 2);
             exit_code.set_visible(index == 6);
+            duration.set_visible(index == 7);
             hint.set_text(match index {
                 0 => "Include all completed records retained in this pane.",
                 1 => "Each ID must occur once and still be available.",
@@ -209,6 +238,7 @@ fn preview_session_export(
                 4 => "Include all retained failures in this pane, including repeats. Skip interruptions, suspended jobs and unknown results.",
                 5 => "Keep this pane’s bookmarks from when this window opened. Reopen Export to include later changes.",
                 6 => "Include all attempts matching any listed code or inclusive range. Skip background output and unknown results.",
+                7 => "Verified foreground durations only. Use 2s for at least two seconds or 500ms..2s for an inclusive range. Numbers alone mean milliseconds.",
                 _ => "Choose an export range.",
             });
             status.set_text("");
@@ -222,6 +252,7 @@ fn preview_session_export(
     text.set_wrap_mode(gtk::WrapMode::WordChar);
     let scroll = gtk::ScrolledWindow::builder()
         .vexpand(true)
+        .min_content_height(96)
         .child(&text)
         .build();
     content.append(&scroll);
@@ -237,10 +268,23 @@ fn preview_session_export(
         "Copy the complete redacted document to the system clipboard (Alt+C). Review for secrets first. No file is written.",
     ));
     let cancel = crate::immediate_button::with_label("Cancel (write nothing)");
-    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    // Stack the actions when the review is too narrow for both labels.
+    let actions = gtk::FlowBox::builder()
+        .min_children_per_line(1)
+        .max_children_per_line(2)
+        .selection_mode(gtk::SelectionMode::None)
+        .row_spacing(4)
+        .column_spacing(4)
+        .build();
     for button in [&copy, &save] {
         button.set_hexpand(true);
-        actions.append(button);
+        // Keep Tab on the buttons, skipping the unlabeled layout rows.
+        actions.append(
+            &gtk::FlowBoxChild::builder()
+                .focusable(false)
+                .child(button)
+                .build(),
+        );
     }
     content.append(&preview);
     content.append(&actions);
@@ -347,6 +391,7 @@ fn preview_session_export(
                 .map(|ids| ExportSelection::Bookmarked { ids })
                 .ok_or("More than 4096 bookmarks. Choose fewer blocks and reopen Export."),
             6 => ExportSelection::by_exit(&exit_code.text()),
+            7 => ExportSelection::by_duration(&duration.text()),
             _ => Err("Choose an export range."),
         };
         let selection = match selection {
@@ -389,6 +434,7 @@ fn preview_session_export(
         start.set_sensitive(false);
         end.set_sensitive(false);
         exit_code.set_sensitive(false);
+        duration.set_sensitive(false);
         summary.set_sensitive(false);
         original.set_sensitive(false);
         button.set_sensitive(false);
@@ -1578,14 +1624,20 @@ mod tests {
             }
         }
         fn children(window: &gtk::Window) -> Vec<gtk::Widget> {
-            let content = window.child().unwrap();
-            let mut result = Vec::new();
-            let mut current = content.first_child();
-            while let Some(widget) = current {
-                current = widget.next_sibling();
-                result.push(widget);
+            fn direct(parent: &gtk::Widget) -> impl Iterator<Item = gtk::Widget> {
+                std::iter::successors(parent.first_child(), gtk::prelude::WidgetExt::next_sibling)
             }
-            result
+            let content = window.child().unwrap();
+            let options = content
+                .first_child()
+                .and_downcast::<gtk::ScrolledWindow>()
+                .unwrap()
+                .child()
+                .and_downcast::<gtk::Viewport>()
+                .unwrap()
+                .child()
+                .unwrap();
+            direct(&options).chain(direct(&content).skip(1)).collect()
         }
         fn button(window: &gtk::Window, label: &str) -> gtk::Button {
             fn find(widget: &gtk::Widget, label: &str) -> Option<gtk::Button> {
@@ -1683,6 +1735,9 @@ mod tests {
         assert!(!stale_save.is_sensitive());
         let disabled_copy = button(&window, COPY_LABEL);
         assert!(!disabled_copy.is_sensitive());
+        for action in [&disabled_copy, &stale_save] {
+            assert!(!action.parent().unwrap().is_focusable());
+        }
         parent.clipboard().set_text("preserve");
         disabled_copy.emit_clicked();
         assert_eq!(clipboard().as_str(), "preserve");
@@ -1791,8 +1846,15 @@ mod tests {
         assert_eq!(files(), before);
 
         // Compare the visible preview to the exact owner-only file across
-        // ID, timestamp, failure, bookmark and exact exit ranges.
-        for (range, unfiltered) in [(1, false), (2, true), (4, false), (5, false), (6, false)] {
+        // ID, timestamp, failure, bookmark, exit and duration ranges.
+        for (range, unfiltered) in [
+            (1, false),
+            (2, true),
+            (4, false),
+            (5, false),
+            (6, false),
+            (7, false),
+        ] {
             wait(|| !PreviewPermit::is_running());
             let before_save = files();
             let window = open();
@@ -1836,6 +1898,36 @@ mod tests {
             assert_eq!(gtk::prelude::WidgetExt::is_visible(&entries[1]), range == 2);
             assert_eq!(gtk::prelude::WidgetExt::is_visible(&entries[2]), range == 2);
             assert_eq!(gtk::prelude::WidgetExt::is_visible(&entries[3]), range == 6);
+            assert_eq!(gtk::prelude::WidgetExt::is_visible(&entries[4]), range == 7);
+            if range == 7 {
+                let duration = &entries[4];
+                let prepare = button(&window, "Prepare redacted/original preview");
+                let overflow = format!(
+                    "{}1",
+                    "0".repeat(crate::duration_filter::DURATION_FILTER_LIMIT)
+                );
+                for input in ["", "1s..2", "1s\n0", &overflow, "1m"] {
+                    duration.set_text(input);
+                    prepare.emit_clicked();
+                    assert!(mode.is_sensitive() && prepare.is_sensitive());
+                    assert!(visible_preview(&window).is_empty());
+                    assert!(!button(&window, COPY_LABEL).is_sensitive());
+                    assert!(!button(&window, "Save reviewed export").is_sensitive());
+                    let expected = if input == "1m" {
+                        "No retained foreground commands"
+                    } else {
+                        crate::duration_filter::DURATION_FILTER_ERROR
+                    };
+                    assert!(children(&window)
+                        .into_iter()
+                        .filter_map(|w| w.downcast::<gtk::Label>().ok())
+                        .any(|label| label.text().contains(expected)));
+                }
+                duration.set_text("..0.1s");
+                window.set_default_size(340, 640);
+                wait(|| window.width() <= 340 && window.height() <= 640 && duration.is_mapped());
+                assert!(duration.grab_focus());
+            }
             if range == 6 {
                 let code = &entries[3];
                 let prepare = button(&window, "Prepare redacted/original preview");
@@ -1879,12 +1971,13 @@ mod tests {
                 .into_iter()
                 .filter_map(|w| w.downcast::<gtk::Label>().ok())
                 .any(|label| label.text().starts_with("1 record · ")));
-            if range == 6 {
-                assert!(!entries[3].is_sensitive());
+            if range == 6 || range == 7 {
+                let entry = &entries[if range == 6 { 3 } else { 4 }];
+                assert!(!entry.is_sensitive());
                 assert!(gtk::prelude::GtkWindowExt::focus(&window)
                     .is_some_and(|focus| focus.is::<gtk::TextView>()));
                 // Even a programmatic edit cannot retarget the reviewed report.
-                entries[3].set_text("0");
+                entry.set_text("0");
                 button(&window, COPY_LABEL).emit_clicked();
                 assert_eq!(clipboard().as_str(), preview);
                 assert!(children(&window)
@@ -1917,6 +2010,12 @@ mod tests {
                     serde_json::json!({"kind":"exit_code", "code":1})
                 );
             }
+            if range == 7 {
+                assert_eq!(
+                    json["export_metadata"]["selection"],
+                    serde_json::json!({"kind":"command_duration", "min_ms":null, "max_ms":100})
+                );
+            }
             if range == 4 || range == 5 {
                 let expected_kind = if range == 4 { "failed" } else { "bookmarked" };
                 assert_eq!(json["export_metadata"]["selection"]["kind"], expected_kind);
@@ -1937,6 +2036,19 @@ mod tests {
             let summary = option(&window, "Command summary only");
             assert!(!summary.is_active());
             summary.set_active(true);
+            let mode = children(&window)
+                .into_iter()
+                .find_map(|w| w.downcast::<gtk::DropDown>().ok())
+                .unwrap();
+            assert_eq!(mode.selected(), 0);
+            mode.set_selected(7);
+            let duration = children(&window)
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk::Entry>().ok())
+                .find(gtk::prelude::WidgetExt::is_visible)
+                .unwrap();
+            assert!(duration.text().is_empty());
+            duration.set_text("100ms..2s");
             original(&window).set_active(unfiltered);
             let prepare = button(&window, "Prepare redacted/original preview");
             wait(|| prepare.is_mapped());
@@ -1947,6 +2059,11 @@ mod tests {
             let preview = visible_preview(&window);
             let json: serde_json::Value = serde_json::from_str(&preview).unwrap();
             assert_eq!(json["export_metadata"]["content"], "command_summary");
+            assert_eq!(
+                json["export_metadata"]["selection"],
+                serde_json::json!({"kind":"command_duration"})
+            );
+            assert!(!duration.is_sensitive() && !preview.contains("duration_ms"));
             assert_eq!(json["records"][0]["exit_code"], 1);
             assert_eq!(json["records"][1]["cmd"], "echo second safe record");
             assert_eq!(preview.contains("fixture-native-command"), unfiltered);

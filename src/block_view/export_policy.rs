@@ -1,6 +1,9 @@
 //! Conservative export-only text filtering. Never changes persisted history.
 //! This is a heuristic, not a guarantee that all secrets can be detected.
-use crate::exit_code::ExitCodes;
+use crate::{
+    duration_filter::{DurationFilter, DURATION_FILTER_ERROR},
+    exit_code::ExitCodes,
+};
 use std::collections::HashSet;
 
 pub(super) const MAX_EXPORT_RECORDS: usize = 4096;
@@ -19,6 +22,11 @@ pub(crate) enum ExportSelection {
     ExitCodes {
         #[serde(serialize_with = "serialize_codes")]
         codes: ExitCodes,
+    },
+    /// Inclusive elapsed time in milliseconds. Null means unbounded.
+    CommandDuration {
+        #[serde(flatten)]
+        duration: DurationFilter,
     },
     /// IDs are frozen at dialog open. Keep large sets out of the review prefix.
     Bookmarked {
@@ -42,6 +50,12 @@ fn serialize_codes<S: serde::Serializer>(
 }
 
 impl ExportSelection {
+    pub(crate) fn by_duration(text: &str) -> Result<Self, &'static str> {
+        DurationFilter::parse(text)
+            .map(|duration| Self::CommandDuration { duration })
+            .ok_or(DURATION_FILTER_ERROR)
+    }
+
     pub(crate) fn by_exit(text: &str) -> Result<Self, &'static str> {
         let codes = ExitCodes::parse(text).ok_or(
             "Enter an exit code or list from 0 to 255 without spaces (e.g. 1,101,126-127, max 64 characters).",
@@ -238,6 +252,28 @@ mod tests {
         assert!(text.len() <= before);
         assert!(!text.contains("sk-"));
     }
+    #[test]
+    fn duration_selection_rejects_empty_and_reversed_bounds_and_preserves_open_ends() {
+        for input in ["", "..", "1s..999ms", "2s\n0", &"0".repeat(65)] {
+            assert_eq!(
+                ExportSelection::by_duration(input).unwrap_err(),
+                DURATION_FILTER_ERROR
+            );
+        }
+        for (input, min, max) in [
+            ("2s", Some(2000), None),
+            ("..1.5s", None, Some(1500)),
+            ("0..0", Some(0), Some(0)),
+        ] {
+            let selection = ExportSelection::by_duration(input).unwrap();
+            assert!(selection.validated_ids().unwrap().is_empty());
+            assert_eq!(
+                serde_json::to_value(selection).unwrap(),
+                serde_json::json!({"kind":"command_duration", "min_ms":min, "max_ms":max})
+            );
+        }
+    }
+
     #[test]
     fn range_is_inclusive_and_unknown_is_omitted() {
         assert!(in_time_range(10, 20, Some(10)) && in_time_range(10, 20, Some(20)));

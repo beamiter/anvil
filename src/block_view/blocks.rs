@@ -721,8 +721,7 @@ pub(crate) fn block_clipboard_text(cmd: &str, output: &str, output_only: bool) -
 #[derive(Clone, Default)]
 pub struct BlockFilters {
     pub exit_codes: Option<crate::exit_code::ExitCodes>,
-    pub min_duration_ms: Option<u64>,
-    pub max_duration_ms: Option<u64>,
+    pub duration: Option<crate::duration_filter::DurationFilter>,
     pub failed_only: bool,
     pub slow_only: bool,
     pub bookmarked_only: bool,

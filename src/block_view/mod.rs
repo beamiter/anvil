@@ -5270,13 +5270,16 @@ impl<'a> BackendRecordRef<'a> {
         }
     }
 
+    /// Search, badges and duration exports must agree on command timing.
+    /// Legacy records may contain a number without a trustworthy lifecycle.
     fn duration_ms(self) -> Option<u64> {
         if self.is_background() {
             return None;
         }
         match self {
-            Self::Block(record) => record.duration_ms,
-            Self::Metadata { record, .. } => record.duration_ms,
+            Self::Block(record) if record.timing_is_authoritative() => record.duration_ms,
+            Self::Metadata { record, .. } if record.timing_is_authoritative() => record.duration_ms,
+            _ => None,
         }
     }
 
@@ -31642,6 +31645,20 @@ started_at_ms=1700000000000;cmdline_url=echo%20stamped\x07",
             output_source: None,
             finished_document: None,
         }
+    }
+
+    #[test]
+    fn block_duration_ignores_untrusted_lifecycle_values_and_keeps_real_zero() {
+        let mut block = test_block(8, "true", Some(0));
+        block.duration_ms = Some(0);
+        let duration = |record: &BlockData| super::BackendRecordRef::Block(record).duration_ms();
+        assert_eq!(duration(&block), Some(0));
+        block.start_mark_seen = false;
+        assert_eq!(duration(&block), None);
+        block.completion_provenance = super::CompletionProvenance::JournalRecovered.into();
+        assert_eq!(duration(&block), Some(0));
+        block.cmd.clear();
+        assert_eq!(duration(&block), None);
     }
 
     fn block_with_height(height: i32) -> BlockData {

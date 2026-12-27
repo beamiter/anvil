@@ -320,6 +320,7 @@ enum SelectionMetadata {
         count: usize,
     },
     TimeRange,
+    CommandDuration,
     #[serde(untagged)]
     Range(ExportSelection),
 }
@@ -442,6 +443,9 @@ impl SessionExportSnapshot {
             ExportSelection::ExitCodes { codes } => {
                 record.exit_code().is_some_and(|code| codes.contains(code))
             }
+            ExportSelection::CommandDuration { duration } => {
+                record.duration_ms().is_some_and(|ms| duration.contains(ms))
+            }
             ExportSelection::Ids { .. } | ExportSelection::Bookmarked { .. } => {
                 selected_ids.contains(&record.id())
             }
@@ -481,6 +485,9 @@ impl SessionExportSnapshot {
                 }
                 ExportSelection::ExitCodes { .. } => return Err(io::Error::other(
                     "No retained commands matched these exit codes. Choose another code or range.",
+                )),
+                ExportSelection::CommandDuration { .. } => return Err(io::Error::other(
+                    "No retained foreground commands have a verified duration in this range. Choose another range.",
                 )),
                 _ => {}
             }
@@ -550,6 +557,9 @@ impl SessionExportSnapshot {
                 selection: match selection {
                     ExportSelection::Ids { ids } if summary => SelectionMetadata::Ids { count: ids.len() },
                     ExportSelection::TimeRange { .. } if summary => SelectionMetadata::TimeRange,
+                    // A tight range can disclose an exact duration. Keep
+                    // timing out of summaries, including filter endpoints.
+                    ExportSelection::CommandDuration { .. } if summary => SelectionMetadata::CommandDuration,
                     _ => SelectionMetadata::Range(selection.clone()),
                 },
                 privacy: ExportPrivacy::Redacted,
@@ -868,7 +878,8 @@ pub(crate) fn seed_preview_fixture(view: &TermView) {
     second.id = 9002;
     second.exit_code = Some(0);
     second.start_time_ms = Some(300);
-    second.end_time_ms = Some(400);
+    second.end_time_ms = Some(2_300);
+    second.duration_ms = Some(2_000);
     second.cmd = "echo second safe record".into();
     second.output = "SECOND_RECORD_MARKER".into();
     view.block_data.borrow_mut().extend([record, second]);
@@ -1128,6 +1139,112 @@ mod tests {
             store.borrow_mut().records.push_back(record);
             assert!(capture(code, ExportContent::Full).is_err());
         }
+    }
+
+    #[test]
+    fn duration_export_uses_only_verified_foreground_timings_and_hides_summary_bounds() {
+        use super::{ExportContent, ExportPrivacy, ExportSelection, SessionExportSnapshot};
+        use crate::block_view::CompletionProvenance;
+
+        let mut store = UnifiedZoneStore::new();
+        for (id, ms) in [
+            (9, Some(500)),
+            (2, Some(999)),
+            (3, Some(999)),
+            (4, Some(999)),
+            (5, None),
+            (6, Some(2001)),
+            (7, Some(499)),
+            (1, Some(2000)),
+            (8, Some(0)),
+        ] {
+            let mut record = metadata_record(id);
+            record.duration_ms = ms;
+            record.end_time_ms = ms.map(|value| value + 10);
+            match id {
+                1 => record.completion_provenance = CompletionProvenance::JournalRecovered,
+                2 => record.is_background = true,
+                3 => record.start_mark_seen = false,
+                4 => record.completion_provenance = CompletionProvenance::BoundaryInferred,
+                _ => {}
+            }
+            store.records.push_back(record);
+        }
+        let store = RefCell::new(store);
+        let records = BackendRecords::Metadata(store.borrow());
+        let before = records_json(&records);
+        let capture = |input, content| {
+            SessionExportSnapshot::capture_selected(
+                &records,
+                &ExportSelection::by_duration(input).unwrap(),
+                Some(content),
+            )
+        };
+        for content in [ExportContent::Full, ExportContent::CommandSummary] {
+            assert!(capture("999..999", content).is_err());
+            assert_eq!(capture("..0", content).unwrap().record_count(), 1);
+            assert_eq!(capture("2s", content).unwrap().record_count(), 2);
+            for format in [SessionExportFormat::Json, SessionExportFormat::Markdown] {
+                let prepared = capture("500ms..2s", content)
+                    .unwrap()
+                    .prepare(ExportPrivacy::Redacted, format)
+                    .unwrap();
+                let text = prepared.clipboard_text().unwrap();
+                assert!(text.contains("\"kind\": \"command_duration\""));
+                assert_eq!(text.contains("\"min_ms\": 500"), content.is_full());
+                assert_eq!(text.contains("\"max_ms\": 2000"), content.is_full());
+                if format == SessionExportFormat::Markdown {
+                    assert_eq!(text.contains("**Duration:**"), content.is_full());
+                    assert!(text.contains("Total blocks: 2"));
+                    continue;
+                }
+                let json: serde_json::Value = serde_json::from_str(text).unwrap();
+                assert_eq!(json["export_metadata"]["omitted_records"], 7);
+                assert_eq!(json["records"].as_array().unwrap().len(), 2);
+                assert_eq!(json["records"][0]["id"], 9);
+                assert_eq!(json["records"][1]["id"], 1);
+                if content.is_full() {
+                    assert_eq!(json["records"][1]["duration_ms"], 2000);
+                } else {
+                    assert_eq!(
+                        json["export_metadata"]["selection"],
+                        serde_json::json!({"kind":"command_duration"})
+                    );
+                    assert!(!text.contains("duration_ms") && !text.contains("time_ms"));
+                }
+            }
+        }
+        assert_eq!(records_json(&records), before);
+    }
+
+    #[test]
+    fn block_duration_export_does_not_infer_time_or_admit_background_output() {
+        use super::{ExportContent, ExportSelection, SessionExportSnapshot};
+        let block: crate::block_view::BlockData = serde_json::from_value(serde_json::json!({
+            "id": 1, "prompt":"", "cmd":"build", "output":"", "estimated_height":20, "line_count":1,
+            "completion_provenance":"shell_reported", "start_mark_seen":true,
+            "start_time_ms":100, "end_time_ms":600, "duration_ms":500
+        }))
+        .unwrap();
+        let mut background = block.clone();
+        background.cmd.clear();
+        let mut unknown = block.clone();
+        unknown.duration_ms = None;
+        let mut inferred = block.clone();
+        inferred.start_mark_seen = false;
+        let blocks = RefCell::new(std::collections::VecDeque::from([
+            background, unknown, inferred,
+        ]));
+        let capture = || {
+            SessionExportSnapshot::capture_selected(
+                &BackendRecords::Blocks(blocks.borrow()),
+                &ExportSelection::by_duration("0.5s..500").unwrap(),
+                Some(ExportContent::Full),
+            )
+        };
+        assert!(capture().is_err());
+        blocks.borrow_mut().push_back(block);
+        assert_eq!(capture().unwrap().record_count(), 1);
     }
 
     #[test]

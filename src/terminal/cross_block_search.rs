@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use crate::block_view::{CrossBlockHit, RecordNavigationResult, TermView};
 use crate::dialogs::{close_sheet, forward_opening_key};
+use crate::duration_filter::{DurationFilter, DURATION_FILTER_ERROR, DURATION_FILTER_LIMIT};
 use crate::exit_code::{ExitCodes, EXIT_FILTER_LIMIT};
 
 use super::record_snapshot;
@@ -41,6 +42,7 @@ struct Metadata {
     // Keep the bounded text, including an overflow character from a clipped
     // paste. Reopening a rejected filter must not silently widen the search.
     exit: String,
+    duration: String,
     failed_only: bool,
     slow_only: bool,
     bookmarked_only: bool,
@@ -57,6 +59,15 @@ fn exit_filter(text: &str) -> Result<Option<ExitCodes>, &'static str> {
     ExitCodes::parse(text).map(Some).ok_or(EXIT_ERROR)
 }
 
+fn duration_filter(text: &str) -> Result<Option<DurationFilter>, &'static str> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    DurationFilter::parse(text)
+        .map(Some)
+        .ok_or(DURATION_FILTER_ERROR)
+}
+
 impl Metadata {
     fn filters(&self, query: &str) -> Result<crate::block_view::BlockFilters, &'static str> {
         if let Some(error) = query_error(query) {
@@ -64,6 +75,7 @@ impl Metadata {
         }
         Ok(crate::block_view::BlockFilters {
             exit_codes: exit_filter(&self.exit)?,
+            duration: duration_filter(&self.duration)?,
             failed_only: self.failed_only,
             slow_only: self.slow_only,
             bookmarked_only: self.bookmarked_only,
@@ -886,16 +898,16 @@ pub(super) fn toggle(
     let (refresh_button, reset_button) = header_buttons();
     header_bar.pack_start(&refresh_button);
     header_bar.pack_start(&reset_button);
-    // The outcome and duration predicates existed already with no surface that
-    // could reach them, so "which failing build took over a second" was
-    // unanswerable with the data sitting right there.
     let failed_toggle = filter_toggle(
         "Failed",
         "Only genuinely failed blocks (not user-interrupted commands)",
     );
     let slow_toggle = filter_toggle(
         "Slow",
-        "Only blocks that ran at least as long as the slow-block threshold",
+        &format!(
+            "At least {} ms. Combines with the Duration range.",
+            crate::block_view::SLOW_BLOCK_THRESHOLD_MS
+        ),
     );
     let bookmarked_toggle = filter_toggle(
         "Bookmarked",
@@ -930,6 +942,23 @@ pub(super) fn toggle(
         ),
     ]);
     exit_entry.set_text(&remembered.metadata.exit);
+    let duration_label = gtk::Label::with_mnemonic("_Duration");
+    let duration_hint = "Duration (Alt+D). Try 2s for at least two seconds, 500ms..2s for an inclusive range, or ..1.5s for a maximum. Numbers default to milliseconds. Clear for any duration. Enter returns to search.";
+    let duration_entry = gtk::Entry::builder()
+        .width_chars(11)
+        .max_width_chars(14)
+        .max_length((DURATION_FILTER_LIMIT + 1) as i32)
+        .truncate_multiline(false)
+        .placeholder_text("500ms..2s")
+        .tooltip_text(duration_hint)
+        .build();
+    duration_label.set_mnemonic_widget(Some(&duration_entry));
+    duration_entry.update_property(&[
+        gtk::accessible::Property::Label("Duration"),
+        gtk::accessible::Property::Description(duration_hint),
+        gtk::accessible::Property::KeyShortcuts("Alt+D"),
+    ]);
+    duration_entry.set_text(&remembered.metadata.duration);
     case_toggle.set_active(remembered.options.case_sensitive);
     regex_toggle.set_active(remembered.options.regex);
     whole_word_toggle.set_active(remembered.options.whole_word);
@@ -962,9 +991,8 @@ pub(super) fn toggle(
         .vexpand(true)
         .child(&list_box)
         .build();
-    // Keep the title bar usable when the dialog is width-constrained. Matching
-    // and metadata intent have separate horizontally scrollable content rows
-    // instead of competing with the title and window controls.
+    // Keep outcome and duration controls together. Both rows can scroll
+    // horizontally so focusing a field still works on a narrow sheet.
     let matching_controls = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     matching_controls.set_margin_start(12);
     matching_controls.set_margin_end(12);
@@ -972,6 +1000,8 @@ pub(super) fn toggle(
     matching_controls.append(&case_toggle);
     matching_controls.append(&regex_toggle);
     matching_controls.append(&whole_word_toggle);
+    matching_controls.append(&bookmarked_toggle);
+    matching_controls.append(&background_toggle);
     let copy_button = crate::immediate_button::with_label("Copy match");
     copy_button.set_sensitive(false);
     copy_button.set_focus_on_click(false);
@@ -994,8 +1024,8 @@ pub(super) fn toggle(
     metadata_controls.append(&exit_label);
     metadata_controls.append(&exit_entry);
     metadata_controls.append(&slow_toggle);
-    metadata_controls.append(&bookmarked_toggle);
-    metadata_controls.append(&background_toggle);
+    metadata_controls.append(&duration_label);
+    metadata_controls.append(&duration_entry);
     let metadata_controls_scroll = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Automatic)
         .vscrollbar_policy(gtk::PolicyType::Never)
@@ -1081,12 +1111,14 @@ pub(super) fn toggle(
     }
     let read_metadata = {
         let exit_entry = exit_entry.clone();
+        let duration_entry = duration_entry.clone();
         let failed_toggle = failed_toggle.clone();
         let slow_toggle = slow_toggle.clone();
         let bookmarked_toggle = bookmarked_toggle.clone();
         let background_toggle = background_toggle.clone();
         move || Metadata {
             exit: exit_entry.text().to_string(),
+            duration: duration_entry.text().to_string(),
             failed_only: failed_toggle.is_active(),
             slow_only: slow_toggle.is_active(),
             bookmarked_only: bookmarked_toggle.is_active(),
@@ -1445,8 +1477,10 @@ pub(super) fn toggle(
         // Drop the old rows immediately. The rebuild already has its own debounce.
         let edited = invalidate.clone();
         filter_entry.connect_changed(move |_| edited());
-        let edited = invalidate.clone();
-        exit_entry.connect_changed(move |_| edited());
+        for entry in [&exit_entry, &duration_entry] {
+            let edited = invalidate.clone();
+            entry.connect_changed(move |_| edited());
+        }
         let filter_entry = filter_entry.clone();
         let option_changed = move || {
             invalidate();
@@ -1477,9 +1511,11 @@ pub(super) fn toggle(
         let bookmarked_toggle = bookmarked_toggle.clone();
         let background_toggle = background_toggle.clone();
         let exit_entry = exit_entry.clone();
+        let duration_entry = duration_entry.clone();
         reset_button.connect_clicked(move |_| {
             filter_entry.set_text("");
             exit_entry.set_text("");
+            duration_entry.set_text("");
             case_toggle.set_active(false);
             regex_toggle.set_active(false);
             whole_word_toggle.set_active(false);
@@ -1585,11 +1621,22 @@ pub(super) fn toggle(
     find_input.bind(&filter_entry);
     let exit_input = crate::find_input::FindInput::default();
     exit_input.bind(&exit_entry);
+    let duration_input = crate::find_input::FindInput::default();
+    duration_input.bind(&duration_entry);
     exit_entry.connect_activate({
         let filter_entry = filter_entry.clone();
         let exit_input = exit_input.clone();
         move |entry| {
             if !exit_input.composing() && exit_filter(entry.text().as_str()).is_ok() {
+                filter_entry.grab_focus();
+            }
+        }
+    });
+    duration_entry.connect_activate({
+        let filter_entry = filter_entry.clone();
+        let duration_input = duration_input.clone();
+        move |entry| {
+            if !duration_input.composing() && duration_filter(entry.text().as_str()).is_ok() {
                 filter_entry.grab_focus();
             }
         }
@@ -1612,6 +1659,7 @@ pub(super) fn toggle(
         let list_box = list_box.downgrade();
         let find_input = find_input.clone();
         let exit_input = exit_input.clone();
+        let duration_input = duration_input.clone();
         let results_current = results_current.clone();
         let scan_incomplete = scan_incomplete.clone();
         let hits = hits.clone();
@@ -1625,6 +1673,7 @@ pub(super) fn toggle(
                     .is_some_and(|dialog| dialog.is_mapped() && dialog.is_sensitive())
                 || find_input.resume_preedit()
                 || exit_input.resume_preedit()
+                || duration_input.resume_preedit()
             {
                 return;
             }
@@ -1772,7 +1821,7 @@ pub(super) fn toggle(
             if closing.get() {
                 return gtk::glib::Propagation::Stop;
             }
-            if find_input.composing() || exit_input.composing() {
+            if find_input.composing() || exit_input.composing() || duration_input.composing() {
                 return forward_opening_key(controller).into();
             }
             // A modal owns its shortcuts. Only the pane search binding
@@ -1791,13 +1840,21 @@ pub(super) fn toggle(
                 }
                 crate::WindowToggleKeyPress::Proceed => {}
             }
+            if matches!(key, Key::d | Key::D)
+                && state & gtk::accelerator_get_default_mod_mask() == ModifierType::ALT_MASK
+            {
+                duration_entry.grab_focus();
+                return gtk::glib::Propagation::Stop;
+            }
             let focus = filter_entry.root().and_then(|root| root.focus());
-            let editing_exit = focus
-                .as_ref()
-                .is_some_and(|widget| widget.is_ancestor(&exit_entry));
+            let editing_filter = [&exit_entry, &duration_entry].into_iter().find(|entry| {
+                focus
+                    .as_ref()
+                    .is_some_and(|widget| widget.is_ancestor(*entry))
+            });
             if is_match_copy_key(key, state, action) {
-                if editing_exit {
-                    if let Some(text) = exit_entry.delegate().and_downcast::<gtk::Text>() {
+                if let Some(entry) = editing_filter {
+                    if let Some(text) = entry.delegate().and_downcast::<gtk::Text>() {
                         text.emit_copy_clipboard();
                     }
                     return gtk::glib::Propagation::Stop;
@@ -1904,10 +1961,10 @@ pub(super) fn toggle(
                     return gtk::glib::Propagation::Stop;
                 }
             }
-            // The status field owns its caret and activation. Enter returns
+            // Each metadata field owns its caret and activation. Enter returns
             // to the query without jumping to a selected result.
-            if editing_exit {
-                return gtk::glib::Propagation::Proceed;
+            if editing_filter.is_some() {
+                return forward_opening_key(controller).into();
             }
             let confirmation_focused =
                 focus_confirms_result(focus.as_ref(), &filter_entry, &list_box);
@@ -2405,10 +2462,14 @@ mod tests {
         wait("latest command result", || copy.is_sensitive());
         assert!(query.is_focus());
         assert!(crate::block_view::organism_settings_test_pty_bytes(&view).is_empty());
-        let exit_field = |dialog: &adw::Dialog| {
-            find(dialog.upcast_ref(), &|widget| widget.is::<gtk::Entry>())
-                .and_downcast::<gtk::Entry>()
-                .unwrap()
+        let field = |dialog: &adw::Dialog, placeholder: &str| {
+            find(dialog.upcast_ref(), &|widget| {
+                widget
+                    .downcast_ref::<gtk::Entry>()
+                    .is_some_and(|entry| entry.placeholder_text().as_deref() == Some(placeholder))
+            })
+            .and_downcast::<gtk::Entry>()
+            .unwrap()
         };
         let has_status = |expected: &str| {
             find(dialog.upcast_ref(), &|widget| {
@@ -2418,7 +2479,7 @@ mod tests {
             })
             .is_some()
         };
-        let exit = exit_field(&dialog);
+        let exit = field(&dialog, "Any");
         let editor = exit.delegate().and_downcast::<gtk::Text>().unwrap();
         assert!(exit.grab_focus());
         exit.set_text("1");
@@ -2472,6 +2533,62 @@ mod tests {
             query.is_focus() && copy.is_sensitive()
         });
         assert_eq!(exit.text(), "0,126-127");
+        let duration = field(&dialog, "500ms..2s");
+        let duration_text = duration.delegate().and_downcast::<gtk::Text>().unwrap();
+        send("alt+d");
+        wait("Duration shortcut", || duration_text.is_focus());
+        // The successful echo took exactly two seconds. Its old hit must
+        // disappear synchronously when the upper bound excludes it.
+        duration.set_text("..1999ms");
+        assert!(!copy.is_sensitive());
+        assert!(selected_result(dialog.upcast_ref()).is_none());
+        copy.emit_clicked();
+        assert_eq!(copied(), overlong);
+        wait("duration excludes echo", || has_status("No matches."));
+        duration.set_text("2s..2s");
+        wait("inclusive duration and exit", || copy.is_sensitive());
+        assert!(duration_text.is_focus());
+        duration_text.emit_by_name::<()>("preedit-changed", &[&"zhong"]);
+        copy.emit_clicked();
+        assert_eq!(copied(), overlong);
+        duration_text.emit_by_name::<()>("preedit-changed", &[&""]);
+        duration.set_position(2);
+        send("Home");
+        wait("native Duration caret", || duration.position() == 0);
+        duration.select_region(0, 2);
+        send("ctrl+shift+c");
+        wait("Duration selection copy", || copied() == "2s");
+        let pasted = format!("{}1ms", "0".repeat(super::DURATION_FILTER_LIMIT));
+        clipboard.set_text(&pasted);
+        duration.select_region(0, -1);
+        duration_text.emit_paste_clipboard();
+        wait("invalid pasted Duration", || {
+            duration.text_length() as usize == super::DURATION_FILTER_LIMIT + 1
+                && has_status(super::DURATION_FILTER_ERROR)
+        });
+        assert!(!copy.is_sensitive());
+        assert!(selected_result(dialog.upcast_ref()).is_none());
+        send("F5");
+        wait("invalid Duration after refresh", || {
+            query.is_focus() && has_status(super::DURATION_FILTER_ERROR)
+        });
+        copy.emit_clicked();
+        assert_eq!(copied(), pasted);
+        send("ctrl+shift+u");
+        wait("reset clears all three fields", || {
+            duration.text().is_empty() && exit.text().is_empty() && query.text().is_empty()
+        });
+        query.set_text("echo");
+        exit.set_text("0,126-127");
+        assert!(duration.grab_focus());
+        duration.set_text("500ms..2s");
+        send("Return");
+        wait("Duration returns to query without a jump", || {
+            query.is_focus() && copy.is_sensitive()
+        });
+        assert_eq!(query.text(), "echo");
+        drop(duration_text);
+        drop(duration);
         assert!(crate::block_view::organism_settings_test_pty_bytes(&view).is_empty());
         drop(editor);
         drop(exit);
@@ -2488,8 +2605,9 @@ mod tests {
         });
         assert_eq!(memory.borrow().query, "echo");
         assert_eq!(memory.borrow().metadata.exit, "0,126-127");
+        assert_eq!(memory.borrow().metadata.duration, "500ms..2s");
         copy.emit_clicked();
-        assert_eq!(copied(), overlong);
+        assert_eq!(copied(), pasted);
         drop(copy);
         let early = open().downgrade();
         assert!(std::process::Command::new("xdotool")
@@ -2505,7 +2623,8 @@ mod tests {
         });
         assert_eq!(memory.borrow().query, "echo");
         let dialog = open();
-        assert_eq!(exit_field(&dialog).text(), "0,126-127");
+        assert_eq!(field(&dialog, "Any").text(), "0,126-127");
+        assert_eq!(field(&dialog, "500ms..2s").text(), "500ms..2s");
         let second = dialog.downgrade();
         // Host destruction can skip the closed signal. Retire the poll and
         // the debounced initial scan even if the new sheet never draws.
@@ -3008,6 +3127,50 @@ mod tests {
     }
 
     #[test]
+    fn duration_ranges_compose_with_slow_and_exit_and_clear_independently() {
+        let mut metadata = super::Metadata {
+            exit: "0,101".to_owned(),
+            slow_only: true,
+            ..Default::default()
+        };
+        for (text, inside, outside) in [
+            ("2s", 2_000, 1_999),
+            ("500ms..2s", 500, 2_001),
+            ("..1.5s", 1_500, 1_501),
+            ("1分钟..", 60_000, 59_999),
+            ("125..125", 125, 124),
+        ] {
+            metadata.duration = text.to_owned();
+            for query in ["", "echo"] {
+                let filters = metadata.filters(query).unwrap();
+                let range = filters.duration.unwrap();
+                assert!(range.contains(inside) && !range.contains(outside));
+                assert_eq!(filters.exit_codes, super::ExitCodes::parse("0,101"));
+                assert!(filters.slow_only);
+                assert_eq!(
+                    filters.slow_threshold_ms,
+                    crate::block_view::SLOW_BLOCK_THRESHOLD_MS
+                );
+            }
+        }
+        metadata.duration.clear();
+        let cleared = metadata.filters("").unwrap();
+        assert!(cleared.duration.is_none() && cleared.slow_only);
+        assert_eq!(cleared.exit_codes, super::ExitCodes::parse("0,101"));
+        for text in ["..", "2s..1s", "1s\n2", "1s..2s..3s", "foo"] {
+            metadata.duration = text.to_owned();
+            assert_eq!(
+                metadata.filters("").err(),
+                Some(super::DURATION_FILTER_ERROR)
+            );
+            assert_eq!(
+                metadata.filters("echo").err(),
+                Some(super::DURATION_FILTER_ERROR)
+            );
+        }
+    }
+
+    #[test]
     fn cross_block_search_memory_is_bounded_and_keeps_all_filters() {
         let options = CrossBlockSearchOptions {
             case_sensitive: true,
@@ -3020,6 +3183,7 @@ mod tests {
             CrossBlockSearchScope::Output,
             super::Metadata {
                 exit: "130".to_owned(),
+                duration: "..1.5s".to_owned(),
                 failed_only: true,
                 slow_only: true,
                 bookmarked_only: true,
@@ -3030,6 +3194,7 @@ mod tests {
         assert_eq!(remembered.options, options);
         assert_eq!(remembered.scope, CrossBlockSearchScope::Output);
         assert_eq!(remembered.metadata.exit, "130");
+        assert_eq!(remembered.metadata.duration, "..1.5s");
         assert!(remembered.metadata.failed_only);
         assert!(remembered.metadata.slow_only);
         assert!(remembered.metadata.bookmarked_only);
@@ -3041,6 +3206,7 @@ mod tests {
             CrossBlockSearchScope::Command,
             super::Metadata {
                 exit: "0001".to_owned(),
+                duration: "0".repeat(super::DURATION_FILTER_LIMIT + 1),
                 failed_only: true,
                 slow_only: false,
                 bookmarked_only: true,
@@ -3051,6 +3217,10 @@ mod tests {
         assert_eq!(oversized.options, options);
         assert_eq!(oversized.scope, CrossBlockSearchScope::Command);
         assert!(oversized.metadata.filters("").is_err());
+        assert_eq!(
+            oversized.metadata.duration.len(),
+            super::DURATION_FILTER_LIMIT + 1
+        );
         assert!(oversized.metadata.failed_only);
         assert!(!oversized.metadata.slow_only);
         assert!(oversized.metadata.bookmarked_only);

@@ -1144,27 +1144,16 @@ fn command_preview(command: &str) -> String {
 }
 
 fn duration_matches(duration: Option<u64>, filters: &BlockFilters) -> bool {
-    let needs_duration =
-        filters.min_duration_ms.is_some() || filters.max_duration_ms.is_some() || filters.slow_only;
-    if !needs_duration {
-        return true;
-    }
-    let Some(duration) = duration else {
-        return false;
+    let Some(ms) = duration else {
+        return filters.duration.is_none() && !filters.slow_only;
     };
-    if filters.min_duration_ms.is_some_and(|min| duration < min) {
-        return false;
-    }
-    if filters.max_duration_ms.is_some_and(|max| duration > max) {
-        return false;
-    }
-    !filters.slow_only || duration >= filters.slow_threshold_ms
+    filters.duration.is_none_or(|range| range.contains(ms))
+        && (!filters.slow_only || ms >= filters.slow_threshold_ms)
 }
 
 fn has_command_lifecycle_filters(filters: &BlockFilters) -> bool {
     filters.exit_codes.is_some()
-        || filters.min_duration_ms.is_some()
-        || filters.max_duration_ms.is_some()
+        || filters.duration.is_some()
         || filters.failed_only
         || filters.slow_only
 }
@@ -4883,14 +4872,69 @@ mod tests {
     #[test]
     fn duration_boundaries_are_inclusive() {
         let filters = BlockFilters {
-            min_duration_ms: Some(500),
-            max_duration_ms: Some(1_500),
+            duration: crate::duration_filter::DurationFilter::parse("500ms..1.5s"),
             ..Default::default()
         };
         assert!(duration_matches(Some(500), &filters));
         assert!(duration_matches(Some(1_500), &filters));
         assert!(!duration_matches(Some(499), &filters));
         assert!(!duration_matches(Some(1_501), &filters));
+    }
+
+    #[test]
+    fn duration_filters_use_authoritative_timing_before_the_result_limit() {
+        use super::super::CompletionProvenance;
+        let make = |id, provenance, started, duration| {
+            let mut item = metadata_record(id, "needle".to_owned(), Some(7));
+            item.completion_provenance = provenance;
+            item.start_mark_seen = started;
+            item.duration_ms = duration;
+            item
+        };
+        let records = [
+            make(1, CompletionProvenance::BoundaryInferred, true, Some(1_250)),
+            make(2, CompletionProvenance::ShellReported, false, Some(1_250)),
+            make(3, CompletionProvenance::ShellReported, true, None),
+            make(4, CompletionProvenance::ShellReported, true, Some(999)),
+            make(
+                5,
+                CompletionProvenance::JournalRecovered,
+                false,
+                Some(1_500),
+            ),
+            make(6, CompletionProvenance::ShellReported, true, Some(1_000)),
+        ];
+        let retained = || {
+            records.iter().map(|record| BackendRecordRef::Metadata {
+                record,
+                snapshot: None,
+            })
+        };
+        let filters = BlockFilters {
+            duration: crate::duration_filter::DurationFilter::parse("..1.5s"),
+            slow_only: true,
+            slow_threshold_ms: 1_000,
+            exit_codes: crate::exit_code::ExitCodes::parse("7"),
+            ..Default::default()
+        };
+        assert_eq!(matching_record_ids(retained(), "needle", &filters), [5, 6]);
+        let hits = metadata_filter_hits(retained(), CrossBlockSearchScope::Command, 1, &filters);
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].block_id, hits[0].duration_ms), (5, Some(1_500)));
+        let unfiltered = metadata_filter_hits(
+            retained(),
+            CrossBlockSearchScope::Command,
+            6,
+            &BlockFilters::default(),
+        );
+        assert_eq!(unfiltered.len(), 6);
+        assert!(unfiltered[..3].iter().all(|hit| hit.duration_ms.is_none()));
+        let zero = BlockFilters {
+            duration: crate::duration_filter::DurationFilter::parse("..0"),
+            ..Default::default()
+        };
+        assert!(!duration_matches(None, &zero));
+        assert!(duration_matches(Some(0), &zero));
     }
 
     #[test]
@@ -4964,8 +5008,7 @@ mod tests {
             ..Default::default()
         };
         let bounded_background = BlockFilters {
-            min_duration_ms: Some(1),
-            max_duration_ms: Some(3_000),
+            duration: crate::duration_filter::DurationFilter::parse("1..3s"),
             background_only: true,
             ..Default::default()
         };

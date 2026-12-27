@@ -59,6 +59,7 @@ mod context_menu;
 mod desktop_sessions;
 mod diagnostics;
 mod dialogs;
+mod duration_filter;
 mod enter_ownership;
 mod exit_code;
 mod file_drop;

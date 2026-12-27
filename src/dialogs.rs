@@ -57,7 +57,10 @@ pub(crate) fn forward_opening_key(controller: &gtk::EventControllerKey) -> bool 
     };
     if focus.is_mapped()
         || !focus.is_ancestor(&dialog)
-        || focus.ancestor(gtk::SearchEntry::static_type()).is_none()
+        // Alt+D can move focus from the search bar to a metadata entry
+        // while the rest of the cross-block sheet is still opening.
+        || (focus.ancestor(gtk::SearchEntry::static_type()).is_none()
+            && focus.ancestor(gtk::Entry::static_type()).is_none())
     {
         return false;
     }
