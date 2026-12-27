@@ -38,8 +38,11 @@ def run(binary, root, mode):
     history = root / 'history.jsonl'
     successful = 'echo successful-review-marker'
     interrupted = 'echo interrupted-review-marker'
+    other_case = 'echo successful-Review-marker'
+    # The retry succeeded. Its earlier interruption must not match exit 130.
+    runs = [(successful, 130), (recalled, 1), (successful, 0), (other_case, 0), (interrupted, 130)]
     history.write_text(''.join(json.dumps({'command': command, 'exit_code': code}) + '\n'
-                               for command, code in [(recalled, 1), (successful, 0), (interrupted, 130)]))
+                               for command, code in runs))
     history.chmod(0o600)
     config = root / 'anvil.toml'
     config.write_text(
@@ -147,12 +150,12 @@ def run(binary, root, mode):
             assert not (root / 'first.input').exists()
             print('Anvil captured opening search text and kept caret navigation in the query.')
 
-        def palette_entry():
+        def palette_entry(prefix='Search everything'):
             return next((node for node in application_nodes(pid)
                          if node.get_role() == Atspi.Role.ENTRY
                          and node.get_state_set().contains(Atspi.StateType.FOCUSED)
                          and node.get_text_iface() is not None
-                         and node.get_attributes().get('placeholder-text', '').startswith('Search everything')), None)
+                         and node.get_attributes().get('placeholder-text', '').startswith(prefix)), None)
 
         wait_for('command center advertises the configured F9 chord',
                  lambda: any(node.get_name() == 'F9' and node.get_role() == Atspi.Role.LABEL
@@ -190,9 +193,42 @@ def run(binary, root, mode):
             subprocess.run(['xclip', '-selection', 'clipboard', '-i'], input=text.encode(),
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=5)
 
+        commands = {command for command, _ in runs}
+
+        def visible_commands():
+            # Read the positive and negative cases in one pass over the native tree.
+            return {name for node in application_nodes(pid)
+                    if (name := node.get_name()) in commands
+                    and node.get_state_set().contains(Atspi.StateType.SHOWING)}
+
+        def check_exit_history():
+            # The fuzzy letters "rvw" match all four commands, including the retry.
+            xdotool('type', '--clearmodifiers', '@exit:130 rvw')
+            wait_for('the latest interrupted command is the only exit 130 match',
+                     lambda: visible_commands() == {interrupted})
+            xdotool('key', '--clearmodifiers', 'ctrl+shift+c')
+            wait_for('copying an exact exit match keeps the command out of the terminal',
+                     lambda: subprocess.check_output(['xclip', '-selection', 'clipboard', '-o'],
+                                                     timeout=5) == interrupted.encode())
+
+            # Race the delayed search update. Neither action may use the old row.
+            clipboard('invalid exit marker')
+            xdotool('key', '--clearmodifiers', 'ctrl+a')
+            xdotool('type', '--clearmodifiers', '--delay', '0', '@exit:1300')
+            xdotool('key', '--clearmodifiers', 'ctrl+shift+c', 'Return')
+            wait_for('a fourth digit invalidates the exit code and retires the match',
+                     lambda: showing('Enter an exit code from 0 to 255, for example @exit:101')
+                     and not showing(interrupted) and accessible_text(palette_entry()) == '@exit:1300')
+            assert subprocess.check_output(['xclip', '-selection', 'clipboard', '-o'],
+                                           timeout=5) == b'invalid exit marker'
+            assert not (root / 'first.input').exists()
+
         def check_history_reload(expected, forbidden, updated_config):
             xdotool('key', '--clearmodifiers', 'F9')
             wait_for('palette opened before history reload', palette_entry)
+            if expected == recalled:
+                check_exit_history()
+                xdotool('key', '--clearmodifiers', 'ctrl+a')
             xdotool('type', '--clearmodifiers', '@!')
             wait_for('current history state ' + expected, lambda: showing(expected))
             assert not any(showing(value) for value in forbidden)
@@ -219,10 +255,11 @@ def run(binary, root, mode):
                      lambda: not palette_entry() and screen('first', Atspi.StateType.FOCUSED))
             assert not (root / 'first.input').exists()
             if expected == recalled:
-                assert recalled not in accessible_text(screen('first', Atspi.StateType.FOCUSED))
+                transcript = accessible_text(screen('first', Atspi.StateType.FOCUSED))
+                assert recalled not in transcript and interrupted not in transcript
                 print('Anvil copied the history command without closing the palette or typing into the PTY.')
 
-        check_history_reload(recalled, [alternate, successful, interrupted],
+        check_history_reload(recalled, [alternate, successful, other_case, interrupted],
                              original_config.replace('command_history_enabled = true', 'command_history_enabled = false'))
         check_history_reload('No failed commands in saved history', [recalled, alternate],
                              original_config.replace(str(history), str(alternate_path)))
@@ -446,11 +483,16 @@ def run(binary, root, mode):
         wait_for('cancelling History keeps Agent Tasks visible',
                  lambda: not showing(recalled) and not screen('first'))
         xdotool('key', '--clearmodifiers', 'ctrl+shift+h')
-        wait_for('retained commands after reopening History',
-                 lambda: showing(recalled) and showing(successful) and showing(interrupted))
+        wait_for('focused History editor and retained commands after reopening',
+                 lambda: palette_entry('Search history') and visible_commands() == commands)
+        # History accepts the implicit prefix. The second success differs only by case.
+        xdotool('type', '--clearmodifiers', 'exit:0 =review-marker')
+        wait_for('exit 0 and literal text find the successful retry',
+                 lambda: visible_commands() == {successful})
+        xdotool('key', '--clearmodifiers', 'ctrl+a')
         xdotool('type', '--clearmodifiers', '@!review')
         wait_for('only the failed command survives filtering',
-                 lambda: showing(recalled) and not showing(successful) and not showing(interrupted))
+                 lambda: visible_commands() == {recalled})
         xdotool('key', '--clearmodifiers', 'ctrl+a')
         xdotool('type', '--clearmodifiers', '@!=Review-marker')
         wait_for('literal failed history is case sensitive',
@@ -459,7 +501,7 @@ def run(binary, root, mode):
         xdotool('key', '--clearmodifiers', 'ctrl+a')
         xdotool('type', '--clearmodifiers', '@!=review-marker')
         wait_for('the exact text matches only a saved failure',
-                 lambda: showing(recalled) and not showing(successful) and not showing(interrupted))
+                 lambda: visible_commands() == {recalled})
         xdotool('key', '--clearmodifiers', 'Return')
         wait_for('history recall reveals and focuses the original terminal',
                  lambda: screen('first', Atspi.StateType.FOCUSED) and not showing(recalled))

@@ -352,7 +352,7 @@ impl Component for PaletteModel {
                     gtk::SearchEntry {
                         set_hexpand: true,
                         set_margin_all: 12,
-                        set_tooltip_text: Some("@ searches history. @! lists commands whose latest saved run failed. For case-sensitive command text, try @=git status in all history or @!=git status in failures."),
+                        set_tooltip_text: Some("@ searches history. @! finds saved failures. @exit:101 filters by the latest saved exit code. Try @=git status, @!=git status or @exit:101 =cargo test for case-sensitive command text."),
                         connect_search_changed[sender, generation = model.opening.active.clone()] => move |_| {
                             if let Some(generation) = generation.get() {
                                 sender.input(PaletteMsg::Search(generation));
@@ -970,6 +970,11 @@ impl PaletteModel {
                     "No failed commands in saved history"
                 }
                 PaletteMode::FailedHistory => "No matching failed commands in saved history",
+                PaletteMode::InvalidExitHistory => "Enter an exit code from 0 to 255, for example @exit:101",
+                PaletteMode::ExitHistory { literal: true, .. } if query.text.is_empty() => {
+                    "Enter case-sensitive command text after ="
+                }
+                PaletteMode::ExitHistory { .. } => "No matching commands with this exit code in saved history",
                 _ => {
                     "No matches — try > commands, @ history, @! failures, @= exact text, @!= exact text in failures, : workflows, or ? AI"
                 }
@@ -1096,7 +1101,10 @@ fn title(mode: PaletteMode) -> &'static str {
     match mode {
         PaletteMode::All => "Palette",
         PaletteMode::Commands => "Command Palette",
-        PaletteMode::History | PaletteMode::LiteralHistory => "History",
+        PaletteMode::History
+        | PaletteMode::LiteralHistory
+        | PaletteMode::ExitHistory { .. }
+        | PaletteMode::InvalidExitHistory => "History",
         PaletteMode::FailedHistory | PaletteMode::LiteralFailedHistory => "Failed commands",
         PaletteMode::Ai => "Ask AI",
         PaletteMode::Workflows => "Workflows",
@@ -1121,11 +1129,14 @@ fn placeholder(mode: PaletteMode) -> &'static str {
         PaletteMode::All => "Search everything…  (> commands, @ history, : workflows, ? AI)",
         PaletteMode::Commands => "Search commands…  (@ history, : workflows, ? AI)",
         PaletteMode::History => {
-            "Search history…  (@! failures, @= exact text, @!= exact text in failures)"
+            "Search history…  (@! failures, @= exact text, @exit:101 exit code)"
         }
         PaletteMode::LiteralHistory => "Find exact text in commands…",
         PaletteMode::FailedHistory => "Search failed commands in saved history…",
         PaletteMode::LiteralFailedHistory => "Find exact text in failed commands…",
+        PaletteMode::ExitHistory { .. } | PaletteMode::InvalidExitHistory => {
+            "Filter saved commands by exit code…"
+        }
         PaletteMode::Ai => "Describe what you want…",
         PaletteMode::Workflows => "Search workflows…  (> commands, @ history)",
     }
@@ -1331,7 +1342,18 @@ mod tests {
     fn filter_limit_checks_raw_bytes_before_parsing_any_palette_mode() {
         use super::*;
 
-        for prefix in ["", ">", ":", "?", "@", "@!", "@=", "@!="] {
+        for prefix in [
+            "",
+            ">",
+            ":",
+            "?",
+            "@",
+            "@!",
+            "@=",
+            "@!=",
+            "@exit:0 ",
+            "@退出码：101 =",
+        ] {
             let raw = format!(
                 "{prefix}{}界",
                 " ".repeat(MAX_FILTER_BYTES - prefix.len() - "界".len())
@@ -1640,6 +1662,30 @@ mod tests {
         });
         assert_eq!(clipboard(), long);
         assert_eq!(outputs.borrow().len(), 2);
+        filter.set_text("@退出码：0 =cargo check");
+        wait(&|| {
+            list.selected_row()
+                .and_downcast::<adw::ActionRow>()
+                .is_some_and(|row| {
+                    row.title() == "cargo check"
+                        && row.subtitle().is_some_and(|s| s.contains("exit 0"))
+                })
+                && list.row_at_index(1).is_none()
+        });
+        // While the delayed search signal is pending, invalid input cannot
+        // use the selected zero-status row or a clipped three-digit prefix.
+        filter.set_text("@exit:1010");
+        assert!(press(Key::C, copy_mods));
+        assert!(press(Key::Return, Mods::empty()));
+        wait(&|| {
+            let widgets = palette.widgets();
+            widgets.empty_state.is_visible()
+                && widgets.empty_state.label().contains("0 to 255")
+                && !copy.is_visible()
+                && list.selected_row().is_none()
+        });
+        assert_eq!(clipboard(), long);
+        assert_eq!(outputs.borrow().len(), 2);
         parent.clipboard().set_text("before literal failure");
         filter.set_text("@!=--完整");
         wait(&|| {
@@ -1678,7 +1724,7 @@ mod tests {
         wait(&|| palette.widget().parent().is_none());
         assert_eq!(clipboard(), long);
         assert_eq!(outputs.borrow().len(), 2);
-        open_failures(44, "@!cargo");
+        open_failures(44, "@exit:101 =cargo");
         let stale = list.selected_row().unwrap();
         palette.emit(PaletteMsg::HistoryPathChanged);
         assert!(press(Key::c, copy_mods));
@@ -1955,6 +2001,13 @@ mod tests {
         assert!(!history_affects_rows("agy", PaletteMode::Commands, 0, 3));
         assert!(history_affects_rows("@ agy", PaletteMode::Commands, 0, 3));
         assert!(history_affects_rows("@!cargo", PaletteMode::Commands, 0, 3));
+        assert!(history_affects_rows("@exit:0", PaletteMode::All, 0, 3));
+        assert!(history_affects_rows(
+            "退出码：130",
+            PaletteMode::History,
+            0,
+            3
+        ));
         assert!(history_affects_rows(
             "@!=cargo test",
             PaletteMode::Workflows,
@@ -1982,6 +2035,11 @@ mod tests {
         assert!(!query_uses_workflows("@ history", PaletteMode::All));
         assert!(!query_uses_workflows("@=:deploy", PaletteMode::Workflows));
         assert!(!query_uses_workflows("@!:deploy", PaletteMode::Workflows));
+        assert!(!query_uses_workflows(
+            "@exit:1 :deploy",
+            PaletteMode::Workflows
+        ));
+        assert!(!query_uses_workflows("@exit:", PaletteMode::All));
         assert!(!query_uses_workflows("@!=:deploy", PaletteMode::Workflows));
         assert!(!query_uses_workflows("> commands", PaletteMode::Workflows));
         assert!(!query_uses_workflows("? request", PaletteMode::All));
