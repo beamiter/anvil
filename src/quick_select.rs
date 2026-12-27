@@ -21,7 +21,7 @@ pub(crate) struct Item {
     pub value: Arc<str>,
     search: String,
     origin: Origin,
-    // Filename offsets and source lines are derived together on the first
+    // Path offsets and source lines are derived together on the first
     // file filter and reused across edits to the same frozen snapshot.
     file: Option<FileParts>,
 }
@@ -67,6 +67,7 @@ enum FilterError {
     Phrase,
     Extension,
     Filename,
+    Directory,
     Line,
 }
 
@@ -161,8 +162,19 @@ impl LineGroup {
 // Inspect only the lowercased search key. Never rewrite what gets copied.
 #[derive(Default)]
 struct FileParts {
+    // Skip the scheme, authority or Windows root. The last separator
+    // before the filename is included, even when the path ends there.
+    dir_start: usize,
     name: std::ops::Range<usize>,
     lines: Option<LineRange>,
+}
+
+impl FileParts {
+    fn directory_matches(&self, value: &str, kind: &str, pattern: &ComponentPattern<'_>) -> bool {
+        value[self.dir_start..self.name.start]
+            .split(|c| c == '/' || (kind == "Path" && c == '\\'))
+            .any(|part| !matches!(part, "." | "..") && pattern.matches(part))
+    }
 }
 
 fn file_parts(kind: &str, value: &str) -> FileParts {
@@ -170,17 +182,25 @@ fn file_parts(kind: &str, value: &str) -> FileParts {
         // Only a complete fragment on a nonempty filename can supply a
         // location. Ports and numbers inside a query are not diagnostics.
         let (path, fragment) = value.split_once('#').unwrap_or((value, ""));
-        let path = if kind == "URL" {
+        let (path, dir_start) = if kind == "URL" {
             let path = path.split_once('?').map_or(path, |(path, _)| path);
-            if !path
+            let Some((_, tail)) = path
                 .split_once("://")
-                .is_some_and(|(_, rest)| rest.contains('/'))
-            {
+                .and_then(|(_, rest)| rest.split_once('/'))
+            else {
                 return FileParts::default();
-            }
-            path
+            };
+            // A file URL may also have a drive root, e.g. file:///C:/.
+            let tail = if path.starts_with("file://")
+                && matches!(tail.as_bytes(), [b'a'..=b'z', b':', b'/', ..])
+            {
+                &tail[3..]
+            } else {
+                tail
+            };
+            (path, path.len() - tail.len())
         } else {
-            path
+            (path, "sandbox:".len())
         };
         let start = path.rfind('/').map_or(0, |slash| slash + 1);
         let lines = fragment
@@ -188,6 +208,7 @@ fn file_parts(kind: &str, value: &str) -> FileParts {
             .filter(|_| start < path.len())
             .and_then(|range| LineRange::parse(range, "-l"));
         return FileParts {
+            dir_start,
             name: start..path.len(),
             lines,
         };
@@ -197,8 +218,17 @@ fn file_parts(kind: &str, value: &str) -> FileParts {
     }
     let leaf = value.rsplit(['/', '\\']).next().unwrap_or_default();
     let start = value.len() - leaf.len();
+    let dir_start = if let Some(unc) = value.strip_prefix(r"\\") {
+        unc.split_once('\\')
+            .map_or(start, |(_, tail)| value.len() - tail.len())
+    } else if windows_path(value) {
+        3 // Drive letter, colon and separator.
+    } else {
+        0
+    };
     let (name, lines) = local_file_parts(leaf);
     FileParts {
+        dir_start,
         name: start..start + name.len(),
         lines,
     }
@@ -238,29 +268,50 @@ fn local_file_parts(mut leaf: &str) -> (&str, Option<LineRange>) {
     (leaf, line.map(LineRange::single))
 }
 
-// Anchor both ends before consuming the middle fragments from left to
-// right. '*' is the only metacharacter. No regex or backtracking is needed.
-fn filename_matches(leaf: &str, pattern: &str) -> bool {
-    if leaf.is_empty() {
-        return false;
+// Split once per query term, never once per directory in a deep path.
+// A missing suffix means an exact match, an empty one means a trailing '*'.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct ComponentPattern<'a> {
+    prefix: &'a str,
+    suffix: Option<&'a str>,
+    middle: Vec<&'a str>,
+    exclude: bool,
+}
+
+impl<'a> ComponentPattern<'a> {
+    fn new(pattern: &'a str, exclude: bool) -> Self {
+        let mut parts = pattern.split('*');
+        Self {
+            prefix: parts.next().unwrap_or_default(),
+            suffix: parts.next_back(),
+            middle: parts.filter(|part| !part.is_empty()).collect(),
+            exclude,
+        }
     }
-    let Some((prefix, rest)) = pattern.split_once('*') else {
-        return leaf == pattern;
-    };
-    let (middle, suffix) = rest.rsplit_once('*').unwrap_or(("", rest));
-    let Some(mut text) = leaf
-        .strip_prefix(prefix)
-        .and_then(|s| s.strip_suffix(suffix))
-    else {
-        return false;
-    };
-    for fragment in middle.split('*').filter(|part| !part.is_empty()) {
-        let Some((_, after)) = text.split_once(fragment) else {
+
+    // Anchor both ends before consuming the middle fragments from left to
+    // right. '*' is the only metacharacter. No regex or backtracking is needed.
+    fn matches(&self, part: &str) -> bool {
+        if part.is_empty() {
+            return false;
+        }
+        let Some(suffix) = self.suffix else {
+            return part == self.prefix;
+        };
+        let Some(mut text) = part
+            .strip_prefix(self.prefix)
+            .and_then(|s| s.strip_suffix(suffix))
+        else {
             return false;
         };
-        text = after;
+        for &fragment in &self.middle {
+            let Some((_, after)) = text.split_once(fragment) else {
+                return false;
+            };
+            text = after;
+        }
+        true
     }
-    true
 }
 
 // Both standalone phrases and name:"two words" consume one entire term.
@@ -485,6 +536,7 @@ impl QuickSelect {
         let mut phrases = Vec::new();
         let mut extensions = Vec::new();
         let mut names = Vec::new();
+        let mut directories = Vec::new();
         let mut lines = Vec::new();
         let mut rest = query.trim_start();
         while let Some(first) = rest.chars().next() {
@@ -509,11 +561,16 @@ impl QuickSelect {
                 words.push(token);
                 continue;
             };
-            if matches!(field, "name" | "文件名") {
+            let component = match field {
+                "name" | "文件名" => Some((&mut names, FilterError::Filename)),
+                "dir" | "目录" => Some((&mut directories, FilterError::Directory)),
+                _ => None,
+            };
+            if let Some((patterns, error)) = component {
                 let pattern = if list.starts_with(['"', '“', '「', '『']) {
                     let Some((pattern, tail)) = quoted_term(&input[token.len() - list.len()..])
                     else {
-                        self.error = Some(FilterError::Filename);
+                        self.error = Some(error);
                         return;
                     };
                     rest = tail;
@@ -524,10 +581,10 @@ impl QuickSelect {
                 if pattern.is_empty()
                     || pattern.contains(['/', '\\', '?', '"', '“', '”', '「', '」', '『', '』'])
                 {
-                    self.error = Some(FilterError::Filename);
+                    self.error = Some(error);
                     return;
                 }
-                names.push((pattern, exclude));
+                patterns.push(ComponentPattern::new(pattern, exclude));
                 continue;
             }
             if matches!(field, "line" | "行号") {
@@ -571,6 +628,10 @@ impl QuickSelect {
         words.dedup();
         phrases.sort_unstable();
         phrases.dedup();
+        names.sort_unstable();
+        names.dedup();
+        directories.sort_unstable();
+        directories.dedup();
         self.visible
             .extend(self.items.iter_mut().enumerate().filter_map(|(id, item)| {
                 if origins & item.origin as u8 == 0
@@ -582,7 +643,11 @@ impl QuickSelect {
                 // The search key starts with the ASCII category and a space.
                 // Quoted terms match only text that would reach the clipboard.
                 let value = &item.search[item.kind.len() + 1..];
-                if !extensions.is_empty() || !names.is_empty() || !lines.is_empty() {
+                if !extensions.is_empty()
+                    || !names.is_empty()
+                    || !lines.is_empty()
+                    || !directories.is_empty()
+                {
                     let file = item
                         .file
                         .get_or_insert_with(|| file_parts(item.kind, value));
@@ -591,7 +656,10 @@ impl QuickSelect {
                         || !extensions.iter().all(|group| group.matches(leaf))
                         || names
                             .iter()
-                            .any(|&(pattern, exclude)| filename_matches(leaf, pattern) == exclude)
+                            .any(|pattern| pattern.matches(leaf) == pattern.exclude)
+                        || directories.iter().any(|pattern| {
+                            file.directory_matches(value, item.kind, pattern) == pattern.exclude
+                        })
                     {
                         return None;
                     }
@@ -615,6 +683,7 @@ impl QuickSelect {
             FilterError::Unavailable => Some("Snapshot unavailable"),
             FilterError::Line => Some("Invalid line"),
             FilterError::Filename => Some("Invalid filename"),
+            FilterError::Directory => Some("Invalid directory"),
             FilterError::Type => Some("Invalid type"),
             FilterError::Source => Some("Invalid source"),
             FilterError::Phrase => Some("Invalid phrase"),
@@ -630,6 +699,9 @@ impl QuickSelect {
             FilterError::Line => Some("Try line:7,12-20 or -行号：8-10"),
             FilterError::Filename => {
                 Some("Try name:main.rs or -文件名：*.test.* · Only * is a wildcard")
+            }
+            FilterError::Directory => {
+                Some("Try dir:src or -目录：test* · Match one directory name at any depth")
             }
             FilterError::Type => Some("Try type:path,url or -类型：地址、哈希"),
             FilterError::Source => Some("Try source:grid, source:history or -来源：历史"),
@@ -1662,6 +1734,103 @@ mod tests {
         let values: Vec<String> = serde_json::from_str(&encoded).unwrap();
         assert_eq!(values.len(), MAX_ITEMS);
         assert_eq!(values.join("\n"), picker.copy_all().unwrap());
+    }
+
+    #[test]
+    fn directory_patterns_match_whole_components_and_keep_original_locations() {
+        let mut picker = QuickSelect::new();
+        let values = [
+            "src/ui/Main.RS:7:2",
+            "./src/generated/x.rs",
+            "./mysrc/main.rs",
+            r"C:\My Files\SRC\Main.cs(7,3)",
+            r"\\server\share\src\main.cpp",
+            "https://主机/项目/src/Main.rs?x=3#L7",
+            "sandbox:/mnt/data/年度/表格.csv#L8",
+            "./İş/README.md",
+            "./src/",
+            "./dir:src",
+            "tests/src/lib.rs:42",
+        ];
+        for value in &values[..10] {
+            picker.scan(&format!("“{value}”"));
+        }
+        picker.scan_archive(values[10], std::iter::empty());
+        assert_eq!(picker.copy_all(), Some(values.join("\n")));
+        for (query, ids) in [
+            ("DIR:src", &[0, 1, 3, 4, 5, 8, 10][..]),
+            ("dir:src ext:rs -dir:generated", &[0, 5, 10]),
+            ("目录：src 文件名：main.* 行号：7", &[0, 3, 5]),
+            ("dir:src -目录：t* source:history", &[]),
+            ("dir:test* 来源：历史 line:42", &[10]),
+            ("dir:t**s*t* 目录：t*s*t* -dir:src", &[]),
+            ("dir:src -dir:src", &[]),
+            ("目录：“my files” dir:s*c", &[3]),
+            (r#"dir:"My *" -dir:share"#, &[3]),
+            ("dir:share", &[4]),
+            ("dir:项目 type:url", &[5]),
+            ("dir:年* dir:data", &[6]),
+            ("dir:i\u{307}ş", &[7]),
+            ("dir:s*ui", &[]),
+            ("dir:src -name:*", &[8]),
+            ("「dir:src」", &[9]),
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.filter_error(), None, "{query}");
+            let hits: Vec<_> = ids.iter().map(|&id| values[id]).collect();
+            assert_eq!(
+                picker.copy_json(),
+                (!hits.is_empty()).then(|| serde_json::to_string(&hits).unwrap()),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn directory_filters_skip_authorities_roots_queries_and_filenames() {
+        let mut picker = QuickSelect::new();
+        picker.scan(concat!(
+            "https://src https://src/main.rs https://site?x=/src/a.rs file:///C:/main.rs ",
+            "https://site/main.rs?x=/src/file https://site/README#src/file ",
+            r"C:\main.rs C:/main.rs \\src\share ./src ../main.rs /main.rs ",
+            "README.md#L7 127.0.0.1 deadbeef"
+        ));
+        assert_eq!(picker.len(), 15);
+        let all = picker.copy_all().unwrap();
+        for query in ["dir:*", "dir:src", "dir:c:", "dir:.", "dir:.."] {
+            picker.filter(query);
+            assert_eq!(picker.copy_all(), None, "{query}");
+            picker.filter(&format!("-{query}"));
+            assert_eq!(picker.copy_all().as_deref(), Some(all.as_str()), "{query}");
+        }
+    }
+
+    #[test]
+    fn invalid_directory_patterns_block_copy_until_corrected() {
+        let mut picker = QuickSelect::new();
+        picker.scan("src/main.rs tests/main.rs");
+        for query in [
+            "dir:",
+            "-目录：『  』",
+            "dir:src/ui",
+            r"-dir:src\ui",
+            "dir:?",
+            "dir:「src」x",
+            "name:main.rs -目录：“测试",
+            "type:url type:path dir:bad”",
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.filter_error(), Some("Invalid directory"), "{query}");
+            assert!(picker.filter_hint().unwrap().contains("dir:"));
+            assert_eq!(picker.copy_row(0), None);
+            assert_eq!(picker.copy_at(0), None);
+            assert_eq!(picker.copy_all(), None);
+            assert_eq!(picker.copy_json(), None);
+        }
+        picker.filter("-dir:src");
+        assert_eq!(picker.filter_error(), None);
+        assert_eq!(picker.copy_row(0), None);
+        assert_eq!(picker.copy_at(0).as_deref(), Some("tests/main.rs"));
     }
 
     #[test]

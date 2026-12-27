@@ -519,12 +519,21 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     body.set_margin_end(14);
     body.set_margin_bottom(12);
     let query = gtk::Entry::builder()
-        .placeholder_text("Filter, e.g. ext:rs line:7-20")
+        .placeholder_text("Filter, e.g. dir:src ext:rs")
         .max_length(2048)
         .build();
     query.set_icon_from_icon_name(
         gtk::EntryIconPosition::Primary,
         Some("system-search-symbolic"),
+    );
+    query.set_icon_tooltip_text(
+        gtk::EntryIconPosition::Primary,
+        Some(
+            "Combine filters with spaces\n\
+              dir:src ext:rs -dir:generated\n\
+              type:path name:main.* line:7-20\n\
+              source:history 目录：“我的项目”",
+        ),
     );
     query.set_icon_from_icon_name(
         gtk::EntryIconPosition::Secondary,

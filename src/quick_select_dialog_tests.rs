@@ -49,6 +49,9 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     app.register(None::<&gtk::gio::Cancellable>).unwrap();
     let window = adw::ApplicationWindow::builder()
         .application(&app)
+        // Allow the 320px resize even on libadwaita versions that give
+        // windows without an explicit minimum a 360px default.
+        .width_request(300)
         .default_width(850)
         .default_height(610)
         .build();
@@ -150,7 +153,7 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     assert_visible(48);
     window.set_default_size(320, 410);
     wait_for("compact dialog", || {
-        window.width() <= 340 && copy.width() > 0
+        window.width() <= 340 && dialog.current_breakpoint().is_some() && copy.width() > 0
     });
     assert_visible(48);
     for widget in [query.upcast_ref::<gtk::Widget>(), copy.upcast_ref()] {
@@ -170,6 +173,13 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
         assert!(value.layout().index_to_pos(offset as i32).width() > 0);
     }
 
+    query.set_text("-dir:");
+    assert!(!copy.is_sensitive());
+    press(Key::Return, ModifierType::SHIFT_MASK);
+    assert!(owns_keyboard(&window));
+    query.set_text("目录：中文* -dir:row");
+    assert!(copy.is_sensitive());
+    assert_visible(40);
     query.set_text("中");
     press(Key::Down, ModifierType::empty());
     assert_visible(41);
