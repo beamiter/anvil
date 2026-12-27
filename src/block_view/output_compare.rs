@@ -267,6 +267,7 @@ impl ChangeNavigation {
 #[derive(Debug)]
 struct CapturedRecord {
     heading: String,
+    duration_ms: Option<u64>,
     output: String,
     ansi: bool,
     truncated: bool,
@@ -293,11 +294,44 @@ fn start_label(start: Option<u64>) -> String {
         .unwrap_or_else(|| "Unavailable".into())
 }
 
+// Keep the millisecond precision of the export. Rounding each run to the
+// card badge's precision could make a real difference look inconsistent.
+fn duration_label(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else {
+        format!("{}.{:03}s", ms / 1_000, ms % 1_000)
+    }
+}
+
+fn comparison_context(before: &CapturedRecord, after: &CapturedRecord) -> String {
+    // Keep the comparison above potentially long command and folder names
+    // in the scrollable metadata, separate from the copyable edit excerpts.
+    let timing = match (before.duration_ms, after.duration_ms) {
+        (Some(old), Some(new)) => {
+            let change = match new.cmp(&old) {
+                std::cmp::Ordering::Less => format!("{} shorter", duration_label(old - new)),
+                std::cmp::Ordering::Greater => format!("{} longer", duration_label(new - old)),
+                std::cmp::Ordering::Equal => "unchanged".to_string(),
+            };
+            format!(
+                "Duration: {} → {} ({change})\n\n",
+                duration_label(old),
+                duration_label(new)
+            )
+        }
+        (Some(ms), None) => format!("Before duration: {}\n\n", duration_label(ms)),
+        (None, Some(ms)) => format!("After duration: {}\n\n", duration_label(ms)),
+        (None, None) => String::new(),
+    };
+    format!("{timing}{}\n\n{}", before.heading, after.heading)
+}
+
 fn capture_record(
     record: BackendRecordRef<'_>,
     role: &str,
 ) -> Result<CapturedRecord, &'static str> {
-    let (id, command, cwd, exit, start, source, output, ansi, capture_limited) = match record {
+    let (id, command, cwd, exit, timing, source, output, ansi, capture_limited) = match record {
         BackendRecordRef::Block(record) => {
             if record.is_background() {
                 return Err(
@@ -311,8 +345,7 @@ fn capture_record(
                 record.exit_code,
                 record
                     .timing_is_authoritative()
-                    .then_some(record.start_time_ms)
-                    .flatten(),
+                    .then_some((record.start_time_ms, record.duration_ms)),
                 if record.command_truncated {
                     "Command text shortened"
                 } else if record.command_exact {
@@ -339,8 +372,7 @@ fn capture_record(
                 record.exit_code,
                 record
                     .timing_is_authoritative()
-                    .then_some(record.start_time_ms)
-                    .flatten(),
+                    .then_some((record.start_time_ms, record.duration_ms)),
                 match record.command_source {
                     super::CommandTextSource::ShellReported => "Shell-reported command",
                     super::CommandTextSource::ScreenAfterTruncation => "Command text shortened",
@@ -352,6 +384,7 @@ fn capture_record(
             )
         }
     };
+    let (start, duration_ms) = timing.unwrap_or_default();
     let (output, source_limited) = bounded_prefix(output, MAX_SOURCE_BYTES);
     let exit = exit.map_or_else(|| "Unavailable".to_string(), |code| code.to_string());
     let command_note = if command.len() > MAX_METADATA_BYTES {
@@ -370,6 +403,7 @@ fn capture_record(
             "{role} · Block #{id}\nStarted: {}\nCommand{command_note}: {}\nFolder{cwd_note}: {}\nExit: {exit} · {source}",
             start_label(start), metadata(command), metadata(cwd),
         ),
+        duration_ms,
         output: output.to_string(),
         ansi,
         truncated: capture_limited || source_limited,
@@ -484,7 +518,7 @@ pub(super) fn show<'a>(
     ));
     compact.add_setter(&copy, "label", Some(&"Copy report".to_value()));
     dialog.add_breakpoint(compact);
-    let context = gtk::Label::new(Some(&format!("{}\n\n{}", before.heading, after.heading)));
+    let context = gtk::Label::new(Some(&comparison_context(&before, &after)));
     context.set_wrap(true);
     context.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     context.set_xalign(0.0);
@@ -682,6 +716,44 @@ mod tests {
         .unwrap()
     }
 
+    fn timed_record(id: u64, output: &str, ms: u64) -> super::super::BlockData {
+        let mut data = record(id, "build", output);
+        data.completion_provenance = super::super::CompletionProvenanceWire::ShellReported;
+        data.start_mark_seen = true;
+        data.duration_ms = Some(ms);
+        data
+    }
+
+    #[test]
+    fn comparison_uses_exact_durations_without_trusting_inferred_timing() {
+        let mut old = timed_record(30, "", 1_249);
+        let mut new = timed_record(2, "", 1_250);
+        let context = |old: &super::super::BlockData, new: &super::super::BlockData| {
+            let [before, after] = capture_pair(
+                [old, new].into_iter().map(BackendRecordRef::Block),
+                &HashSet::from([2, 30]),
+            )
+            .unwrap();
+            comparison_context(&before, &after)
+        };
+        assert!(context(&old, &new).starts_with("Duration: 1.249s → 1.250s (1ms longer)"));
+        new.duration_ms = old.duration_ms;
+        assert!(context(&old, &new).starts_with("Duration: 1.249s → 1.249s (unchanged)"));
+        old.duration_ms = Some(u64::MAX);
+        new.duration_ms = Some(0);
+        assert!(context(&old, &new).starts_with(
+            "Duration: 18446744073709551.615s → 0ms (18446744073709551.615s shorter)"
+        ));
+        old.start_mark_seen = false;
+        assert!(context(&old, &new).starts_with("After duration: 0ms\n\nBefore · Block #30"));
+        old.completion_provenance = super::super::CompletionProvenanceWire::JournalRecovered;
+        old.duration_ms = Some(25);
+        new.completion_provenance = super::super::CompletionProvenanceWire::BoundaryInferred;
+        assert!(context(&old, &new).starts_with("Before duration: 25ms\n\nBefore · Block #30"));
+        old.duration_ms = None;
+        assert!(context(&old, &new).starts_with("Before · Block #30"));
+    }
+
     fn snapshot(text: &str) -> OutputSnapshot<'_> {
         OutputSnapshot {
             text,
@@ -805,7 +877,10 @@ mod tests {
         let context = "不变的输出 🦀\n".repeat(80);
         let before = format!("{context}old\n{context}gone");
         let after = format!("{context}new\n{context}added");
-        let records = [record(1, "build", &before), record(2, "build", &after)];
+        let records = [
+            timed_record(1, &before, 2_000),
+            timed_record(2, &after, 750),
+        ];
         show(
             owner.upcast_ref(),
             records.iter().map(BackendRecordRef::Block),
@@ -947,7 +1022,10 @@ mod tests {
         assert_eq!((start.offset(), end.offset()), (0, 3));
         copy.emit_clicked();
         let copied = clipboard();
-        assert!(copied.starts_with("Before · Block #1") && copied.ends_with(&expected.text));
+        assert!(
+            copied.starts_with("Duration: 2.000s → 750ms (1.250s shorter)\n\nBefore · Block #1")
+        );
+        assert!(copied.ends_with(&expected.text));
         assert!(!copied.contains("Change 1 of 2"));
         // A delayed report copy must never overwrite a newer excerpt
         // with the private command and folder headings.
@@ -1045,9 +1123,8 @@ mod tests {
         .is_err());
     }
 
-    #[test]
-    fn missing_unified_snapshot_cannot_pose_as_empty_output() {
-        let record = super::super::CompletedCommandRecord {
+    fn metadata_record() -> super::super::CompletedCommandRecord {
+        super::super::CompletedCommandRecord {
             id: 1,
             cmd: "cargo test".into(),
             exit_code: Some(0),
@@ -1059,7 +1136,38 @@ mod tests {
             completion_provenance: super::super::CompletionProvenance::ShellReported,
             command_source: super::super::CommandTextSource::ShellReported,
             start_mark_seen: true,
+        }
+    }
+
+    #[test]
+    fn unified_comparisons_only_capture_authoritative_durations() {
+        let mut record = metadata_record();
+        let snapshot = super::super::ZoneOutputSnapshot {
+            plain: String::new(),
+            truncated: false,
         };
+        let captured_duration = |record: &super::super::CompletedCommandRecord| {
+            capture_record(
+                BackendRecordRef::Metadata {
+                    record,
+                    snapshot: Some(&snapshot),
+                },
+                "After",
+            )
+            .unwrap()
+            .duration_ms
+        };
+        record.duration_ms = Some(357);
+        assert_eq!(captured_duration(&record), Some(357));
+        record.start_mark_seen = false;
+        assert_eq!(captured_duration(&record), None);
+        record.completion_provenance = super::super::CompletionProvenance::JournalRecovered;
+        assert_eq!(captured_duration(&record), Some(357));
+    }
+
+    #[test]
+    fn missing_unified_snapshot_cannot_pose_as_empty_output() {
+        let record = metadata_record();
         assert!(capture_record(
             BackendRecordRef::Metadata {
                 record: &record,
