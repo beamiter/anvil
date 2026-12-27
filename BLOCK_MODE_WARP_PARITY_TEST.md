@@ -291,11 +291,19 @@ sh -c "printf 'pre-alt line\n'; less /etc/hostname"   # 进入后按 q 退出
 - [ ] 让两次输出有三处差异，中间各隔十行相同内容。按 `Alt+End`，再按 `Alt+C`，只复制最后一段。
       按 `Alt+F` 折叠后按 `Alt+Home`，第一段的删除行显示红底和 `-`，新增行显示绿底和 `+`。
       再按 `Alt+A` 应复制三段改动，段间各有一个空行。
+- [ ] 从右向左选中对比报告里一段包含中文和表情的新增文字。按 `Alt+F`，再按 `Ctrl+C`，
+      应只复制原来选中的文字。展开后再次核对。若选区跨过将被隐藏的行，折叠时应清除选区。
+      只选中折叠提示后展开，不能自动选取原来隐藏的输出。
 - [ ] 在 **Copy all changes** 旁打开菜单。点 **Copy added lines** 和 **Copy removed lines**，
       结果应分别与 `Alt+=` 和 `Alt+-` 一致。检查多段差异中没有额外空行，`+++flag` 变为 `++flag`。
       当报告只有新增行时，删除行选项不可用，`Alt+-` 不会改写剪贴板。折叠和展开后结果相同。
+- [ ] 按 `F3` 跳到第二段改动，按 `Alt+Right` 只复制该段新增行，按 `Alt+Left` 只复制该段删除行。
+      菜单中 **Current change** 下的两项应给出相同结果。选中一段未变的文字后再试，选区应保留。
+      跳到只有删除行的改动段，确认 **Copy additions** 变灰，`Alt+Right` 不改写剪贴板。
 - [ ] 在 X11 上从右向左选中搜索词的最后两个字，按 `Alt+R` 打开对比，缩窄至 400 像素再拉宽。
       按 `Esc` 返回后按 `Ctrl+C`，应复制这两个字。按 `Shift+Left` 再复制，应向左多选一个字。
+- [ ] 搜索框有焦点时把窗口从 720 像素缩窄到 400 像素，立即按 `Ctrl+A` 并输入新搜索词。
+      拉宽时再重复一次。每次都应只剩下新词，光标在末尾，结果随之更新，终端不应收到这些按键。
 - [ ] 按 `Alt+B` 固定最后一次运行，再按 `Alt+R` 应提示选择两个不同块。
       按 `Ctrl+U` 清空查询，开启 `Newest first`，按目录筛选并选中中间那次运行。按 `Alt+R`，中间那次为 `Before`，固定的较新块为 `After`。
 - [ ] 按 `Esc` 返回搜索，基准仍在。改成无结果的查询，按 `Alt+B` 仍能清除基准。
@@ -352,27 +360,36 @@ RUST_LOG=anvil=debug target/debug/anvil --mode block --no-restore
 
 ## Responsive card actions and folding regression
 
-1. Open a 40-column split and run a command from a long working-directory path.
-   - Command and output retain their existing VTE rendering and selection
-   - Folder, branch, timestamp and duration wrap on a secondary context row
-   - Status, Copy command, Copy output, Insert and the fold button remain separate
-2. Hover a card, Tab into its actions, then move the pointer outside the card.
-   - Focused actions remain visible and keyboard-operable
-   - Open **More output actions**; moving into its popover does not disable it
-   - Enter/Space activates the focused control, never recalls a selected command
-   - Escape closes the popover; filter, jump and expand actions remain available
+- [ ] In Block mode, hide the sidebar and resize the window from 320 to
+      800 pixels wide and back. Verify that the completed command, status,
+      elapsed time and **Block actions** (⋯) button stay visible. The time should move
+      below the status on the narrow card. Hover over the workspace
+      subtitle to read it in full.
+
+1. With shell integration enabled, open a 40-column Block split. Run a
+   command that prints several lines from a long working-directory path.
+   - Select and copy text from the command and its output separately.
+   - Hover over the command and check the full working directory.
+   - Widen the split. The command should rewrap and the elapsed time should
+     return to the same row as the status.
+2. Focus **Block actions** on the completed card and move the pointer away.
+   - Press Enter or Space to open the menu. The prompt should remain unchanged.
+   - Move into the menu and check that **Copy Output**, **Toggle Output Filter**
+     and **Fold Output** remain accessible.
+   - Press Escape to close the menu. Reopen it using the keyboard.
 3. Run `true`, then a command with output and (if supported) `kitten icat image.png`.
    - Empty text output cannot be copied or filtered; empty cards cannot fold
    - Image-only folds report images, not a fictitious line of output
    - Mixed text/image folds report both; reopening restores the same content
-   - Clicking fold or its summary does not strand subsequent typing on a button
+   - Choose **Fold Output** from the menu, then click the summary to expand.
+     Check that subsequent typing reaches the prompt.
 4. Filter output, fold/unfold repeatedly, resize narrow/wide, and scroll away/back.
    - Summary counts track filtered text and retain image counts
    - Overflow expansion labels switch with their actual state
    - No double output, lost native selection, or unexpected command execution
-5. Select a block by keyboard and press Escape with a toolbar button focused.
-   - Selection clears normally; action ownership follows actual focus/hover
-   - Returning to the live prompt hides actions after the pointer leaves
+5. Select several blocks by keyboard. Open **Block actions** on the active card.
+   - The selection stays intact. Check for **Copy Commands** and **Copy Outputs**.
+   - Close the menu and return to the prompt. Typing should leave the cards unchanged.
 
 Automated regressions are registered in `scripts/test-gtk-display.sh` and run
 individually under Xvfb. Pure summary tests run in the normal Cargo test suite.

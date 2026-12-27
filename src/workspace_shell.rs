@@ -865,6 +865,9 @@ pub(crate) fn composer_tools(
     spacer.set_width_request(tokens::METADATA_GAP as i32);
     row.append(&spacer);
     let model = unavailable(tokens::MODEL_UNAVAILABLE_LABEL);
+    // The resize observer enables this placeholder only on wide Chat
+    // composers. It must not set the minimum width before that first pass.
+    model.set_visible(false);
     model.add_css_class("chat-tool-capsule");
     model.add_css_class("shell-composer-model");
     model.add_css_class("reference-composer-fixed");
@@ -1425,7 +1428,13 @@ impl Chrome {
         headings.set_valign(gtk::Align::Center);
         let title = label("Workspace  /  Terminal", "shell-canvas-title");
         title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        // Let the heading shrink before the four header actions overflow.
+        // Keep both the presentation and the namespace visible when possible.
         let mode = label("Block session · Local", "shell-canvas-subtitle");
+        mode.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        mode.bind_property("label", &mode, "tooltip-text")
+            .sync_create()
+            .build();
         headings.append(&title);
         headings.append(&mode);
         header.append(&headings);

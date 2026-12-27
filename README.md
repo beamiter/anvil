@@ -224,17 +224,21 @@ JSON，也可选择 Markdown 或 **Command summary only**。检查预览后再�
 用 `F3` 或 `Shift+F3` 在改动段之间循环跳转。
 按 `Alt+Home` 跳到第一段，按 `Alt+End` 跳到最后一段。
 输出很长时，按 `Alt+F` 或点 **Fold unchanged lines** 可折叠连续未变行，
-保留每段首尾各三行并标出隐藏行数。再按一次展开。切换时保留当前改动，清除手动选区。
+保留每段首尾各三行并标出隐藏行数。再按一次展开。切换时保留当前改动。
+手动选中的文字如果仍完整可见，选区和选择方向也会保留。
+若折叠会隐藏部分选中文字，或展开会替换选中的折叠提示，选区会清除。
 复制整份对比时会采用当前显示方式。
 按 `Alt+C` 或点 **Copy change** 只复制当前改动段，保留增删标记和换行提示。
 按 `Alt+A` 或点 **Copy all changes** 一次复制所有已显示的改动段，段间用空行分隔。
 它会省去命令和目录标题以及未变化的行，折叠不会影响结果。对比不完整时附带限制说明。
 
-对比两份日志时，按 `Alt+=` 或 `Alt++` 复制所有新增行，按 `Alt+-` 复制所有删除行。
-也可以点 **Copy all changes** 旁的箭头，选择 **Copy added lines** 或 **Copy removed lines**。
+要单独取出一段日志的新内容，按 `F3` 跳到该段，再按 `Alt+Right` 复制这一段的新增行。
+按 `Alt+Left` 复制这一段的删除行。要复制所有改动段的新增行，按 `Alt+=` 或 `Alt++`，
+复制所有删除行则按 `Alt+-`。也可以点 **Copy all changes** 旁的箭头，
+在 **Current change**（当前段）或 **All changes**（全部改动）下选择复制操作。
 窄窗口中按钮会简写成 **Copy edits** 或 **Copy all**。
-这两项只去掉每行开头的一个增删标记，按显示顺序拼接，保留空行和显示的转义字符。
-没有对应行时，该项不可用，剪贴板内容不变。
+这些操作只去掉每行开头的一个增删标记，按显示顺序拼接，保留空行和显示的转义字符。
+所选范围内没有对应行时，该项不可用，剪贴板内容不变。
 输出本身仍可能包含敏感信息，分享前请检查。
 要一起复制命令、目录及上下文，可点 **Copy displayed comparison**，窄窗口中显示为
 **Copy report**。
@@ -943,11 +947,13 @@ all changes** to copy every displayed group in order, separated by blank
 lines. Folding does not affect the result. In compact windows the button
 reads **Copy edits** or **Copy all**.
 
-To collect all new lines from a build log, use **Copy added lines**
-(`Alt+=` or `Alt++`) in the arrow menu beside **Copy all changes**.
-Use **Copy removed lines** (`Alt+-`) to collect the lines that disappeared.
-Both choices strip the leading diff marker and preserve blank lines and
-displayed escapes. A choice is disabled if no lines of that kind are visible.
+To copy just the new output from one part of a build log, press `F3` to
+highlight the change, then `Alt+Right`. Use `Alt+Left` for the removed lines
+in that change. To collect additions across the report, use `Alt+=` or
+`Alt++`. Use `Alt+-` for all removals. The arrow beside **Copy all changes**
+groups these actions under **Current change** and **All changes**.
+Each action strips one diff marker per line and preserves blank lines and
+displayed escapes. A choice is disabled if its scope has no matching lines.
 Partial comparisons include a limit notice.
 
 The output can still contain sensitive text. Choose **Copy displayed
@@ -957,7 +963,9 @@ report and its context.
 For long comparisons, press `Alt+F` or choose **Fold unchanged lines**.
 Each folded section shows the first and last three unchanged lines and a
 count of the hidden lines. The control appears when a section can be folded.
-Switching views keeps the active change and clears manual text selection.
+Switching views keeps the active change. If the entire text you selected
+stays visible, the selection and its direction stay intact. Selecting
+across a hidden section or a fold marker clears the selection on toggle.
 **Copy report** includes the fold markers and omits the hidden lines.
 Press `Alt+F` again to restore the full view.
 

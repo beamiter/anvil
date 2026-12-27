@@ -130,13 +130,17 @@ line separates groups. A changed empty line keeps its `+` or `-` marker. Limit
 notes appear once above the edits. Folding and navigation leave this copy
 unchanged. Both edit buttons are disabled when the report shows no edits.
 
-The arrow beside **Copy all changes** opens two options for all displayed
-changes, independent of the active group and any folding.
+The arrow beside **Copy all changes** offers two scopes. **Current change**
+follows the highlighted group as you navigate with `F3` or `Shift+F3`.
+**All changes** always covers the whole displayed report. Folding and
+manual text selections leave both scopes unchanged.
 
-| Option | Shortcut | Copied lines |
-| --- | --- | --- |
-| **Copy added lines** | `Alt+=` or `Alt++` | Lines prefixed with `+` |
-| **Copy removed lines** | `Alt+-` | Lines prefixed with `-` |
+| Scope | Option | Shortcut | Copied lines |
+| --- | --- | --- | --- |
+| Current change | **Copy additions** | `Alt+Right` | Added lines in the active group |
+| Current change | **Copy removals** | `Alt+Left` | Removed lines in the active group |
+| All changes | **Copy added lines** | `Alt+=` or `Alt++` | All lines prefixed with `+` |
+| All changes | **Copy removed lines** | `Alt+-` | All lines prefixed with `-` |
 
 The numeric keypad plus and minus keys also work with Alt. Each option
 strips exactly one prefix. A displayed `+++flag` becomes `++flag`.
@@ -147,9 +151,13 @@ An unavailable option leaves the clipboard intact.
 
 For long output, use **Fold unchanged lines** or `Alt+F` to keep the first
 and last three lines of each long unchanged section. A marker shows the
-number of lines hidden. The full view is the default. Switching views
-retains the current change and clears manual text selection. Press `Alt+F`
-again to include all displayed context before copying.
+number of lines hidden. The full view is the default. Press `Alt+F` again
+to include all displayed context before copying.
+
+The active change stays the same in both views. For example, select an
+error on an added line, fold the context and press `Ctrl+C` to copy that
+same error. Selections keep their direction. If any selected text would
+be hidden or a selected fold marker would disappear, the selection clears.
 
 **Copy displayed comparison** (**Copy report** in compact windows) includes
 the visible report with metadata, limit notes and any fold markers. Copying

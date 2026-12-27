@@ -1126,10 +1126,8 @@ fn preserve_query_selection(
     dialog: &adw::Dialog,
     owner: &impl IsA<gtk::Widget>,
     entry: &gtk::SearchEntry,
-) {
-    let Some(editor) = entry.delegate().and_downcast::<gtk::Text>() else {
-        return;
-    };
+) -> Option<impl Fn(&gtk::Text)> {
+    let editor = entry.delegate().and_downcast::<gtk::Text>()?;
     // AdwDialog's compact breakpoints swap the floating sheet for a
     // bottom sheet between the first two frames. Start in that mode so
     // GTK cannot select the prefix as it reparents an already active
@@ -1194,11 +1192,18 @@ fn preserve_query_selection(
     };
     editor.connect_cursor_position_notify(keep_caret.clone());
     editor.connect_selection_bound_notify(keep_caret);
-    editor.connect_map(move |text| {
+    let restore = move |text: &gtk::Text| {
         let Some((anchor, caret)) = selection.take() else {
             return;
         };
         let previous = provider.take().and_then(|weak| weak.upgrade());
+        // GtkText can keep the old caret's blink tick across unmap.
+        // Before forwarding the first edit, let it recheck blinking
+        // while unmapped. Collapsing a new selection instead would
+        // also change the target of a pending clipboard paste.
+        if !text.is_mapped() && anchor == caret {
+            text.notify("has-focus");
+        }
         let current = (text.selection_bound(), text.position());
         if current == (anchor, caret) || (!text.is_focus() && anchor == caret) {
             return;
@@ -1221,7 +1226,9 @@ fn preserve_query_selection(
                 let _ = primary.set_content(Some(&owner));
             }
         }
-    });
+    };
+    editor.connect_map(restore.clone());
+    Some(restore)
 }
 
 fn search_entry() -> gtk::SearchEntry {
@@ -2461,6 +2468,8 @@ pub(super) fn toggle(
         });
     }
 
+    let parent = view.widget();
+    let restore_query = preserve_query_selection(&dialog, &parent, &filter_entry);
     let key_controller = gtk::EventControllerKey::new();
     key_controller.set_propagation_phase(gtk::PropagationPhase::Capture);
     let refresh_key_latch = Rc::new(RefCell::new(RefreshKeyLatch::default()));
@@ -2491,6 +2500,20 @@ pub(super) fn toggle(
             use gtk::gdk::{Key, ModifierType};
             if closing.get() {
                 return gtk::glib::Propagation::Stop;
+            }
+            // During a sheet swap GTK can deliver edits before the next
+            // map. Restore once before the edit so an intentional Ctrl+A
+            // survives and mapping cannot rewind the new caret.
+            if let (Some(restore), Some(text)) = (&restore_query, &opening.editor) {
+                if !text.is_mapped()
+                    && text.is_focus()
+                    && controller
+                        .current_event()
+                        .and_then(|event| event.downcast::<gtk::gdk::KeyEvent>().ok())
+                        .is_some_and(|event| !event.is_modifier())
+                {
+                    restore(text);
+                }
             }
             if inputs.iter().any(FindInput::composing) {
                 return forward_opening_key(controller).into();
@@ -2814,8 +2837,6 @@ pub(super) fn toggle(
     }
 
     *dialog_slot.borrow_mut() = Some(dialog.clone());
-    let parent = view.widget();
-    preserve_query_selection(&dialog, &parent, &filter_entry);
     dialog.present(Some(&parent));
     schedule_rebuild(false);
     if filter_entry.grab_focus() {
@@ -3469,7 +3490,6 @@ mod tests {
                 })
             });
         }
-        drop(toolbar);
         let metadata = compare
             .ancestor(gtk::ScrolledWindow::static_type())
             .and_downcast::<gtk::ScrolledWindow>()
@@ -3504,7 +3524,15 @@ mod tests {
         assert!(!copy_matches.is_sensitive());
         copy_matches.emit_clicked();
         assert_eq!(copied(), both);
-        wait("output match", || copy.is_sensitive());
+        // The scan can finish while Adwaita is replacing the narrow sheet.
+        // Keyboard activation deliberately ignores unmapped buttons.
+        wait("output match in the restored toolbar", || {
+            toolbar.width() > 420
+                && copy.is_mapped()
+                && copy.is_sensitive()
+                && super::search_is_frontmost(&dialog)
+        });
+        drop(toolbar);
         assert!(WidgetExt::activate(&copy));
         query.set_text("echo"); // do not retarget a previous keyboard activation
         assert!(!copy.is_sensitive());

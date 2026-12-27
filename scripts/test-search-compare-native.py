@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise output comparisons from live Block, Chat and Unified searches under Xvfb."""
 import argparse
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import runpy
@@ -14,7 +15,38 @@ workspace_test = Path(__file__).with_name('test-workspace-focus-native.py')
 native_environment = runpy.run_path(str(workspace_test))['native_environment']
 
 
-def resize(window, find_control, width, height):
+@contextmanager
+def comparison_app(binary, config):
+    # The GUI can start a detached host that outlives --no-restore. Own a
+    # private one, keeping the Unix socket path short even with a long TMPDIR.
+    root = config.parent
+    env = native_environment(root)
+    with tempfile.TemporaryDirectory(prefix='anvil-host-', dir='/tmp') as state:
+        env['JTERM_WORKSPACE_STATE_DIR'] = state
+        socket = Path(state) / 'run/host.sock'
+        host = subprocess.Popen([binary, '--jterm-session-host'], cwd=root, env=env,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        try:
+            def ready():
+                if host.poll() is not None:
+                    raise RuntimeError(f'Private session host exited with status {host.returncode}')
+                return socket.is_socket()
+
+            wait_for('private session host', ready)
+            with application(binary, config, env, root / 'anvil.log', restore=False) as process:
+                yield process
+            if host.poll() is not None:
+                raise RuntimeError('Private session host exited during the test')
+        finally:
+            host.terminate()
+            try:
+                host.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                host.kill()
+                host.wait()
+
+
+def resize(window, find_control, width, height, *, replace_query=None):
     # A sheet can replace its controls after the X window has already resized.
     # Wait for the new GTK allocation and refetch the live control together.
     def allocated():
@@ -29,6 +61,10 @@ def resize(window, find_control, width, height):
                 return control
 
     xdotool('windowsize', '--sync', window, str(width), str(height))
+    if replace_query is not None:
+        # Send the edit before waiting for GTK to remap the query entry.
+        xdotool('key', '--clearmodifiers', 'ctrl+a')
+        xdotool('type', '--clearmodifiers', '--delay', '2', replace_query)
     return wait_for(f'{find_control.__name__} at {width}x{height}', allocated)
 
 
@@ -39,14 +75,15 @@ def run(binary, root, mode):
     shell.write_text(r'''#!/usr/bin/python3
 from pathlib import Path
 prompt = '\x1b]133;A\x07compare> \x1b]133;B\x07'
-for i, (folder, value) in enumerate((
-        ('Other', 'manual'), ('Beam', 'older'), ('Beam', 'nearest'),
-        ('beam', 'wrong-folder'), ('Beam', 'current')), start=1):
+for i, (folder, value, prefix) in enumerate((
+        ('Other', 'manual', '--'), ('Beam', 'older', '--'), ('Beam', 'nearest', '--'),
+        ('beam', 'wrong-folder', '++'), ('Beam', 'current', '++')), start=1):
     cmd = input(prompt)
     print(f'\x1b]133;C;id=run-{i};cmdline_url={cmd};cwd_url=%2Fwork%2F{folder}%20Project\x07context')
     print('result-' + value)
-    print('middle')
-    print(r'++ extra\path-' + value)
+    for n in range(1, 10):
+        print(f'检查 {n} · 成功 🦀')
+    print(prefix + r' extra\path-' + value)
     print('separator')
     print('tail-' + value)
     print('end')
@@ -63,7 +100,7 @@ input()
         'eva_companion_enabled = false\njsh_update_check = "never"\n'
     )
     config.chmod(0o600)
-    with application(binary, config, native_environment(root), root / 'anvil.log', restore=False) as process:
+    with comparison_app(binary, config) as process:
         pid = process.pid
         window = window_for(pid)
         xdotool('windowsize', '--sync', window, '1200', '720')
@@ -93,6 +130,11 @@ input()
                                     capture_output=True, timeout=5)
             return result.stdout if result.returncode == 0 else None
 
+        def seed_clipboard(value, selection='clipboard'):
+            subprocess.run(['xclip', '-selection', selection, '-i'], input=value,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=5)
+            wait_for(f'initial X11 {selection}', lambda: clipboard(selection) == value)
+
         def check_primary(expected):
             wait_for(f'X11 PRIMARY {expected!r}', lambda: clipboard('primary') == expected)
 
@@ -115,12 +157,29 @@ input()
         status = wait_for('all five search hits', lambda: accessible_text(entry) == 'result-'
                           and shown(Atspi.Role.STATUS_BAR, '1 of 5 matches'))
 
-        def query_cursor():
-            text = entry.get_text_iface()
+        def text_cursor(node):
+            text = node.get_text_iface()
             selections = [Atspi.Text.get_selection(text, i) for i in range(Atspi.Text.get_n_selections(text))]
             return Atspi.Text.get_caret_offset(text), [(s.start_offset, s.end_offset) for s in selections]
 
+        def query_cursor():
+            return text_cursor(entry)
+
         sizes = ((400, 640), (1200, 720))
+
+        if mode == 'block':
+            # A sheet swap must not undo Ctrl+A or rewind the new caret.
+            def edited_query(expected):
+                node = focused_query()
+                if node and accessible_text(node) == expected and text_cursor(node) == (len(expected), []):
+                    return node
+
+            for width, height in sizes * 2:
+                query, hits = ('lt-manual', '1 of 1 match') if width == 400 else ('result-', '1 of 5 matches')
+                resize(window, focused_query, width, height, replace_query=query)
+                status = wait_for(f'{hits} for {query}', lambda: shown(Atspi.Role.STATUS_BAR, hits))
+                entry = wait_for(f'query replaced with {query} and caret at end', lambda: edited_query(query))
+                assert not receipt.exists()
 
         def resize_query(primary):
             nonlocal entry
@@ -147,7 +206,7 @@ input()
                     resize(window, copy_context, width, height)
                     check_primary(primary)
             key('alt+c')
-            expected = f'context\nresult-{value}\nmiddle\n++ extra\\path-{value}'.encode()
+            expected = f'context\nresult-{value}\n检查 1 · 成功 🦀\n检查 2 · 成功 🦀'.encode()
             wait_for(f'context for {value}', lambda: clipboard() == expected)
             key('Escape')
             entry = wait_for('query restored after reviewing context', focused_query)
@@ -156,13 +215,13 @@ input()
                 check_primary(primary)
             assert not receipt.exists()
 
-        def check_copies(previous, current):
-            # The middle addition starts with "+++" in the report. Keep
-            # both literal plus signs and the displayed backslash escape.
-            def lines(value):
-                return (f'result-{value}', rf'++ extra\\path-{value}', f'tail-{value}')
+        def check_copies(previous, current, *, check_fold=False):
+            # The middle pair starts with "---" and "+++" in the report.
+            # Keep both literal signs and the displayed backslash escape.
+            def lines(value, prefix):
+                return (f'result-{value}', rf'{prefix} extra\\path-{value}', f'tail-{value}')
 
-            old, new = lines(previous), lines(current)
+            old, new = lines(previous, '--'), lines(current, '++')
             edits = '\n'.join(f'-{a}\n+{b}\n' for a, b in zip(old, new))
             added = '\n'.join(new) + '\n'
             removed = '\n'.join(old) + '\n'
@@ -173,8 +232,55 @@ input()
                     ('alt+equal', added), ('alt+KP_Subtract', removed), ('alt+KP_Add', added)):
                 key(shortcut)
                 wait_for(f'exact clipboard after {shortcut}', lambda: clipboard() == expected.encode())
+            if check_fold:
+                check_fold_selection(old, new)
 
-        def compare(previous, current, resize_primary=None):
+        def check_fold_selection(old, new):
+            report = wait_for('focused comparison text', lambda: next((
+                node for node in application_nodes(pid) if node.get_role() == Atspi.Role.TEXT
+                and node.get_state_set().contains(Atspi.StateType.FOCUSED)
+                and '@@ -' in accessible_text(node)), None))
+            # GTK offsets count characters. Preserve whichever end AT-SPI
+            # gives the caret when selecting the last shared line.
+            sample = '检查 9 · 成功 🦀'
+            original = accessible_text(report)
+            start = original.index(sample)
+            if not Atspi.Text.add_selection(report.get_text_iface(), start, start + len(sample)):
+                raise AssertionError('Could not select report text')
+            relative_caret = text_cursor(report)[0] - start
+            assert relative_caret in (0, len(sample)), relative_caret
+
+            def check_range(offset):
+                expected = (offset + relative_caret, [(offset, offset + len(sample))])
+                assert text_cursor(report) == expected, (expected, text_cursor(report))
+                check_primary(sample.encode())
+                seed_clipboard(b'not the selection')
+                key('ctrl+c')
+                wait_for('copied selected report text', lambda: clipboard() == sample.encode())
+
+            def check_change_sides():
+                # The shared line stays selected. Each shortcut must copy
+                # just one side of the highlighted change, including its LF.
+                for jump, before, after in zip(('alt+Home', 'F3', 'F3'), old, new):
+                    key(jump, 'alt+Right')
+                    wait_for(f'added line {after!r}', lambda: clipboard() == (after + '\n').encode())
+                    key('alt+Left')
+                    wait_for(f'removed line {before!r}', lambda: clipboard() == (before + '\n').encode())
+                key('alt+Home')
+
+            check_range(start)
+            check_change_sides()
+            key('alt+f')
+            wait_for('folded context', lambda: 'unchanged lines folded' in accessible_text(report))
+            folded_start = accessible_text(report).index(sample)
+            assert folded_start < start
+            check_range(folded_start)
+            check_change_sides()
+            key('alt+f')
+            wait_for('expanded context', lambda: accessible_text(report) == original)
+            check_range(start)
+
+        def compare(previous, current, resize_primary=None, check_fold=False):
             nonlocal entry
             cursor = query_cursor()
             key('alt+r')
@@ -190,7 +296,7 @@ input()
                 wait_for('copied last change', lambda: clipboard() == tail)
                 key('alt+Home')
             else:
-                check_copies(previous, current)
+                check_copies(previous, current, check_fold=check_fold)
             key('alt+c')
             expected = f'-result-{previous}\n+result-{current}\n'.encode()
             wait_for(f'copied {previous} to {current} in session order', lambda: clipboard() == expected)
@@ -213,7 +319,7 @@ input()
         wait_for('latest hit', lambda: status_value(status) == '5 of 5 matches')
         assert query_cursor() == (len('result-'), []), query_cursor()
         review_context('current')
-        compare('nearest', 'current')
+        compare('nearest', 'current', check_fold=mode == 'block')
         key('alt+b')
         baseline = wait_for('pinned current run', lambda: shown(Atspi.Role.PUSH_BUTTON, 'Clear baseline'))
         key('alt+r')
@@ -237,9 +343,7 @@ input()
             # different application's PRIMARY selection alone.
             key('End', 'Left', 'Left')
             wait_for('unselected query', lambda: query_cursor() == (5, []))
-            subprocess.run(['xclip', '-selection', 'primary', '-i'], input=b'external',
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=5)
-            check_primary(b'external')
+            seed_clipboard(b'external', 'primary')
             resize_query(b'external')
 
             # Some GTK versions serve an empty string for a backward
