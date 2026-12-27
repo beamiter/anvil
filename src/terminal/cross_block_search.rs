@@ -1044,6 +1044,56 @@ fn bind_metadata_entry<T: 'static>(
     input
 }
 
+// A delayed X11 PRIMARY event can collapse a selection made by an early
+// Ctrl+A or Shift+Left back to its anchor before the editor maps. Keep the
+// user's range until the next forwarded edit or the first map, whichever
+// comes first. Mapped editors handle their own selections.
+struct OpeningQuery {
+    editor: Option<gtk::Text>,
+    selection: Rc<Cell<Option<(i32, i32)>>>,
+}
+
+impl OpeningQuery {
+    fn new(entry: &gtk::SearchEntry) -> Self {
+        let editor = entry.delegate().and_downcast::<gtk::Text>();
+        let selection = Rc::new(Cell::new(None));
+        if let Some(text) = &editor {
+            let changed = selection.clone();
+            text.connect_changed(move |_| changed.set(None));
+            let focus = selection.clone();
+            text.connect_has_focus_notify(move |_| focus.set(None));
+            let mapped = selection.clone();
+            text.connect_map(move |text| Self::restore(text, mapped.take()));
+        }
+        Self { editor, selection }
+    }
+
+    fn restore(text: &gtk::Text, selection: Option<(i32, i32)>) {
+        if let Some((anchor, caret)) = selection {
+            if text.is_focus() && text.position() == anchor && text.selection_bound() == anchor {
+                text.select_region(anchor, caret);
+            }
+        }
+    }
+
+    fn opening_query_key(&self, forward: impl FnOnce() -> bool) -> bool {
+        let Some(text) = self
+            .editor
+            .as_ref()
+            .filter(|t| !t.is_mapped() && t.is_focus())
+        else {
+            return forward();
+        };
+        Self::restore(text, self.selection.take());
+        let handled = forward();
+        if handled && text.selection_bounds().is_some() {
+            self.selection
+                .set(Some((text.selection_bound(), text.position())));
+        }
+        handled
+    }
+}
+
 fn preserve_query_selection(
     dialog: &adw::Dialog,
     owner: &impl IsA<gtk::Widget>,
@@ -1081,18 +1131,66 @@ fn preserve_query_selection(
     // When resizing a mapped sheet, unparenting can lose the selection
     // even with a comparison on top. Preserve the original direction.
     let selection = Rc::new(Cell::new(None));
-    let before_unmap = selection.clone();
-    editor.connect_unmap(move |text| {
-        if text.is_focus() || text.selection_bounds().is_some() {
-            before_unmap.set(Some((text.selection_bound(), text.position())));
+    let provider = Rc::new(RefCell::new(None));
+    editor.connect_unmap({
+        let selection = selection.clone();
+        let provider = provider.clone();
+        move |text| {
+            if text.is_focus() || text.selection_bounds().is_some() {
+                selection.set(Some((text.selection_bound(), text.position())));
+                *provider.borrow_mut() = text
+                    .selection_bounds()
+                    .and_then(|_| text.primary_clipboard().content())
+                    .map(|owner| owner.downgrade());
+            }
         }
     });
-    editor.connect_map(move |text| {
-        if let Some((anchor, caret)) = selection.take() {
-            if (text.is_focus() || anchor != caret)
-                && (text.selection_bound(), text.position()) != (anchor, caret)
+    // The native focus grab may transiently select all before mapping.
+    // Restore an insertion point before GtkText publishes that selection
+    // over another application's PRIMARY.
+    let keep_caret = {
+        let selection = selection.clone();
+        move |text: &gtk::Text| {
+            let Some((anchor, caret)) = selection.get() else {
+                return;
+            };
+            if anchor == caret
+                && !text.is_mapped()
+                && text.is_focus()
+                && text.selection_bound() == 0
+                && text.position() > 0
             {
-                text.select_region(anchor, caret);
+                text.set_position(caret);
+            }
+        }
+    };
+    editor.connect_cursor_position_notify(keep_caret.clone());
+    editor.connect_selection_bound_notify(keep_caret);
+    editor.connect_map(move |text| {
+        let Some((anchor, caret)) = selection.take() else {
+            return;
+        };
+        let previous = provider.take().and_then(|weak| weak.upgrade());
+        let current = (text.selection_bound(), text.position());
+        if current == (anchor, caret) || (!text.is_focus() && anchor == caret) {
+            return;
+        }
+        let primary = text.primary_clipboard();
+        if anchor != caret
+            && (!primary.is_local()
+                || primary
+                    .content()
+                    .is_some_and(|p| Some(&p) != previous.as_ref()))
+        {
+            return;
+        }
+        text.select_region(anchor, caret);
+        // GTK detaches the owning GtkText provider on unrealize, collapsing
+        // its selection to the anchor. Only the focused editor reclaims it
+        // automatically. Reattach that live provider while a comparison owns focus.
+        if let Some(owner) = previous {
+            if current == (anchor, anchor) && primary.is_local() && primary.content().is_none() {
+                let _ = primary.set_content(Some(&owner));
             }
         }
     });
@@ -2293,6 +2391,7 @@ pub(super) fn toggle(
         let bookmark_changed_callback = bookmark_changed_callback.clone();
         let shortcuts = shortcuts.clone();
         let closing = closing.clone();
+        let opening = OpeningQuery::new(&filter_entry);
         key_controller.connect_key_pressed(move |controller, key, code, state| {
             use gtk::gdk::{Key, ModifierType};
             if closing.get() {
@@ -2511,7 +2610,9 @@ pub(super) fn toggle(
                     .as_ref()
                     .is_some_and(|w| query_has_focus(w, &filter_entry)) =>
                 {
-                    return forward_opening_key(controller).into();
+                    return opening
+                        .opening_query_key(|| forward_opening_key(controller))
+                        .into();
                 }
                 _ => match edge_move(key) {
                     Some(edge) => edge,
@@ -3580,6 +3681,31 @@ mod tests {
                 .and_then(|root| root.focus())
                 .and_downcast::<gtk::Text>()
                 .unwrap();
+            // Reproduce PRIMARY detaching between two early key presses
+            // without depending on the X server's event ordering.
+            let entry = editor
+                .ancestor(gtk::SearchEntry::static_type())
+                .and_downcast::<gtk::SearchEntry>()
+                .unwrap();
+            let opening = super::OpeningQuery::new(&entry);
+            assert!(!editor.is_mapped());
+            for (anchor, caret) in [(0, 4), (4, 3)] {
+                assert!(opening.opening_query_key(|| {
+                    editor.select_region(anchor, caret);
+                    true
+                }));
+                editor.set_position(anchor);
+                assert!(opening.opening_query_key(|| {
+                    assert_eq!(
+                        (editor.selection_bound(), editor.position()),
+                        (anchor, caret)
+                    );
+                    editor.set_position(anchor);
+                    true
+                }));
+                // An intentional collapse must survive the next press.
+                assert!(opening.opening_query_key(|| editor.selection_bounds().is_none()));
+            }
             assert!(std::process::Command::new("xdotool")
                 .args([
                     "key",
