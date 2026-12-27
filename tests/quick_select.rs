@@ -43,3 +43,54 @@ fn terminal_hit_testing_and_quick_select_agree_on_local_ranges() {
         }
     }
 }
+
+#[test]
+fn copied_diagnostics_resolve_to_the_original_files_and_source_positions() {
+    use jterm_core::link::{document_local_source_at, SourceLocation};
+    use local_reference::{parse_candidate, SourcePosition};
+
+    let mut picker = quick_select::QuickSelect::new();
+    picker.scan(
+        "src/App.cs(008,3): error\nsrc/App.cs:8:3: same error\n\
+         README.md#L7-L10\n\"/work/项目 甲/lib.rs#L12-L16\"\n\
+         https://example.org/lib.rs#L12-L16\nsrc/no-position.rs",
+    );
+    let locations = picker.copy_locations().unwrap();
+    assert_eq!(
+        locations,
+        "\"/work/项目 甲/lib.rs:12-16\"\n./README.md:7-10\nsrc/App.cs:8:3"
+    );
+    // Follow each copied position as it would appear in a new terminal.
+    for (path, position) in [
+        (
+            "src/App.cs",
+            SourcePosition::Point(SourceLocation {
+                line: 8,
+                column: Some(3),
+            }),
+        ),
+        ("./README.md", SourcePosition::Lines { first: 7, last: 10 }),
+        (
+            "/work/项目 甲/lib.rs",
+            SourcePosition::Lines {
+                first: 12,
+                last: 16,
+            },
+        ),
+    ] {
+        let hit = document_local_source_at(&locations, locations.find(path).unwrap()).unwrap();
+        let target = parse_candidate(&hit.target)
+            .unwrap()
+            .source_location
+            .unwrap();
+        assert_eq!(target.path, path);
+        assert_eq!(target.position, position);
+    }
+    // Supply one row at a time in picker order. A new multi-line screen
+    // would be scanned from the bottom up.
+    let mut again = quick_select::QuickSelect::new();
+    for line in locations.lines() {
+        again.scan(line);
+    }
+    assert_eq!(again.copy_locations(), Some(locations));
+}

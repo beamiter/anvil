@@ -347,6 +347,7 @@ struct Results {
     all: gtk::Button,
     json: gtk::Button,
     paths: gtk::Button,
+    locations: gtk::Button,
     dirs: gtk::Button,
     hosts: gtk::Button,
 }
@@ -366,6 +367,7 @@ impl Results {
         self.all.set_sensitive(false);
         self.json.set_sensitive(false);
         self.paths.set_sensitive(false);
+        self.locations.set_sensitive(false);
         self.dirs.set_sensitive(false);
         self.hosts.set_sensitive(false);
         self.status.set_text("");
@@ -520,6 +522,7 @@ impl Results {
         self.all.set_sensitive(snapshot.len() != 0);
         self.json.set_sensitive(snapshot.len() != 0);
         self.paths.set_sensitive(snapshot.has_paths());
+        self.locations.set_sensitive(snapshot.has_locations());
         self.dirs.set_sensitive(snapshot.has_dirs());
         self.hosts.set_sensitive(snapshot.has_hosts());
         self.scroll.vadjustment().set_value(0.0);
@@ -535,7 +538,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
         .title("Quick Select")
         .width_request(250)
         .height_request(300)
-        .content_width(720)
+        .content_width(860)
         .content_height(480)
         .build();
     dialog.add_css_class("workspace-dialog");
@@ -605,6 +608,11 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     paths.set_tooltip_text(Some(
         "Copy unique file paths without line numbers, ranges or columns, one per line (Ctrl+Shift+Enter)",
     ));
+    let locations = crate::immediate_button::with_label("Copy locations");
+    locations.set_tooltip_text(Some(
+        "Copy unique local file positions, one per line (Alt+L)\npath:line, path:line:column or path:first-last\nUse ./file.rs:7 to distinguish a file from a host and port.",
+    ));
+    locations.update_property(&[gtk::accessible::Property::Label("Copy locations")]);
     let dirs = crate::immediate_button::with_label("Copy dirs");
     dirs.set_tooltip_text(Some(
         "Copy unique parent directories shown in file paths, one per line (Alt+Enter)",
@@ -613,8 +621,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     hosts.set_tooltip_text(Some(
         "Copy unique lowercase hostnames and IPs, one per line, without credentials or ports (Ctrl+Alt+Enter)",
     ));
-    // In a narrow picker the status shares the first row with the three
-    // extraction buttons. Keep the original-value actions together below.
+    // Keep the wrapped status and three short labels on the first row.
     let summary = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     summary.append(&status);
     summary.append(&paths);
@@ -628,6 +635,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     copy.add_css_class("suggested-action");
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     actions.set_halign(gtk::Align::End);
+    actions.append(&locations);
     actions.append(&json);
     actions.append(&all);
     actions.append(&copy);
@@ -635,7 +643,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     footer.append(&actions);
     let compact = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
         adw::BreakpointConditionLengthType::MaxWidth,
-        690.0,
+        830.0,
         adw::LengthUnit::Sp,
     ));
     compact.add_setter(
@@ -650,6 +658,9 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
         compact.add_setter(&body, margin, Some(&4i32.to_value()));
     }
     compact.add_setter(&summary, "spacing", Some(&2i32.to_value()));
+    compact.add_setter(&actions, "spacing", Some(&2i32.to_value()));
+    let location_icon = gtk::Image::from_icon_name("mark-location-symbolic");
+    compact.add_setter(&locations, "child", Some(&location_icon.to_value()));
     for (button, short, description) in [
         (&paths, "Paths", "Copy file paths"),
         (&dirs, "Dirs", "Copy parent directories"),
@@ -666,7 +677,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     body.append(&footer);
     // Keep each shortcut and its description on the same line.
     let help = gtk::Label::builder()
-        .label("F5 Refresh   ↑ ↓ Navigate   Enter Copy   Alt+1–9 Copy   Ctrl+Enter All   Shift+Enter JSON   Ctrl+Shift+Enter Paths   Alt+Enter Dirs   Ctrl+Alt+Enter Hosts   Esc Cancel")
+        .label("F5 Refresh   ↑ ↓ Navigate   Enter Copy   Alt+1–9 Copy   Ctrl+Enter All   Shift+Enter JSON   Ctrl+Shift+Enter Paths   Alt+L Locations   Alt+Enter Dirs   Ctrl+Alt+Enter Hosts   Esc Cancel")
         .wrap(true)
         .build();
     help.add_css_class("caption");
@@ -690,6 +701,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
         all: all.clone(),
         json: json.clone(),
         paths: paths.clone(),
+        locations: locations.clone(),
         dirs: dirs.clone(),
         hosts: hosts.clone(),
     });
@@ -786,22 +798,34 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
         }
     });
     copy.connect_clicked(move |_| selected());
-    // Buttons and modified Enter share one extraction and dismissal path.
+    // Buttons and shortcuts share one extraction and dismissal path.
     let ctrl = ModifierType::CONTROL_MASK;
     let shift = ModifierType::SHIFT_MASK;
     let copy_paths: fn(&QuickSelect) -> Option<String> = QuickSelect::copy_paths;
     let bulk = [
-        (ctrl | shift, paths, copy_paths),
-        (ModifierType::ALT_MASK, dirs, QuickSelect::copy_dirs),
+        (Key::Return, ctrl | shift, paths, copy_paths),
         (
+            Key::l,
+            ModifierType::ALT_MASK,
+            locations,
+            QuickSelect::copy_locations,
+        ),
+        (
+            Key::Return,
+            ModifierType::ALT_MASK,
+            dirs,
+            QuickSelect::copy_dirs,
+        ),
+        (
+            Key::Return,
             ctrl | ModifierType::ALT_MASK,
             hosts,
             QuickSelect::copy_hosts,
         ),
-        (shift, json, QuickSelect::copy_json),
-        (ctrl, all, QuickSelect::copy_all),
+        (Key::Return, shift, json, QuickSelect::copy_json),
+        (Key::Return, ctrl, all, QuickSelect::copy_all),
     ];
-    for &(_, ref button, extract) in &bulk {
+    for &(_, _, ref button, extract) in &bulk {
         let finish = finish.clone();
         let snapshot = snapshot.clone();
         button.connect_clicked(move |_| {
@@ -843,8 +867,16 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
             }
         } else if key == Key::Escape {
             close_picker(&dialog, &key_closing);
-        } else if matches!(key, Key::Return | Key::KP_Enter) {
-            let Some((_, button, _)) = bulk.iter().find(|(mask, _, _)| *mask == mods) else {
+        } else if matches!(key, Key::Return | Key::KP_Enter | Key::l | Key::L) {
+            let key = if matches!(key, Key::l | Key::L) {
+                Key::l
+            } else {
+                Key::Return
+            };
+            let Some((_, _, button, _)) = bulk
+                .iter()
+                .find(|(trigger, mask, _, _)| *trigger == key && *mask == mods)
+            else {
                 return false.into();
             };
             button.emit_clicked();

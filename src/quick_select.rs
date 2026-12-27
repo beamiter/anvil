@@ -26,6 +26,7 @@ pub(crate) struct Item {
     // Path filtering and copying share one parse per frozen item.
     file: OnceCell<FileParts>,
     local: OnceCell<Option<LocalPath>>,
+    location: OnceCell<Option<String>>,
     endpoint: OnceCell<Endpoint>,
 }
 
@@ -82,6 +83,73 @@ impl Item {
 
     fn local_dir(&self) -> Option<&str> {
         Some(&self.value[..self.local()?.parent_end?])
+    }
+
+    fn local_location(&self) -> Option<&str> {
+        self.location
+            .get_or_init(|| self.format_location())
+            .as_deref()
+    }
+
+    fn format_location(&self) -> Option<String> {
+        let path = self.local_path()?;
+        let file = self.file_parts();
+        let lines = file.lines?;
+        // Without a directory, a single colon and number can be a host
+        // and port. Anchors and compiler diagnostics are explicit.
+        let bare = !path.contains(['/', '\\']);
+        let root = if bare && file.column.is_none() {
+            if self.value[path.len()..].starts_with(':') {
+                return None;
+            }
+            // Retain that distinction after normalization, including for
+            // bare #L ranges that would otherwise resemble port ranges.
+            "./"
+        } else {
+            ""
+        };
+        // Do not normalize mixed positions (file.cs(3,2):7, x.rs:3#L5)
+        // or turn a query, drive-relative name or URI into a location.
+        let body = if windows_path(path) && path.as_bytes().get(1) == Some(&b':') {
+            &path[2..]
+        } else {
+            path
+        };
+        let leaf = body.rsplit(['/', '\\']).next()?;
+        if body.contains([':', '#', '?', '|', '<', '>'])
+            || path.trim() != path
+            || (bare && path.contains('@'))
+            || leaf
+                .strip_suffix(')')
+                .and_then(|s| s.rsplit_once('('))
+                .is_some_and(|(_, digits)| {
+                    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit() || b == b',')
+                })
+        {
+            return None;
+        }
+        // Quote the entire reference so the terminal sees one literal
+        // target. Never rewrite a path with shell-specific escapes.
+        let quote = if path.contains('"') {
+            if path.contains('\'') {
+                return None;
+            }
+            "'"
+        } else if path.contains([
+            ' ', '\'', '`', '(', ')', '[', ']', '{', '}', '「', '」', '“', '”',
+        ]) {
+            "\""
+        } else {
+            ""
+        };
+        let first = lines.first;
+        Some(if let Some(column) = file.column {
+            format!("{quote}{path}:{first}:{column}{quote}")
+        } else if lines.last != first {
+            format!("{quote}{root}{path}:{first}-{}{quote}", lines.last)
+        } else {
+            format!("{quote}{root}{path}:{first}{quote}")
+        })
     }
 
     fn parse_local(&self) -> Option<LocalPath> {
@@ -786,6 +854,7 @@ impl QuickSelect {
                     search,
                     file: OnceCell::new(),
                     local: OnceCell::new(),
+                    location: OnceCell::new(),
                     endpoint: OnceCell::new(),
                     value,
                 });
@@ -1100,6 +1169,11 @@ impl QuickSelect {
         self.results().any(|(_, item)| item.local().is_some())
     }
 
+    pub fn has_locations(&self) -> bool {
+        self.results()
+            .any(|(_, item)| item.local_location().is_some())
+    }
+
     pub fn has_dirs(&self) -> bool {
         self.results()
             .any(|(_, item)| item.local().is_some_and(|path| path.parent_end.is_some()))
@@ -1120,6 +1194,12 @@ impl QuickSelect {
     /// No filesystem lookup, URI decoding or shell escaping is involved.
     pub fn copy_paths(&self) -> Option<String> {
         self.copy_distinct(Item::local_path)
+    }
+
+    /// Normalize first, so equivalent anchors and compiler diagnostics
+    /// share one row without collapsing different positions in the file.
+    pub fn copy_locations(&self) -> Option<String> {
+        self.copy_distinct(Item::local_location)
     }
 
     /// A sibling filename without a separator has no explicit parent.
@@ -2885,6 +2965,99 @@ mod tests {
         let mut picker = QuickSelect::new();
         picker.scan(text);
         assert_eq!(picker.copy_all().unwrap(), expected.join("\n"));
+    }
+
+    #[test]
+    fn copy_locations_normalizes_before_deduplication_without_changing_originals() {
+        let mut picker = QuickSelect::new();
+        picker.scan("src/App.cs(8,3) src/App.cs:008:003 src/App.cs#L7-L10 src/App.cs:7-10");
+        picker.scan("src/App.cs(8) src/App.cs:8-8 src/app.cs:8 src/App.cs:9:3");
+        picker.scan("README.md#L7-L10 ./README.md:7-10 Program.cs(7): error");
+        picker.scan("Program.cs(7,2): error Program.cs:7:2 ./Program.cs:7");
+        picker.scan_archive("src/App.cs:8:3 src/İtem.RS:10:1", std::iter::empty());
+        let originals = picker.copy_json();
+        let paths = picker.copy_paths();
+        assert!(picker.has_locations());
+        assert_eq!(
+            picker.copy_locations().unwrap(),
+            [
+                "src/App.cs:8:3",
+                "src/App.cs:7-10",
+                "src/App.cs:8",
+                "src/app.cs:8",
+                "src/App.cs:9:3",
+                "./README.md:7-10",
+                "./Program.cs:7",
+                "Program.cs:7:2",
+                "src/İtem.RS:10:1"
+            ]
+            .join("\n")
+        );
+        assert_eq!(picker.copy_json(), originals);
+        assert_eq!(picker.copy_paths(), paths);
+        picker.filter("line:9 -col:3");
+        assert_eq!(
+            picker.copy_locations().as_deref(),
+            Some("src/App.cs:7-10\n./README.md:7-10")
+        );
+        picker.filter("source:history col:1,3");
+        assert_eq!(
+            picker.copy_locations().as_deref(),
+            Some("src/App.cs:8:3\nsrc/İtem.RS:10:1")
+        );
+        picker.filter("path:src/* 行号：8 列号：3");
+        assert_eq!(picker.copy_locations().as_deref(), Some("src/App.cs:8:3"));
+    }
+
+    #[test]
+    fn copy_locations_quotes_whole_literals_and_preserves_drive_and_share_paths() {
+        let mut picker = QuickSelect::new();
+        picker.scan(r#"“./我的 项目/İtem.RS#L7-L9” "./我的 项目/İtem.RS:7-9""#);
+        picker.scan(r#""./O'Brien.rs:3" './a "note".rs:2:1' "./a[b].rs:5""#);
+        picker.scan(r"C:\My Files\Main.cs(08,3): error");
+        picker.scan(r"\\host\share\app.cs(2) c:/src/lib.rs:9-20");
+        assert_eq!(
+            picker.copy_locations().unwrap(),
+            [
+                r#""./我的 项目/İtem.RS:7-9""#,
+                r#""./O'Brien.rs:3""#,
+                r#"'./a "note".rs:2:1'"#,
+                r#""./a[b].rs:5""#,
+                r#""C:\My Files\Main.cs:8:3""#,
+                r"\\host\share\app.cs:2",
+                "c:/src/lib.rs:9-20",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn copy_locations_rejects_ambiguous_positions_and_invalidated_selections() {
+        let mut picker = QuickSelect::new();
+        for row in [
+            "src/lib.rs app.rs:8 example.org:443 localhost:80 127.0.0.1:12:3",
+            "https://site/app.rs#L7 file:///tmp/x.txt#L7 sandbox:/mnt/data/app.rs#L4",
+            "host:/src/lib.rs:9 ssh:user@host/src/lib.rs:2 //site:8443/app.js#L2",
+            "./x.rs:0 ./x.rs:3:0 ./x.rs#L9-L2 ./x.rs:4:5:6 ./x.rs:1-2:3",
+            "./x.rs(7,2):3 ./x.rs:2#L8 ./x.rs(8)#L7 ./x.rs?view=1#L8",
+            "./x.rs:2-4#L6 ./bad:folder/x.rs:2 ./folder/:2 ./folder/..:4",
+            "./x\u{202e}y.rs:4 ./bad\u{fffd}.txt:4 ./zero\u{200b}.txt:4",
+            r#"“./a 'b' "c".rs:7”"#,
+        ] {
+            picker.scan(row);
+            assert_eq!(picker.copy_locations(), None, "{row}");
+            assert!(!picker.has_locations());
+        }
+        picker.scan_archive("src/hidden.rs:8", std::iter::once(0..5));
+        assert!(picker.has_paths() && !picker.has_locations());
+        picker.scan("./app.rs:8");
+        assert_eq!(picker.copy_locations().as_deref(), Some("./app.rs:8"));
+        for query in ["type:url", "line:0", "col:1", "-dir:", "path:src/*"] {
+            picker.filter(query);
+            assert!(!picker.has_locations(), "{query}");
+            assert_eq!(picker.copy_locations(), None, "{query}");
+        }
+        assert_eq!(QuickSelect::unavailable().copy_locations(), None);
     }
 
     #[test]
