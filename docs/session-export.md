@@ -26,6 +26,18 @@ suspended jobs and unknown outcomes are skipped. If there are no failures,
 choose another range to continue. The JSON and Markdown metadata record the
 selection as `{"kind":"failed"}` and count all omitted records.
 
+Choose **Exact exit code** to include every retained command that reported
+the specified status. Enter one to three decimal digits from `0` to `255`.
+For example, if `cargo test` returned 101 twice and then succeeded, selecting
+`101` keeps both earlier runs in session order. The history palette uses
+only the latest saved run of each command.
+
+You can select successes (`0`) or interruptions (`130`) directly. Background
+output and unknown statuses are always omitted. Invalid input or a code with
+no matches stops preparation. The JSON and Markdown metadata use
+`{"kind":"exit_code","code":101}` for this example, including in a command
+summary. Review the preview before saving or copying.
+
 You can also choose all completed records, comma-separated block IDs, or an
 inclusive range of authoritative command-start timestamps in Unix milliseconds.
 The ID field accepts up to 25,000 characters. Each timestamp accepts up to 20

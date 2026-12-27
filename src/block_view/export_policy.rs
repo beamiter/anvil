@@ -10,6 +10,10 @@ pub(crate) enum ExportSelection {
     All,
     /// The same foreground failures as the terminal’s Failed filter.
     Failed,
+    /// An exact reported status, including success and interruptions.
+    ExitCode {
+        code: i32,
+    },
     /// IDs are frozen at dialog open. Keep large sets out of the review prefix.
     Bookmarked {
         #[serde(skip)]
@@ -41,6 +45,9 @@ impl ExportSelection {
                     return Err("Choose each block ID only once.");
                 }
                 Ok(selected)
+            }
+            Self::ExitCode { code } if !(0..=255).contains(code) => {
+                Err("Enter an exit code from 0 to 255.")
             }
             Self::TimeRange { start_ms, end_ms } if start_ms > end_ms => {
                 Err("Start must precede end.")

@@ -134,6 +134,7 @@ fn preview_session_export(
         &selection_label,
         "Failed commands",
         &bookmark_label,
+        "Exact exit code",
     ]);
     if visual_selection.is_some() {
         mode.set_selected(3);
@@ -159,9 +160,17 @@ fn preview_session_export(
         .placeholder_text("End Unix milliseconds, inclusive")
         .max_length(TIMESTAMP_LIMIT + 1)
         .build();
+    let exit_code = gtk::Entry::builder()
+        .placeholder_text("Exit code (0–255)")
+        .truncate_multiline(false)
+        .input_purpose(gtk::InputPurpose::Digits)
+        .max_length(4)
+        .build();
+    exit_code.update_property(&[gtk::accessible::Property::Label("Exit code (0–255)")]);
     content.append(&ids);
     content.append(&start);
     content.append(&end);
+    content.append(&exit_code);
     let summary = gtk::CheckButton::with_label("Command summary only");
     summary.set_tooltip_text(Some("Keep IDs, commands, capture flags and exit status. Leave out output, prompts and directory fields."));
     summary.connect_toggled(move |summary| {
@@ -181,15 +190,16 @@ fn preview_session_export(
     let status = gtk::Label::new(None);
     status.set_wrap(true);
     content.append(&status);
-    // Keep unrelated fields out of the focus chain. Never let stale IDs or
-    // times appear to constrain the session-wide failure filter.
+    // Show only the fields that constrain the selected range.
     let show_range = {
+        let exit_code = exit_code.clone();
         let (ids, start, end, status) = (ids.clone(), start.clone(), end.clone(), status.clone());
         move |mode: &gtk::DropDown| {
             let index = mode.selected();
             ids.set_visible(index == 1);
             start.set_visible(index == 2);
             end.set_visible(index == 2);
+            exit_code.set_visible(index == 6);
             hint.set_text(match index {
                 0 => "Include all completed records retained in this pane.",
                 1 => "Each ID must occur once and still be available.",
@@ -197,6 +207,7 @@ fn preview_session_export(
                 3 => "Keep the IDs selected when this window opened. Missing IDs stop the export.",
                 4 => "Include all retained failures in this pane, including repeats. Skip interruptions, suspended jobs and unknown results.",
                 5 => "Keep this pane’s bookmarks from when this window opened. Reopen Export to include later changes.",
+                6 => "Include every command that reported this code, even after a successful retry. Skip background output and unknown results.",
                 _ => "Choose an export range.",
             });
             status.set_text("");
@@ -334,6 +345,9 @@ fn preview_session_export(
             5 => bookmarks.clone()
                 .map(|ids| ExportSelection::Bookmarked { ids })
                 .ok_or("More than 4096 bookmarks. Choose fewer blocks and reopen Export."),
+            6 => crate::exit_code::parse_exit_code(&exit_code.text())
+                .map(|code| ExportSelection::ExitCode { code })
+                .ok_or("Enter an exit code from 0 to 255 using one to three digits."),
             _ => Err("Choose an export range."),
         };
         let selection = match selection {
@@ -366,11 +380,16 @@ fn preview_session_export(
         } else {
             ExportPrivacy::Redacted
         };
+        // Accessibility activation can leave a range entry focused. Move
+        // focus to the review before disabling the editors so GTK delivers
+        // focus-out and keyboard navigation continues from the document.
+        text.grab_focus();
         // Save and Copy share this frozen scope until the review closes.
         mode.set_sensitive(false);
         ids.set_sensitive(false);
         start.set_sensitive(false);
         end.set_sensitive(false);
+        exit_code.set_sensitive(false);
         summary.set_sensitive(false);
         original.set_sensitive(false);
         button.set_sensitive(false);
@@ -1773,8 +1792,8 @@ mod tests {
         assert_eq!(files(), before);
 
         // Compare the visible preview to the exact owner-only file across
-        // ID, timestamp, failure and bookmark ranges.
-        for (range, unfiltered) in [(1, false), (2, true), (4, false), (5, false)] {
+        // ID, timestamp, failure, bookmark and exact exit ranges.
+        for (range, unfiltered) in [(1, false), (2, true), (4, false), (5, false), (6, false)] {
             wait(|| !PreviewPermit::is_running());
             let before_save = files();
             let window = open();
@@ -1817,6 +1836,30 @@ mod tests {
             assert_eq!(gtk::prelude::WidgetExt::is_visible(&entries[0]), range == 1);
             assert_eq!(gtk::prelude::WidgetExt::is_visible(&entries[1]), range == 2);
             assert_eq!(gtk::prelude::WidgetExt::is_visible(&entries[2]), range == 2);
+            assert_eq!(gtk::prelude::WidgetExt::is_visible(&entries[3]), range == 6);
+            if range == 6 {
+                let code = &entries[3];
+                let prepare = button(&window, "Prepare redacted/original preview");
+                for input in ["", "-1", "256", "001234", "1 ", "1\n0", "130"] {
+                    code.set_text(input);
+                    prepare.emit_clicked();
+                    assert!(mode.is_sensitive() && prepare.is_sensitive());
+                    assert!(visible_preview(&window).is_empty());
+                    assert!(!button(&window, COPY_LABEL).is_sensitive());
+                    assert!(!button(&window, "Save reviewed export").is_sensitive());
+                    let expected = if input == "130" {
+                        "No retained commands"
+                    } else {
+                        "Enter an exit code"
+                    };
+                    assert!(children(&window)
+                        .into_iter()
+                        .filter_map(|w| w.downcast::<gtk::Label>().ok())
+                        .any(|label| label.text().contains(expected)));
+                }
+                code.set_text("001");
+                assert!(code.grab_focus());
+            }
             if range == 2 {
                 entries[1].set_text("100");
                 entries[2].set_text("100");
@@ -1835,6 +1878,19 @@ mod tests {
                 .into_iter()
                 .filter_map(|w| w.downcast::<gtk::Label>().ok())
                 .any(|label| label.text().starts_with("1 record · ")));
+            if range == 6 {
+                assert!(!entries[3].is_sensitive());
+                assert!(gtk::prelude::GtkWindowExt::focus(&window)
+                    .is_some_and(|focus| focus.is::<gtk::TextView>()));
+                // Even a programmatic edit cannot retarget the reviewed report.
+                entries[3].set_text("0");
+                button(&window, COPY_LABEL).emit_clicked();
+                assert_eq!(clipboard().as_str(), preview);
+                assert!(children(&window)
+                    .into_iter()
+                    .filter_map(|w| w.downcast::<gtk::Label>().ok())
+                    .any(|label| label.text().starts_with("Copied the redacted JSON")));
+            }
             assert_eq!(files(), before_save);
             save.emit_clicked();
             wait(|| slot.borrow().is_none());
@@ -1854,6 +1910,12 @@ mod tests {
             assert_eq!(json["records"].as_array().unwrap().len(), 1);
             assert_eq!(json["records"][0]["id"], 9001);
             assert!(!saved.contains("SECOND_RECORD_MARKER"));
+            if range == 6 {
+                assert_eq!(
+                    json["export_metadata"]["selection"],
+                    serde_json::json!({"kind":"exit_code", "code":1})
+                );
+            }
             if range == 4 || range == 5 {
                 let expected_kind = if range == 4 { "failed" } else { "bookmarked" };
                 assert_eq!(json["export_metadata"]["selection"]["kind"], expected_kind);

@@ -436,6 +436,9 @@ impl SessionExportSnapshot {
             ExportSelection::Failed => {
                 super::block_is_failure(record.command(), record.exit_code())
             }
+            // The backend strips raw status from background records. An
+            // unknown status is never success, even on legacy records.
+            ExportSelection::ExitCode { code } => record.exit_code() == Some(*code),
             ExportSelection::Ids { .. } | ExportSelection::Bookmarked { .. } => {
                 selected_ids.contains(&record.id())
             }
@@ -462,10 +465,20 @@ impl SessionExportSnapshot {
         if selected.len() > MAX_EXPORT_RECORDS {
             return Err(too_large());
         }
-        if matches!(selection, ExportSelection::Failed) && selected.is_empty() {
-            return Err(io::Error::other(
-                "No failed commands in the retained session. Choose another range.",
-            ));
+        if selected.is_empty() {
+            match selection {
+                ExportSelection::Failed => {
+                    return Err(io::Error::other(
+                        "No failed commands in the retained session. Choose another range.",
+                    ))
+                }
+                ExportSelection::ExitCode { code } => {
+                    return Err(io::Error::other(format!(
+                    "No retained commands reported exit code {code}. Choose another code or range."
+                )))
+                }
+                _ => {}
+            }
         }
         if !selected_ids.is_empty() {
             let found_ids: std::collections::HashSet<_> =
@@ -996,6 +1009,87 @@ mod tests {
             .records
             .extend((100..100 + super::MAX_EXPORT_RECORDS as u64).map(metadata_record));
         assert!(capture().is_err());
+    }
+
+    #[test]
+    fn exact_exit_selection_preserves_retries_and_reported_interruptions() {
+        use super::{ExportContent, ExportPrivacy, ExportSelection, SessionExportSnapshot};
+
+        let mut store = UnifiedZoneStore::new();
+        for (id, code) in [
+            (8, Some(101)),
+            (2, Some(130)),
+            (9, None),
+            (4, Some(101)),
+            (5, Some(0)),
+            (7, Some(0)),
+            (3, Some(255)),
+        ] {
+            let mut record = metadata_record(id);
+            record.exit_code = code;
+            record.is_background = id == 5;
+            store.records.push_back(record);
+        }
+        let store = RefCell::new(store);
+        let capture = |code, content| {
+            SessionExportSnapshot::capture_selected(
+                &BackendRecords::Metadata(store.borrow()),
+                &ExportSelection::ExitCode { code },
+                Some(content),
+            )
+        };
+        for (code, ids) in [
+            (0, vec![7]),
+            (101, vec![8, 4]),
+            (130, vec![2]),
+            (255, vec![3]),
+        ] {
+            for content in [ExportContent::Full, ExportContent::CommandSummary] {
+                let prepare = |format| {
+                    capture(code, content)
+                        .unwrap()
+                        .prepare(ExportPrivacy::Redacted, format)
+                        .unwrap()
+                };
+                let json = prepare(SessionExportFormat::Json);
+                let data: serde_json::Value =
+                    serde_json::from_str(json.clipboard_text().unwrap()).unwrap();
+                let records = data["records"].as_array().unwrap();
+                let actual: Vec<_> = records
+                    .iter()
+                    .map(|row| row["id"].as_u64().unwrap())
+                    .collect();
+                assert_eq!(actual, ids);
+                assert!(records.iter().all(|row| row["exit_code"] == code));
+                let meta = &data["export_metadata"];
+                assert_eq!(
+                    meta["selection"],
+                    serde_json::json!({"kind": "exit_code", "code": code})
+                );
+                assert_eq!(meta["omitted_records"], 7 - ids.len());
+                let md = prepare(SessionExportFormat::Markdown);
+                let metadata = md
+                    .clipboard_text()
+                    .unwrap()
+                    .split("```")
+                    .nth(1)
+                    .unwrap()
+                    .strip_prefix("json\n")
+                    .unwrap();
+                assert_eq!(
+                    &serde_json::from_str::<serde_json::Value>(metadata).unwrap(),
+                    meta
+                );
+            }
+        }
+        assert!(capture(1, ExportContent::Full).is_err());
+        // Even contradictory imported status values cannot expand the UI domain.
+        for code in [-1, 256] {
+            let mut record = metadata_record(100);
+            record.exit_code = Some(code);
+            store.borrow_mut().records.push_back(record);
+            assert!(capture(code, ExportContent::Full).is_err());
+        }
     }
 
     #[test]
