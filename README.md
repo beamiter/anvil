@@ -186,6 +186,11 @@ jwm-remote terminal serve --apps anvil --allow-lan
 内容变化或原文已丢失时，仍可按保留情况跳到命令开头或查看快照。
 搜索会检查卡片的原始输出。若筛选隐藏了命中行，或同样的文字可能对应多行，
 面板会保留当前结果，便于清除输出筛选后重试。
+
+在 Block 或 Chat 的提示符上按 `Alt+Shift+F` 可筛选选中卡片的输出。未选中时，会打开
+最新卡片的筛选框。按 `Esc` 或再次按 `Alt+Shift+F` 可收起筛选框并返回提示符。
+下次打开时仍保留原查询。
+
 搜索框有文字时，`Home` 和 `End` 移动输入光标。输入查询并选中结果后，点 **Copy match**
 或按默认的 `Ctrl+Shift+C` 可复制完整命中行，包括预览中省略的文字。快捷键优先复制
 搜索框中选中的文字。命中行不做脱敏，分享前请检查。搜索尚未完成、命中行可能不完整
@@ -1563,6 +1568,8 @@ stale keyboard focus cannot activate an invisible action on an old card.
 - `Ctrl+,` / `Ctrl+.` jumps to the previous / next bookmarked block. Until a
   block is bookmarked both chords reach the program in the terminal.
 - `Alt+Shift+F` toggles the selected or most recent block's output filter.
+  Opening it unfolds the output. Press `Esc` or repeat the shortcut to return
+  to the prompt. Reopening the filter restores the previous query.
 - `Alt+Shift+O` folds or unfolds that block's output.
 
 Jump-to-oldest failed/slow/pinned, previous-failed, and pinned-navigation

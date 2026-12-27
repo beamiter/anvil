@@ -12815,6 +12815,68 @@ fn selection_release_is_due(
         && generation_of(id) == Some(generation)
 }
 
+/// Without a selection, only explicit card shortcuts with a latest-card
+/// or bookmark target may run, and only at a shell prompt. The handlers
+/// still pass the chord to the terminal when there is no eligible target.
+fn shared_card_key(
+    state: BlockState,
+    selected: bool,
+    key: gtk::gdk::Key,
+    modifiers: gtk::gdk::ModifierType,
+) -> bool {
+    use gtk::gdk::{Key, ModifierType as Mod};
+    if matches!(state, BlockState::AltScreen | BlockState::RawFallback)
+        || modifiers.intersects(Mod::SUPER_MASK | Mod::META_MASK | Mod::HYPER_MASK)
+    {
+        return false;
+    }
+    if selected {
+        return true;
+    }
+    if state != BlockState::AwaitingCommand {
+        return false;
+    }
+    let chord = modifiers & (Mod::CONTROL_MASK | Mod::SHIFT_MASK | Mod::ALT_MASK);
+    (chord == (Mod::ALT_MASK | Mod::SHIFT_MASK) && matches!(key, Key::f | Key::F | Key::o | Key::O))
+        || (chord == Mod::CONTROL_MASK && matches!(key, Key::comma | Key::period))
+        || (chord == (Mod::CONTROL_MASK | Mod::SHIFT_MASK) && matches!(key, Key::b | Key::B))
+}
+
+#[cfg(test)]
+#[test]
+fn shared_card_shortcuts_keep_unowned_chords_and_running_programs_intact() {
+    use gtk::gdk::{Key, ModifierType as Mod};
+    let filter = Mod::ALT_MASK | Mod::SHIFT_MASK;
+    let allows =
+        |selected, key, mods| shared_card_key(BlockState::AwaitingCommand, selected, key, mods);
+    assert!(allows(false, Key::F, filter));
+    assert!(allows(false, Key::f, filter | Mod::LOCK_MASK));
+    assert!(allows(false, Key::comma, Mod::CONTROL_MASK));
+    assert!(allows(false, Key::period, Mod::CONTROL_MASK));
+    assert!(!allows(false, Key::F, filter | Mod::CONTROL_MASK));
+    assert!(!allows(true, Key::F, filter | Mod::SUPER_MASK));
+    assert!(!allows(false, Key::f, Mod::ALT_MASK));
+    assert!(!allows(false, Key::Return, Mod::empty()));
+    assert!(!allows(false, Key::Up, Mod::empty()));
+    assert!(!allows(false, Key::Delete, Mod::empty()));
+    assert!(allows(true, Key::Up, Mod::empty()));
+    for state in [
+        BlockState::Idle,
+        BlockState::CollectingPrompt,
+        BlockState::PostCommand,
+        BlockState::CollectingOutput,
+        BlockState::AltScreen,
+        BlockState::RawFallback,
+    ] {
+        assert!(!shared_card_key(state, false, Key::F, filter));
+    }
+    for state in [BlockState::AltScreen, BlockState::RawFallback] {
+        assert!(!shared_card_key(state, true, Key::Delete, Mod::empty()));
+    }
+    assert!(allows(false, Key::O, filter));
+    assert!(allows(false, Key::B, Mod::CONTROL_MASK | Mod::SHIFT_MASK));
+}
+
 impl KeyCtx {
     fn connect(self, key_ctrl: &gtk::EventControllerKey, scope: KeyScope) {
         crate::enter_ownership::install_controller(key_ctrl);
@@ -12853,20 +12915,15 @@ impl KeyCtx {
             ) else {
                 return glib::Propagation::Proceed;
             };
-            // Shared terminals own key encoding and IM input. Only take
-            // selection actions while the live Block/Chat screen has focus.
-            // In particular, never run the VTE key recorder on this path.
+            // Shared terminals own PTY encoding and IM input. Never run
+            // the VTE key recorder for a shared card shortcut.
             if scope == KeyScope::SharedCardSelection
-                && (selected_block_id_for_key.get().is_none()
-                    || !live.has_focus()
-                    || matches!(
+                && (!live.has_focus()
+                    || !shared_card_key(
                         bstate_for_key.get(),
-                        BlockState::AltScreen | BlockState::RawFallback
-                    )
-                    || modifiers.intersects(
-                        gtk::gdk::ModifierType::SUPER_MASK
-                            | gtk::gdk::ModifierType::META_MASK
-                            | gtk::gdk::ModifierType::HYPER_MASK,
+                        selected_block_id_for_key.get().is_some(),
+                        keyval,
+                        modifiers,
                     )
                     || ime_gate::blocked())
             {
@@ -13378,6 +13435,9 @@ impl KeyCtx {
                     .and_then(|id| finished.iter().find(|block| block.id == id))
                     .or_else(|| finished.last());
                 if let Some(block) = target {
+                    // Focus moves into the filter while the physical F key
+                    // may still repeat without its original modifiers.
+                    crate::enter_ownership::claim_shortcut(keycode);
                     (block.toggle_filter)();
                     return glib::Propagation::Stop;
                 }
@@ -13398,6 +13458,7 @@ impl KeyCtx {
                     .and_then(|id| finished.iter().find(|block| block.id == id))
                     .or_else(|| finished.last());
                 if let Some(block) = target {
+                    crate::enter_ownership::claim_shortcut(keycode);
                     (block.toggle_collapsed)();
                     return glib::Propagation::Stop;
                 }
@@ -13422,6 +13483,7 @@ impl KeyCtx {
                     .and_then(|id| finished.iter().find(|block| block.id == id))
                     .or_else(|| finished.last());
                 if let Some(block) = target {
+                    crate::enter_ownership::claim_shortcut(keycode);
                     let now_marked = bookmarks_for_key
                         .toggle_existing(block.id, true)
                         .expect("finished bookmark target is a live record");

@@ -820,6 +820,9 @@ pub(crate) struct FinishedBlock {
     /// Toggle the per-block output filter without discarding its query. Exposed
     /// so the Warp-compatible keyboard action can target the selected/latest block.
     pub(crate) toggle_filter: Rc<dyn Fn()>,
+    /// Filled when the owning pane connects its actions. Archive cards
+    /// have no live prompt and must not keep one alive.
+    filter_prompt: Rc<glib::WeakRef<gtk::Widget>>,
     /// Explicit Warp-style navigation affordance for oversized output.
     pub(crate) jump_bottom_btn: gtk::Button,
     pub(crate) bookmark_star: gtk::Image,
@@ -908,6 +911,7 @@ impl Clone for FinishedBlock {
             toggle_collapsed: self.toggle_collapsed.clone(),
             collapsed_state: self.collapsed_state.clone(),
             toggle_filter: self.toggle_filter.clone(),
+            filter_prompt: self.filter_prompt.clone(),
             jump_bottom_btn: self.jump_bottom_btn.clone(),
             bookmark_star: self.bookmark_star.clone(),
             status_icon: self.status_icon.clone(),
@@ -1028,6 +1032,34 @@ pub(crate) fn highlight_command_to_ansi(cmd: &str) -> String {
         }
     }
     out
+}
+
+fn filter_row_key_closes(key: gtk::gdk::Key, modifiers: gtk::gdk::ModifierType) -> bool {
+    use gtk::gdk::{Key, ModifierType as Mod};
+    let chord = modifiers
+        & (Mod::CONTROL_MASK
+            | Mod::SHIFT_MASK
+            | Mod::ALT_MASK
+            | Mod::SUPER_MASK
+            | Mod::META_MASK
+            | Mod::HYPER_MASK);
+    (key == Key::Escape && chord.is_empty())
+        || (matches!(key, Key::f | Key::F) && chord == (Mod::ALT_MASK | Mod::SHIFT_MASK))
+}
+
+#[cfg(test)]
+#[test]
+fn filter_close_keys_preserve_typing_and_other_shortcuts() {
+    use gtk::gdk::{Key, ModifierType as Mod};
+    let chord = Mod::ALT_MASK | Mod::SHIFT_MASK;
+    assert!(filter_row_key_closes(Key::Escape, Mod::empty()));
+    assert!(filter_row_key_closes(Key::F, chord));
+    assert!(filter_row_key_closes(Key::f, chord | Mod::LOCK_MASK));
+    assert!(!filter_row_key_closes(Key::f, Mod::empty()));
+    assert!(!filter_row_key_closes(Key::f, Mod::ALT_MASK));
+    assert!(!filter_row_key_closes(Key::Escape, Mod::CONTROL_MASK));
+    assert!(!filter_row_key_closes(Key::F, chord | Mod::SUPER_MASK));
+    assert!(!filter_row_key_closes(Key::F, chord | Mod::CONTROL_MASK));
 }
 
 /// Filter raw output (ANSI preserved) to the lines matching `query`, honoring
@@ -6023,6 +6055,7 @@ impl FinishedBlock {
         // reopening it reapplies the same filter, matching Warp's toggle behavior.
         let filter_enabled = Rc::new(Cell::new(false));
         let image_count = images.len();
+        let filter_prompt = Rc::new(glib::WeakRef::<gtk::Widget>::new());
         let toggle_filter: Rc<dyn Fn()> = {
             // The filter editor is built on the FIRST toggle, not at card
             // construction. A search entry, three toggles, a spin button and a
@@ -6052,6 +6085,8 @@ impl FinishedBlock {
             let collapsed_summary = collapsed_summary.downgrade();
             let original_preview = original_preview.clone();
             let build_filter_row: Rc<FilterRowBuilder> = {
+                let prompt = filter_prompt.clone();
+                let button = filter_btn.downgrade();
                 let full_output = full_output.clone();
                 let displayed_output = displayed_output.clone();
                 #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
@@ -6090,6 +6125,27 @@ impl FinishedBlock {
                         w.add_css_class("flat");
                         w.add_css_class("block-filter-toggle");
                     }
+                    // The live shortcut is unreachable while this row owns
+                    // focus. Use the same button action to retain the query
+                    // and clear its temporary output projection.
+                    let keys = gtk::EventControllerKey::new();
+                    let prompt = prompt.clone();
+                    let button = button.clone();
+                    keys.connect_key_pressed(move |_, key, code, modifiers| {
+                        if !filter_row_key_closes(key, modifiers) || super::ime_gate::blocked() {
+                            return glib::Propagation::Proceed;
+                        }
+                        let Some(button) = button.upgrade() else {
+                            return glib::Propagation::Proceed;
+                        };
+                        crate::enter_ownership::claim_shortcut(code);
+                        button.emit_clicked();
+                        if let Some(prompt) = prompt.upgrade() {
+                            prompt.grab_focus();
+                        }
+                        glib::Propagation::Stop
+                    });
+                    filter_entry.add_controller(keys);
                     filter_row.append(&filter_entry);
                     filter_row.append(&regex_tg);
                     filter_row.append(&case_tg);
@@ -6423,6 +6479,7 @@ impl FinishedBlock {
             let cmd_row_for_toggle = cmd_row.downgrade();
             let filter_btn_for_toggle = filter_btn.downgrade();
             let filter_enabled_for_toggle = filter_enabled.clone();
+            let set_collapsed_for_filter = set_collapsed.clone();
             let toggle: Rc<dyn Fn()> = Rc::new(move || {
                 let (Some(content), Some(cmd_row), Some(filter_btn)) = (
                     content_for_toggle.upgrade(),
@@ -6456,6 +6513,7 @@ impl FinishedBlock {
                 row.set_visible(show);
                 filter_enabled_for_toggle.set(show);
                 if show {
+                    set_collapsed_for_filter(false);
                     filter_btn.add_css_class("block-action-active");
                     entry.grab_focus();
                 } else {
@@ -6563,6 +6621,7 @@ impl FinishedBlock {
             toggle_collapsed,
             collapsed_state,
             toggle_filter,
+            filter_prompt,
             jump_bottom_btn,
             bookmark_star,
             lifecycle_chip,
@@ -7217,6 +7276,8 @@ impl FinishedBlock {
         bracketed_paste: &Rc<Cell<bool>>,
         active: &Rc<RefCell<ActiveBlock>>,
     ) {
+        self.filter_prompt
+            .set(Some(&active.borrow().focus_widget()));
         let cmd_for_copy = self.cmd_text.clone();
         let feedback = ButtonFeedback::new(&self.copy_cmd_btn);
         self.copy_cmd_btn.connect_clicked(move |btn| {
