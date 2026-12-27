@@ -2,7 +2,7 @@
 //! observer exists just for this transaction, never for ordinary PTY output.
 use crate::codex_preview::{
     foreground_codex, open_system, sandbox, Action, Collection, Feedback, Poll, Preview, Queue,
-    Resume, Target,
+    Resume, Target, ZoomProfile,
 };
 use crate::quick_select_dialog::Alternate;
 use gtk::{gdk, glib, prelude::*};
@@ -677,7 +677,7 @@ fn start<P: Pty>(
                     return None;
                 }
                 Some(Target::System(path)) => {
-                    if let Err(error) = open_system(&path) {
+                    if let Err(error) = open_system(&path, ZoomProfile::Percent) {
                         log::warn!("Failed to launch the desktop file viewer: {error}");
                         pane.screen().error_bell();
                     }
