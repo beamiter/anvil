@@ -784,8 +784,9 @@ fn resized_reveal_preserves_last_filtered_occurrence(mode: crate::config::Termin
 #[test]
 #[ignore = "requires an isolated GTK process and display"]
 fn navigation_recovers_both_edges_after_a_slow_native_selection() {
-    let fixture = Fixture::new(crate::config::TerminalMode::Block);
+    let mut fixture = Fixture::new(crate::config::TerminalMode::Block);
     for (forward, current, block) in [(true, 2, 2), (false, 5, 3)] {
+        fixture.view.test_completed_find_elapsed = None;
         fixture.view.clear_find();
         fixture.collapse_all();
         fixture.query.set_text("needle");
@@ -800,7 +801,6 @@ fn navigation_recovers_both_edges_after_a_slow_native_selection() {
         let handler = terminal.connect_selection_changed(move |terminal| {
             if !terminal.has_selection() && !once.replace(true) {
                 // Interrupt the real pass after it counts the first command.
-                // Leave the next key's fresh scan at the production budget.
                 std::thread::sleep(
                     jterm_core::cross_block_search::FIND_OVERLAY_SCAN_TIME_LIMIT
                         + Duration::from_millis(1),
@@ -812,6 +812,24 @@ fn navigation_recovers_both_edges_after_a_slow_native_selection() {
         assert!(delayed.get());
         assert!(matches!(first, find::FindSearchResult::Matches(p)
             if p.current == 1 && p.total == 1 && p.capped && p.scan_limited));
+
+        // A second deadline can expire before even rediscovering the first
+        // command. Keep both its count and native selection in that case.
+        fixture.view.test_completed_find_elapsed =
+            Some(jterm_core::cross_block_search::FIND_OVERLAY_SCAN_TIME_LIMIT);
+        fixture.focus_query();
+        let retained = if forward {
+            fixture.view.find_next()
+        } else {
+            fixture.view.find_prev()
+        };
+        assert!(matches!(retained, find::FindNavigationResult::Progress(p)
+            if first == find::FindSearchResult::Matches(p)));
+        fixture.assert_match(1, false, "needle");
+        fixture.assert_open_outputs(&[]);
+
+        // Give the next key a complete pass independent of scheduler pauses.
+        fixture.view.test_completed_find_elapsed = Some(Duration::ZERO);
         fixture.step(forward, current, 5, block, true, "needle");
     }
 }

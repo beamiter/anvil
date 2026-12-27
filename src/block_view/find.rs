@@ -7016,7 +7016,11 @@ mod tests {
                 snapshot: None,
             })
             .collect();
-        let mut budget = FindScanBudget::for_cross_block();
+        // Only the hit cap should stop this scan, even under scheduler stalls.
+        let mut budget = FindScanBudget {
+            time_limit: Duration::MAX,
+            ..FindScanBudget::for_cross_block()
+        };
         let re = regex::Regex::new("needle").unwrap();
         let options = CrossBlockSearchOptions::default();
         let mut hits = 0usize;
