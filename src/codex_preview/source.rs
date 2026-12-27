@@ -500,7 +500,8 @@ impl Sample<'_> {
             }
             if i + 1 == self.selected.end {
                 // An unfinished last line is only ever navigation context.
-                if !tail.is_empty() && !(allow_partial_last && i + 1 == self.rows.len()) {
+                let last_row_can_wrap = allow_partial_last && i + 1 == self.rows.len();
+                if !tail.is_empty() && !last_row_can_wrap {
                     return None;
                 }
                 selected.last = last;
