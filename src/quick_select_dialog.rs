@@ -7,6 +7,9 @@ use std::{
     rc::Rc,
 };
 
+#[path = "quick_select_shortcuts.rs"]
+mod shortcuts;
+
 #[cfg(anvil_shared_terminal)]
 impl QuickSelect {
     /// Use the same cell provenance and concealment rules for both GTK hosts.
@@ -555,6 +558,9 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
         // instead of silently applying a potentially broader prefix.
         .max_length((MAX_FILTER_CHARS + 1) as i32)
         .build();
+    query.update_property(&[gtk::accessible::Property::Label(
+        "Filter Quick Select results",
+    )]);
     query.set_icon_from_icon_name(
         gtk::EntryIconPosition::Primary,
         Some("system-search-symbolic"),
@@ -586,6 +592,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     list.set_activate_on_single_click(true);
     let empty = gtk::Label::builder()
         .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
         .margin_top(24)
         .margin_bottom(24)
         .build();
@@ -621,9 +628,9 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     hosts.set_tooltip_text(Some(
         "Copy unique lowercase hostnames and IPs, one per line, without credentials or ports (Ctrl+Alt+Enter)",
     ));
-    // Keep the wrapped status and three short labels on the first row.
+    // The compact layout keeps the two groups in keyboard order.
     let summary = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    summary.append(&status);
+    summary.set_hexpand(true);
     summary.append(&paths);
     summary.append(&dirs);
     summary.append(&hosts);
@@ -634,11 +641,24 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     let copy = crate::immediate_button::with_label("Copy");
     copy.add_css_class("suggested-action");
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    actions.set_halign(gtk::Align::End);
+    actions.set_hexpand(true);
     actions.append(&locations);
     actions.append(&json);
     actions.append(&all);
     actions.append(&copy);
+    for (button, shortcut) in [
+        (&paths, "Control+Shift+Enter"),
+        (&dirs, "Alt+Enter"),
+        (&hosts, "Control+Alt+Enter"),
+        (&locations, "Alt+L"),
+        (&json, "Shift+Enter"),
+        (&all, "Control+Enter"),
+        (&copy, "Enter"),
+    ] {
+        button.set_hexpand(true);
+        button.set_valign(gtk::Align::Center);
+        button.update_property(&[gtk::accessible::Property::KeyShortcuts(shortcut)]);
+    }
     footer.append(&summary);
     footer.append(&actions);
     let compact = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
@@ -652,7 +672,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
         Some(&gtk::Orientation::Vertical.to_value()),
     );
     compact.add_setter(&footer, "spacing", Some(&3i32.to_value()));
-    // Keep both rows and the wrapped status within the 250px minimum,
+    // Keep both groups within the 250px minimum,
     // including when GTK falls back to the wider DejaVu Sans.
     for margin in ["margin-start", "margin-end"] {
         compact.add_setter(&body, margin, Some(&4i32.to_value()));
@@ -671,17 +691,33 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
         button.update_property(&[gtk::accessible::Property::Label(description)]);
         compact.add_setter(button, "label", Some(&short.to_value()));
     }
+    compact.add_setter(&body, "spacing", Some(&5i32.to_value()));
+    compact.add_setter(&body, "margin-bottom", Some(&6i32.to_value()));
+    let (status_row, keyboard) = shortcuts::status_row(
+        &status,
+        &query,
+        &compact,
+        &[
+            ("↑ / ↓", "Navigate"),
+            ("Page ↑ / ↓", "Move eight rows"),
+            ("Enter", "Copy selected"),
+            ("Alt+1–9", "Copy by number"),
+            ("Ctrl+Enter", "Copy matches"),
+            ("Shift+Enter", "Copy as JSON"),
+            ("Ctrl+Shift+Enter", "Copy paths"),
+            ("Alt+L", "Copy locations"),
+            ("Alt+Enter", "Copy directories"),
+            ("Ctrl+Alt+Enter", "Copy hosts"),
+            ("F5", "Refresh snapshot"),
+            ("Ctrl+F1", "Keyboard shortcuts"),
+            ("Esc", "Close"),
+        ],
+    );
     dialog.add_breakpoint(compact);
     body.append(&query);
+    body.append(&status_row);
     body.append(&scroll);
     body.append(&footer);
-    // Keep each shortcut and its description on the same line.
-    let help = gtk::Label::builder()
-        .label("F5 Refresh   ↑ ↓ Navigate   Enter Copy   Alt+1–9 Copy   Ctrl+Enter All   Shift+Enter JSON   Ctrl+Shift+Enter Paths   Alt+L Locations   Alt+Enter Dirs   Ctrl+Alt+Enter Hosts   Esc Cancel")
-        .wrap(true)
-        .build();
-    help.add_css_class("caption");
-    body.append(&help);
     toolbar.set_content(Some(&body));
     dialog.set_child(Some(&toolbar));
 
@@ -847,6 +883,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
         }
     });
     let key_closing = closing.clone();
+    let weak_keyboard = keyboard.downgrade();
     keys.connect_key_pressed(move |_, key, _, state| {
         if key_closing.get() {
             return true.into();
@@ -859,6 +896,21 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
             return false.into();
         };
         let mods = state & gtk::accelerator_get_default_mod_mask();
+        if let Some(menu) = weak_keyboard.upgrade() {
+            if menu.is_active() {
+                if key == Key::Escape {
+                    menu.popdown();
+                    return true.into();
+                }
+                return false.into();
+            }
+            if key == Key::F1 && mods == ModifierType::CONTROL_MASK {
+                if !find_input.resume_preedit() {
+                    menu.popup();
+                }
+                return true.into();
+            }
+        }
         if key == Key::F5 && mods.is_empty() {
             if !repeat {
                 if let Some(query) = weak_query.upgrade() {
