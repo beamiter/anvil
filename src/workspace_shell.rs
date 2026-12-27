@@ -2536,7 +2536,12 @@ fn apply_sidebar_positions(
 
 /// Reconcile once after native allocation/minimum changes. Coalescing avoids
 /// setters during the allocation that emitted notify and needs no frame timer.
-fn observe_sidebar_allocations(panes: &[&gtk::Paned], refresh: std::rc::Rc<dyn Fn()>) {
+fn observe_sidebar_allocations(
+    observer: &gtk::DrawingArea,
+    panes: &[&gtk::Paned],
+    refresh: std::rc::Rc<dyn Fn()>,
+) {
+    let resize = refresh.clone();
     let pending = std::rc::Rc::new(std::cell::Cell::new(false));
     let queue: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
         if pending.replace(true) {
@@ -2555,6 +2560,13 @@ fn observe_sidebar_allocations(panes: &[&gtk::Paned], refresh: std::rc::Rc<dyn F
         let changed = queue.clone();
         pane.connect_min_position_notify(move |_| changed());
     }
+    observer.connect_resize(move |_, _, _| {
+        // Collapse before GtkPaned takes focus, then reconcile the end
+        // width against its actual allocation. Reopening at the same size
+        // can leave min/max unchanged while the old divider position moves.
+        resize();
+        queue();
+    });
 }
 
 /// Observe native splitter input without claiming its gesture or rerouting any
@@ -3046,10 +3058,6 @@ pub(crate) fn observe_layout(
         changed,
         apply.clone(),
     );
-    observe_sidebar_allocations(
-        &[&native_navigation_split, &native_inspector_split],
-        apply.clone(),
-    );
 }
 
 struct SidebarLayoutControls<'a> {
@@ -3196,6 +3204,7 @@ fn install_responsive_sidebars(
     let scrim = scrim.downgrade();
     let drawers = std::rc::Rc::downgrade(controls.drawers);
     let inspector = inspector.downgrade();
+    let panes = [navigation_split, inspector_split];
     let navigation_split = navigation_split.downgrade();
     let inspector_split = inspector_split.downgrade();
     let drawer = drawer.downgrade();
@@ -3464,8 +3473,7 @@ fn install_responsive_sidebars(
     });
     *controls.inspector.refresh.borrow_mut() = Some(apply.clone());
     *controls.drawers.refresh.borrow_mut() = Some(apply.clone());
-    let resize = apply.clone();
-    observer.connect_resize(move |_, _, _| resize());
+    observe_sidebar_allocations(&observer, &panes, apply.clone());
     (apply, native_drawer, native_grip)
 }
 
@@ -4123,9 +4131,7 @@ mod tests {
             changed,
             refresh.clone(),
         );
-        observe_sidebar_allocations(&[&left, &right], refresh.clone());
-        let reflow = refresh.clone();
-        observer.connect_resize(move |_, _, _| reflow());
+        observe_sidebar_allocations(&observer, &[&left, &right], refresh.clone());
         let settle = || {
             let until = std::time::Instant::now() + std::time::Duration::from_millis(250);
             while std::time::Instant::now() < until {
@@ -4416,7 +4422,6 @@ mod tests {
             },
             None,
         );
-        observe_sidebar_allocations(&[&left, &right], refresh.clone());
         window.set_child(Some(&host));
         window.present();
         let settle = || {
