@@ -5,6 +5,14 @@ versioning for tagged releases while it remains experimental.
 
 ## Unreleased
 
+- Select multiple lines in a local preview or jump to `12-16` with `Ctrl+G`.
+  Copy the location with `Alt+C` and reopen it from terminal output after
+  confirming the local path. Literal filenames still take precedence.
+- Find `src/lib.rs:12-16` in Quick Select with `line:14`. Keep the range with
+  `Enter` or strip it with **Copy paths**.
+- In command output comparisons, press `Alt+A` to copy all displayed changes
+  without report headings or unchanged lines. Keep limit notices and missing
+  newline markers in the copied text.
 - Search saved history with `@exit:1,101,126-127` or `@退出码：1、101、126-127`.
   Cross-block search and session export accept the same lists and inclusive ranges.
 - In Quick Select, use `path:src/* -path:src/generated/*` to restrict matches

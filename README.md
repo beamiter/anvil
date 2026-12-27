@@ -51,6 +51,12 @@ jwm-remote terminal serve --apps anvil --allow-lan
 `Ctrl+R` 重新加载。
 按 `Ctrl+G` 输入 `42:7` 或 `42：7`，定位到第 42 行第 7 个 Unicode 字符。
 行和列从 1 开始，制表符和宽字符各算一列。
+
+要分享一段源码的位置，拖选多行，或按 `Ctrl+G` 输入 `12-16` 高亮第 12 到 16 行。
+按 `Alt+C` 或点 **Copy range** 即可复制 `/work/app/src/main.rs:12-16`。
+选区在下一行行首结束时，该行不计入范围。终端里的范围引用也可以打开预览。
+确认读取后，Anvil 先按完整文件名查找，仅在文件不存在时尝试去掉范围后缀。
+
 也可以在源码中选中一行内的文字，按 `Ctrl+F` 从选中位置开始查找，按 `F3`
 跳到下一处。查找内容最多 256 个字符。
 在查找框里，按 `Alt+A` 切换大小写匹配，按 `Alt+W` 切换全词匹配。
@@ -104,6 +110,10 @@ jwm-remote terminal serve --apps anvil --allow-lan
 复制的本地路径，匹配时忽略大小写和已识别的行列号。`*` 可跨目录，含空格时可写
 `路径：“项目 甲/src/*”`。直接按 `Enter` 仍会复制带行列号的原文。
 
+例如日志里有 `src/lib.rs:12-16`，输入 `行号：14` 可找到它。`Enter` 保留
+行号范围，**Copy paths** 只复制 `src/lib.rs`。当前目录的文件请写成
+`./lib.rs:12-16`，以便和主机端口范围区分。路径含空格时，给整个引用加引号。
+
 只需父目录时，按 `Alt+Enter` 或点 **Copy dirs**。`src/a.rs:7` 和
 `src/b.rs:9` 只会输出一行 `src`。没有明确目录的文件名会被跳过。
 在窄窗口里，路径、目录和主机按钮分别简写为 **Paths**、**Dirs** 和 **Hosts**。
@@ -147,6 +157,9 @@ jwm-remote terminal serve --apps anvil --allow-lan
 保留每段首尾各三行并标出隐藏行数。再按一次展开。切换时保留当前改动，清除手动选区。
 复制整份对比时会采用当前显示方式。
 按 `Alt+C` 或点 **Copy change** 只复制当前改动段，保留增删标记和换行提示。
+按 `Alt+A` 或点 **Copy all changes** 一次复制所有已显示的改动段，段间用空行分隔。
+它会省去命令和目录标题以及未变化的行，折叠不会影响结果。对比不完整时附带限制说明。
+输出本身仍可能包含敏感信息，分享前请检查。
 要一起复制命令、目录及上下文，可点 **Copy displayed comparison**，窄窗口中显示为
 **Copy report**。
 
@@ -789,7 +802,10 @@ The view highlights the first change. Use the header arrows, `F3` or
 The position counts only changes in the displayed report. Navigation keeps
 any text selection intact. Press `Alt+C` or choose **Copy change** to copy
 only the active edits, including missing-newline and limit notices. Command
-and folder headings stay out of the excerpt. Choose **Copy displayed
+and folder headings stay out of the excerpt. Press `Alt+A` or choose **Copy
+all changes** (**Copy edits** in a very narrow window) to copy every displayed
+group in order, separated by blank lines. Folding does not affect the result.
+The output can still contain sensitive text. Choose **Copy displayed
 comparison** (**Copy report** in a narrow window) for the full displayed
 report and its context.
 
@@ -1004,6 +1020,12 @@ An external tool’s reported column is omitted until you select a source positi
 Press `Ctrl+G` and enter `42:7` or `42：7` to highlight the seventh Unicode
 scalar on line 42. Tabs and wide characters each count once. Tools that
 count bytes or display cells can report a different column.
+
+Select several lines or enter `12-16` with `Ctrl+G`. Press `Alt+C` or choose
+**Copy range** to copy a reference like `/work/src/app.rs:12-16`. In terminal
+output, opening that reference still requires local confirmation. Anvil tries
+the complete filename first, then the range if the literal file is missing.
+
 Select up to 256 characters on one source line and press `Ctrl+F` to find
 that text. If the selection is an indexed match, `F3` moves on from that
 occurrence even when the line contains several matches. In the Find field,
@@ -1156,6 +1178,9 @@ location or `type:address` to select the address with its port.
 
 Use `line:8` or `行号：8` to find `src/lib.rs:8:2`, `Program.cs(8,3)` and
 file links whose anchor spans line 8, such as `README.md#L7-L12`.
+A range such as `src/lib.rs:7-12` also matches `line:8`. Include a directory
+or use `./lib.rs:7-12` to distinguish it from a host with a port range.
+`Enter` keeps the full reference. **Copy paths** removes the range.
 Try `ext:rs line:7,12-20 -line:15` to select Rust locations on line 7
 or lines 12 through 20 and exclude any span that covers line 15.
 The line filter ignores columns, ports and URL query values.

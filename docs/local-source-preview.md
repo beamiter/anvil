@@ -27,6 +27,11 @@ character on line 42, even when the line wraps. Both numbers start at 1.
 Columns count Unicode scalar values in the source. Each tab, combining mark
 and escaped control counts as one. On an empty line, enter just the line number.
 
+To highlight several lines, enter `12-16` with **Ctrl+G**. Both ends are
+included. The first line becomes the starting point for Find and **Copy line**.
+A reversed range or a missing end line clears the highlight. Anvil checks
+both ends again on reload.
+
 Select text on one source line and press **Ctrl+F** to search for it. If the
 selection is an indexed match, **Find** starts at that occurrence, even when
 the same text appears several times on the line. **F3** then moves to the next
@@ -68,8 +73,16 @@ Locations use the file actually read and preserve spaces and literal colons in
 its name. Copy location is disabled for non-UTF-8 paths and paths containing
 controls or hidden formatting. **Ctrl+C** still copies selected text.
 
-Both line actions require a valid highlight in source view. Submitting an invalid
-line or column clears the highlight. **Reload** reads the resolved filename and
+Select multiple lines in either direction or jump to a range, then choose
+**Copy range** or press **Alt+C** to copy `/work/src/main.rs:12-16`. The last
+line counts only if the selection includes some of it. Ending at the start of
+line 17 still copies through line 16. A manual selection takes priority over a
+previous range. A selection within one highlighted line keeps its column.
+Jumping to a new position or stepping through Find clears the old selection.
+
+**Copy line** requires a valid highlight in source view. A manual selection
+also enables location copying without a highlight. Submitting an invalid
+position clears the highlight. **Reload** reads the resolved filename and
 keeps the previous preview available during a read or after an error. If the
 new file no longer contains the selected line or column, choose a new position
 before copying.
@@ -101,7 +114,11 @@ The terminal application handles mouse input on the alternate screen and
 while mouse reporting is active. Conventional VTE keeps mouse input when its
 live ownership is unknown. Dragging selects text and leaves the preview closed.
 
-Numeric `:line[:column]` suffixes are tried as the exact literal filename first.
+Numeric `:line[:column]` and `:first-last` suffixes are tried as part of the
+exact literal filename first. Use an explicit path for a range, for example
+`./main.rs:12-16`. For spaces, quote the whole reference as in
+`"/work/my project/main.rs:12-16"`. A filename containing a colon, question
+mark or hash, or a mixed range and column, cannot supply a range fallback.
 The confirmation panel discloses both candidates before reading; only a definite
 path-lookup NotFound permits the displayed suffix-free fallback. Permission,
 symlink, decoding, and post-open errors never fall back. The result names the
