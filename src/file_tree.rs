@@ -3066,16 +3066,42 @@ pub(crate) struct FilterRow {
     pub(crate) parent: Option<usize>,
 }
 
-/// Rows allowed by the file visibility policy whose name contains `query`
-/// (case-insensitive), plus their ancestors.
+/// A bare prefix stays a literal name search, so typing `path:` alone
+/// never expands the whole loaded tree.
+fn relative_path_query(query: &str) -> Option<&str> {
+    let (prefix, value) = query.split_once([':', '：'])?;
+    let value = value.trim();
+    (matches!(prefix, "path" | "路径") && !value.is_empty()).then_some(value)
+}
+
+/// Match the display name or, with `path:`, the root-relative display path.
+/// Keep eligible matches and their ancestors, respecting hidden directories.
 fn filter_visible(rows: &[FilterRow], query: &str, shows_name: impl Fn(&str) -> bool) -> Vec<bool> {
     let query = query.to_lowercase();
+    let mut path_filter = relative_path_query(&query).map(|needle| (needle, vec![0; rows.len()]));
+    let mut path = String::new();
     let mut eligible = Vec::with_capacity(rows.len());
     let mut visible = vec![false; rows.len()];
     for (index, row) in rows.iter().enumerate() {
         let can_show = shows_name(&row.name) && row.parent.is_none_or(|parent| eligible[parent]);
         eligible.push(can_show);
-        if can_show && (query.is_empty() || row.name.to_lowercase().contains(&query)) {
+        if !can_show {
+            continue;
+        }
+        let matched = if let Some((needle, ends)) = &mut path_filter {
+            // Depth-first traversal keeps the parent in one reusable buffer.
+            // The root isn't a row, and identities hold encoded absolute paths.
+            path.truncate(row.parent.map_or(0, |parent| ends[parent]));
+            if row.parent.is_some() {
+                path.push('/');
+            }
+            path.push_str(&row.name.to_lowercase());
+            ends[index] = path.len();
+            path.contains(*needle)
+        } else {
+            query.is_empty() || row.name.to_lowercase().contains(&query)
+        };
+        if matched {
             visible[index] = true;
             let mut parent = row.parent;
             while let Some(index) = parent {
@@ -4781,6 +4807,70 @@ mod tests {
     }
 
     #[test]
+    fn path_filter_uses_relative_display_names_and_resets_between_branches() {
+        let rows = filter_rows(&[
+            ("/fixture/Docs", "Docs", None),
+            ("/fixture/Docs/main.rs", "main.rs", Some(0)),
+            ("/fixture/Docs/src", "src", Some(0)),
+            ("/fixture/Docs/src/main.rs", "Main.rs", Some(2)),
+            ("/fixture/Docs/notes", "Notes", Some(0)),
+            ("/fixture/Été 项目", "Été 项目", None),
+            ("unix-path-v1:deadbeef", r"示例 \xff.txt", Some(5)),
+        ]);
+        assert_eq!(
+            visible_names(&rows, "PATH:src/main.rs"),
+            ["Docs", "src", "Main.rs"]
+        );
+        assert_eq!(
+            visible_names(&rows, r"路径： été 项目/示例 \xFF"),
+            ["Été 项目", r"示例 \xff.txt"]
+        );
+        assert_eq!(
+            visible_names(&rows, "path：docs/"),
+            ["Docs", "main.rs", "src", "Main.rs", "Notes"]
+        );
+        assert_eq!(visible_names(&rows, "路径:Docs/Notes"), ["Docs", "Notes"]);
+        for query in [
+            "src/main.rs",
+            "path:src/Notes",
+            "path:Docs/Été",
+            "path:fixture",
+            "path:unix-path-v1",
+            "path:",
+            "路径：  ",
+        ] {
+            assert!(visible_names(&rows, query).is_empty(), "{query}");
+        }
+        assert_eq!(visible_names(&rows, "src"), ["Docs", "src"]);
+        assert_eq!(
+            visible_names(&rows, "main.rs"),
+            ["Docs", "main.rs", "src", "Main.rs"]
+        );
+    }
+
+    #[test]
+    fn path_filter_skips_hidden_branches_and_keeps_literal_name_queries() {
+        let rows = filter_rows(&[
+            ("/r/app", "app", None),
+            ("/r/app/.keys", ".keys", Some(0)),
+            ("/r/app/.keys/id", "id", Some(1)),
+            ("/r/app/key:id", "key:id", Some(0)),
+            ("/r/path:", "path:", None),
+        ]);
+        let state = TreeFilter::new();
+        assert_eq!(
+            filter_visible(&rows, "path:app/.keys/id", |name| state.shows_name(name)),
+            [false; 5]
+        );
+        assert_eq!(
+            filter_visible(&rows, "path:app/", |name| state.shows_name(name)),
+            [true, false, false, true, false]
+        );
+        assert_eq!(visible_names(&rows, "key:id"), ["app", "key:id"]);
+        assert_eq!(visible_names(&rows, "path:"), ["path:"]);
+    }
+
+    #[test]
     fn hidden_file_policy_is_independent_from_name_filtering() {
         let mut state = TreeFilter::new();
         assert!(!state.shows_name(".git"));
@@ -4870,6 +4960,28 @@ mod tests {
         assert!(view.expand_row(&visible_path(&expanded).unwrap(), false));
         assert!(view.expand_row(&visible_path(&nested).unwrap(), false));
         assert_eq!(expanded_paths(), expected);
+        apply_tree_filter(&store, &view, &model, &filter, "path:public/ordinary");
+        assert_eq!(expanded_paths(), [PathBuf::from("/fixture/public")]);
+        assert_eq!(count(), 1, "exclude a namesake in another directory");
+        apply_tree_filter(&store, &view, &model, &filter, "路径：expanded/.hidden");
+        assert_eq!(count(), 0);
+        set_tree_show_hidden(&store, &view, &model, &filter, true);
+        let lazy = store.iter_nth_child(Some(&expanded), 1).unwrap();
+        let lazy_path = visible_path(&lazy).unwrap();
+        assert!(!view.row_expanded(&lazy_path));
+        assert_eq!(expanded_paths(), [PathBuf::from("/fixture/expanded")]);
+        assert_eq!(
+            model.iter_n_children(Some(&model.iter(&lazy_path).unwrap())),
+            0
+        );
+        assert_eq!(
+            store.iter_n_children(Some(&lazy)),
+            1,
+            "keep the placeholder"
+        );
+        set_tree_show_hidden(&store, &view, &model, &filter, false);
+        apply_tree_filter(&store, &view, &model, &filter, "");
+        assert_eq!(expanded_paths(), expected);
         apply_tree_filter(&store, &view, &model, &filter, "needle");
         assert_eq!(count(), 0, "hidden matches do not retain a public parent");
         assert!(expanded_paths().is_empty());
@@ -4930,6 +5042,27 @@ mod tests {
             count(),
             0,
             "the last removed match hides its now-unmatched ancestors"
+        );
+        apply_tree_filter(&store, &view, &model, &filter, r"path:nested/raw \xff");
+        let raw = PathBuf::from(OsString::from_vec(
+            b"/fixture/expanded/nested/raw \xff".to_vec(),
+        ));
+        let identity = encode_path_identity(&raw).unwrap();
+        let name = display_os_str(raw.file_name().unwrap());
+        insert_entry_row(
+            &store,
+            Some(&nested),
+            None,
+            &FileEntry::new(name, raw, false),
+        );
+        finish_store_update();
+        assert_eq!(expanded_paths(), expected);
+        let file = find_row_by_identity(&store, &identity).unwrap();
+        view.selection().select_path(&visible_path(&file).unwrap());
+        assert_eq!(
+            capture_tree_selection(&store, &model, &view).selected,
+            [identity],
+            "file actions still get the original bytes for a displayed path match"
         );
         apply_tree_filter(&store, &view, &model, &filter, "");
         assert!(expanded_paths().is_empty());

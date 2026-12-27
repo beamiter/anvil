@@ -280,7 +280,7 @@ impl Component for FileHeaderModel {
                 #[name(filter_button)]
                 gtk::ToggleButton {
                     set_icon_name: "edit-find-symbolic",
-                    set_tooltip_text: Some("Filter the loaded rows"),
+                    set_tooltip_text: Some("Filter loaded files by name or relative path"),
                     update_property: &[
                         gtk::accessible::Property::Label("Filter files"),
                     ],
@@ -336,9 +336,9 @@ impl Component for FileHeaderModel {
 
             #[name(filter_entry)]
             gtk::Entry {
-                set_placeholder_text: Some("Filter loaded rows…"),
+                set_placeholder_text: Some("Name or path:src/main.rs"),
                 update_property: &[
-                    gtk::accessible::Property::Label("Filter loaded files by name"),
+                    gtk::accessible::Property::Label("Filter loaded files by name or relative path"),
                 ],
                 set_visible: false,
                 connect_changed[sender] => move |entry| {

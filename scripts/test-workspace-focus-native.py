@@ -70,7 +70,7 @@ def run(binary, root, mode):
 
         def filter_entry(state=Atspi.StateType.FOCUSED):
             return next((node for node in application_nodes(pid)
-                         if node.get_name() == 'Filter loaded files by name'
+                         if node.get_name() == 'Filter loaded files by name or relative path'
                          and node.get_state_set().contains(state)
                          and node.get_text_iface() is not None), None)
 
