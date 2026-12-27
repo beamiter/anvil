@@ -285,6 +285,13 @@ sh -c "printf 'pre-alt line\n'; less /etc/hostname"   # 进入后按 q 退出
 - [ ] 在名为 `Beam Project` 和 `beam Project` 的两个目录执行相同命令，确认卡片记录的目录正确。
       按 `Ctrl+Shift+G`，按 `Alt+P` 输入 `Beam Project` 并回车。只显示前者，焦点回到搜索框。
       缩窄窗口后重新打开搜索，仍能看到 `Folder filter` 提示。按 `Ctrl+Shift+U` 后提示消失，两条记录都能找到。
+- [ ] 在 Block 和 Unified 中分别测试。在同一目录用相同命令产生两次不同输出，中间在另一目录执行一次同一命令。
+      按 `Ctrl+Shift+G`，选 `Out`，搜索仅出现在最后一次输出的文字。
+      按 `Alt+R`，再按 `Alt+C`，核对复制的改动来自同一目录的两次运行。`Esc` 返回原查询，终端选区不变。
+- [ ] 按 `Alt+B` 固定最后一次运行，再按 `Alt+R` 应提示选择两个不同块。
+      按 `Ctrl+U` 清空查询，开启 `Newest first`，按目录筛选并选中中间那次运行。按 `Alt+R`，中间那次为 `Before`，固定的较新块为 `After`。
+- [ ] 按 `Esc` 返回搜索，基准仍在。改成无结果的查询，按 `Alt+B` 仍能清除基准。
+      分别在空查询下重新固定基准后重置搜索（`Ctrl+Shift+U`）或关闭再打开搜索，均应恢复 `Set baseline`。
 - [ ] 在某个块的输出里拖选一段文字，然后在该块上右键：菜单第一项是
       `Copy Selection`,复制的正是那段文字；菜单弹出后原来的文本高亮消失,
       只剩卡片选中描边,此时按 `Ctrl+Shift+C` 复制的是整块(与屏幕一致)。

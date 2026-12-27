@@ -76,6 +76,32 @@ construction can take additional time. Existing continuation cursors and
 search-generation checks still cancel obsolete scans when the user edits the
 query, changes scope, or closes the dialog.
 
+## Compare runs from search
+
+In Anvil, select a row after the search finishes and choose **Compare**
+(`Alt+R` when unassigned). This also works when browsing with an empty
+query. Anvil looks back through retained history for the nearest earlier
+run with exactly the same command text and working directory. The previous
+run can be outside the filtered list. Automatic pairing requires a known
+directory and complete command text. If either block or its output snapshot
+has expired, the comparison stops. Anvil never substitutes an older run.
+
+To compare a failure with a successful retry, turn on **Failed**, select
+the failure and choose **Set baseline** (`Alt+B` when unassigned). Clear
+**Failed**, enter `0` in **Exit**, select the retry and choose **Compare**.
+The two blocks can have different commands or folders. **Before** is
+always the earlier run, even with **Newest first** enabled. Two lines of
+one block or a background record cannot form a pair.
+
+The comparison uses retained text and shows any truncation warnings.
+`Alt+C` copies the current change and `Alt+A` copies all displayed changes.
+The copied text is unredacted. Check it for sensitive values before sharing.
+
+Press `Esc` to return to the same search without changing the terminal
+selection. The baseline survives query and filter changes. **Clear baseline**
+(`Alt+B`) works even when there are no results. Resetting the search
+(`Ctrl+Shift+U`) or closing it also clears the baseline.
+
 ## Fold the explicit selection
 
 Select finished cards and open the command palette. Two actions make a mixed

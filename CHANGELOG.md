@@ -5,6 +5,10 @@ versioning for tagged releases while it remains experimental.
 
 ## Unreleased
 
+- Choose **Compare** (`Alt+R`) in cross-block search to compare a result
+  with the previous run of the same command in the same folder. Use **Set
+  baseline** (`Alt+B`) to compare two different blocks across searches
+  and filters. The baseline clears when you reset or close search.
 - Use **One per block** (`Alt+I`) in cross-block search to keep one
   verbose run from filling the 500-row list. Combine it with **Newest
   first** (`Alt+N`) to start with the latest runs. Copied lines and

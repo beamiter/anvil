@@ -206,6 +206,13 @@ JSON，也可选择 Markdown 或 **Command summary only**。检查预览后再�
 用 `Shift+Up` 扩展选区，按 `Enter` 打开审阅，再点 **Compare selected output**。
 `Shift+Down` 可缩回选区，`Esc` 清除卡片选择。
 
+在 Block、Chat 或 Unified 中，也可以按 `Ctrl+Shift+G` 搜索或浏览记录。
+选中一行，点 **Compare**（`Alt+R`），即可对比同目录下相同命令的上一次运行，
+即使它不在结果中。要跨命令或目录对比，先用 **Set baseline**（`Alt+B`）固定一个块，
+再改筛选条件，选中另一个块并点 **Compare**。较早的运行始终排在前面。
+按 `Esc` 从对比回到搜索，基准仍在。再按 `Alt+B`、重置搜索（`Ctrl+Shift+U`）
+或关闭搜索即可清除基准。快捷键已改绑时请使用按钮。
+
 两次运行都有可靠计时时，对比窗口和完整报告会列出各自耗时及差值。
 即使两次输出相同，也能看出这次运行快了还是慢了。
 用 `F3` 或 `Shift+F3` 在改动段之间循环跳转。
@@ -886,6 +893,15 @@ Previous/Next or Browse and use the compare icon. Both paths find the nearest
 earlier run with the same recorded command text and folder. Automatic pairing
 requires a known folder and complete command text. Review remembers the pair
 when it opens. If either record disappears, reopen Review to choose again.
+
+In Block, Chat or Unified, open **Search Blocks** (`Ctrl+Shift+G`) and
+select a search or browse result. **Compare** (`Alt+R`) finds the previous
+run even if it falls outside the results. To compare different commands
+or folders, choose **Set baseline** (`Alt+B`), adjust the filters and
+choose **Compare** on another block. The earlier run always appears first.
+`Esc` returns to search with the baseline intact. Press `Alt+B` again,
+reset with `Ctrl+Shift+U` or close search to clear it. Use the buttons
+if the shortcuts are already assigned.
 
 To choose both runs yourself, select two cards and choose **Compare selected
 output** in Review or use the same palette action. The earlier card appears
