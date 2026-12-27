@@ -248,37 +248,81 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
         !owns_keyboard(&window)
             && gtk::prelude::RootExt::focus(&window).is_some_and(|w| w.is_ancestor(&owner))
     });
-    // Each successful explicit copy closes the dialog. Reopen with mixed
-    // rows to exercise both Enter keys and the actual compact-mode button.
-    for key in [Some(Key::Return), Some(Key::KP_Enter), None] {
+    let reopen = || {
         owner.clipboard().set_text("untouched");
         let mut picker = QuickSelect::new();
         picker.scan("src/a.rs:7 https://site/src/a.rs src/a.rs:9:1 ./b.rs#L2");
+        let calls = reloads.clone();
         present(
             &window,
             owner.upcast_ref(),
             Source {
                 initial: picker.into(),
-                reload: Box::new(|| None),
+                reload: Box::new(move || {
+                    calls.set(calls.get() + 1);
+                    None
+                }),
             },
         );
         wait_for("reopened picker", || {
             window.visible_dialog().is_some_and(|d| d.is_mapped())
         });
-        if let Some(key) = key {
-            press(key, path_mods);
-        } else {
-            let mut controls = Vec::new();
-            descendants(window.visible_dialog().unwrap().upcast_ref(), &mut controls);
-            button(&controls, "Copy paths").emit_clicked();
-        }
-        wait_for("path copy closes picker", || !owns_keyboard(&window));
+        let picker = window.visible_dialog().unwrap();
+        let mut controls = Vec::new();
+        descendants(picker.upcast_ref(), &mut controls);
+        (picker, controls)
+    };
+    let assert_closed = |picker: &adw::Dialog, description: &str, expected: &str| {
+        wait_for(description, || {
+            !owns_keyboard(&window) && picker.parent().is_none()
+        });
         let copied = gtk::glib::MainContext::default()
             .block_on(owner.clipboard().read_text_future())
             .unwrap()
             .unwrap();
-        assert_eq!(copied, "src/a.rs\n./b.rs");
+        assert_eq!(copied, expected);
         assert!(owner.text().is_empty());
+        assert_eq!(reloads.get(), 1);
+    };
+    // Main Enter intentionally arrives as soon as the dialog maps, before
+    // its sheet opens on libadwaita 1.5. Also exercise a fully mapped sheet.
+    for key in [Some(Key::Return), Some(Key::KP_Enter), None] {
+        let (picker, controls) = reopen();
+        let paths = button(&controls, "Copy paths");
+        if key != Some(Key::Return) {
+            wait_for("compact paths button", || {
+                picker.current_breakpoint().is_some()
+                    && paths.is_mapped()
+                    && paths.is_sensitive()
+                    && paths.width() > 0
+            });
+        }
+        if let Some(key) = key {
+            press(key, path_mods);
+        } else {
+            paths.emit_clicked();
+        }
+        // A second queued action must not overwrite the first copy.
+        button(&controls, "Copy").emit_clicked();
+        assert_closed(
+            &picker,
+            &format!("path copy {key:?} closes picker"),
+            "src/a.rs\n./b.rs",
+        );
     }
+    let (picker, controls) = reopen();
+    press(Key::Escape, ModifierType::empty());
+    button(&controls, "Copy paths").emit_clicked();
+    let entry = controls
+        .iter()
+        .find_map(|w| w.downcast_ref::<gtk::Entry>())
+        .unwrap();
+    entry.emit_by_name::<()>("icon-release", &[&gtk::EntryIconPosition::Secondary]);
+    assert_closed(&picker, "early Escape closes picker", "untouched");
+
+    let (picker, controls) = reopen();
+    owner.set_visible(false);
+    button(&controls, "Copy paths").emit_clicked();
+    assert_closed(&picker, "hidden owner closes picker", "untouched");
     window.close();
 }

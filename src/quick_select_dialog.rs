@@ -307,6 +307,25 @@ pub(crate) fn owns_keyboard(window: &adw::ApplicationWindow) -> bool {
         .is_some_and(|dialog| dialog.has_css_class("quick-select"))
 }
 
+fn close_picker(dialog: &adw::Dialog, closing: &Cell<bool>) {
+    if closing.replace(true) {
+        return;
+    }
+    // libadwaita 1.5 maps the dialog before opening its sheet. Until the
+    // content maps, force_close() would leave the sheet scheduled to open.
+    let Some(content) = dialog.child().filter(|child| !child.is_mapped()) else {
+        dialog.force_close();
+        return;
+    };
+    let dialog = dialog.downgrade();
+    content.add_tick_callback(move |_, _| {
+        if let Some(dialog) = dialog.upgrade() {
+            dialog.force_close();
+        }
+        gtk::glib::ControlFlow::Break
+    });
+}
+
 struct ResultRow {
     row: gtk::ListBoxRow,
     hint: gtk::Label,
@@ -655,7 +674,9 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     // Escape must reach GtkText before the dialog navigates or dismisses.
     let find_input = crate::find_input::FindInput::default();
     find_input.bind(&query);
+    let closing = Rc::new(Cell::new(false));
     let finish = {
+        let closing = closing.clone();
         let find_input = find_input.clone();
         let dialog = dialog.downgrade();
         let owner = owner.downgrade();
@@ -664,10 +685,14 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
             else {
                 return;
             };
-            if dialog.is_mapped() && owner.is_mapped() && !find_input.resume_preedit() {
+            if !closing.get()
+                && dialog.is_mapped()
+                && owner.is_mapped()
+                && !find_input.resume_preedit()
+            {
                 owner.clipboard().set_text(&text);
                 crate::enter_ownership::claim_pressed();
-                dialog.force_close();
+                close_picker(&dialog, &closing);
             }
         })
     };
@@ -691,11 +716,13 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
         }
     };
     let refresh = {
+        let closing = closing.clone();
         let results = results.clone();
         let find_input = find_input.clone();
         let owner = owner.downgrade();
         Rc::new(move |entry: &gtk::Entry| {
-            if owner.upgrade().is_some_and(|owner| owner.is_mapped())
+            if !closing.get()
+                && owner.upgrade().is_some_and(|owner| owner.is_mapped())
                 && !find_input.resume_preedit()
             {
                 results.load(entry, reload());
@@ -758,7 +785,11 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
             }
         }
     });
+    let key_closing = closing.clone();
     keys.connect_key_pressed(move |_, key, _, state| {
+        if key_closing.get() {
+            return true.into();
+        }
         let repeat = key == Key::F5 && f5_held.replace(true);
         if find_input.composing() {
             return false.into();
@@ -774,7 +805,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
                 }
             }
         } else if key == Key::Escape {
-            dialog.force_close();
+            close_picker(&dialog, &key_closing);
         } else if mods == ModifierType::ALT_MASK {
             let Some(number) = key
                 .to_unicode()
@@ -826,16 +857,18 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     });
     dialog.add_controller(keys);
     let on_hide = owner.connect_unmap({
+        let closing = closing.clone();
         let dialog = dialog.downgrade();
         move |_| {
             if let Some(dialog) = dialog.upgrade() {
-                dialog.force_close();
+                close_picker(&dialog, &closing);
             }
         }
     });
     let on_hide = RefCell::new(Some(on_hide));
     let weak = owner.downgrade();
     dialog.connect_closed(move |_| {
+        closing.set(true);
         if let (Some(owner), Some(id)) = (weak.upgrade(), on_hide.take()) {
             owner.disconnect(id);
         }
