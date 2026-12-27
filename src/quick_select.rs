@@ -1,6 +1,7 @@
 //! Quick Select works on a frozen, local snapshot. No query or candidate is
 //! a command, an OSC 8 target, a path to resolve, or a request to a provider.
 use std::{
+    cell::OnceCell,
     collections::HashSet,
     net::{IpAddr, SocketAddr},
     sync::Arc,
@@ -21,12 +22,61 @@ pub(crate) struct Item {
     pub value: Arc<str>,
     search: String,
     origin: Origin,
-    // Path offsets and coordinates are derived together on the first
-    // file filter and reused across edits to the same frozen snapshot.
-    file: Option<FileParts>,
+    // Path filtering and copying share one parse per frozen item.
+    file: OnceCell<FileParts>,
 }
 
 impl Item {
+    fn search_value(&self) -> &str {
+        // The search key starts with the ASCII category and a space.
+        &self.search[self.kind.len() + 1..]
+    }
+
+    fn file_parts(&self) -> &FileParts {
+        self.file
+            .get_or_init(|| file_parts(self.kind, self.search_value()))
+    }
+
+    fn local_path(&self) -> Option<&str> {
+        // The picker also labels sandbox: links as paths. Skip URIs and
+        // host:path references, but preserve drive roots and UNC paths.
+        if self.kind != "Path"
+            || self
+                .value
+                .split_once(['/', '\\'])
+                .is_some_and(|(root, _)| root.contains(':') && !windows_path(&self.value))
+        {
+            return None;
+        }
+        // A plain //host/share can be a UNC path. A port in the authority
+        // or a query string instead identifies a protocol-relative URL.
+        if let Some(rest) = self.value.strip_prefix("//") {
+            let authority = rest.split_once('/').map_or(rest, |(host, _)| host);
+            let port = authority.rsplit_once(':').is_some_and(|(_, port)| {
+                !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+            });
+            if !authority.is_empty() && (port || rest.contains('?')) {
+                return None;
+            }
+        }
+        let file = self.file_parts();
+        let path = if file.lines.is_some() {
+            // All recognized coordinates are ASCII. Only their byte count
+            // transfers to the original spelling: lowercasing İ adds a byte.
+            let suffix = self.search_value().len() - file.name.end;
+            self.value.get(..self.value.len().checked_sub(suffix)?)?
+        } else {
+            // A bare filename is admitted via a valid location. Don't
+            // export a malformed address such as 127.0.0.1:7:3 as a file.
+            if !self.value.contains(['/', '\\']) {
+                return None;
+            }
+            &self.value
+        };
+        let leaf = path.rsplit(['/', '\\']).next()?;
+        (!matches!(leaf, "" | "." | "..")).then_some(path)
+    }
+
     pub fn hint(&self, position: usize) -> String {
         let suffix = match self.origin {
             Origin::Grid => "",
@@ -517,7 +567,7 @@ impl QuickSelect {
                     kind,
                     origin,
                     search,
-                    file: None,
+                    file: OnceCell::new(),
                     value,
                 });
             }
@@ -654,25 +704,22 @@ impl QuickSelect {
         directories.sort_unstable();
         directories.dedup();
         self.visible
-            .extend(self.items.iter_mut().enumerate().filter_map(|(id, item)| {
+            .extend(self.items.iter().enumerate().filter_map(|(id, item)| {
                 if origins & item.origin as u8 == 0
                     || (allowed != ALL_KINDS
                         && kind_bit(item.kind).is_none_or(|bit| allowed & bit == 0))
                 {
                     return None;
                 }
-                // The search key starts with the ASCII category and a space.
                 // Quoted terms match only text that would reach the clipboard.
-                let value = &item.search[item.kind.len() + 1..];
+                let value = item.search_value();
                 if !extensions.is_empty()
                     || !names.is_empty()
                     || !lines.is_empty()
                     || !columns.is_empty()
                     || !directories.is_empty()
                 {
-                    let file = item
-                        .file
-                        .get_or_insert_with(|| file_parts(item.kind, value));
+                    let file = item.file_parts();
                     let leaf = &value[file.name.clone()];
                     if !lines.iter().all(|group| group.matches(file.lines))
                         || !columns
@@ -758,6 +805,22 @@ impl QuickSelect {
 
     pub fn copy_at(&self, position: usize) -> Option<String> {
         self.copy_row(*self.visible.get(position)?)
+    }
+
+    pub fn has_paths(&self) -> bool {
+        self.results().any(|(_, item)| item.local_path().is_some())
+    }
+
+    /// Deduplicate only after filtering and stripping recognized coordinates.
+    /// No filesystem lookup, URI decoding or shell escaping is involved.
+    pub fn copy_paths(&self) -> Option<String> {
+        let mut seen = HashSet::new();
+        let paths: Vec<_> = self
+            .results()
+            .filter_map(|(_, item)| item.local_path())
+            .filter(|path| seen.insert(*path))
+            .collect();
+        (!paths.is_empty()).then(|| paths.join("\n"))
     }
 
     /// Only original, visible values belong in the JSON array. Do not
@@ -1811,6 +1874,100 @@ mod tests {
         let mut picker = QuickSelect::new();
         picker.scan(text);
         assert_eq!(picker.copy_all().unwrap(), expected.join("\n"));
+    }
+
+    #[test]
+    fn copy_paths_strips_coordinates_then_deduplicates_exact_visible_spellings() {
+        let mut picker = QuickSelect::new();
+        picker.scan("src/İtem.RS:8:3:fn run() {}");
+        picker.scan("https://site/src/Main.rs#L7 src/İtem.RS:2 ./主程序.rs#L7-L9 src/İtem.RS");
+        picker.scan(r"C:\My Files\Main.cs(8,3): error");
+        picker.scan(r#"“C:\My Files\Main.cs(9)” \\host\share\app.cs(2) Program.cs(3,2): error"#);
+        picker.scan("README.md#L2 ./主程序.rs:3:1 ./Main.rs ./main.rs ./a%20b.rs");
+        picker.scan_archive("src/İtem.RS:20 tests/other.rs:20:1", std::iter::empty());
+        let originals = picker.copy_all().unwrap();
+        let paths = [
+            "src/İtem.RS",
+            "./主程序.rs",
+            r"C:\My Files\Main.cs",
+            r"\\host\share\app.cs",
+            "Program.cs",
+            "README.md",
+            "./Main.rs",
+            "./main.rs",
+            "./a%20b.rs",
+            "tests/other.rs",
+        ];
+        assert!(picker.has_paths());
+        assert_eq!(picker.copy_paths(), Some(paths.join("\n")));
+        assert_eq!(picker.copy_all(), Some(originals));
+        picker.filter("line:8 col:3");
+        assert_eq!(picker.copy_paths(), Some([paths[0], paths[2]].join("\n")));
+        assert_eq!(picker.copy_row(0).as_deref(), Some("src/İtem.RS:8:3"));
+        picker.filter("source:history");
+        assert_eq!(picker.copy_paths(), Some([paths[0], paths[9]].join("\n")));
+        picker.filter("  ");
+        assert_eq!(picker.copy_paths(), Some(paths.join("\n")));
+    }
+
+    #[test]
+    fn copy_paths_skips_non_files_and_cannot_reuse_a_stale_target() {
+        let mut picker = QuickSelect::new();
+        for row in [
+            "https://example.test/file.rs:8 file:///tmp/x.txt#L7 file:/tmp/x.txt:8",
+            "host:/src/lib.rs:9 ssh:user@host/src/lib.rs:2",
+            "sandbox:/mnt/data/file.rs#L4 127.0.0.1:80 [::1]:8 deadbeef",
+            "127.0.0.1:7:3 550e8400-e29b-41d4-a716-446655440000",
+            r"./dir/ ./dir/. ./dir/.. C:\temp\",
+            "./x\u{202e}y.rs:4 ./bad\u{fffd}.txt ./zero\u{200b}.txt ./a\0b",
+        ] {
+            picker.scan(row);
+        }
+        picker.scan_archive("./hidden.rs:2", std::iter::once(2..5));
+        assert!(picker.len() > 0);
+        assert!(!picker.has_paths());
+        assert_eq!(picker.copy_paths(), None);
+        picker.scan("src/main.rs:8");
+        assert_eq!(picker.copy_paths().as_deref(), Some("src/main.rs"));
+        for query in ["type:url", "sandbox:", "col:1", "line:", "-dir:"] {
+            picker.filter(query);
+            assert!(!picker.has_paths(), "{query}");
+            assert_eq!(picker.copy_paths(), None, "{query}");
+        }
+        assert_eq!(QuickSelect::unavailable().copy_paths(), None);
+    }
+
+    #[test]
+    fn copy_paths_distinguishes_protocol_relative_links_from_unc_locations() {
+        let mut picker = QuickSelect::new();
+        picker.scan("[js](//cdn.example.org:443/assets/app.js?ver=1#L3)");
+        picker.scan("//cdn.example.org:8443/app.js //cdn.example.org/app.js?v=2");
+        assert_eq!(picker.len(), 3);
+        assert!(!picker.has_paths());
+        assert_eq!(picker.copy_paths(), None);
+        picker.scan(r"//host/share //server.test/share/main.rs:8:3 \\host\share\app.cs(8,3)");
+        assert_eq!(
+            picker.copy_paths().as_deref(),
+            Some("//host/share\n//server.test/share/main.rs\n\\\\host\\share\\app.cs")
+        );
+    }
+
+    #[test]
+    fn copy_paths_keeps_unrecognized_suffixes_and_literal_punctuation() {
+        let mut picker = QuickSelect::new();
+        let paths = [
+            "./x.rs:7:0",
+            "./x.rs:4:5:6",
+            "./x.rs#L9-L2",
+            "./foo.cs(backup)",
+            "./foo.cs(0,2)",
+            "./report 'final' 计划.pdf",
+            "./data/a;b.txt",
+        ];
+        for path in paths {
+            picker.scan(&format!("“{path}”"));
+        }
+        assert_eq!(picker.copy_paths(), Some(paths.join("\n")));
     }
 
     #[test]

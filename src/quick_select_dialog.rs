@@ -327,6 +327,7 @@ struct Results {
     copy: gtk::Button,
     all: gtk::Button,
     json: gtk::Button,
+    paths: gtk::Button,
 }
 
 impl Results {
@@ -343,6 +344,7 @@ impl Results {
         self.copy.set_sensitive(false);
         self.all.set_sensitive(false);
         self.json.set_sensitive(false);
+        self.paths.set_sensitive(false);
         self.status.set_text("");
         let Some(source) = source else {
             self.populate(QuickSelect::unavailable());
@@ -494,6 +496,7 @@ impl Results {
         self.copy.set_sensitive(snapshot.len() != 0);
         self.all.set_sensitive(snapshot.len() != 0);
         self.json.set_sensitive(snapshot.len() != 0);
+        self.paths.set_sensitive(snapshot.has_paths());
         self.scroll.vadjustment().set_value(0.0);
         self.reveal_after_layout();
     }
@@ -566,6 +569,15 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
         .wrap(true)
         .build();
     status.add_css_class("dim-label");
+    let paths = gtk::Button::with_label("Copy paths");
+    paths.set_tooltip_text(Some(
+        "Copy unique file paths without line or column numbers, one per line (Ctrl+Shift+Enter)",
+    ));
+    // In compact mode keep this button beside the status, above the other
+    // three actions. Four buttons on one row would clip the primary action.
+    let summary = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    summary.append(&status);
+    summary.append(&paths);
     let json = gtk::Button::with_label("Copy JSON");
     json.set_tooltip_text(Some("Copy filtered values as a JSON array (Shift+Enter)"));
     let all = gtk::Button::with_label("Copy matches");
@@ -577,11 +589,11 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     actions.append(&json);
     actions.append(&all);
     actions.append(&copy);
-    footer.append(&status);
+    footer.append(&summary);
     footer.append(&actions);
     let compact = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
         adw::BreakpointConditionLengthType::MaxWidth,
-        450.0,
+        550.0,
         adw::LengthUnit::Sp,
     ));
     compact.add_setter(
@@ -598,7 +610,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     body.append(&footer);
     // Keep each shortcut and its description on the same line.
     let help = gtk::Label::builder()
-        .label("F5 Refresh   ↑ ↓ Navigate   Enter Copy   Alt+1–9 Copy   Ctrl+Enter Copy matches   Shift+Enter JSON   Esc Cancel")
+        .label("F5 Refresh   ↑ ↓ Navigate   Enter Copy   Alt+1–9 Copy   Ctrl+Enter Copy matches   Shift+Enter JSON   Ctrl+Shift+Enter Paths   Esc Cancel")
         .wrap(true)
         .build();
     help.add_css_class("caption");
@@ -621,6 +633,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
         copy: copy.clone(),
         all: all.clone(),
         json: json.clone(),
+        paths: paths.clone(),
     });
     scroll.vadjustment().connect_changed({
         let results = Rc::downgrade(&results);
@@ -707,6 +720,14 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
         }
     });
     copy.connect_clicked(move |_| selected());
+    paths.connect_clicked({
+        let finish = finish.clone();
+        let snapshot = snapshot.clone();
+        move |_| {
+            let text = snapshot.borrow().copy_paths();
+            finish(text);
+        }
+    });
     json.connect_clicked({
         let finish = finish.clone();
         let snapshot = snapshot.clone();
@@ -762,6 +783,11 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
                 return false.into();
             };
             let text = snapshot.borrow().copy_at(number as usize - 1);
+            finish(text);
+        } else if mods == (ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK)
+            && matches!(key, Key::Return | Key::KP_Enter)
+        {
+            let text = snapshot.borrow().copy_paths();
             finish(text);
         } else if mods == ModifierType::SHIFT_MASK && matches!(key, Key::Return | Key::KP_Enter) {
             let text = snapshot.borrow().copy_json();

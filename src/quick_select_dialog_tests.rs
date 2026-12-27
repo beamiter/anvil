@@ -23,6 +23,16 @@ fn descendants(root: &gtk::Widget, widgets: &mut Vec<gtk::Widget>) {
     }
 }
 
+fn button<'a>(widgets: &'a [gtk::Widget], label: &str) -> &'a gtk::Button {
+    widgets
+        .iter()
+        .find_map(|w| {
+            w.downcast_ref::<gtk::Button>()
+                .filter(|button| button.label().as_deref() == Some(label))
+        })
+        .unwrap()
+}
+
 fn snapshot() -> Snapshot {
     let mut picker = QuickSelect::new();
     let mut grid = String::new();
@@ -95,15 +105,11 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
         .ancestor(gtk::ScrolledWindow::static_type())
         .and_downcast::<gtk::ScrolledWindow>()
         .unwrap();
-    let copy = widgets
-        .iter()
-        .find_map(|w| {
-            w.downcast_ref::<gtk::Button>()
-                .filter(|button| button.label().as_deref() == Some("Copy"))
-        })
-        .unwrap();
-    let controllers = dialog.observe_controllers();
+    let copy = button(&widgets, "Copy");
+    let paths = button(&widgets, "Copy paths");
+    let path_mods = ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK;
     let press = |key: Key, mods: ModifierType| {
+        let controllers = window.visible_dialog().unwrap().observe_controllers();
         for i in 0..controllers.n_items() {
             if let Some(keys) = controllers
                 .item(i)
@@ -140,6 +146,9 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     // A rapid key can arrive before GTK reallocates a changed filter.
     // These two filters keep exactly the same number of rows.
     query.set_text("source:grid");
+    assert!(!paths.is_sensitive());
+    press(Key::Return, path_mods);
+    assert!(owns_keyboard(&window));
     let last = list.row_at_index(39).unwrap();
     wait_for("grid filter has been allocated", || {
         last.compute_bounds(list).is_some_and(|bounds| {
@@ -149,6 +158,7 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
         })
     });
     query.set_text("source:history");
+    assert!(paths.is_sensitive());
     press(Key::Page_Down, ModifierType::empty());
     assert_visible(48);
     window.set_default_size(320, 410);
@@ -156,7 +166,13 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
         window.width() <= 340 && dialog.current_breakpoint().is_some() && copy.width() > 0
     });
     assert_visible(48);
-    for widget in [query.upcast_ref::<gtk::Widget>(), copy.upcast_ref()] {
+    for widget in [
+        query.upcast_ref::<gtk::Widget>(),
+        copy.upcast_ref(),
+        paths.upcast_ref(),
+        button(&widgets, "JSON").upcast_ref(),
+        button(&widgets, "Copy all").upcast_ref(),
+    ] {
         let b = widget.compute_bounds(&window).unwrap();
         assert!(b.x() >= 0.0 && b.x() + b.width() <= window.width() as f32 + 0.5);
     }
@@ -175,6 +191,8 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
 
     query.set_text("-dir:");
     assert!(!copy.is_sensitive());
+    assert!(!paths.is_sensitive());
+    press(Key::KP_Enter, path_mods);
     press(Key::Return, ModifierType::SHIFT_MASK);
     assert!(owns_keyboard(&window));
     query.set_text("目录：中文* -dir:row 列号：9876");
@@ -189,6 +207,7 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
         (Key::F5, ModifierType::empty()),
         (Key::_1, ModifierType::ALT_MASK),
         (Key::Return, ModifierType::CONTROL_MASK),
+        (Key::Return, path_mods),
     ] {
         assert!(copy.grab_focus());
         press(key, mods);
@@ -196,6 +215,9 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     }
     list.selected_row().unwrap().emit_activate();
     copy.emit_clicked();
+    assert!(paths.grab_focus());
+    paths.emit_clicked();
+    assert!(text.is_focus());
     assert_eq!(reloads.get(), 0);
     assert!(owns_keyboard(&window));
     let clipboard = gtk::glib::MainContext::default()
@@ -214,5 +236,37 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
         !owns_keyboard(&window)
             && gtk::prelude::RootExt::focus(&window).is_some_and(|w| w.is_ancestor(&owner))
     });
+    // Each successful explicit copy closes the dialog. Reopen with mixed
+    // rows to exercise both Enter keys and the actual compact-mode button.
+    for key in [Some(Key::Return), Some(Key::KP_Enter), None] {
+        owner.clipboard().set_text("untouched");
+        let mut picker = QuickSelect::new();
+        picker.scan("src/a.rs:7 https://site/src/a.rs src/a.rs:9:1 ./b.rs#L2");
+        present(
+            &window,
+            owner.upcast_ref(),
+            Source {
+                initial: picker.into(),
+                reload: Box::new(|| None),
+            },
+        );
+        wait_for("reopened picker", || {
+            window.visible_dialog().is_some_and(|d| d.is_mapped())
+        });
+        if let Some(key) = key {
+            press(key, path_mods);
+        } else {
+            let mut controls = Vec::new();
+            descendants(window.visible_dialog().unwrap().upcast_ref(), &mut controls);
+            button(&controls, "Copy paths").emit_clicked();
+        }
+        wait_for("path copy closes picker", || !owns_keyboard(&window));
+        let copied = gtk::glib::MainContext::default()
+            .block_on(owner.clipboard().read_text_future())
+            .unwrap()
+            .unwrap();
+        assert_eq!(copied, "src/a.rs\n./b.rs");
+        assert!(owner.text().is_empty());
+    }
     window.close();
 }
