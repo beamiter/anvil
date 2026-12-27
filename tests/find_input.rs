@@ -1,6 +1,6 @@
 //! Run on a private display with cargo test --test find_input -- --ignored.
 use gtk::prelude::*;
-use relm4::gtk;
+use relm4::{adw, gtk};
 #[path = "../src/find_input.rs"]
 mod find_input;
 use find_input::FindInput;
@@ -8,9 +8,10 @@ use find_input::FindInput;
 #[test]
 #[ignore = "requires a private GTK display"]
 fn composition_belongs_to_one_entry_and_clears_on_commit_cancel_or_unmap() {
-    gtk::init().unwrap();
+    adw::init().unwrap();
     exercise(&gtk::SearchEntry::new());
     exercise(&gtk::Entry::new());
+    opening_query_preserves_only_the_current_edit();
 }
 
 fn exercise(entry: &(impl IsA<gtk::Editable> + IsA<gtk::Widget>)) {
@@ -108,5 +109,54 @@ fn exercise(entry: &(impl IsA<gtk::Editable> + IsA<gtk::Widget>)) {
     entry.set_position(-1);
     input(Key::a, ModifierType::empty());
     assert_eq!(entry.text(), "中a");
+    window.close();
+}
+
+// Run on the same thread as the IM exercises. A private window has a focus
+// target before its first map, just like Adwaita while opening the sheet.
+fn opening_query_preserves_only_the_current_edit() {
+    let entry = gtk::SearchEntry::new();
+    let editor = entry.delegate().and_downcast::<gtk::Text>().unwrap();
+    let window = gtk::Window::builder().child(&entry).build();
+    let dialog = adw::Dialog::new();
+    let restore = find_input::prepare_search_query(&dialog, &entry, &entry).unwrap();
+    let opening = find_input::OpeningQuery::new(&entry);
+    entry.set_text("a中🦀b");
+    gtk::prelude::GtkWindowExt::set_focus(&window, Some(&editor));
+    assert!(editor.is_focus() && !editor.is_mapped());
+    restore(&gtk::EventControllerKey::new());
+
+    for (anchor, caret) in [(0, 4), (3, 1)] {
+        assert!(opening.opening_query_key(|| {
+            editor.select_region(anchor, caret);
+            true
+        }));
+        // X11 PRIMARY can detach before the next forwarded keystroke.
+        editor.set_position(anchor);
+        assert!(!opening.opening_query_key(|| {
+            assert_eq!(
+                (editor.selection_bound(), editor.position()),
+                (anchor, caret)
+            );
+            false
+        }));
+    }
+    assert!(opening.opening_query_key(|| {
+        editor.set_position(2);
+        true
+    }));
+    editor.select_region(0, -1);
+    assert!(opening.opening_query_key(|| {
+        assert_eq!(editor.position(), 2);
+        assert_eq!(editor.selection_bounds(), None);
+        true
+    }));
+    // A replacement query must never inherit the old character offset.
+    entry.set_text("next");
+    editor.set_position(0);
+    assert!(!opening.opening_query_key(|| {
+        assert_eq!(editor.position(), 0);
+        false
+    }));
     window.close();
 }
