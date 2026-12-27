@@ -118,9 +118,15 @@ def run(binary, root, mode):
     interrupted = 'echo interrupted-review-marker'
     other_case = 'echo successful-Review-marker'
     # The retry succeeded. Its earlier interruption must not match exit 130.
-    runs = [(successful, 130), (recalled, 1), (successful, 0), (other_case, 0), (interrupted, 130)]
-    history.write_text(''.join(json.dumps({'command': command, 'exit_code': code}) + '\n'
-                               for command, code in runs))
+    runs = [
+        (successful, 130, '/work/beam project'),
+        (recalled, 1, '/work/beam project/src'),
+        (successful, 0, '/work/retry'),
+        (other_case, 0, '/work/beam project/tests'),
+        (interrupted, 130, '/work/Beam Project'),
+    ]
+    history.write_text(''.join(json.dumps({'command': command, 'exit_code': code, 'cwd': cwd}) + '\n'
+                               for command, code, cwd in runs))
     history.chmod(0o600)
     config = root / 'anvil.toml'
     config.write_text(
@@ -244,12 +250,25 @@ def run(binary, root, mode):
         print('Anvil command center showed F9 and restored terminal focus after the same chord closed it.')
 
         if mode == 'unified':
-            # Verify the saved query after switching to a different dialog.
-            xdotool('key', '--clearmodifiers', 'ctrl+shift+g')
-            wait_for('the query is remembered for the pane',
+            # The duration field can own focus before Adwaita maps the sheet.
+            # GTK exposes a regular entry as TEXT on some AT-SPI versions.
+            def duration_value():
+                return next((accessible_text(node) for node in application_nodes(pid)
+                             if node.get_name() == 'Duration'
+                             and node.get_state_set().contains(Atspi.StateType.FOCUSED)
+                             and node.get_text_iface() is not None), None)
+
+            xdotool('key', '--clearmodifiers', '--delay', '2', 'ctrl+shift+g', 'alt+d', '2', 's')
+            wait_for('Alt+D and the first duration keys survive opening', lambda: duration_value() == '2s')
+            xdotool('key', '--clearmodifiers', 'ctrl+a')
+            xdotool('type', '--clearmodifiers', '500ms..1.5s')
+            wait_for('duration edits after mapping', lambda: duration_value() == '500ms..1.5s')
+            xdotool('key', '--clearmodifiers', 'Return')
+            wait_for('duration Enter returns to the same query without jumping',
                      lambda: (field := block_search()) and accessible_text(field) == 'axyzcb')
             xdotool('key', '--clearmodifiers', 'ctrl+shift+g')
             wait_for('a fresh toggle returns terminal focus', lambda: screen('first', Atspi.StateType.FOCUSED))
+            assert not (root / 'first.input').exists()
             print('Anvil reopened the saved query and closed it on the next toggle.')
 
         # Switch the real, monitored file while the old results are still
@@ -263,7 +282,7 @@ def run(binary, root, mode):
             subprocess.run(['xclip', '-selection', 'clipboard', '-i'], input=text.encode(),
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=5)
 
-        commands = {command for command, _ in runs}
+        commands = {command for command, _, _ in runs}
 
         def visible_commands():
             # Read the positive and negative cases in one pass over the native tree.
@@ -286,6 +305,18 @@ def run(binary, root, mode):
             wait_for('an exit code list and range include both saved outcomes but skip the retry',
                      lambda: visible_commands() == {recalled, interrupted})
 
+            xdotool('key', '--clearmodifiers', 'ctrl+a')
+            xdotool('type', '--clearmodifiers', '@cwd:"beam project"')
+            wait_for('the saved folder ignores an older run and respects directory case',
+                     lambda: visible_commands() == {recalled, other_case})
+            xdotool('type', '--clearmodifiers', ' =review-marker')
+            wait_for('literal command text narrows a quoted saved folder',
+                     lambda: visible_commands() == {recalled})
+            xdotool('key', '--clearmodifiers', 'ctrl+shift+c')
+            wait_for('copying a folder match copies the command alone',
+                     lambda: subprocess.check_output(['xclip', '-selection', 'clipboard', '-o'],
+                                                     timeout=5) == recalled.encode())
+
             # Race the delayed search update. Neither action may use the old row.
             clipboard('invalid exit marker')
             xdotool('key', '--clearmodifiers', 'ctrl+a')
@@ -293,7 +324,7 @@ def run(binary, root, mode):
             xdotool('key', '--clearmodifiers', 'ctrl+shift+c', 'Return')
             wait_for('a fourth digit invalidates the exit code and retires the match',
                      lambda: showing('Use exit codes from 0 to 255 without spaces, e.g. @exit:1,101,126-127 (max 64 characters)')
-                     and not showing(interrupted) and accessible_text(palette_entry()) == '@exit:1300')
+                     and not visible_commands() and accessible_text(palette_entry()) == '@exit:1300')
             assert subprocess.check_output(['xclip', '-selection', 'clipboard', '-o'],
                                            timeout=5) == b'invalid exit marker'
             assert not (root / 'first.input').exists()
@@ -561,6 +592,10 @@ def run(binary, root, mode):
         wait_for('focused History editor and retained commands after reopening',
                  lambda: palette_entry('Search history') and visible_commands() == commands)
         # History accepts the implicit prefix. The second success differs only by case.
+        xdotool('type', '--clearmodifiers', 'cwd:/retry rvw')
+        wait_for('History searches the latest saved folder without an explicit prefix',
+                 lambda: visible_commands() == {successful})
+        xdotool('key', '--clearmodifiers', 'ctrl+a')
         xdotool('type', '--clearmodifiers', 'exit:0 =review-marker')
         wait_for('exit 0 and literal text find the successful retry',
                  lambda: visible_commands() == {successful})
