@@ -1,6 +1,7 @@
 //! Conservative export-only text filtering. Never changes persisted history.
 //! This is a heuristic, not a guarantee that all secrets can be detected.
 use crate::{
+    directory_filter::{DirectoryFilter, DIRECTORY_FILTER_ERROR},
     duration_filter::{DurationFilter, DURATION_FILTER_ERROR},
     exit_code::ExitCodes,
 };
@@ -36,6 +37,14 @@ pub(crate) enum ExportSelection {
         #[serde(flatten)]
         duration: DurationFilter,
     },
+    /// The search text can itself be a sensitive path. Never write it
+    /// into the selection metadata, including for Original exports.
+    WorkingDirectory {
+        #[serde(skip)]
+        folder: DirectoryFilter,
+        #[serde(flatten)]
+        conditions: DirectoryConditions,
+    },
     /// IDs are frozen at dialog open. Keep large sets out of the review prefix.
     Bookmarked {
         #[serde(skip)]
@@ -50,6 +59,30 @@ pub(crate) enum ExportSelection {
         end_ms: u64,
     },
 }
+
+/// The only directory filters a full report may retain. An absent
+/// duration omits both endpoints, unlike an open-ended range.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub(crate) struct DirectoryConditions {
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_optional_codes"
+    )]
+    pub(super) codes: Option<ExitCodes>,
+    #[serde(flatten)]
+    pub(super) duration: Option<DurationFilter>,
+}
+
+fn serialize_optional_codes<S: serde::Serializer>(
+    codes: &Option<ExitCodes>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match codes {
+        Some(codes) => serialize_codes(codes, serializer),
+        None => serializer.serialize_none(),
+    }
+}
+
 fn serialize_codes<S: serde::Serializer>(
     codes: &ExitCodes,
     serializer: S,
@@ -68,6 +101,24 @@ fn parse_duration(text: &str) -> Result<DurationFilter, &'static str> {
 }
 
 impl ExportSelection {
+    pub(crate) fn by_directory(
+        folder: &str,
+        exit_text: &str,
+        duration_text: &str,
+    ) -> Result<Self, &'static str> {
+        let folder = DirectoryFilter::parse(folder).ok_or(DIRECTORY_FILTER_ERROR)?;
+        let codes = (!exit_text.is_empty())
+            .then(|| parse_exit_codes(exit_text))
+            .transpose()?;
+        let duration = (!duration_text.is_empty())
+            .then(|| parse_duration(duration_text))
+            .transpose()?;
+        Ok(Self::WorkingDirectory {
+            folder,
+            conditions: DirectoryConditions { codes, duration },
+        })
+    }
+
     pub(crate) fn by_exit_and_duration(
         exit_text: &str,
         duration_text: &str,
@@ -324,6 +375,55 @@ mod tests {
                     "min_ms": null, "max_ms": 1500
                 })
             );
+        }
+    }
+
+    #[test]
+    fn directory_selection_requires_a_literal_and_keeps_it_out_of_metadata() {
+        use crate::directory_filter::DIRECTORY_FILTER_LIMIT;
+        use serde_json::json;
+        let directory = ExportSelection::by_directory;
+        for folder in [
+            "",
+            " ",
+            "a\nb",
+            "a\u{202e}b",
+            &"界".repeat(DIRECTORY_FILTER_LIMIT + 1),
+        ] {
+            assert_eq!(
+                directory(folder, "1", "2s").unwrap_err(),
+                DIRECTORY_FILTER_ERROR
+            );
+        }
+        for codes in [" ", "256", "1,"] {
+            assert_eq!(
+                directory("src", codes, "").unwrap_err(),
+                ExportSelection::by_exit(codes).unwrap_err()
+            );
+        }
+        for duration in [" ", "0\n", "2s..1s"] {
+            assert_eq!(
+                directory("src", "", duration).unwrap_err(),
+                DURATION_FILTER_ERROR
+            );
+        }
+        for (codes, duration, expected) in [
+            ("", "", json!({"kind":"working_directory"})),
+            ("1", "", json!({"kind":"working_directory", "codes":[1]})),
+            (
+                "",
+                "2s",
+                json!({"kind":"working_directory", "min_ms":2000, "max_ms":null}),
+            ),
+            (
+                "2,0-1",
+                "..0",
+                json!({"kind":"working_directory", "codes":[0,1,2], "min_ms":null, "max_ms":0}),
+            ),
+        ] {
+            let selection = directory("Private Folder", codes, duration).unwrap();
+            assert!(!format!("{selection:?}").contains("Private Folder"));
+            assert_eq!(serde_json::to_value(selection).unwrap(), expected);
         }
     }
 

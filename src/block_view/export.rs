@@ -6,7 +6,7 @@
 //! bounded snapshot retained beside it, and `output_available: false` with no
 //! `output` key when none is retained.
 
-use super::export_policy::{redact, MAX_EXPORT_RECORDS, WARNING};
+use super::export_policy::{redact, DirectoryConditions, MAX_EXPORT_RECORDS, WARNING};
 pub(crate) use super::export_policy::{ExportPrivacy, ExportSelection};
 use super::session_export_io::{self, Cancellation};
 use gtk::prelude::*;
@@ -216,6 +216,8 @@ pub(crate) fn set_test_sync(hook: impl FnOnce(&std::fs::File) -> io::Result<()> 
 // Bound GTK selection scanning even when a retained history exceeds the copy budget.
 const MAX_EXPORT_SCAN_RECORDS: usize = 65_536;
 const MAX_EXPORT_BYTES: usize = 16 * 1024 * 1024;
+const DIRECTORY_SCAN_ERROR: &str =
+    "Working directory scan exceeds 16 MiB. Choose a different export range.";
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -322,6 +324,10 @@ enum SelectionMetadata {
     TimeRange,
     CommandDuration,
     ExitCodesAndDuration,
+    WorkingDirectory {
+        #[serde(flatten)]
+        conditions: Option<DirectoryConditions>,
+    },
     #[serde(untagged)]
     Range(ExportSelection),
 }
@@ -431,51 +437,69 @@ impl SessionExportSnapshot {
         if !matches!(selection, ExportSelection::All) && records.len() > MAX_EXPORT_SCAN_RECORDS {
             return Err(io::Error::other("history exceeds the 65536-record selection scan budget; export an individual block instead"));
         }
-        // Classify each retained record once, then size and clone only the
-        // bounded selection. Preserve backend order, including repeated failures.
-        let matches = |record: &BackendRecordRef<'_>| match selection {
-            ExportSelection::All => true,
-            ExportSelection::Failed => {
-                super::block_is_failure(record.command(), record.exit_code())
-            }
-            // The backend strips raw status from background records. An
-            // unknown status is never success, even on legacy records.
-            ExportSelection::ExitCode { code } => record.exit_code() == Some(*code),
-            ExportSelection::ExitCodes { codes } => {
-                record.exit_code().is_some_and(|code| codes.contains(code))
-            }
-            ExportSelection::CommandDuration { duration } => {
-                record.duration_ms().is_some_and(|ms| duration.contains(ms))
-            }
-            ExportSelection::ExitCodesAndDuration { codes, duration } => {
-                record.exit_code().is_some_and(|code| codes.contains(code))
-                    && record.duration_ms().is_some_and(|ms| duration.contains(ms))
-            }
-            ExportSelection::Ids { .. } | ExportSelection::Bookmarked { .. } => {
-                selected_ids.contains(&record.id())
-            }
-            ExportSelection::TimeRange { start_ms, end_ms } => {
-                let start = match record {
-                    BackendRecordRef::Block(r) => {
-                        r.timing_is_authoritative().then_some(r.start_time_ms)
-                    }
-                    BackendRecordRef::Metadata { record: r, .. } => {
-                        r.timing_is_authoritative().then_some(r.start_time_ms)
-                    }
-                };
-                super::export_policy::in_time_range(*start_ms, *end_ms, start.flatten())
-            }
-        };
         let too_large = || {
             io::Error::other("session exceeds export snapshot budget (4096 records / 16 MiB); export individual blocks instead")
         };
-        let selected: Vec<_> = records
-            .iter()
-            .filter(matches)
-            .take(MAX_EXPORT_RECORDS + 1)
-            .collect();
-        if selected.len() > MAX_EXPORT_RECORDS {
-            return Err(too_large());
+        // Classify each retained record once, then size and clone only the
+        // bounded selection. Preserve backend order, including repeated failures.
+        let mut selected = Vec::new();
+        let mut directory_budget = MAX_EXPORT_BYTES;
+        for record in records.iter() {
+            let include = match selection {
+                ExportSelection::All => true,
+                ExportSelection::Failed => {
+                    super::block_is_failure(record.command(), record.exit_code())
+                }
+                // The backend strips raw status from background records. An
+                // unknown status is never success, even on legacy records.
+                ExportSelection::ExitCode { code } => record.exit_code() == Some(*code),
+                ExportSelection::ExitCodes { codes } => {
+                    record.exit_code().is_some_and(|code| codes.contains(code))
+                }
+                ExportSelection::CommandDuration { duration } => {
+                    record.duration_ms().is_some_and(|ms| duration.contains(ms))
+                }
+                ExportSelection::ExitCodesAndDuration { codes, duration } => {
+                    record.exit_code().is_some_and(|code| codes.contains(code))
+                        && record.duration_ms().is_some_and(|ms| duration.contains(ms))
+                }
+                ExportSelection::WorkingDirectory { folder, conditions } => {
+                    if record.is_background() {
+                        continue;
+                    }
+                    // Bound foreground directory bytes separately from the
+                    // snapshot, including misses and summary-only exports.
+                    let cwd = record.cwd();
+                    directory_budget = directory_budget
+                        .checked_sub(cwd.map_or(0, str::len))
+                        .ok_or_else(|| io::Error::other(DIRECTORY_SCAN_ERROR))?;
+                    conditions.codes.is_none_or(|codes| {
+                        record.exit_code().is_some_and(|code| codes.contains(code))
+                    }) && conditions.duration.is_none_or(|duration| {
+                        record.duration_ms().is_some_and(|ms| duration.contains(ms))
+                    }) && folder.matches(cwd)
+                }
+                ExportSelection::Ids { .. } | ExportSelection::Bookmarked { .. } => {
+                    selected_ids.contains(&record.id())
+                }
+                ExportSelection::TimeRange { start_ms, end_ms } => {
+                    let start = match record {
+                        BackendRecordRef::Block(r) => {
+                            r.timing_is_authoritative().then_some(r.start_time_ms)
+                        }
+                        BackendRecordRef::Metadata { record: r, .. } => {
+                            r.timing_is_authoritative().then_some(r.start_time_ms)
+                        }
+                    };
+                    super::export_policy::in_time_range(*start_ms, *end_ms, start.flatten())
+                }
+            };
+            if include {
+                if selected.len() == MAX_EXPORT_RECORDS {
+                    return Err(too_large());
+                }
+                selected.push(record);
+            }
         }
         if selected.is_empty() {
             match selection {
@@ -496,6 +520,9 @@ impl SessionExportSnapshot {
                 )),
                 ExportSelection::ExitCodesAndDuration { .. } => return Err(io::Error::other(
                     "No retained foreground commands match both the exit codes and the verified duration range.",
+                )),
+                ExportSelection::WorkingDirectory { .. } => return Err(io::Error::other(
+                    "No retained foreground commands match this working directory and the selected filters.",
                 )),
                 _ => {}
             }
@@ -571,6 +598,10 @@ impl SessionExportSnapshot {
                     // Keep each command's reported status, but omit the
                     // requested code list and duration bounds together.
                     ExportSelection::ExitCodesAndDuration { .. } if summary => SelectionMetadata::ExitCodesAndDuration,
+                    // Never retain the folder query in the worker snapshot.
+                    ExportSelection::WorkingDirectory { conditions, .. } => SelectionMetadata::WorkingDirectory {
+                        conditions: (!summary).then_some(*conditions),
+                    },
                     _ => SelectionMetadata::Range(selection.clone()),
                 },
                 privacy: ExportPrivacy::Redacted,
@@ -1330,12 +1361,130 @@ mod tests {
     }
 
     #[test]
+    fn directory_export_filters_each_attempt_and_never_publishes_the_query() {
+        use super::{ExportContent, ExportPrivacy, ExportSelection, SessionExportSnapshot};
+        let mut store = UnifiedZoneStore::new();
+        let query = "Beam Project/项目";
+        let folder = Some("/work/Beam Project/项目/src");
+        for (id, cwd, code, ms) in [
+            (9, folder, Some(101), 500),
+            (1, Some("/tmp/Beam Project/项目"), Some(101), 2000),
+            (3, folder, Some(0), 1000),
+            (4, folder, Some(101), 1000),
+            (5, folder, None, 1000),
+            (6, folder, Some(101), 1000),
+            (7, None, Some(101), 1000),
+            (8, Some("/work/beam Project/项目"), Some(101), 1000),
+        ] {
+            let mut record = metadata_record(id);
+            record.cwd = cwd.map(str::to_owned);
+            record.exit_code = code;
+            record.duration_ms = Some(ms);
+            record.end_time_ms = Some(10 + ms);
+            record.start_mark_seen = id != 4;
+            record.is_background = id == 6;
+            store.records.push_back(record);
+        }
+        let store = RefCell::new(store);
+        let records = BackendRecords::Metadata(store.borrow());
+        let before = records_json(&records);
+        for content in [ExportContent::Full, ExportContent::CommandSummary] {
+            let capture = |codes, duration| {
+                SessionExportSnapshot::capture_selected(
+                    &records,
+                    &ExportSelection::by_directory(query, codes, duration).unwrap(),
+                    Some(content),
+                )
+            };
+            assert_eq!(capture("", "").unwrap().record_count(), 5);
+            assert_eq!(capture("101", "").unwrap().record_count(), 3);
+            assert_eq!(capture("", "1s..1s").unwrap().record_count(), 2);
+            let error = capture("101", "1s..1s").err().unwrap().to_string();
+            assert!(error.contains("No retained foreground commands") && !error.contains(query));
+            for privacy in [ExportPrivacy::Redacted, ExportPrivacy::Original] {
+                let prepare = |format| {
+                    capture("101,100", "500ms..2s")
+                        .unwrap()
+                        .prepare(privacy, format)
+                        .unwrap()
+                };
+                let json = prepare(SessionExportFormat::Json);
+                let data: serde_json::Value = serde_json::from_str(&json.preview).unwrap();
+                let meta = &data["export_metadata"];
+                assert_eq!(meta["omitted_records"], 6);
+                assert_eq!(data["records"][0]["id"], 9);
+                assert_eq!(data["records"][1]["id"], 1);
+                let expected = if content.is_full() {
+                    serde_json::json!({
+                        "kind":"working_directory", "codes":[100,101], "min_ms":500, "max_ms":2000
+                    })
+                } else {
+                    serde_json::json!({"kind":"working_directory"})
+                };
+                assert_eq!(meta["selection"], expected);
+                let md = prepare(SessionExportFormat::Markdown);
+                let preamble = md
+                    .preview
+                    .split("```")
+                    .nth(1)
+                    .unwrap()
+                    .strip_prefix("json\n")
+                    .unwrap();
+                assert_eq!(
+                    &serde_json::from_str::<serde_json::Value>(preamble).unwrap(),
+                    meta
+                );
+                // Only the actual cwd in a full Original record can contain the query.
+                let keep_cwd = content.is_full() && privacy == ExportPrivacy::Original;
+                for report in [json, md] {
+                    assert_eq!(report.preview.contains(query), keep_cwd);
+                    assert_eq!(
+                        report.clipboard_text().is_ok(),
+                        privacy == ExportPrivacy::Redacted
+                    );
+                }
+            }
+        }
+        assert_eq!(records_json(&records), before);
+    }
+
+    #[test]
+    fn directory_scan_counts_nonmatches_and_never_returns_a_partial_selection() {
+        use super::{ExportContent, ExportSelection, SessionExportSnapshot};
+        let mut store = UnifiedZoneStore::new();
+        let mut first = metadata_record(1);
+        first.cwd = Some("x".into());
+        let mut large = metadata_record(2);
+        large.cwd = Some("a".repeat(super::MAX_EXPORT_BYTES - 1));
+        store.records.extend([first, large]);
+        let store = RefCell::new(store);
+        let capture = |content| {
+            SessionExportSnapshot::capture_selected(
+                &BackendRecords::Metadata(store.borrow()),
+                &ExportSelection::by_directory("x", "", "").unwrap(),
+                Some(content),
+            )
+        };
+        assert_eq!(capture(ExportContent::Full).unwrap().record_count(), 1);
+        let mut last = metadata_record(3);
+        last.cwd = Some("a".into());
+        store.borrow_mut().records.push_back(last);
+        for content in [ExportContent::Full, ExportContent::CommandSummary] {
+            assert_eq!(
+                capture(content).err().unwrap().to_string(),
+                super::DIRECTORY_SCAN_ERROR
+            );
+        }
+    }
+
+    #[test]
     fn block_duration_export_does_not_infer_time_or_admit_background_output() {
         use super::{ExportContent, ExportSelection, SessionExportSnapshot};
         let block: crate::block_view::BlockData = serde_json::from_value(serde_json::json!({
             "id": 1, "prompt":"", "cmd":"build", "output":"", "estimated_height":20, "line_count":1,
             "completion_provenance":"shell_reported", "start_mark_seen":true,
-            "start_time_ms":100, "end_time_ms":600, "duration_ms":500, "exit_code":0
+            "start_time_ms":100, "end_time_ms":600, "duration_ms":500, "exit_code":0,
+            "cwd":"/work/Beam Project"
         }))
         .unwrap();
         let mut background = block.clone();
@@ -1356,10 +1505,15 @@ mod tests {
         };
         let duration = ExportSelection::by_duration("0.5s..500").unwrap();
         let combined = ExportSelection::by_exit_and_duration("0", "0.5s..500").unwrap();
+        let directory = ExportSelection::by_directory("Beam Project", "", "").unwrap();
+        let filtered = ExportSelection::by_directory("Beam Project", "0", "500ms").unwrap();
+        assert_eq!(capture(&directory).unwrap().record_count(), 2);
+        assert!(capture(&filtered).is_err());
         assert!(capture(&duration).is_err() && capture(&combined).is_err());
         blocks.borrow_mut().push_back(block);
         assert_eq!(capture(&duration).unwrap().record_count(), 1);
         assert_eq!(capture(&combined).unwrap().record_count(), 1);
+        assert_eq!(capture(&filtered).unwrap().record_count(), 1);
     }
 
     #[test]

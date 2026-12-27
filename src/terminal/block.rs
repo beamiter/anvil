@@ -138,6 +138,7 @@ fn preview_session_export(
         "Exit codes",
         "Command duration",
         "Exit codes and duration",
+        "Working directory",
     ]);
     if visual_selection.is_some() {
         mode.set_selected(3);
@@ -163,22 +164,28 @@ fn preview_session_export(
         .placeholder_text("End Unix milliseconds, inclusive")
         .max_length(TIMESTAMP_LIMIT + 1)
         .build();
-    let exit_code = gtk::Entry::builder()
-        .placeholder_text("Exit codes (0–255), e.g. 1,101,126-127")
-        .truncate_multiline(false)
-        .max_length((crate::exit_code::EXIT_FILTER_LIMIT + 1) as i32)
-        .build();
-    exit_code.update_property(&[gtk::accessible::Property::Label(
-        "Exit codes (0–255), e.g. 1,101,126-127",
-    )]);
-    let duration = gtk::Entry::builder()
-        .placeholder_text("2s, 500ms..2s or ..1.5s")
-        .truncate_multiline(false)
-        .max_length((crate::duration_filter::DURATION_FILTER_LIMIT + 1) as i32)
-        .build();
-    duration.update_property(&[gtk::accessible::Property::Label(
-        "Command duration, e.g. 500ms..2s",
-    )]);
+    let filter_entry = |example: &str, label: &str, limit: usize| {
+        let field = gtk::Entry::builder()
+            .placeholder_text(example)
+            .truncate_multiline(false)
+            .max_length((limit + 1) as i32)
+            .build();
+        field.update_property(&[gtk::accessible::Property::Label(label)]);
+        field
+    };
+    let exit_field = || {
+        let example = "Exit codes (0–255), e.g. 1,101,126-127";
+        filter_entry(example, example, crate::exit_code::EXIT_FILTER_LIMIT)
+    };
+    let duration_field = || {
+        filter_entry(
+            "2s, 500ms..2s or ..1.5s",
+            "Command duration, e.g. 500ms..2s",
+            crate::duration_filter::DURATION_FILTER_LIMIT,
+        )
+    };
+    let exit_code = exit_field();
+    let duration = duration_field();
     // A bare number is valid in either field. Keep both labels visible
     // after typing replaces the placeholders in the combined range.
     let exit_label = gtk::Label::with_mnemonic("_Exit codes");
@@ -194,6 +201,29 @@ fn preview_session_export(
     options.append(&exit_code);
     options.append(&duration_label);
     options.append(&duration);
+    // Keep this range's optional filters separate. Entering it for the
+    // first time must not silently inherit restrictions from another range.
+    let folder_options = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    let folder = filter_entry(
+        "Part of a path, e.g. Beam Project",
+        "Folder (required)",
+        crate::directory_filter::DIRECTORY_FILTER_LIMIT,
+    );
+    folder.update_property(&[gtk::accessible::Property::KeyShortcuts("Alt+P")]);
+    let folder_exit = exit_field();
+    let folder_duration = duration_field();
+    for (entry, title) in [
+        (&folder, "Folder (required _path text)"),
+        (&folder_exit, "_Exit codes (optional)"),
+        (&folder_duration, "_Duration (optional)"),
+    ] {
+        let label = gtk::Label::with_mnemonic(title);
+        label.set_xalign(0.0);
+        label.set_mnemonic_widget(Some(entry));
+        folder_options.append(&label);
+        folder_options.append(entry);
+    }
+    options.append(&folder_options);
     let summary = gtk::CheckButton::with_label("Command summary only");
     summary.set_tooltip_text(Some("Keep IDs, commands, capture flags and exit status. Leave out output, prompts and directory fields."));
     summary.connect_toggled(move |summary| {
@@ -243,6 +273,7 @@ fn preview_session_export(
             duration_label.set_visible(index == 8);
             exit_code.set_visible(matches!(index, 6 | 8));
             duration.set_visible(matches!(index, 7 | 8));
+            folder_options.set_visible(index == 9);
             hint.set_text(match index {
                 0 => "Include all completed records retained in this pane.",
                 1 => "Each ID must occur once and still be available.",
@@ -253,6 +284,7 @@ fn preview_session_export(
                 6 => "Include all attempts matching any listed code or inclusive range. Skip background output and unknown results.",
                 7 => "Verified foreground durations only. Use 2s for at least two seconds or 500ms..2s for an inclusive range. Numbers alone mean milliseconds.",
                 8 => "Require both a listed exit code and a verified foreground duration. Use 2s for a minimum or 500ms..2s for an inclusive range.",
+                9 => "Match part of the recorded working directory (case-sensitive). Enter spaces without quotes. Each foreground command must match every filled field.",
                 _ => "Choose an export range.",
             });
             status.set_text("");
@@ -407,6 +439,7 @@ fn preview_session_export(
             6 => ExportSelection::by_exit(&exit_code.text()),
             7 => ExportSelection::by_duration(&duration.text()),
             8 => ExportSelection::by_exit_and_duration(&exit_code.text(), &duration.text()),
+            9 => ExportSelection::by_directory(&folder.text(), &folder_exit.text(), &folder_duration.text()),
             _ => Err("Choose an export range."),
         };
         let selection = match selection {
@@ -450,6 +483,9 @@ fn preview_session_export(
         end.set_sensitive(false);
         exit_code.set_sensitive(false);
         duration.set_sensitive(false);
+        folder.set_sensitive(false);
+        folder_exit.set_sensitive(false);
+        folder_duration.set_sensitive(false);
         summary.set_sensitive(false);
         original.set_sensitive(false);
         button.set_sensitive(false);
@@ -1652,7 +1688,13 @@ mod tests {
                 .unwrap()
                 .child()
                 .unwrap();
-            direct(&options).chain(direct(&content).skip(1)).collect()
+            let grouped = direct(&options)
+                .filter(|widget| widget.is::<gtk::Box>())
+                .flat_map(|group| direct(&group));
+            direct(&options)
+                .chain(grouped)
+                .chain(direct(&content).skip(1))
+                .collect()
         }
         fn button(window: &gtk::Window, label: &str) -> gtk::Button {
             fn find(widget: &gtk::Widget, label: &str) -> Option<gtk::Button> {
@@ -1870,6 +1912,7 @@ mod tests {
             (6, false),
             (7, false),
             (8, false),
+            (9, false),
         ] {
             wait(|| !PreviewPermit::is_running());
             let before_save = files();
@@ -1905,12 +1948,18 @@ mod tests {
             }
             mode.set_selected(1);
             entries[0].set_text(if range == 1 { "9001" } else { "9002" });
-            if matches!(range, 6 | 7) {
+            if matches!(range, 6 | 7 | 9) {
                 // Switching back to a single filter must ignore the hidden
                 // field, even when the combined range was invalid.
                 mode.set_selected(8);
                 entries[3].set_text("256");
                 entries[4].set_text("2s..1s");
+            }
+            if range == 8 {
+                mode.set_selected(9);
+                entries[5].set_text("Beam Project");
+                entries[6].set_text("256");
+                entries[7].set_text("2s..1s");
             }
             mode.set_selected(range);
             if range == 5 {
@@ -1928,6 +1977,10 @@ mod tests {
                 gtk::prelude::WidgetExt::is_visible(&entries[4]),
                 matches!(range, 7 | 8)
             );
+            assert_eq!(entries.len(), 8);
+            for entry in &entries[5..] {
+                assert_eq!(gtk::prelude::WidgetExt::is_visible(entry), range == 9);
+            }
             let prepare = button(&window, "Prepare redacted/original preview");
             let expect_rejected = |expected: &str| {
                 prepare.emit_clicked();
@@ -1940,6 +1993,66 @@ mod tests {
                     .filter_map(|w| w.downcast::<gtk::Label>().ok())
                     .any(|label| label.text().contains(expected)));
             };
+            if range == 9 {
+                use crate::directory_filter::{DIRECTORY_FILTER_ERROR, DIRECTORY_FILTER_LIMIT};
+                let (folder, code, duration) = (&entries[5], &entries[6], &entries[7]);
+                assert!(entries[5..].iter().all(|entry| entry.text().is_empty()));
+                window.set_default_size(320, 640);
+                wait(|| window.width() <= 320 && window.height() <= 640 && duration.is_mapped());
+                let viewport = folder.ancestor(gtk::Viewport::static_type()).unwrap();
+                for entry in [folder, code, duration] {
+                    let label = entry.prev_sibling().and_downcast::<gtk::Label>().unwrap();
+                    assert!(label.mnemonic_activate(false));
+                    wait(|| {
+                        gtk::prelude::GtkWindowExt::focus(&window)
+                            .is_some_and(|focus| focus.is_ancestor(entry))
+                            && entry.compute_bounds(&viewport).is_some_and(|rect| {
+                                rect.y() >= -1.0
+                                    && rect.y() + rect.height() <= viewport.height() as f32 + 1.0
+                            })
+                    });
+                }
+                let no_match = "No retained foreground commands match this working directory";
+                let at_limit = "界".repeat(DIRECTORY_FILTER_LIMIT);
+                folder.set_text(&at_limit);
+                expect_rejected(no_match);
+                folder.set_text(&format!("{at_limit}xy"));
+                assert_eq!(folder.text().chars().count(), DIRECTORY_FILTER_LIMIT + 1);
+                expect_rejected(DIRECTORY_FILTER_ERROR);
+                for (path, codes, time, error) in [
+                    ("", "1", "100", DIRECTORY_FILTER_ERROR),
+                    ("  ", "", "", DIRECTORY_FILTER_ERROR),
+                    ("Beam Project\nmore", "", "", DIRECTORY_FILTER_ERROR),
+                    ("beam project", "", "", no_match),
+                    ("Beam Project", "256", "", "Enter an exit code"),
+                    (
+                        "Beam Project",
+                        "",
+                        "2s..1s",
+                        crate::duration_filter::DURATION_FILTER_ERROR,
+                    ),
+                    ("Beam Project", "1", "", no_match),
+                    ("Beam Project", "", "..100", no_match),
+                    ("Beam Project", "0", "..100", no_match),
+                ] {
+                    folder.set_text(path);
+                    code.set_text(codes);
+                    duration.set_text(time);
+                    expect_rejected(error);
+                }
+                // Hidden draft values in either range have no effect.
+                mode.set_selected(8);
+                assert_eq!(entries[3].text(), "256");
+                assert_eq!(entries[4].text(), "2s..1s");
+                mode.set_selected(9);
+                assert_eq!(folder.text(), "Beam Project");
+                assert_eq!(code.text(), "0");
+                assert_eq!(duration.text(), "..100");
+                folder.set_text("fixture-native-directory");
+                code.set_text("101,0-1");
+                duration.set_text("..1.5s");
+                assert!(folder.grab_focus());
+            }
             if range == 8 {
                 let (code, duration) = (&entries[3], &entries[4]);
                 window.set_default_size(320, 640);
@@ -2025,13 +2138,16 @@ mod tests {
                 .into_iter()
                 .filter_map(|w| w.downcast::<gtk::Label>().ok())
                 .any(|label| label.text().starts_with("1 record · ")));
-            if matches!(range, 6..=8) {
-                assert!(!entries[3].is_sensitive() && !entries[4].is_sensitive());
+            if matches!(range, 6..=9) {
+                assert!(entries[3..].iter().all(|field| !field.is_sensitive()));
                 assert!(gtk::prelude::GtkWindowExt::focus(&window)
                     .is_some_and(|focus| focus.is::<gtk::TextView>()));
                 // Even a programmatic edit cannot retarget the reviewed report.
                 entries[3].set_text("0");
                 entries[4].set_text("2s");
+                entries[5].set_text("Beam Project");
+                entries[6].set_text("0");
+                entries[7].set_text("2s");
                 button(&window, COPY_LABEL).emit_clicked();
                 assert_eq!(clipboard().as_str(), preview);
                 assert!(children(&window)
@@ -2078,6 +2194,14 @@ mod tests {
                     })
                 );
             }
+            if range == 9 {
+                assert_eq!(
+                    json["export_metadata"]["selection"],
+                    serde_json::json!({
+                        "kind":"working_directory", "codes":[0,1,101], "min_ms":null, "max_ms":1500
+                    })
+                );
+            }
             if range == 4 || range == 5 {
                 let expected_kind = if range == 4 { "failed" } else { "bookmarked" };
                 assert_eq!(json["export_metadata"]["selection"]["kind"], expected_kind);
@@ -2091,7 +2215,14 @@ mod tests {
         }
         // Summary scope is independent of redaction. Neither policy can
         // restore excluded fields between Prepare and Save.
-        for (range, unfiltered) in [(7, false), (7, true), (8, false), (8, true)] {
+        for (range, unfiltered) in [
+            (7, false),
+            (7, true),
+            (8, false),
+            (8, true),
+            (9, false),
+            (9, true),
+        ] {
             wait(|| !PreviewPermit::is_running());
             let before_save = files();
             let window = open();
@@ -2108,7 +2239,15 @@ mod tests {
                 .into_iter()
                 .filter_map(|w| w.downcast::<gtk::Entry>().ok())
                 .filter(gtk::prelude::WidgetExt::is_visible);
-            let kind = if range == 8 {
+            let kind = if range == 9 {
+                let folder = fields.next().unwrap();
+                folder.set_text("Beam Project");
+                let code = fields.next().unwrap();
+                if unfiltered {
+                    code.set_text("0,101");
+                }
+                "working_directory"
+            } else if range == 8 {
                 let code = fields.next().unwrap();
                 assert!(code.text().is_empty());
                 code.set_text("0-1,101");
@@ -2119,7 +2258,10 @@ mod tests {
             let duration = fields.next().unwrap();
             assert!(fields.next().is_none());
             assert!(duration.text().is_empty());
-            duration.set_text("100ms..2s");
+            // Exercise both an unqualified folder and all three conditions.
+            if range != 9 || unfiltered {
+                duration.set_text("100ms..2s");
+            }
             original(&window).set_active(unfiltered);
             let prepare = button(&window, "Prepare redacted/original preview");
             wait(|| prepare.is_mapped());
@@ -2135,11 +2277,21 @@ mod tests {
                 serde_json::json!({"kind":kind})
             );
             assert!(!duration.is_sensitive() && !preview.contains("duration_ms"));
-            assert_eq!(json["records"][0]["exit_code"], 1);
-            assert_eq!(json["records"][1]["cmd"], "echo second safe record");
-            assert_eq!(preview.contains("fixture-native-command"), unfiltered);
+            if range == 9 {
+                assert_eq!(json["records"].as_array().unwrap().len(), 1);
+                assert_eq!(json["records"][0]["id"], 9002);
+                assert_eq!(json["records"][0]["cmd"], "echo second safe record");
+            } else {
+                assert_eq!(json["records"][0]["exit_code"], 1);
+                assert_eq!(json["records"][1]["cmd"], "echo second safe record");
+            }
+            assert_eq!(
+                preview.contains("fixture-native-command"),
+                unfiltered && range != 9
+            );
             for excluded in [
                 "fixture-native-directory",
+                "Beam Project",
                 "fixture-native-prompt",
                 "fixture-native-markup",
                 "SAFE_NATIVE_EXPORT_MARKER",
