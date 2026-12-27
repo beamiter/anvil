@@ -65,6 +65,15 @@ restoration as the only copy of work in progress.
 完整的脱敏报告不超过 64 KiB 时，按 `Alt+C` 或点 **Copy redacted export**
 即可复制 JSON 或 Markdown，无需保存文件。原文模式和截断预览不提供一键复制。
 
+要按退出码排查，打开命令面板并输入 `@退出码：101 cargo`，或用
+`@exit:101 =cargo test` 在命令正文中区分大小写查找原文。历史面板
+（`Ctrl+Shift+H`）里可以省略 `@`。退出码接受 1 到 3 位半角数字，范围为 0–255。
+
+例如，同一条命令先返回 101，重试后返回 0，历史只会在 `@exit:0` 下列出它。
+要看上次失败的输出，按 `Ctrl+Shift+G`，在 **Exit** 中填入 `101` 后按 `Enter`
+回到搜索框。要导出所有返回 101 的记录，在会话导出中选 **Exact exit code** 并输入
+`101`。后台输出和状态未知的命令都不会匹配。
+
 按 `Ctrl+Shift+Space` 打开快速提取，输入 `目录：src 行号：8 列号：2-4`，
 可筛出 `src/lib.rs:8:2` 等带明确行列号的位置。按 `Enter` 复制原文，
 按 `Shift+Enter` 将所有匹配项复制为 JSON 数组。要整理受影响的文件清单，按
@@ -597,8 +606,16 @@ and `W` (Unicode whole word) controls. `Ctrl+I` / `Ctrl+R` / `Ctrl+W` toggle
 them while the query keeps focus; the result scan and the VTE highlight used
 after activation share the exact same options. `All / Cmd / Out` restricts the
 scan to all text, commands, or output, with `Ctrl+O` cycling the scope before
-the 500-hit cap is applied. `Failed`, `Slow`, `Bookmarked`, and `Background` compose before
-that cap. An empty text query immediately opens a metadata browser, with optional
+the 500-hit cap is applied.
+
+**Failed**, **Exit**, **Slow**, **Bookmarked** and **Background** all apply
+before that cap. Type a code such as `101` in **Exit** and press `Enter` to
+return to the query. Clear the field to match any status. An exact code
+excludes background output and unknown outcomes. All selected filters must
+match, so clear **Failed** to find successful runs (`0`) or interruptions
+(`130`).
+
+An empty text query immediately opens a metadata browser, with optional
 filters and one representative row for each eligible retained block that has
 meaningful text on the selected surface. Queries above 8 KiB are rejected
 before regex compilation, whose heap budget is capped independently. A pane-owned
@@ -616,12 +633,16 @@ and the query focused. `Enter` jumps and closes. `Shift+Enter` keeps the palette
 open and advances only after a successful live-terminal jump. Snapshot-only
 hits still open their snapshot, while unavailable hits stay selected with a
 diagnostic instead of fake-stepping.
-Reopening restores the last valid query, matching controls, scope, and all
-four metadata filters for this pane's process lifetime only; nothing is written
-to config or session snapshots. `Ctrl+U` clears only the query; **Reset** or
-`Ctrl+Shift+U` restores the query, matching controls, scope, and all filters
-to defaults. An invalid query above 8 KiB is never remembered, and activating
-any control with the pointer returns focus to the query for uninterrupted typing.
+
+Reopening restores the query as entered (up to 8 KiB), matching controls,
+scope and metadata filters. Anvil keeps them in memory for the lifetime of
+this pane. It clears an oversized query on close. An invalid **Exit** value
+stays visible until corrected or cleared.
+
+`Ctrl+U` clears only the query. **Reset** or `Ctrl+Shift+U` restores the
+query, matching controls, scope and all filters to defaults. Changing a
+toggle or scope returns focus to the query. You can edit **Exit** without
+losing focus as results update.
 While open, a 500 ms identity-and-bookmark-revision probe detects completed-block
 additions, same-length retention rotation, and bookmark changes, then refreshes
 through the existing debounce.
@@ -732,8 +753,10 @@ Session export starts with the current visual selection when one exists.
 The selected IDs are captured when the dialog opens, so later navigation cannot
 change the target. Missing or duplicate IDs stop the whole export. Choose
 **Failed commands** to include every retained failure in the pane, including
-repeated attempts. Choose **Bookmarked blocks** for just the records starred
-in this pane when the dialog opened, in session order. The menu also offers
+repeated attempts. **Exact exit code** includes each command with the
+specified status, even after a later retry. Choose **Bookmarked blocks**
+to include the records starred in this pane when the dialog opened. They
+appear in session order. The menu also offers
 all completed records, explicit IDs and time ranges. Choose **Command summary
 only** to keep commands and exit statuses without output, prompts, directory
 fields or timing. Command text itself can contain secrets. Review the preview
@@ -977,6 +1000,17 @@ case-sensitive sequence in the command itself, use `@!=cargo test`. This
 also finds `cargo test --release`. Each command appears once. A later
 saved success, interruption or suspension clears that failure.
 Live commands without a saved outcome cannot establish a failure.
+
+Use `@exit:101 cargo` for a fuzzy search among commands whose latest saved
+run reported 101. Use `@exit:101 =cargo test` for case-sensitive text in the
+command itself. Separate the code from the search text with a space. History
+(`Ctrl+Shift+H`) also accepts `exit:0` without the `@`. The Chinese form
+`@退出码：101` works in both places. To search for the literal text `exit:101`,
+type `@=exit:101`.
+
+Enter one to three digits from `0` to `255`. For example, if a build exits with
+101 and the retry succeeds, only `@exit:0` lists it. Use **Exit** in cross-block
+search to find the earlier run in the current pane.
 
 Press `Ctrl+Shift+Space` to open **Quick Select**. You can also press
 `Ctrl+Shift+P`, search for `Quick Select` and press `Enter`. The picker freezes

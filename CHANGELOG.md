@@ -5,6 +5,9 @@ versioning for tagged releases while it remains experimental.
 
 ## Unreleased
 
+- Filter history by the latest saved exit code with `@exit:101 cargo` or
+  `@退出码：101 =cargo test`. Use **Exit** in cross-block search or **Exact
+  exit code** in session export to include every retained attempt.
 - Copy a complete redacted JSON or Markdown session report with `Alt+C`
   without saving a file. Redaction now covers URLs with embedded logins.
 - In cross-block search, **Copy match** copies the full line behind a result,
