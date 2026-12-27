@@ -168,7 +168,7 @@ fn comparison_button(
     snapshot: &[ReviewRecord],
     status: &gtk::Label,
 ) -> gtk::Button {
-    use super::output_compare::{card_comparison_ids, show, BACKGROUND_NOTICE};
+    use super::output_compare::{card_comparison_ids, show_records, BACKGROUND_NOTICE};
 
     let single = selected.len() == 1;
     let button = gtk::Button::with_label(if single {
@@ -221,9 +221,7 @@ fn comparison_button(
             button.set_sensitive(false);
             return;
         }
-        if let Err(message) = show(
-            button.upcast_ref(), current.iter().map(BackendRecordRef::Block), &pair,
-        ) {
+        if let Err(message) = show_records(button.upcast_ref(), BackendRecords::Blocks(current), &pair) {
             status.set_text(message);
         }
     });

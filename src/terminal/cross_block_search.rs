@@ -203,6 +203,41 @@ fn export_selection(
         .map(|results| results.with_newest_first(mode.newest_first))
 }
 
+fn baseline_description(hit: &CrossBlockHit) -> String {
+    let command = crate::review_input::safe_inline_display(&hit.cmd_preview, 96);
+    let id = hit.block_id;
+    if command.trim().is_empty() {
+        format!("Baseline #{id}")
+    } else {
+        format!("Baseline #{id} · {command}")
+    }
+}
+
+fn show_baseline(
+    button: &gtk::Button,
+    label: &gtk::Label,
+    baseline: &Cell<Option<u64>>,
+    selection: Option<(u64, String)>,
+) {
+    let active = selection.is_some();
+    baseline.set(selection.as_ref().map(|(id, _)| *id));
+    button.set_label(if active {
+        "Clear baseline"
+    } else {
+        "Set baseline"
+    });
+    let description = selection.map(|(_, text)| text);
+    label.set_text(description.as_deref().unwrap_or_default());
+    label.set_tooltip_text(description.as_deref());
+    label.set_visible(active);
+    button.announce(
+        description
+            .as_deref()
+            .unwrap_or("Comparison baseline cleared."),
+        gtk::AccessibleAnnouncementPriority::Medium,
+    );
+}
+
 fn is_selected_bookmark_key(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
     use gtk::gdk::Key;
     matches!(key, Key::b | Key::B) && ctrl_shift_only(state)
@@ -222,6 +257,7 @@ fn ctrl_shift_only(state: gtk::gdk::ModifierType) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BookmarkKeyPress {
     Toggle,
+    Baseline,
     ConsumeRepeat,
     Proceed,
 }
@@ -235,7 +271,12 @@ struct BookmarkKeyLatch {
 }
 
 impl BookmarkKeyLatch {
-    fn press(&mut self, key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> BookmarkKeyPress {
+    fn press(
+        &mut self,
+        key: gtk::gdk::Key,
+        state: gtk::gdk::ModifierType,
+        action: Option<crate::keybindings::Action>,
+    ) -> BookmarkKeyPress {
         if !matches!(key, gtk::gdk::Key::b | gtk::gdk::Key::B) {
             return BookmarkKeyPress::Proceed;
         }
@@ -250,6 +291,10 @@ impl BookmarkKeyLatch {
         // user releases Alt while holding Ctrl+Shift+Alt+B, GTK's next repeat
         // must not masquerade as a fresh eligible Ctrl+Shift+B press.
         self.held = true;
+        if is_unassigned_alt_key(key, gtk::gdk::Key::b, state, action) {
+            self.claimed = true;
+            return BookmarkKeyPress::Baseline;
+        }
         self.claimed = is_selected_bookmark_key(key, state);
         if self.claimed {
             BookmarkKeyPress::Toggle
@@ -898,7 +943,9 @@ fn header_buttons() -> (gtk::Button, gtk::Button) {
         gtk::accessible::Property::KeyShortcuts("F5"),
     ]);
     let reset_button = crate::immediate_button::with_label("Reset");
-    reset_button.set_tooltip_text(Some("Reset query, matching options, scope, and filters"));
+    reset_button.set_tooltip_text(Some(
+        "Reset query, scope, filters, result options, and comparison baseline",
+    ));
     (refresh_button, reset_button)
 }
 
@@ -940,6 +987,21 @@ fn result_action(label: &str, hint: &str, shortcut: Option<&str>) -> gtk::Button
         button.update_property(&[gtk::accessible::Property::KeyShortcuts(shortcut)]);
     }
     button
+}
+
+fn search_is_frontmost(dialog: &adw::Dialog) -> bool {
+    let Some(root) = dialog.root() else {
+        return false;
+    };
+    // Libadwaita can leave the underlying dialog mapped, sensitive and
+    // focused for the first frame of a stacked review.
+    if let Some(window) = root.downcast_ref::<adw::ApplicationWindow>() {
+        return window.visible_dialog().as_ref() == Some(dialog);
+    }
+    if let Some(window) = root.downcast_ref::<adw::Window>() {
+        return window.visible_dialog().as_ref() == Some(dialog);
+    }
+    root.focus().is_some_and(|focus| focus.is_ancestor(dialog))
 }
 
 fn metadata_entry(
@@ -1167,6 +1229,29 @@ pub(super) fn toggle(
     metadata_controls.append(&directory_label);
     directory_entry.set_hexpand(true);
     metadata_controls.append(&directory_entry);
+    // The baseline belongs to this sheet only. Keep its stable ID across
+    // filters and refreshes without saving an output snapshot in the pane.
+    let baseline = Rc::new(Cell::new(None));
+    let baseline_label = gtk::Label::new(None);
+    baseline_label.set_visible(false);
+    baseline_label.set_margin_start(12);
+    baseline_label.set_margin_end(12);
+    baseline_label.set_margin_bottom(6);
+    baseline_label.set_xalign(0.0);
+    baseline_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    baseline_label.add_css_class("heading");
+    let baseline_button = result_action(
+        "Set baseline",
+        "Set the selected block as the comparison baseline across searches. Press again to clear it (Alt+B if unassigned).",
+        Some("Alt+B"),
+    );
+    let compare_button = result_action(
+        "Compare",
+        "Compare output with the previous run of the same command in the same folder. With a baseline, compare both blocks in terminal order (Alt+R if unassigned).",
+        Some("Alt+R"),
+    );
+    metadata_controls.append(&baseline_button);
+    metadata_controls.append(&compare_button);
 
     let result_controls = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     result_controls.append(&one_per_block);
@@ -1211,6 +1296,7 @@ pub(super) fn toggle(
     for row in [&matching_controls, &metadata_controls, &result_controls] {
         search_box.append(&scroll_controls(row));
     }
+    search_box.append(&baseline_label);
     search_box.append(&status_label);
     search_box.append(&scrolled);
 
@@ -1261,11 +1347,17 @@ pub(super) fn toggle(
         let copy_button = copy_button.clone();
         let copy_matches_button = copy_matches_button.clone();
         let export_button = export_button.clone();
+        let baseline = baseline.clone();
+        let baseline_button = baseline_button.clone();
+        let compare_button = compare_button.clone();
         move |list: &gtk::ListBox| {
             let ready =
                 list.row_at_index(0).is_some() && !scan_incomplete.get() && results_current();
+            let selected = ready && list.selected_row().is_some();
+            baseline_button.set_sensitive(selected || baseline.get().is_some());
+            compare_button.set_sensitive(selected);
             let text_matches = ready && !filter_entry.text().is_empty();
-            copy_button.set_sensitive(text_matches && list.selected_row().is_some());
+            copy_button.set_sensitive(selected && text_matches);
             copy_matches_button.set_sensitive(text_matches);
             export_button.set_sensitive(ready);
         }
@@ -1716,7 +1808,15 @@ pub(super) fn toggle(
             duration_entry.clone(),
             directory_entry.clone(),
         ];
+        let baseline = baseline.clone();
+        let baseline_button = baseline_button.clone();
+        let baseline_label = baseline_label.clone();
+        let compare_button = compare_button.clone();
         reset_button.connect_clicked(move |_| {
+            if baseline.get().is_some() {
+                show_baseline(&baseline_button, &baseline_label, &baseline, None);
+                baseline_button.set_sensitive(compare_button.is_sensitive());
+            }
             filter_entry.set_text("");
             for entry in &fields {
                 entry.set_text("");
@@ -1843,22 +1943,27 @@ pub(super) fn toggle(
     // current result lease again at activation, including while F5 leaves
     // the old rows visible. Never use the row's shortened display string.
     let closing = Rc::new(Cell::new(false));
-    let action_ready = {
+    let dialog_ready = {
         let dialog = dialog.downgrade();
         let closing = closing.clone();
         let inputs = inputs.clone();
+        move |button: &gtk::Button| {
+            !closing.get()
+                && button.is_mapped()
+                && button.is_sensitive()
+                && dialog.upgrade().is_some_and(|dialog| {
+                    dialog.is_mapped() && dialog.is_sensitive() && search_is_frontmost(&dialog)
+                })
+                && !inputs.iter().any(FindInput::resume_preedit)
+        }
+    };
+    let action_ready = {
+        let dialog_ready = dialog_ready.clone();
         let results_current = results_current.clone();
         let scan_incomplete = scan_incomplete.clone();
         let status = status_label.clone();
         move |button: &gtk::Button, wait_message: &str| {
-            if closing.get()
-                || !button.is_mapped()
-                || !button.is_sensitive()
-                || !dialog
-                    .upgrade()
-                    .is_some_and(|dialog| dialog.is_mapped() && dialog.is_sensitive())
-                || inputs.iter().any(FindInput::resume_preedit)
-            {
+            if !dialog_ready(button) {
                 return false;
             }
             if scan_incomplete.get() || !results_current() {
@@ -1868,6 +1973,84 @@ pub(super) fn toggle(
             true
         }
     };
+    let selected_index = {
+        let list = list_box.downgrade();
+        move || {
+            list.upgrade()?
+                .selected_row()
+                .map(|row| row.index() as usize)
+        }
+    };
+    baseline_button.connect_clicked({
+        let baseline = baseline.clone();
+        let compare_button = compare_button.clone();
+        let hits = hits.clone();
+        let selected_index = selected_index.clone();
+        let action_ready = action_ready.clone();
+        move |button| {
+            // Clearing needs no result, including after an invalid query.
+            if baseline.get().is_some() {
+                if dialog_ready(button) {
+                    show_baseline(button, &baseline_label, &baseline, None);
+                    button.set_sensitive(compare_button.is_sensitive());
+                }
+                return;
+            }
+            if !action_ready(
+                button,
+                "Wait for the search to finish before setting a baseline.",
+            ) {
+                return;
+            }
+            let selection = selected_index().and_then(|index| {
+                hits.borrow()
+                    .get(index)
+                    .map(|hit| (hit.block_id, baseline_description(hit)))
+            });
+            if selection.is_some() {
+                show_baseline(button, &baseline_label, &baseline, selection);
+            }
+        }
+    });
+    compare_button.connect_clicked({
+        let view = Rc::downgrade(&view);
+        let dialog = dialog.downgrade();
+        let query = filter_entry.clone();
+        let baseline = baseline.clone();
+        let action_ready = action_ready.clone();
+        let hits = hits.clone();
+        let status = status_label.clone();
+        move |button| {
+            if !action_ready(button, "Wait for the search to finish before comparing.") {
+                return;
+            }
+            // Presenting the review can synchronously move focus or rebuild
+            // the list. Only pass IDs, never a row or a borrowed hit.
+            let current =
+                selected_index().and_then(|index| hits.borrow().get(index).map(|hit| hit.block_id));
+            let (Some(view), Some(dialog), Some(current)) =
+                (view.upgrade(), dialog.upgrade(), current)
+            else {
+                return;
+            };
+            // After a metadata edit, AdwDialog remembers the internal
+            // GtkText. Restoring it directly selects the entire query.
+            // SearchEntry's focus implementation preserves the selection.
+            let restore_query = dialog
+                .root()
+                .and_then(|root| root.focus())
+                .is_some_and(|focus| query_has_focus(&focus, &query));
+            if restore_query {
+                dialog.set_focus(Some(&query));
+            }
+            if let Err(message) = view.compare_search_result(current, baseline.get()) {
+                if restore_query {
+                    query.grab_focus();
+                }
+                set_announced_status(&status, message);
+            }
+        }
+    });
     export_button.connect_clicked({
         let action_ready = action_ready.clone();
         let hits = hits.clone();
@@ -2096,7 +2279,11 @@ pub(super) fn toggle(
                     return gtk::glib::Propagation::Stop;
                 }
             }
-            for (letter, button) in [(Key::m, &copy_matches_button), (Key::e, &export_button)] {
+            for (letter, button) in [
+                (Key::m, &copy_matches_button),
+                (Key::e, &export_button),
+                (Key::r, &compare_button),
+            ] {
                 if is_unassigned_alt_key(key, letter, state, action) {
                     if button.is_sensitive() {
                         button.emit_clicked();
@@ -2142,7 +2329,14 @@ pub(super) fn toggle(
                 close();
                 return gtk::glib::Propagation::Stop;
             }
-            match bookmark_key_latch.borrow_mut().press(key, state) {
+            let bookmark_press = bookmark_key_latch.borrow_mut().press(key, state, action);
+            match bookmark_press {
+                BookmarkKeyPress::Baseline => {
+                    if baseline_button.is_sensitive() {
+                        baseline_button.emit_clicked();
+                    }
+                    return gtk::glib::Propagation::Stop;
+                }
                 BookmarkKeyPress::Toggle => {
                     let selected_id = list_box.selected_row().and_then(|row| {
                         hits.borrow()
@@ -2316,6 +2510,7 @@ pub(super) fn toggle(
         let scope_dropdown = scope_dropdown.clone();
         let retire = move |dialog: &adw::Dialog| {
             closing.set(true);
+            baseline.set(None);
             // A host can disappear without AdwDialog::closed, or both
             // notifications may arrive. The poll belongs to this dialog only.
             let Some(source) = refresh_source.take() else {
@@ -2371,7 +2566,11 @@ pub(super) fn toggle(
     let parent = view.widget();
     dialog.present(Some(&parent));
     schedule_rebuild(false);
-    filter_entry.grab_focus();
+    if filter_entry.grab_focus() {
+        // The native sheet will grab focus again when it maps. Aim that
+        // second grab at SearchEntry so it cannot select early keystrokes.
+        dialog.set_focus(Some(&filter_entry));
+    }
 }
 
 #[cfg(test)]
@@ -2731,6 +2930,8 @@ mod tests {
         let copy = action("Copy match");
         let copy_matches = action("Copy matches");
         let export = action("Export results");
+        let pin = action("Set baseline");
+        let compare = action("Compare");
         wait("a selected result after the scan completes", || {
             copy.is_mapped()
                 && copy.is_sensitive()
@@ -2774,9 +2975,34 @@ mod tests {
         assert!(WidgetExt::activate(&copy));
         assert!(WidgetExt::activate(&copy_matches));
         assert!(WidgetExt::activate(&export));
+        assert!(WidgetExt::activate(&pin));
+        assert!(WidgetExt::activate(&compare));
+        assert_eq!(pin.label().as_deref(), Some("Set baseline"));
         assert!(reviews.borrow().is_empty());
         assert_eq!(copied(), "keep");
         query.emit_by_name::<()>("preedit-changed", &[&""]);
+        send("alt+r");
+        wait("no previous run for the selected command", || {
+            has_status("No earlier retained run has the same command text and folder.")
+        });
+        send("alt+b");
+        wait("set comparison baseline", || {
+            has_status("Baseline #9002 · echo second safe record")
+        });
+        send("alt+r");
+        wait("do not compare a block to itself", || {
+            has_status("Choose two different blocks to compare their output.")
+        });
+        folder.set_text("does-not-match");
+        wait("keep baseline without matches", || {
+            has_status("No matches.") && !compare.is_sensitive() && pin.is_sensitive()
+        });
+        send("alt+b");
+        wait("clear baseline without matches", || {
+            pin.label().as_deref() == Some("Set baseline") && !pin.is_sensitive()
+        });
+        folder.set_text("");
+        wait("restored comparison target", || compare.is_sensitive());
         let refresh = find(dialog.upcast_ref(), &|widget| {
             widget.downcast_ref::<gtk::Button>().is_some_and(|button| {
                 button.icon_name().as_deref() == Some("view-refresh-symbolic")
@@ -2791,6 +3017,15 @@ mod tests {
         copy.emit_clicked(); // stale rows remain visible during this refresh
         copy_matches.emit_clicked();
         assert!(!export.is_sensitive());
+        assert!(!pin.is_sensitive() && !compare.is_sensitive());
+        pin.set_sensitive(true);
+        pin.emit_clicked();
+        assert_eq!(pin.label().as_deref(), Some("Set baseline"));
+        compare.set_sensitive(true);
+        compare.emit_clicked();
+        assert!(has_status(
+            "Wait for the search to finish before comparing."
+        ));
         // Stale activation is rejected even if sensitivity is restored.
         export.set_sensitive(true);
         export.emit_clicked();
@@ -2810,6 +3045,49 @@ mod tests {
         assert!(WidgetExt::activate(&export));
         assert_eq!(reviews.take(), [(2, 2, false)]);
         assert_eq!(copied(), "keep");
+
+        // A baseline can come from metadata browsing and stay outside the
+        // filtered list. The stacked review must leave search intact.
+        assert!(WidgetExt::activate(&pin));
+        assert_eq!(pin.label().as_deref(), Some("Clear baseline"));
+        query.set_text("echo");
+        folder.set_text("Beam Project");
+        wait("different filtered command", || compare.is_sensitive());
+        query.select_region(1, 3);
+        let selected = selected_result(dialog.upcast_ref()).unwrap();
+        send("alt+r");
+        wait("stack comparison over search", || {
+            window.visible_dialog().is_some_and(|review| {
+                review.title() == "Compare command output" && review.is_mapped()
+            })
+        });
+        pin.emit_clicked();
+        assert_eq!(pin.label().as_deref(), Some("Clear baseline"));
+        wait("comparison owns the keyboard", || {
+            window.visible_dialog().is_some_and(|review| {
+                review != dialog
+                    && review
+                        .root()
+                        .and_then(|root| root.focus())
+                        .is_some_and(|focus| focus.is_ancestor(&review))
+            })
+        });
+        send("Escape");
+        wait("return to search", || {
+            window.visible_dialog().as_ref() == Some(&dialog) && query.is_focus()
+        });
+        assert_eq!(selected_result(dialog.upcast_ref()).unwrap(), selected);
+        assert_eq!(query.text(), "echo");
+        assert_eq!(query.selection_bounds(), Some((1, 3)));
+        assert_eq!(folder.text(), "Beam Project");
+        assert_eq!(copied(), "keep");
+        drop(selected);
+        send("ctrl+shift+u");
+        wait("reset comparison and filters", || {
+            query.text().is_empty()
+                && folder.text().is_empty()
+                && pin.label().as_deref() == Some("Set baseline")
+        });
 
         // A command and an output hit in one block produce a single
         // reviewed block. Keep the query, its selection and the active row.
@@ -2937,6 +3215,20 @@ mod tests {
             });
         }
         drop(toolbar);
+        let metadata = compare
+            .ancestor(gtk::ScrolledWindow::static_type())
+            .and_downcast::<gtk::ScrolledWindow>()
+            .unwrap();
+        for button in [&pin, &compare] {
+            assert!(button.grab_focus());
+            wait("narrow comparison buttons", || {
+                button.compute_bounds(&metadata).is_some_and(|bounds| {
+                    bounds.x() >= -0.5
+                        && bounds.x() + bounds.width() <= metadata.width() as f32 + 0.5
+                })
+            });
+        }
+        drop(metadata);
         selected_result(dialog.upcast_ref())
             .unwrap()
             .parent()
@@ -2944,6 +3236,7 @@ mod tests {
             .unwrap()
             .unselect_all();
         assert!(!copy.is_sensitive() && copy_matches.is_sensitive());
+        assert!(!compare.is_sensitive() && !pin.is_sensitive());
         assert!(export.is_sensitive());
         assert!(WidgetExt::activate(&export));
         assert_eq!(reviews.take(), [(2, 2, false)]);
@@ -3178,6 +3471,10 @@ mod tests {
         assert!(crate::block_view::organism_settings_test_pty_bytes(&view).is_empty());
         drop(editor);
         drop(exit);
+        assert!(WidgetExt::activate(&pin));
+        assert_eq!(pin.label().as_deref(), Some("Clear baseline"));
+        drop(pin);
+        drop(compare);
         let row = selected_result(dialog.upcast_ref()).unwrap().downgrade();
         drop(query);
         let first = dialog.downgrade();
@@ -3216,7 +3513,45 @@ mod tests {
                 && Rc::strong_count(&view) == baseline
         });
         assert_eq!(memory.borrow().query, "echo");
+        // Queue a prefix before the first layout. The sheet's second focus
+        // grab must not select it for replacement by the next character.
+        {
+            let fast = open();
+            let editor = fast
+                .root()
+                .and_then(|root| root.focus())
+                .and_downcast::<gtk::Text>()
+                .unwrap();
+            assert!(std::process::Command::new("xdotool")
+                .args([
+                    "key",
+                    "--clearmodifiers",
+                    "--delay",
+                    "1",
+                    "ctrl+a",
+                    "e",
+                    "c",
+                    "h"
+                ])
+                .status()
+                .unwrap()
+                .success());
+            wait("opening prefix scanned", || {
+                editor.text() == "ech" && selected_result(fast.upcast_ref()).is_some()
+            });
+            assert_eq!(editor.selection_bounds(), None);
+            send("o");
+            wait("typing continues after mapping", || editor.text() == "echo");
+            fast.force_close();
+            wait("fast opening closed", || slot.borrow().is_none());
+        }
         let dialog = open();
+        assert!(find(dialog.upcast_ref(), &|widget| {
+            widget
+                .downcast_ref::<gtk::Button>()
+                .is_some_and(|button| button.label().as_deref() == Some("Set baseline"))
+        })
+        .is_some());
         assert_eq!(field(&dialog, "Any").text(), "0,126-127");
         assert_eq!(field(&dialog, "500ms..2s").text(), "500ms..2s");
         assert_eq!(field(&dialog, "Part of path").text(), "Beam Project");
@@ -3458,6 +3793,8 @@ mod tests {
         use relm4::gtk::gdk::{Key, ModifierType as Mods};
         let alt = Mods::ALT_MASK;
         for (key, upper) in [
+            (Key::b, Key::B),
+            (Key::r, Key::R),
             (Key::m, Key::M),
             (Key::p, Key::P),
             (Key::e, Key::E),
@@ -3488,6 +3825,44 @@ mod tests {
             }
             assert!(!press(Key::d, alt, None));
         }
+    }
+
+    #[test]
+    fn baseline_description_keeps_the_stable_id_and_bounds_inline_text() {
+        let mut row = hit(None, None, None);
+        assert_eq!(
+            super::baseline_description(&row),
+            "Baseline #1 · cargo build"
+        );
+        row.block_id = u64::MAX;
+        row.cmd_preview.clear();
+        let id = format!("Baseline #{}", row.block_id);
+        assert_eq!(super::baseline_description(&row), id);
+        row.cmd_preview = format!("line\n\u{202e}{}", "命令".repeat(96));
+        let preview = super::baseline_description(&row);
+        assert!(preview.starts_with(&id) && preview.ends_with('…'));
+        assert!(!preview.contains(['\n', '\u{202e}']));
+        assert!(preview.len() <= id.len() + " · ".len() + 96);
+    }
+
+    #[test]
+    fn baseline_shortcut_is_latched_and_does_not_steal_a_binding() {
+        use crate::keybindings::Action;
+        use relm4::gtk::gdk::{Key, ModifierType as Mods};
+        let mut latch = BookmarkKeyLatch::default();
+        let alt = Mods::ALT_MASK;
+        assert_eq!(
+            latch.press(Key::b, alt, Some(Action::Copy)),
+            BookmarkKeyPress::Proceed
+        );
+        latch.release(Key::b);
+        assert_eq!(latch.press(Key::b, alt, None), BookmarkKeyPress::Baseline);
+        assert_eq!(
+            latch.press(Key::B, alt, None),
+            BookmarkKeyPress::ConsumeRepeat
+        );
+        latch.release(Key::B);
+        assert_eq!(latch.press(Key::b, alt, None), BookmarkKeyPress::Baseline);
     }
 
     #[test]
@@ -3632,22 +4007,25 @@ mod tests {
         ));
 
         let mut latch = BookmarkKeyLatch::default();
-        assert_eq!(latch.press(Key::b, chord), BookmarkKeyPress::Toggle);
-        assert_eq!(latch.press(Key::b, chord), BookmarkKeyPress::ConsumeRepeat);
+        assert_eq!(latch.press(Key::b, chord, None), BookmarkKeyPress::Toggle);
         assert_eq!(
-            latch.press(Key::b, ModifierType::empty()),
+            latch.press(Key::b, chord, None),
+            BookmarkKeyPress::ConsumeRepeat
+        );
+        assert_eq!(
+            latch.press(Key::b, ModifierType::empty(), None),
             BookmarkKeyPress::ConsumeRepeat,
             "modifier release while B remains held cannot oscillate the bookmark"
         );
         latch.release(Key::B);
-        assert_eq!(latch.press(Key::b, chord), BookmarkKeyPress::Toggle);
+        assert_eq!(latch.press(Key::b, chord, None), BookmarkKeyPress::Toggle);
         latch.reset();
         assert_eq!(
-            latch.press(Key::b, ModifierType::empty()),
+            latch.press(Key::b, ModifierType::empty(), None),
             BookmarkKeyPress::Proceed
         );
         assert_eq!(
-            latch.press(Key::b, chord),
+            latch.press(Key::b, chord, None),
             BookmarkKeyPress::Proceed,
             "adding modifiers while the same B press is held is not a fresh chord"
         );
@@ -3655,20 +4033,20 @@ mod tests {
 
         let mut modified_first = BookmarkKeyLatch::default();
         assert_eq!(
-            modified_first.press(Key::b, chord | ModifierType::ALT_MASK),
+            modified_first.press(Key::b, chord | ModifierType::ALT_MASK, None),
             BookmarkKeyPress::Proceed
         );
         assert_eq!(
-            modified_first.press(Key::b, chord),
+            modified_first.press(Key::b, chord, None),
             BookmarkKeyPress::Proceed,
             "dropping Alt during repeat must not turn an ineligible press into a toggle"
         );
         modified_first.release(Key::b);
         assert_eq!(
-            modified_first.press(Key::b, chord),
+            modified_first.press(Key::b, chord, None),
             BookmarkKeyPress::Toggle
         );
-        assert_eq!(latch.press(Key::x, chord), BookmarkKeyPress::Proceed);
+        assert_eq!(latch.press(Key::x, chord, None), BookmarkKeyPress::Proceed);
     }
 
     #[test]

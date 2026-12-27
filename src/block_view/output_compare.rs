@@ -1,7 +1,9 @@
 //! Read-only comparison of two explicit, completed command identities.
 //! GTK captures bounded strings; ANSI removal and alignment run off the UI thread.
 
-use super::{BackendRecordRef, BlockState, TermView};
+mod search;
+
+use super::{BackendRecordRef, BackendRecords, BlockState, TermView};
 use gtk::prelude::*;
 use jterm_core::output_compare::{compare, OutputComparison, OutputSnapshot, MAX_RENDER_BYTES};
 use relm4::{adw, gtk};
@@ -94,21 +96,30 @@ fn all_changes(report: &OutputComparison, changes: &[Change]) -> Option<String> 
 fn fold_context(report: &str) -> Option<String> {
     const EDGE: usize = 3;
     let mut folded = String::new();
-    let mut starts = Vec::new();
+    // Keep the start of the hidden section and just the last EDGE line
+    // offsets. A long run of blank lines can dwarf the report in a Vec.
+    let mut hidden_start = 0;
+    let mut tail = [0; EDGE];
+    let mut run_len = 0;
     let mut offset = 0;
     let mut copied = 0;
     // A final sentinel flushes trailing context. No second report is
     // allocated for short output or a long uninterrupted replacement.
     for line in report.split_inclusive('\n').chain([""]) {
         if line.starts_with(' ') {
-            starts.push(offset);
+            if run_len == EDGE {
+                hidden_start = offset;
+            }
+            tail[run_len % EDGE] = offset;
+            run_len += 1;
             offset += line.len();
             continue;
         }
-        if starts.len() >= 2 * EDGE + 2 {
-            let hidden = starts.len() - 2 * EDGE;
-            let start = starts[EDGE];
-            let end = starts[EDGE + hidden];
+        if run_len >= 2 * EDGE + 2 {
+            let hidden = run_len - 2 * EDGE;
+            let start = hidden_start;
+            // The next slot to overwrite is the oldest preserved tail line.
+            let end = tail[run_len % EDGE];
             let marker = format!("[{hidden} unchanged lines folded]\n");
             // Short blank lines can take fewer bytes than the marker.
             let prefix_len = folded.len() + (start - copied);
@@ -118,7 +129,7 @@ fn fold_context(report: &str) -> Option<String> {
                 copied = end;
             }
         }
-        starts.clear();
+        run_len = 0;
         offset += line.len();
     }
     if copied == 0 {
@@ -616,6 +627,9 @@ fn matching_run_ids<'a>(
     let current = earlier
         .find(|record| record.id() == id)
         .ok_or("That command is no longer retained. Choose it again.")?;
+    if current.is_background() {
+        return Err(BACKGROUND_NOTICE);
+    }
     let command = current.command();
     if command.trim().is_empty()
         || matches!(
@@ -676,16 +690,41 @@ pub(super) fn has_comparable_previous_run(
     previous_run_ids(records, id).is_ok()
 }
 
+// Scanning Unified history needs only command IDs. Resolve output snapshots
+// for the chosen runs, even when their metadata is far apart in the deque.
+fn capture_records(
+    records: &BackendRecords<'_>,
+    ids: &HashSet<u64>,
+) -> Result<[CapturedRecord; 2], &'static str> {
+    match records {
+        BackendRecords::Blocks(_) => capture_pair(records.iter(), ids),
+        BackendRecords::Metadata(store) => capture_pair(
+            store
+                .records
+                .iter()
+                .filter(|record| ids.contains(&record.id))
+                .map(|record| BackendRecordRef::Metadata {
+                    record,
+                    snapshot: store.snapshot(record.id),
+                }),
+            ids,
+        ),
+    }
+}
+
 /// The caller supplies exact IDs, never a row index or newest-record fallback.
-pub(super) fn show<'a>(
+pub(super) fn show_records(
     parent: &gtk::Widget,
-    records: impl IntoIterator<Item = BackendRecordRef<'a>>,
+    records: BackendRecords<'_>,
     ids: &HashSet<u64>,
 ) -> Result<(), &'static str> {
     use adw::prelude::*;
     let permit = super::export_policy::PreviewPermit::try_acquire()
         .ok_or("Another output comparison or export preview is still preparing. Try again when it finishes.")?;
-    let [before, after] = capture_pair(records, ids)?;
+    let [before, after] = capture_records(&records, ids)?;
+    // Mapping a sheet changes focus synchronously. No terminal storage may
+    // stay borrowed across callbacks triggered by a nested comparison.
+    drop(records);
     let dialog = adw::Dialog::builder()
         .title("Compare command output")
         .width_request(260)
@@ -779,6 +818,9 @@ pub(super) fn show<'a>(
     body.append(&actions);
     toolbar.set_content(Some(&body));
     dialog.set_child(Some(&toolbar));
+    // GtkLabel would otherwise select the command metadata on focus, taking
+    // ownership of PRIMARY and scrolling the beginning of the report away.
+    dialog.set_focus(Some(&output));
     let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let closed = cancelled.clone();
     let retired = cancelled.clone();
@@ -916,7 +958,7 @@ impl TermView {
             .block_data()
             .ok_or("This terminal has no command cards to compare.")?;
         let ids = card_comparison_ids(cards, &self.selected_block_ids.borrow())?;
-        show(self.root.upcast_ref(), records.iter(), &ids)
+        show_records(self.root.upcast_ref(), records, &ids)
     }
 
     /// Match raw command and folder identity, then choose the nearest earlier
@@ -932,12 +974,7 @@ impl TermView {
             .navigated_record_id
             .get()
             .ok_or("Choose a completed command with Previous, Next or Browse first.")?;
-        let records = self.render_backend.records();
-        let super::BackendRecords::Metadata(store) = &records else {
-            unreachable!();
-        };
-        let ids = previous_run_ids(&store.records, id)?;
-        show(self.root.upcast_ref(), records.iter(), &HashSet::from(ids))
+        self.compare_search_result(id, None)
     }
 }
 
@@ -945,7 +982,7 @@ impl TermView {
 mod tests {
     use super::*;
 
-    fn record(id: u64, command: &str, output: &str) -> super::super::BlockData {
+    pub(super) fn record(id: u64, command: &str, output: &str) -> super::super::BlockData {
         serde_json::from_value(serde_json::json!({
             "id": id, "prompt": "$ ", "cmd": command, "output": output,
             "exit_code": 0, "estimated_height": 20, "line_count": 1,
@@ -1162,6 +1199,24 @@ mod tests {
     }
 
     #[test]
+    fn folding_keeps_the_last_three_lines_after_a_long_run_and_resets_at_edits() {
+        // Each length leaves a different slot at the head of the rolling tail.
+        let mut report = String::new();
+        let mut expected = String::new();
+        for hidden in [65_536, 2, 3] {
+            let head = " α\n β\n γ\n";
+            let tail = " 末\n 尾\n 🦀\n-old\n+new\n";
+            report.push_str(head);
+            report.push_str(&" \n".repeat(hidden));
+            report.push_str(tail);
+            expected.push_str(head);
+            expected.push_str(&format!("[{hidden} unchanged lines folded]\n"));
+            expected.push_str(tail);
+        }
+        assert_eq!(fold_context(&report), Some(expected));
+    }
+
+    #[test]
     fn folding_preserves_clipping_notices_and_the_render_bound() {
         let blank = "\n".repeat(8);
         let huge = "\u{1b}".repeat(MAX_SOURCE_BYTES / 2);
@@ -1222,13 +1277,13 @@ mod tests {
         let context = "不变的输出 🦀\n".repeat(80);
         let before = format!("{context}old\n{context}gone");
         let after = format!("{context}new\n{context}added");
-        let records = [
+        let records = std::cell::RefCell::new(std::collections::VecDeque::from([
             timed_record(1, &before, 2_000),
             timed_record(2, &after, 750),
-        ];
-        show(
+        ]));
+        show_records(
             owner.upcast_ref(),
-            records.iter().map(BackendRecordRef::Block),
+            BackendRecords::Blocks(records.borrow()),
             &HashSet::from([1, 2]),
         )
         .unwrap();
@@ -1291,6 +1346,12 @@ mod tests {
             copy.is_sensitive() && view.is_mapped()
         });
         assert!(!view.is_editable());
+        assert_eq!(dialog.focus().as_ref(), Some(view.upcast_ref()));
+        let metadata = descendants::<gtk::Label>(dialog.upcast_ref())
+            .into_iter()
+            .find(|label| label.is_selectable())
+            .unwrap();
+        assert!(metadata.selection_bounds().is_none());
         assert!(previous.is_sensitive() && next.is_sensitive());
         let buffer = view.buffer();
         let expected = compare(snapshot(&before), snapshot(&after));
@@ -1444,9 +1505,10 @@ mod tests {
             let mut old = record(1, "private command", "a\n");
             old.output_head_dropped = true;
             let new = record(2, "private command", if identical { "a\n" } else { "b\n" });
-            show(
+            let pair = std::cell::RefCell::new(std::collections::VecDeque::from([old, new]));
+            show_records(
                 owner.upcast_ref(),
-                [&old, &new].into_iter().map(BackendRecordRef::Block),
+                BackendRecords::Blocks(pair.borrow()),
                 &HashSet::from([1, 2]),
             )
             .unwrap();
@@ -1596,7 +1658,7 @@ mod tests {
         .is_err());
     }
 
-    fn metadata_record() -> super::super::CompletedCommandRecord {
+    pub(super) fn metadata_record() -> super::super::CompletedCommandRecord {
         super::super::CompletedCommandRecord {
             id: 1,
             cmd: "cargo test".into(),
