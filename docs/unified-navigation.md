@@ -104,6 +104,10 @@ action explains why comparison is unavailable.
 
 The read-only dialog shows both stable record IDs, local start times when
 authoritative, command text, folder, exit status, and command provenance.
+It lists each reliable duration and shows the difference when both are
+available. For example, `2.000s → 750ms (1.250s shorter)` means the selected
+command finished 1.250 seconds faster than the previous run. This line stays
+in the full copied report even if the output text is identical.
 Comparison runs on a bounded background worker. Removed lines use `-`, added
 lines use `+`, and retained unchanged lines use a space. Capture truncation,
 input bounds, coarse alignment, and report limits remain explicit. The

@@ -109,7 +109,16 @@ restoration as the only copy of work in progress.
 按执行顺序导出当前窗格的书签。书签范围在打开导出窗口时确定，之后修改书签
 需要重新打开窗口。
 
-在 **Compare command output** 窗口中，用 `F3` 或 `Shift+F3` 在改动段之间循环跳转。
+要看重试后输出变了什么，在 Block 或 Chat 中按 `Ctrl+Up` 选中最近完成的卡片，
+点 **Review selected block**，再选 **Compare previous run**。也可以从命令面板
+打开 **Compare command output**。Anvil 会向前查找命令原文和工作目录都相同的
+最近一次运行。目录未知、命令被截短时不能自动配对。要自己指定两次运行，
+用 `Shift+Up` 扩展选区，按 `Enter` 打开审阅，再点 **Compare selected output**。
+`Shift+Down` 可缩回选区，`Esc` 清除卡片选择。
+
+两次运行都有可靠计时时，对比窗口和完整报告会列出各自耗时及差值。
+即使两次输出相同，也能看出这次运行快了还是慢了。
+用 `F3` 或 `Shift+F3` 在改动段之间循环跳转。
 按 `Alt+C` 或点 **Copy change** 只复制当前改动段，保留增删标记和换行提示。
 要一起复制命令、目录及上下文，可点 **Copy displayed comparison**，窄窗口中显示为
 **Copy report**。
@@ -733,11 +742,18 @@ default shortcuts. See [Unified navigation](docs/unified-navigation.md) for
 the cursor, copy, and keyboard rules.
 
 **Compare command output** adds a read-only difference view for repeated runs.
-In Block/Chat, select two finished cards and choose this palette action or
-**Compare selected output** in Review. In Unified, choose a command with
-Previous/Next or Browse, then use the compare icon to compare it with the
-nearest earlier retained command having the same recorded text and folder.
-Both stable IDs, start times, commands, folders, and exit statuses stay visible.
+In Block or Chat, select one finished card and choose this palette action
+or **Compare previous run** in Review. In Unified, choose a command with
+Previous/Next or Browse and use the compare icon. Both paths find the nearest
+earlier run with the same recorded command text and folder. Automatic pairing
+requires a known folder and complete command text. Review remembers the pair
+when it opens. If either record disappears, reopen Review to choose again.
+
+To choose both runs yourself, select two cards and choose **Compare selected
+output** in Review or use the same palette action. The earlier card appears
+first, even if you selected it last. The report includes both IDs, start times,
+commands, folders and exit statuses. When both durations are reliable it
+also shows the difference in elapsed time, even for identical output.
 The bounded worker reports added/removed lines and makes retained-output or
 comparison limits explicit. Images and terminal layout are outside text comparison.
 The view highlights the first change. Use the header arrows, `F3` or
@@ -862,7 +878,8 @@ same controls with Tab and Enter/Space.
 
 ### Review before reuse
 
-Selecting cards shows a review shelf with a count and a clear-selection action.
+Selecting cards shows a review shelf with a clear-selection action.
+The shelf shows the count when you select more than one card.
 Review opens a native responsive dialog, keeping full command text and original
 folders readable and selectable alongside outcome, exact duration, lifecycle and
 capture provenance. Output and images remain on their original VTE cards; review

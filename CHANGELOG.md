@@ -5,6 +5,12 @@ versioning for tagged releases while it remains experimental.
 
 ## Unreleased
 
+- Select a single Block or Chat card and choose **Compare previous run** in
+  Review. Anvil matches the previous command by text and working directory.
+  Comparisons show the difference in runtime when both timings are reliable.
+- Fixed keyboard selection in Block and Chat. With a card selected, you can
+  extend the range with `Shift+Up` and open Review with `Enter` without
+  sending those keystrokes to the shell.
 - Filter history by the latest saved exit code with `@exit:101 cargo` or
   `@退出码：101 =cargo test`. Use **Exit** in cross-block search or **Exact
   exit code** in session export to include every retained attempt.
