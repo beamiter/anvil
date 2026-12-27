@@ -147,9 +147,13 @@ An unavailable option leaves the clipboard intact.
 
 For long output, use **Fold unchanged lines** or `Alt+F` to keep the first
 and last three lines of each long unchanged section. A marker shows the
-number of lines hidden. The full view is the default. Switching views
-retains the current change and clears manual text selection. Press `Alt+F`
-again to include all displayed context before copying.
+number of lines hidden. The full view is the default. Press `Alt+F` again
+to include all displayed context before copying.
+
+The active change stays the same in both views. For example, select an
+error on an added line, fold the context and press `Ctrl+C` to copy that
+same error. Selections keep their direction. If any selected text would
+be hidden or a selected fold marker would disappear, the selection clears.
 
 **Copy displayed comparison** (**Copy report** in compact windows) includes
 the visible report with metadata, limit notes and any fold markers. Copying

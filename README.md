@@ -219,7 +219,9 @@ JSON，也可选择 Markdown 或 **Command summary only**。检查预览后再�
 用 `F3` 或 `Shift+F3` 在改动段之间循环跳转。
 按 `Alt+Home` 跳到第一段，按 `Alt+End` 跳到最后一段。
 输出很长时，按 `Alt+F` 或点 **Fold unchanged lines** 可折叠连续未变行，
-保留每段首尾各三行并标出隐藏行数。再按一次展开。切换时保留当前改动，清除手动选区。
+保留每段首尾各三行并标出隐藏行数。再按一次展开。切换时保留当前改动。
+手动选中的文字如果仍完整可见，选区和选择方向也会保留。
+若折叠会隐藏部分选中文字，或展开会替换选中的折叠提示，选区会清除。
 复制整份对比时会采用当前显示方式。
 按 `Alt+C` 或点 **Copy change** 只复制当前改动段，保留增删标记和换行提示。
 按 `Alt+A` 或点 **Copy all changes** 一次复制所有已显示的改动段，段间用空行分隔。
@@ -944,7 +946,9 @@ report and its context.
 For long comparisons, press `Alt+F` or choose **Fold unchanged lines**.
 Each folded section shows the first and last three unchanged lines and a
 count of the hidden lines. The control appears when a section can be folded.
-Switching views keeps the active change and clears manual text selection.
+Switching views keeps the active change. If the entire text you selected
+stays visible, the selection and its direction stay intact. Selecting
+across a hidden section or a fold marker clears the selection on toggle.
 **Copy report** includes the fold markers and omits the hidden lines.
 Press `Alt+F` again to restore the full view.
 

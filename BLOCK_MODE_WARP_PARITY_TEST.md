@@ -291,6 +291,9 @@ sh -c "printf 'pre-alt line\n'; less /etc/hostname"   # 进入后按 q 退出
 - [ ] 让两次输出有三处差异，中间各隔十行相同内容。按 `Alt+End`，再按 `Alt+C`，只复制最后一段。
       按 `Alt+F` 折叠后按 `Alt+Home`，第一段的删除行显示红底和 `-`，新增行显示绿底和 `+`。
       再按 `Alt+A` 应复制三段改动，段间各有一个空行。
+- [ ] 从右向左选中对比报告里一段包含中文和表情的新增文字。按 `Alt+F`，再按 `Ctrl+C`，
+      应只复制原来选中的文字。展开后再次核对。若选区跨过将被隐藏的行，折叠时应清除选区。
+      只选中折叠提示后展开，不能自动选取原来隐藏的输出。
 - [ ] 在 **Copy all changes** 旁打开菜单。点 **Copy added lines** 和 **Copy removed lines**，
       结果应分别与 `Alt+=` 和 `Alt+-` 一致。检查多段差异中没有额外空行，`+++flag` 变为 `++flag`。
       当报告只有新增行时，删除行选项不可用，`Alt+-` 不会改写剪贴板。折叠和展开后结果相同。
@@ -351,6 +354,12 @@ RUST_LOG=anvil=debug target/debug/anvil --mode block --no-restore
 ```
 
 ## Responsive card actions and folding regression
+
+- [ ] In Block mode, hide the sidebar and resize the window from 320 to
+      800 pixels wide and back. Verify that the completed command, status,
+      elapsed time and More button stay visible. The time should move
+      below the status on the narrow card. Hover over the workspace
+      subtitle to read it in full.
 
 1. Open a 40-column split and run a command from a long working-directory path.
    - Command and output retain their existing VTE rendering and selection

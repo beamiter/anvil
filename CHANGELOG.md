@@ -5,6 +5,12 @@ versioning for tagged releases while it remains experimental.
 
 ## Unreleased
 
+- Keep selected text and its direction when folding or expanding an output
+  comparison. Selections that cross hidden lines or a fold marker clear.
+- Give commands more room in narrow Block panes by stacking the status
+  and elapsed time. Hover over a shortened workspace subtitle to read it.
+- Prepare added and removed lines in a single pass over the indexed changes.
+
 - Copy just the added or removed lines across an output comparison with
   `Alt+=` or `Alt+-`, or use the arrow beside **Copy all changes**. The
   copied lines keep their original order and omit the diff markers.
