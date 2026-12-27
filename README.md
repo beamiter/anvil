@@ -26,6 +26,17 @@ restoration as the only copy of work in progress.
 打开远程主机选择或配置提示，**New shell** 在新标签中打开终端。
 可用空间不足时显示精简提示。开始输入后，引导会自动消失。
 
+### 查找历史命令和报错位置
+
+按 `Ctrl+Shift+P` 打开命令面板，输入 `@git` 模糊查找历史。记得原文时可输入
+`@=git status`，这会按时间从新到旧列出包含这段文字的命令，例如
+`git status --short`。查找区分大小写，只匹配命令正文。按 `Enter` 将整条命令
+填入当前终端，确认后再按一次执行。
+
+按 `Ctrl+Shift+Space` 打开快速提取，输入 `目录：src 行号：8 列号：2-4`，
+可筛出 `src/lib.rs:8:2` 等带明确行列号的位置。按 `Enter` 复制原文，
+按 `Shift+Enter` 将所有匹配项复制为 JSON 数组。
+
 ### 动态壁纸
 
 点击欢迎卡片底部的主题缩略图，从九张预览中选择壁纸。也可以用方向键移动，按 Enter 选定或 Esc 取消。Anvil 会记住选择。工作时可从 **Settings → Terminal & Blocks → Wallpaper** 切换。
@@ -62,6 +73,10 @@ Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取�
 `Ctrl+F` 或点放大镜查找页面文字。默认忽略大小写，点 **Aa** 区分大小写。
 用 `Enter` 或 `F3` 跳到下一处，按住 `Shift` 反向查找。到达末尾后会从头继续。
 超过 1,000 处时显示 **1000+ matches**。按 `Esc` 先收起查找栏。
+
+点击标题栏的 **−** 和 **+**，可在 30% 到 300% 之间缩放网页，点击百分比恢复
+100%。键盘可用 `Ctrl+-`、`Ctrl++`（或 `Ctrl+=`）和 `Ctrl+0`，也支持数字小键盘。
+刷新后保留缩放比例。
 
 开启 **Live** 时，保存文件后预览会保留查找词并重新计数，尽量保持当前阅读位置。
 按 `Enter` 继续定位。`Ctrl+Shift+R` 切换自动刷新，`Ctrl+R` 手动刷新，
@@ -806,6 +821,14 @@ also match with spaces, including full-width spaces as in `左右　分屏`.
 While composing text, the input method handles the arrow keys, `Enter`
 and `Esc`. Confirm the candidate before selecting a command.
 
+Use `@git` for fuzzy history search. To find a case-sensitive sequence
+in the command itself, type `@=git status`. This also finds
+`git status --short`. Results appear newest first. Spaces after the
+prefix are skipped, while spaces within or at the end of the search
+text count. Directory names and exit codes are excluded from this search.
+Press `Enter` on a history result to insert the full command for editing.
+Press `Enter` again in the terminal to run it.
+
 Press `Ctrl+Shift+Space` to open **Quick Select**. You can also press
 `Ctrl+Shift+P`, search for `Quick Select` and press `Enter`. The picker freezes
 matches from this pane when it opens. Filter by text or type, e.g. `path`,
@@ -860,8 +883,13 @@ Use `line:8` or `行号：8` to find `src/lib.rs:8:2`, `Program.cs(8,3)` and
 file links whose anchor spans line 8, such as `README.md#L7-L12`.
 Try `ext:rs line:7,12-20 -line:15` to select Rust locations on line 7
 or lines 12 through 20 and exclude any span that covers line 15.
-Only positive line numbers count. Columns, ports and URL query values
-are ignored. Incomplete or reversed ranges disable copying.
+The line filter ignores columns, ports and URL query values.
+
+Use `col:3` or `列号：2-8` to match explicit column numbers in file
+locations. For example, `dir:src line:8 col:2,4-9 -col:5` includes
+`src/lib.rs:8:2` and `src/Program.cs(8,4)` but skips `src/lib.rs:8`.
+File links with only a line anchor have no column. Both filters require
+positive numbers. Incomplete or reversed ranges disable copying.
 
 Press `Shift+Enter` or choose **Copy JSON** (**JSON** in a narrow window)
 to copy all filtered values
@@ -2176,7 +2204,7 @@ Node installations managed by NVM when a desktop launcher supplies a minimal
 在本地全屏 Codex 中，单击文件链接即可预览。按 `Ctrl+X` 再按 `s` 聚焦侧栏。当底栏同时显示 `c copy path` 和 `p show path` 时，可以使用下表中的快捷键。
 按 `Ctrl+X` 再按 `z` 放大预览。在 Codex CLI 0.179.0 中，即使窗口仅有 20–24 列，只要放大后底部两行分别显示 `esc close` 和 `c copy path …`，快捷键仍可用。窗口更窄时请先加宽。没有路径视图的旧版（如 0.172.0-alpha.2）保留原生按键。
 
-**HTML 网页预览**　在源码侧栏按 `o` 或双击标签上的文件名，用独立的 WebKitGTK 窗口渲染本地 `.html`、`.htm` 或 `.xhtml`。单击文件链接只看源码，不运行脚本。按 `Ctrl+R` 或 `F5` 刷新，用 `Esc` 或 `Ctrl+W` 关闭网页，原会话和源码仍保留。
+**HTML 网页预览**　在源码侧栏按 `o` 或双击标签上的文件名，用独立的 WebKitGTK 窗口渲染本地 `.html`、`.htm` 或 `.xhtml`。单击文件链接只看源码，不运行脚本。按 `Ctrl+R` 或 `F5` 刷新，点标题栏的百分比恢复原始大小。按 `Esc` 先收起查找栏，再按一次关闭网页。`Ctrl+W` 直接关闭网页，原会话和源码仍保留。
 
 网页预览默认开启 **Live**。保存 HTML 或已加载的本地资源后，预览会自动更新。连续保存会合并为一次刷新，每页最多监听 128 个文件。若正在阅读的区域有稳定的 HTML `id`，即使上方增删了内容，预览也会尽量把它留在屏幕原处。找不到该区域时恢复滚动偏移，旧版 WebKit 使用内置的位置恢复功能。
 

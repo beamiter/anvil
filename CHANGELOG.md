@@ -5,6 +5,12 @@ versioning for tagged releases while it remains experimental.
 
 ## Unreleased
 
+- Type `@=git status` in the command palette to find an exact, case-sensitive
+  phrase in history commands. Select a result to insert it for editing.
+- Filter Quick Select by explicit column numbers with `col:3` or `列号：2-8`.
+  Combine line and column ranges to narrow down compiler diagnostics.
+- Zoom local HTML previews from 30% to 300% using the title bar or keyboard.
+  Click the percentage to reset to 100%. Live reload keeps the zoom level.
 - Find text in local Codex HTML previews with `Ctrl+F`. Use `F3` or
   `Shift+F3` to move between matches. Saving updates the count without
   jumping back to the first result.
