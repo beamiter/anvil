@@ -1,7 +1,7 @@
 //! Run the GTK test on a private display with cargo test --test document_highlights -- --include-ignored.
 #[path = "../src/block_view/document_highlights.rs"]
 mod document_highlights;
-use document_highlights::{clear, paint};
+use document_highlights::{clear, paint, paint_indexed};
 use gtk::prelude::*;
 use relm4::gtk;
 
@@ -31,7 +31,15 @@ fn interrupted_paint_never_overwrites_a_new_query_or_replacement_document() {
     buffer.select_range(&buffer.iter_at_offset(1), &buffer.iter_at_offset(2));
     let tag = || buffer.tag_table().lookup("block-document-find");
 
-    paint(&view, hits());
+    let indexed = paint_indexed(&view, hits(), Some(&text)).unwrap();
+    assert!(indexed.select(&view, 799));
+    let (a, b) = buffer.selection_bounds().unwrap();
+    assert_eq!(
+        (a.offset(), b.offset()),
+        (buffer.char_count() - 3, buffer.char_count() - 2)
+    );
+    assert!(!indexed.select(&view, 800));
+    assert!(indexed.select(&view, 0));
     let first = tag().unwrap();
     assert!(
         !buffer.iter_at_offset(1).has_tag(&first),
@@ -81,10 +89,19 @@ fn interrupted_paint_never_overwrites_a_new_query_or_replacement_document() {
 
     paint(&view, hits());
     buffer.set_text(&text.replace('错', "新"));
+    assert!(
+        !indexed.select(&view, 0),
+        "same-length edit invalidates the index"
+    );
     drain();
     assert!(tag().is_none());
-    paint(&view, hits());
-    view.set_buffer(Some(&gtk::TextBuffer::default()));
+    assert!(paint_indexed(&view, hits(), Some(&text)).is_none());
+    buffer.set_text(&text);
+    let current = paint_indexed(&view, hits(), Some(&text)).unwrap();
+    let replacement = gtk::TextBuffer::default();
+    replacement.set_text(&text);
+    view.set_buffer(Some(&replacement));
+    assert!(!current.select(&view, 0), "the index belongs to one buffer");
     drain();
     assert!(tag().is_none());
 
@@ -95,4 +112,51 @@ fn interrupted_paint_never_overwrites_a_new_query_or_replacement_document() {
     drain();
     assert!(weak.upgrade().is_none());
     assert!(tag().is_none());
+
+    indexed_selection_preserves_adjacent_unicode_hits();
+}
+
+fn indexed_selection_preserves_adjacent_unicode_hits() {
+    let view = gtk::TextView::new();
+    let buffer = view.buffer();
+    let text = "a界🙂\r\ne\u{301}界";
+    buffer.set_text(text);
+    let entry = gtk::Entry::new();
+    let layout = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    layout.append(&entry);
+    layout.append(&view);
+    let window = gtk::Window::builder().child(&layout).build();
+    window.present();
+    assert!(entry.grab_focus());
+    drain();
+    let focus = gtk::prelude::RootExt::focus(&window).unwrap();
+    assert!(view.is_realized());
+    let primary = view.primary_clipboard();
+    primary.set_text("keep this primary selection");
+
+    // Unlike incremental Find, cross-block regexes permit empty hits.
+    paint(&view, vec![0..0, 1..4, 4..4, 10..13]);
+    let tag = buffer.tag_table().lookup("block-document-find").unwrap();
+    assert!(buffer.iter_at_offset(1).has_tag(&tag));
+    assert!(buffer.iter_at_offset(5).has_tag(&tag));
+    let ranges = vec![1..4, 4..8, 10..13, 13..16];
+    let indexed = paint_indexed(&view, ranges, Some(text)).unwrap();
+    drain();
+    for (ordinal, expected) in [(3, "界"), (1, "🙂"), (2, "e\u{301}"), (0, "界")] {
+        assert!(indexed.select(&view, ordinal));
+        let (start, end) = buffer.selection_bounds().unwrap();
+        assert_eq!(buffer.text(&start, &end, true), expected);
+    }
+    assert_eq!(gtk::prelude::RootExt::focus(&window).unwrap(), focus);
+    let text_in_primary = gtk::glib::MainContext::default()
+        .block_on(primary.read_text_future())
+        .unwrap();
+    assert_eq!(
+        text_in_primary.as_deref(),
+        Some("keep this primary selection")
+    );
+    // Edits also retire the index after the last idle paint has finished.
+    buffer.set_text(text);
+    assert!(!indexed.select(&view, 1));
+    window.close();
 }

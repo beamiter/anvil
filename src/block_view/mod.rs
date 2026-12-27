@@ -5083,6 +5083,33 @@ fn mounted_jumpable_records(
     jumpable
 }
 
+/// A native surface can use a bounded prefix. An immutable GTK document
+/// needs the full displayed string so end anchors and cached offsets agree.
+fn command_search_window(raw: &str, native: bool, remaining: usize) -> Option<BackendSearchWindow> {
+    let (text, incomplete) = if native {
+        let prefix = utf8_prefix_bounded(raw, remaining);
+        (prefix.to_owned(), prefix.len() < raw.len())
+    } else {
+        if raw.len() > remaining {
+            return None;
+        }
+        let display = jterm_core::review_input::safe_multiline_display(
+            raw,
+            jterm_core::review_input::MAX_REVIEW_INPUT_BYTES,
+        );
+        // Replacing a single control byte with U+FFFD can grow the document.
+        if display.len() > remaining {
+            return None;
+        }
+        (display, false)
+    };
+    Some(BackendSearchWindow {
+        text,
+        incomplete,
+        initial_wrap: false,
+    })
+}
+
 /// Materialize one surface only while the caller's deadline remains live. A
 /// post-check keeps the just-created surface usable while preventing another
 /// potentially allocating read after the deadline.
@@ -9817,57 +9844,38 @@ impl RenderBackend for BlockBackend {
                 };
             }
             if let Some(command) = block.command_surface() {
-                if !command.is_native() && block.cmd_text.len() > remaining {
-                    // A partial immutable command would change anchored regex matches.
+                let window = if deadline_exhausted() {
+                    None
+                } else {
+                    command_search_window(&block.cmd_text, command.is_native(), remaining)
+                };
+                let Some(window) = window else {
                     return BackendSearchBatch {
                         surfaces,
                         incomplete: true,
                         #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
                         native_fallback: None,
                     };
-                }
-                let mut command_incomplete = false;
-                if !push_search_surface_before_deadline(&mut surfaces, deadline_exhausted, || {
-                    // Match the displayed UTF-8 byte offsets used by the document
-                    // when controls have been replaced with visible characters.
-                    let display = (!command.is_native()).then(|| {
-                        jterm_core::review_input::safe_multiline_display(
-                            &block.cmd_text,
-                            jterm_core::review_input::MAX_REVIEW_INPUT_BYTES,
-                        )
-                    });
-                    let text = display.as_deref().unwrap_or(&block.cmd_text);
-                    let command_prefix = utf8_prefix_bounded(text, remaining);
-                    command_incomplete = command_prefix.len() < text.len();
-                    remaining = remaining.saturating_sub(command_prefix.len());
-                    BackendSearchSurface {
-                        block_id: block.id,
-                        block_index,
-                        is_output: false,
-                        is_live: false,
-                        windows: vec![BackendSearchWindow {
-                            text: command_prefix.to_string(),
-                            incomplete: command_incomplete,
-                            initial_wrap: false,
-                        }],
-                        scanned_bytes: command_prefix.len(),
-                        reset_cursor: true,
-                        render_stamp: if command.is_native() {
-                            block.render_stamp()
-                        } else {
-                            blocks::NEUTRAL_RENDER_STAMP
-                        },
-                        presentation: command,
-                    }
-                }) {
-                    return BackendSearchBatch {
-                        surfaces,
-                        incomplete: true,
-                        #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
-                        native_fallback: None,
-                    };
-                }
-                if command_incomplete {
+                };
+                let command_incomplete = window.incomplete;
+                let scanned_bytes = window.text.len();
+                remaining -= scanned_bytes;
+                surfaces.push(BackendSearchSurface {
+                    block_id: block.id,
+                    block_index,
+                    is_output: false,
+                    is_live: false,
+                    windows: vec![window],
+                    scanned_bytes,
+                    reset_cursor: true,
+                    render_stamp: if command.is_native() {
+                        block.render_stamp()
+                    } else {
+                        blocks::NEUTRAL_RENDER_STAMP
+                    },
+                    presentation: command,
+                });
+                if deadline_exhausted() || command_incomplete {
                     return BackendSearchBatch {
                         surfaces,
                         incomplete: true,
@@ -25928,6 +25936,21 @@ started_at_ms=1700000000000;cmdline_url=echo%20stamped\x07",
             ]
         );
         assert!(captured.incomplete);
+    }
+
+    #[test]
+    fn completed_command_requires_the_whole_rendered_document_to_fit() {
+        let raw = "x\x01yz";
+        let display = "x�yz";
+        for budget in [raw.len() - 1, raw.len(), display.len() - 1] {
+            assert!(super::command_search_window(raw, false, budget).is_none());
+        }
+        let exact = super::command_search_window(raw, false, display.len()).unwrap();
+        assert_eq!(exact.text, display);
+        assert!(!exact.incomplete);
+        let native = super::command_search_window("x界yz", true, 3).unwrap();
+        assert_eq!(native.text, "x");
+        assert!(native.incomplete);
     }
 
     #[test]

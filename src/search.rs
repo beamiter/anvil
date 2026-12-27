@@ -325,7 +325,11 @@ impl Component for SearchModel {
                                 gtk::accessible::Property::Label("Previous match"),
                                 gtk::accessible::Property::KeyShortcuts("Shift+Enter Shift+F3"),
                             ],
-                            connect_clicked => SearchMsg::Previous,
+                            connect_clicked[sender, find_input] => move |_| {
+                                if !find_input.resume_preedit() {
+                                    sender.input(SearchMsg::Previous);
+                                }
+                            },
                         },
 
                         #[name(next_button)]
@@ -339,7 +343,11 @@ impl Component for SearchModel {
                                 gtk::accessible::Property::Label("Next match"),
                                 gtk::accessible::Property::KeyShortcuts("Enter F3"),
                             ],
-                            connect_clicked => SearchMsg::Next,
+                            connect_clicked[sender, find_input] => move |_| {
+                                if !find_input.resume_preedit() {
+                                    sender.input(SearchMsg::Next);
+                                }
+                            },
                         },
 
                         gtk::Button {

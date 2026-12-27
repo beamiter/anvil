@@ -362,6 +362,9 @@ pub(crate) struct FindState {
     highlighted_terminals: Vec<vte4::Terminal>,
     #[cfg(anvil_shared_terminal)]
     highlighted_commands: Vec<gtk::TextView>,
+    /// Indexed by surface ordinal. Live and native surfaces have no document.
+    #[cfg(anvil_shared_terminal)]
+    document_matches: Vec<Option<Rc<super::document_highlights::DocumentMatches>>>,
     #[cfg(anvil_shared_terminal)]
     command_pattern: Option<regex::Regex>,
     #[cfg(anvil_shared_terminal)]
@@ -936,24 +939,21 @@ fn vte_cross_block_pattern(pattern: &str, options: CrossBlockSearchOptions) -> S
     }
 }
 
-/// A completed GTK document has a single immutable text window. Count
-/// occurrences and collect byte spans in one pass. Adjacent spans can share
-/// a tag application without changing the number of navigation steps.
+/// Keep each occurrence in a completed GTK document, including adjacent hits.
+/// The paint pass translates these once to GTK offsets before merging tags.
 fn plan_document_matches(
     expression: &regex::Regex,
     window: &super::BackendSearchWindow,
     remaining: usize,
     spans: &mut Vec<std::ops::Range<usize>>,
 ) -> Option<WindowMatchPlan> {
-    let mut count = 0;
-    for found in expression.find_iter(&window.text).take(remaining) {
-        count += 1;
-        if let Some(last) = spans.last_mut().filter(|last| last.end == found.start()) {
-            last.end = found.end();
-        } else {
-            spans.push(found.range());
-        }
-    }
+    spans.extend(
+        expression
+            .find_iter(&window.text)
+            .take(remaining)
+            .map(|found| found.range()),
+    );
+    let count = spans.len();
     let reached_limit = count == remaining;
     let incomplete = window.incomplete || reached_limit;
     (count > 0).then_some(WindowMatchPlan {
@@ -963,20 +963,6 @@ fn plan_document_matches(
         initial_wrap: false,
         wrap_before: (!incomplete).then_some(0),
     })
-}
-
-#[cfg(anvil_shared_terminal)]
-fn select_completed_command_match(
-    view: &gtk::TextView,
-    expression: &regex::Regex,
-    occurrence: usize,
-) -> bool {
-    let buffer = view.buffer();
-    let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
-    expression
-        .find_iter(&text)
-        .nth(occurrence)
-        .is_some_and(|matched| jterm_gtk_view::select_finished_text_bytes(view, matched.range()))
 }
 
 #[cfg(all(test, anvil_vte_oracle))]
@@ -1855,9 +1841,16 @@ impl TermView {
                 }
                 #[cfg(anvil_shared_terminal)]
                 if let Some(document) = backend_surface.presentation.document() {
+                    let window = backend_surface
+                        .windows
+                        .into_iter()
+                        .next()
+                        .expect("one window per matched document");
                     pending_highlights.push((
+                        surfaces.len(),
                         document.clone(),
                         backend_surface.reset_cursor,
+                        window.text,
                         spans,
                     ));
                 }
@@ -2073,14 +2066,17 @@ impl TermView {
         // callback must not spend the live terminal's search budget or run
         // while find_state is mutably borrowed.
         #[cfg(anvil_shared_terminal)]
+        let mut document_matches = vec![None; surfaces.len()];
+        #[cfg(anvil_shared_terminal)]
         let highlighted_commands = pending_highlights
             .into_iter()
-            .map(|(document, reset_cursor, spans)| {
+            .map(|(index, document, reset_cursor, text, spans)| {
                 if reset_cursor {
                     let buffer = document.buffer();
                     buffer.place_cursor(&buffer.start_iter());
                 }
-                super::document_highlights::paint(&document, spans);
+                document_matches[index] =
+                    super::document_highlights::paint_indexed(&document, spans, Some(&text));
                 document
             })
             .collect();
@@ -2107,6 +2103,7 @@ impl TermView {
             #[cfg(anvil_shared_terminal)]
             {
                 st.highlighted_commands = highlighted_commands;
+                st.document_matches = document_matches;
                 st.command_pattern = Some(re.clone());
                 st.shared = shared_find;
             }
@@ -2200,6 +2197,7 @@ impl TermView {
         let mut state = self.find_state.borrow_mut();
         state.shared = Some(find);
         state.surfaces.clear();
+        state.document_matches.clear();
         if total != 0 {
             state.surfaces.push(SharedFind::surface(total, !capped));
         }
@@ -2817,14 +2815,17 @@ impl TermView {
         };
         #[cfg(anvil_shared_terminal)]
         if let Some(target) = &target {
-            #[cfg(anvil_shared_terminal)]
             if let Some(command) = target.presentation.document() {
-                let expression = self.find_state.borrow().command_pattern.clone();
-                let Some(expression) = expression else {
-                    return FindFocusResult::Invalidated;
-                };
+                // GTK selection signals can synchronously re-enter Find. Keep only
+                // this immutable index alive across the call, never a state borrow.
+                let matches = self
+                    .find_state
+                    .borrow()
+                    .document_matches
+                    .get(surface_index)
+                    .and_then(Clone::clone);
                 if occurrence >= surface.count
-                    || !select_completed_command_match(command, &expression, occurrence)
+                    || !matches.is_some_and(|index| index.select(command, occurrence))
                 {
                     return FindFocusResult::Invalidated;
                 }
@@ -3975,7 +3976,7 @@ mod tests {
     }
 
     #[test]
-    fn search_document_paint_coalesces_utf8_without_collapsing_navigation() {
+    fn search_document_keeps_exact_utf8_offsets_for_navigation() {
         let regex = regex::Regex::new("界|🙂").unwrap();
         let window = BackendSearchWindow {
             text: "a界🙂 界界".to_string(),
@@ -3990,11 +3991,7 @@ mod tests {
                 plan_matching_windows(&regex, std::slice::from_ref(&window), limit)
             );
             assert_eq!(plan.map_or(0, |plan| plan.count), limit.min(4));
-            if limit == 3 {
-                assert_eq!(spans, vec![1..8, 9..12]);
-            } else if limit > 3 {
-                assert_eq!(spans, vec![1..8, 9..15]);
-            }
+            assert_eq!(spans, [1..4, 4..8, 9..12, 12..15][..limit.min(4)]);
         }
     }
 
@@ -4012,8 +4009,11 @@ mod tests {
                 .unwrap();
         assert!(plan.incomplete && plan.reached_limit);
         assert_eq!(plan.count, super::FIND_MATCH_LIMIT);
-        assert_eq!(spans.len(), 1);
-        assert_eq!(spans[0], 0..super::FIND_MATCH_LIMIT);
+        assert_eq!(spans.len(), super::FIND_MATCH_LIMIT);
+        assert!(spans
+            .into_iter()
+            .enumerate()
+            .all(|(i, range)| range == (i..i + 1)));
     }
 
     #[test]
@@ -4098,7 +4098,7 @@ mod tests {
 
     #[test]
     fn zero_width_regexes_are_rejected_before_vte_and_consuming_anchors_are_allowed() {
-        for pattern in [r"^", r"$", r"\b", r"a*", r"(?:x)?"] {
+        for pattern in [r"^", r"$", r"\b", r"^|foo", r"a*", r"(?:x)?"] {
             assert_eq!(
                 regex_consumption(pattern).unwrap(),
                 RegexConsumption::ZeroWidth,

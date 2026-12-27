@@ -49,14 +49,119 @@ pub(super) fn clear(view: &gtk::TextView) {
     }
 }
 
+/// Keep the same scalar offsets used for painting available to F3 and
+/// Shift+F3. The pane-wide match cap bounds the index, and it owns neither
+/// the text nor a strong reference to the buffer.
+pub(super) struct DocumentMatches {
+    ranges: Box<[Range<i32>]>,
+    buffer: glib::WeakRef<gtk::TextBuffer>,
+    changed: Rc<Cell<bool>>,
+    handler: Option<glib::SignalHandlerId>,
+}
+
+impl Drop for DocumentMatches {
+    fn drop(&mut self) {
+        if let (Some(buffer), Some(id)) = (self.buffer.upgrade(), self.handler.take()) {
+            buffer.disconnect(id);
+        }
+    }
+}
+
+impl DocumentMatches {
+    fn current(&self, buffer: &gtk::TextBuffer) -> bool {
+        !self.changed.get() && self.buffer.upgrade().as_ref() == Some(buffer)
+    }
+
+    pub(super) fn select(&self, view: &gtk::TextView, occurrence: usize) -> bool {
+        let Some(range) = self.ranges.get(occurrence) else {
+            return false;
+        };
+        let buffer = view.buffer();
+        if !self.current(&buffer) {
+            return false;
+        }
+
+        // Match jterm_gtk_view::select_finished_text_bytes without copying
+        // the document and counting its entire UTF-8 prefix on every step.
+        // In particular, a Find selection must not take over X11 PRIMARY.
+        let primary = view.is_realized().then(|| view.primary_clipboard());
+        if let Some(clipboard) = &primary {
+            buffer.remove_selection_clipboard(clipboard);
+        }
+        buffer.select_range(
+            &buffer.iter_at_offset(range.end),
+            &buffer.iter_at_offset(range.start),
+        );
+        if let Some(clipboard) = &primary {
+            buffer.add_selection_clipboard(clipboard);
+        }
+        // Selection signals can replace or edit the document synchronously.
+        if !self.current(&view.buffer()) {
+            return false;
+        }
+        if view.vadjustment().is_some_and(|adjustment| {
+            adjustment.upper() - adjustment.lower() > adjustment.page_size()
+        }) {
+            view.scroll_to_iter(
+                &mut buffer.iter_at_offset(range.start),
+                0.05,
+                false,
+                0.0,
+                0.0,
+            );
+        }
+        true
+    }
+}
+
+// Coalesce only the work sent to GTK. Adjacent matches can have different
+// widths and must retain their original ordinal and selection boundaries.
+fn paint_ranges(ranges: &[Range<i32>]) -> Vec<Range<i32>> {
+    let mut spans: Vec<Range<i32>> = Vec::new();
+    for range in ranges {
+        if let Some(last) = spans.last_mut().filter(|last| last.end == range.start) {
+            last.end = range.end;
+        } else {
+            spans.push(range.clone());
+        }
+    }
+    spans
+}
+
 pub(super) fn paint(view: &gtk::TextView, ranges: Vec<Range<usize>>) {
+    paint_indexed(view, ranges, None);
+}
+
+pub(super) fn paint_indexed(
+    view: &gtk::TextView,
+    ranges: Vec<Range<usize>>,
+    snapshot: Option<&str>,
+) -> Option<Rc<DocumentMatches>> {
     clear(view);
     let buffer = view.buffer();
     let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
-    let mut spans = character_ranges(&text, ranges);
-    if spans.is_empty() {
-        return;
+    // GTK callbacks can run between scan and paint, including when clearing
+    // the preceding selection. Never index offsets against a different text.
+    if snapshot.is_some_and(|scanned| scanned != text.as_str()) {
+        return None;
     }
+    // Incremental Find rejects zero-width patterns before scanning. Never
+    // shift its ordinals by dropping a malformed range. Cross-block painting
+    // permits empty regex hits, whose jump targets are handled separately.
+    let count = ranges.len();
+    let ranges = character_ranges(&text, ranges);
+    if ranges.is_empty() || (snapshot.is_some() && ranges.len() != count) {
+        return None;
+    }
+    let mut spans = paint_ranges(&ranges);
+    let changed = Rc::new(Cell::new(false));
+    let cancelled = changed.clone();
+    let matches = Rc::new(DocumentMatches {
+        ranges: ranges.into_boxed_slice(),
+        buffer: buffer.downgrade(),
+        changed,
+        handler: Some(buffer.connect_changed(move |_| cancelled.set(true))),
+    });
 
     // A fresh, highest-priority tag has the finished-text Find colors and
     // doubles as the identity of this pass. Other document tags stay intact.
@@ -66,16 +171,13 @@ pub(super) fn paint(view: &gtk::TextView, ranges: Vec<Range<usize>>) {
         .foreground("#ffffff")
         .build();
     if !buffer.tag_table().add(&tag) {
-        return;
+        return Some(matches);
     }
 
-    let changed = Rc::new(Cell::new(false));
-    let cancelled = changed.clone();
-    let mut handler = Some(buffer.connect_changed(move |_| cancelled.set(true)));
-    let weak_buffer = buffer.downgrade();
+    let pending = matches.clone();
     let weak_view = view.downgrade();
     let mut paint_slice = move || {
-        let Some(buffer) = weak_buffer.upgrade() else {
+        let Some(buffer) = pending.buffer.upgrade() else {
             return glib::ControlFlow::Break;
         };
         let table = buffer.tag_table();
@@ -84,7 +186,7 @@ pub(super) fn paint(view: &gtk::TextView, ranges: Vec<Range<usize>>) {
             if table.lookup(TAG).as_ref() != Some(&tag) {
                 break;
             }
-            if changed.get()
+            if pending.changed.get()
                 || weak_view
                     .upgrade()
                     .is_none_or(|view| view.buffer() != buffer)
@@ -104,14 +206,12 @@ pub(super) fn paint(view: &gtk::TextView, ranges: Vec<Range<usize>>) {
                 return glib::ControlFlow::Continue;
             }
         }
-        if let Some(id) = handler.take() {
-            buffer.disconnect(id);
-        }
         glib::ControlFlow::Break
     };
     if paint_slice().is_continue() {
         glib::idle_add_local(paint_slice);
     }
+    Some(matches)
 }
 
 #[cfg(test)]
@@ -126,6 +226,22 @@ mod tests {
             .map(|(i, c)| i..i + c.len())
             .collect();
         assert_eq!(character_ranges(text, hits), vec![3..4, 8..9, 10..11]);
+    }
+
+    #[test]
+    fn dense_hits_merge_for_paint_only() {
+        let text = "界🙂".repeat(5_000);
+        let hits = text
+            .char_indices()
+            .map(|(i, c)| i..i + c.len_utf8())
+            .collect();
+        let ranges = character_ranges(&text, hits);
+        let spans = paint_ranges(&ranges);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0], 0..10_000);
+        assert_eq!(ranges.len(), 10_000);
+        assert_eq!(ranges[9_999], 9_999..10_000);
+        assert_eq!(paint_ranges(&[1..2, 2..3, 4..5, 5..6]), vec![1..3, 4..6]);
     }
 
     #[test]
