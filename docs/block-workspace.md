@@ -105,9 +105,12 @@ Press `Alt+F` to fold or expand long runs of unchanged output. Selected
 text stays selected if it appears in full in both views. A selection
 that includes hidden lines or a fold marker clears when you switch.
 `Alt+C` copies the current change and `Alt+A` copies all displayed changes.
-Use the arrow beside **Copy all changes** to copy just the added lines
-(`Alt+=`) or just the removed lines (`Alt+-`). These actions omit the diff
-markers and preserve the displayed escape sequences.
+To copy one side of the highlighted change, use `Alt+Right` for its added
+lines or `Alt+Left` for its removed lines. For all displayed changes, use
+`Alt+=` for additions or `Alt+-` for removals. The arrow beside
+**Copy all changes** offers both scopes. These actions omit the diff
+markers and preserve the displayed escape sequences. If the highlighted
+change only adds lines, `Alt+Left` leaves the clipboard untouched.
 The copied text is unredacted. Check it for sensitive values before sharing.
 
 Press `Esc` to return to the same search without changing the terminal

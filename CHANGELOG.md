@@ -5,6 +5,12 @@ versioning for tagged releases while it remains experimental.
 
 ## Unreleased
 
+- In an output comparison, press `Alt+Right` to copy the additions in the
+  current change or `Alt+Left` to copy its removals. The arrow beside
+  **Copy all changes** offers both the current change and all changes.
+- Reduce allocations when folding long comparisons with many unchanged
+  sections, including reports near the display limit.
+
 - Keep edits made while cross-block search switches between a dialog and
   a bottom sheet. Pressing `Ctrl+A` and typing during a resize now replaces
   the full query without moving the caret back.

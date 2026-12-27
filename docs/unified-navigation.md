@@ -130,13 +130,17 @@ line separates groups. A changed empty line keeps its `+` or `-` marker. Limit
 notes appear once above the edits. Folding and navigation leave this copy
 unchanged. Both edit buttons are disabled when the report shows no edits.
 
-The arrow beside **Copy all changes** opens two options for all displayed
-changes, independent of the active group and any folding.
+The arrow beside **Copy all changes** offers two scopes. **Current change**
+follows the highlighted group as you navigate with `F3` or `Shift+F3`.
+**All changes** always covers the whole displayed report. Folding and
+manual text selections leave both scopes unchanged.
 
-| Option | Shortcut | Copied lines |
-| --- | --- | --- |
-| **Copy added lines** | `Alt+=` or `Alt++` | Lines prefixed with `+` |
-| **Copy removed lines** | `Alt+-` | Lines prefixed with `-` |
+| Scope | Option | Shortcut | Copied lines |
+| --- | --- | --- | --- |
+| Current change | **Copy additions** | `Alt+Right` | Added lines in the active group |
+| Current change | **Copy removals** | `Alt+Left` | Removed lines in the active group |
+| All changes | **Copy added lines** | `Alt+=` or `Alt++` | All lines prefixed with `+` |
+| All changes | **Copy removed lines** | `Alt+-` | All lines prefixed with `-` |
 
 The numeric keypad plus and minus keys also work with Alt. Each option
 strips exactly one prefix. A displayed `+++flag` becomes `++flag`.

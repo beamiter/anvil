@@ -297,6 +297,9 @@ sh -c "printf 'pre-alt line\n'; less /etc/hostname"   # 进入后按 q 退出
 - [ ] 在 **Copy all changes** 旁打开菜单。点 **Copy added lines** 和 **Copy removed lines**，
       结果应分别与 `Alt+=` 和 `Alt+-` 一致。检查多段差异中没有额外空行，`+++flag` 变为 `++flag`。
       当报告只有新增行时，删除行选项不可用，`Alt+-` 不会改写剪贴板。折叠和展开后结果相同。
+- [ ] 按 `F3` 跳到第二段改动，按 `Alt+Right` 只复制该段新增行，按 `Alt+Left` 只复制该段删除行。
+      菜单中 **Current change** 下的两项应给出相同结果。选中一段未变的文字后再试，选区应保留。
+      跳到只有删除行的改动段，确认 **Copy additions** 变灰，`Alt+Right` 不改写剪贴板。
 - [ ] 在 X11 上从右向左选中搜索词的最后两个字，按 `Alt+R` 打开对比，缩窄至 400 像素再拉宽。
       按 `Esc` 返回后按 `Ctrl+C`，应复制这两个字。按 `Shift+Left` 再复制，应向左多选一个字。
 - [ ] 搜索框有焦点时把窗口从 720 像素缩窄到 400 像素，立即按 `Ctrl+A` 并输入新搜索词。
