@@ -352,7 +352,7 @@ impl Component for PaletteModel {
                     gtk::SearchEntry {
                         set_hexpand: true,
                         set_margin_all: 12,
-                        set_tooltip_text: Some("@ history · @! saved failures · @exit:1,101,126-127 latest saved status\n@cwd:project or @目录：“my project” filters the latest saved folder (case-sensitive).\nUse = for exact command text, e.g. @=git status, @!=git status or @cwd:project =cargo test."),
+                        set_tooltip_text: Some("@ history · @! saved failures · @= or @!= for case-sensitive command text\nFilter each command’s latest saved run by status (@exit:1,101,126-127) or folder (@目录：项目, case-sensitive).\nCombine in either order, e.g. @cwd:\"my project\" exit:101 =cargo test"),
                         connect_search_changed[sender, generation = model.opening.active.clone()] => move |_| {
                             if let Some(generation) = generation.get() {
                                 sender.input(PaletteMsg::Search(generation));
@@ -972,11 +972,13 @@ impl PaletteModel {
                 PaletteMode::FailedHistory => "No matching failed commands in saved history",
                 PaletteMode::InvalidExitHistory => "Use exit codes from 0 to 255 without spaces, e.g. @exit:1,101,126-127 (max 64 characters)",
                 PaletteMode::InvalidCwdHistory => "Enter a folder after @cwd: or @目录： and quote spaces, e.g. @cwd:\"my project\" cargo",
-                PaletteMode::ExitHistory { literal: true, .. } | PaletteMode::CwdHistory { literal: true } if query.text.is_empty() => {
+                PaletteMode::DuplicateHistoryFilter => "Use each filter once, e.g. @cwd:project exit:1,101 =cargo test",
+                PaletteMode::FilteredHistory { literal: true, .. } if query.text.is_empty() => {
                     "Enter case-sensitive command text after ="
                 }
-                PaletteMode::ExitHistory { .. } => "No saved commands match the requested exit codes",
-                PaletteMode::CwdHistory { .. } => "No matching saved commands. Check the directory’s spelling and case.",
+                PaletteMode::FilteredHistory { codes: Some(_), .. } if query.cwd.is_some() => "No matching saved commands. Check the exit codes and directory case.",
+                PaletteMode::FilteredHistory { codes: Some(_), .. } => "No saved commands match the requested exit codes",
+                PaletteMode::FilteredHistory { .. } => "No matching saved commands. Check the directory’s spelling and case.",
                 _ => {
                     "No matches — try > commands, @ history, @! failures, @= exact text, @!= exact text in failures, : workflows, or ? AI"
                 }
@@ -1105,9 +1107,9 @@ fn title(mode: PaletteMode) -> &'static str {
         PaletteMode::Commands => "Command Palette",
         PaletteMode::History
         | PaletteMode::LiteralHistory
-        | PaletteMode::CwdHistory { .. }
+        | PaletteMode::FilteredHistory { .. }
         | PaletteMode::InvalidCwdHistory
-        | PaletteMode::ExitHistory { .. }
+        | PaletteMode::DuplicateHistoryFilter
         | PaletteMode::InvalidExitHistory => "History",
         PaletteMode::FailedHistory | PaletteMode::LiteralFailedHistory => "Failed commands",
         PaletteMode::Ai => "Ask AI",
@@ -1132,16 +1134,14 @@ fn placeholder(mode: PaletteMode) -> &'static str {
     match mode {
         PaletteMode::All => "Search everything…  (> commands, @ history, : workflows, ? AI)",
         PaletteMode::Commands => "Search commands…  (@ history, : workflows, ? AI)",
-        PaletteMode::History => "Search history…  (@! failures, @= exact, @exit:101, @cwd:project)",
+        PaletteMode::History => "Search history…  (@! failures, @= exact, @cwd:project exit:101)",
         PaletteMode::LiteralHistory => "Find exact text in commands…",
         PaletteMode::FailedHistory => "Search failed commands in saved history…",
         PaletteMode::LiteralFailedHistory => "Find exact text in failed commands…",
-        PaletteMode::ExitHistory { .. } | PaletteMode::InvalidExitHistory => {
-            "Filter saved commands by exit code…"
-        }
-        PaletteMode::CwdHistory { .. } | PaletteMode::InvalidCwdHistory => {
-            "Filter saved commands by working directory…"
-        }
+        PaletteMode::FilteredHistory { .. }
+        | PaletteMode::InvalidExitHistory
+        | PaletteMode::InvalidCwdHistory
+        | PaletteMode::DuplicateHistoryFilter => "Filter saved commands by directory or exit code…",
         PaletteMode::Ai => "Describe what you want…",
         PaletteMode::Workflows => "Search workflows…  (> commands, @ history)",
     }
@@ -1360,6 +1360,8 @@ mod tests {
             "@退出码：101 =",
             "@cwd:project ",
             "@目录：“my project” =",
+            "@cwd:\"my project\" exit:1,101 =",
+            "@退出码：1 目录：项目 ",
         ] {
             let raw = format!(
                 "{prefix}{}界",
@@ -1715,6 +1717,46 @@ mod tests {
         });
         assert_eq!(clipboard(), long);
         assert_eq!(outputs.borrow().len(), 2);
+        // Even during the debounce, invalidating either filter must prevent
+        // copying or activating the selected row from the last valid pair.
+        for (invalid, hint) in [
+            ("@cwd:\"my project\" exit:1010", "0 to 255"),
+            ("@exit:101 目录：“my project", "@cwd:"),
+            ("@cwd:\"my project\" exit:101 退出码：1", "each filter once"),
+        ] {
+            filter.set_text("@cwd:\"my project\" exit:1,101 =cargo test");
+            wait(&|| {
+                list.selected_row()
+                    .and_downcast::<adw::ActionRow>()
+                    .is_some_and(|row| row.title() == "cargo test --release")
+                    && copy.is_visible()
+            });
+            filter.set_text(invalid);
+            assert!(press(Key::C, copy_mods));
+            assert!(press(Key::Return, Mods::empty()));
+            wait(&|| {
+                let widgets = palette.widgets();
+                widgets.empty_state.is_visible()
+                    && widgets.empty_state.label().contains(hint)
+                    && list.selected_row().is_none()
+                    && !copy.is_visible()
+            });
+            assert_eq!(clipboard(), long);
+            assert_eq!(outputs.borrow().len(), 2);
+        }
+        filter.set_text("@退出码：0 目录：other cargo");
+        wait(&|| {
+            list.selected_row()
+                .and_downcast::<adw::ActionRow>()
+                .is_some_and(|row| {
+                    row.title() == "cargo check"
+                        && row.subtitle().is_some_and(|s| s.contains("exit 0"))
+                })
+                && list.row_at_index(1).is_none()
+        });
+        assert!(press(Key::C, copy_mods));
+        wait(&|| clipboard() == "cargo check");
+        assert_eq!(outputs.borrow().len(), 2);
         parent.clipboard().set_text("before literal failure");
         filter.set_text("@!=--完整");
         wait(&|| {
@@ -2031,6 +2073,12 @@ mod tests {
         assert!(history_affects_rows("@ agy", PaletteMode::Commands, 0, 3));
         assert!(history_affects_rows("@!cargo", PaletteMode::Commands, 0, 3));
         assert!(history_affects_rows("@exit:0", PaletteMode::All, 0, 3));
+        assert!(history_affects_rows(
+            "exit:0 目录：work",
+            PaletteMode::History,
+            0,
+            3
+        ));
         assert!(history_affects_rows(
             "@cwd:work cargo",
             PaletteMode::All,

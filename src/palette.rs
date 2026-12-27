@@ -41,18 +41,15 @@ pub(crate) enum PaletteMode {
     FailedHistory,
     /// Case-sensitive command text restricted to those same saved failures.
     LiteralFailedHistory,
-    /// Reported statuses of the latest saved run, including interruptions.
-    ExitHistory {
-        codes: ExitCodes,
+    /// Match the latest saved run by status, working directory or both.
+    FilteredHistory {
+        codes: Option<ExitCodes>,
         literal: bool,
     },
-    /// Never reinterpret an incomplete or invalid code as a broader search.
+    /// Never reinterpret invalid filters as a broader search.
     InvalidExitHistory,
-    /// Case-sensitive substring of the latest saved working directory.
-    CwdHistory {
-        literal: bool,
-    },
     InvalidCwdHistory,
+    DuplicateHistoryFilter,
     /// `?` prefix: AI natural-language → shell command. The remaining text
     /// becomes the user prompt; gather returns a single "Ask AI" entry.
     Ai,
@@ -64,10 +61,7 @@ impl PaletteMode {
     fn saved_only(self) -> bool {
         matches!(
             self,
-            Self::FailedHistory
-                | Self::LiteralFailedHistory
-                | Self::ExitHistory { .. }
-                | Self::CwdHistory { .. }
+            Self::FailedHistory | Self::LiteralFailedHistory | Self::FilteredHistory { .. }
         )
     }
 
@@ -78,6 +72,7 @@ impl PaletteMode {
                 | Self::LiteralHistory
                 | Self::InvalidExitHistory
                 | Self::InvalidCwdHistory
+                | Self::DuplicateHistoryFilter
         ) || self.saved_only()
     }
 }
@@ -88,7 +83,7 @@ impl PaletteMode {
 pub(crate) struct Query {
     pub mode: PaletteMode,
     pub text: String,
-    cwd: Option<String>,
+    pub cwd: Option<String>,
 }
 
 impl Query {
@@ -103,9 +98,9 @@ impl Query {
     /// `>foo` forces command-only, `@foo` searches history fuzzily,
     /// `@=foo` searches commands in history literally, `@!foo` filters
     /// failed commands with the usual fuzzy matcher, `@!=foo` searches
-    /// failed commands literally. `@exit:101 cargo` narrows history by exit
-    /// code and `@cwd:"my project" cargo` by directory, with `=cargo` for
-    /// literal command text. `?foo` forces
+    /// failed commands literally. `@exit:101 cwd:"my project" cargo` narrows
+    /// saved history by exit code and directory in either order. Either filter
+    /// can stand alone. Use `=cargo` for literal command text. `?foo` forces
     /// AI natural-language → command, `:foo` forces workflows-only. Otherwise
     /// the query inherits `default_mode`.
     pub fn parse(raw: &str, default_mode: PaletteMode) -> Self {
@@ -144,37 +139,47 @@ impl Query {
         Self::new(default_mode, trimmed)
     }
 
-    // Require a complete first token. For example, @exit:1010 or
-    // @exit:101cargo must not select a command that exited with 101.
-    fn saved_filter(raw: &str) -> Option<Self> {
-        let (key, rest) = raw.split_once([':', '：'])?;
-        let by_cwd = key.eq_ignore_ascii_case("cwd") || key == "目录";
-        let (value, text) = if by_cwd {
-            let Some(parts) = directory_value(rest) else {
-                return Some(Self::new(PaletteMode::InvalidCwdHistory, ""));
-            };
-            parts
-        } else if key.eq_ignore_ascii_case("exit") || key == "退出码" {
-            rest.split_once(char::is_whitespace).unwrap_or((rest, ""))
-        } else {
+    // Only leading, complete key:value tokens count. Stop at the first
+    // command word or '='. Each filter consumes at most one token, so a
+    // third recognized key always fails without rescanning the remainder.
+    fn saved_filter(mut text: &str) -> Option<Self> {
+        let mut cwd = None;
+        let mut codes = None;
+        while let Some((key, rest)) = text.split_once([':', '：']) {
+            if key.eq_ignore_ascii_case("cwd") || key == "目录" {
+                if cwd.is_some() {
+                    return Some(Self::new(PaletteMode::DuplicateHistoryFilter, ""));
+                }
+                let Some((value, tail)) = directory_value(rest) else {
+                    return Some(Self::new(PaletteMode::InvalidCwdHistory, ""));
+                };
+                cwd = Some(value);
+                text = tail.trim_start();
+            } else if key.eq_ignore_ascii_case("exit") || key == "退出码" {
+                if codes.is_some() {
+                    return Some(Self::new(PaletteMode::DuplicateHistoryFilter, ""));
+                }
+                let (value, tail) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+                let Some(parsed) = ExitCodes::parse(value) else {
+                    return Some(Self::new(PaletteMode::InvalidExitHistory, ""));
+                };
+                codes = Some(parsed);
+                text = tail.trim_start();
+            } else {
+                break;
+            }
+        }
+        if cwd.is_none() && codes.is_none() {
             return None;
-        };
-        let text = text.trim_start();
-        let (literal, text) = match text.strip_prefix('=') {
-            Some(command) => (true, command.trim_start()),
-            None => (false, text),
-        };
-        let mode = if by_cwd {
-            PaletteMode::CwdHistory { literal }
-        } else if let Some(codes) = ExitCodes::parse(value) {
-            PaletteMode::ExitHistory { codes, literal }
-        } else {
-            return Some(Self::new(PaletteMode::InvalidExitHistory, ""));
-        };
+        }
+        let literal = text.strip_prefix('=');
         Some(Self {
-            mode,
-            text: text.to_owned(),
-            cwd: by_cwd.then(|| value.to_owned()),
+            mode: PaletteMode::FilteredHistory {
+                codes,
+                literal: literal.is_some(),
+            },
+            text: literal.map(str::trim_start).unwrap_or(text).to_owned(),
+            cwd: cwd.map(str::to_owned),
         })
     }
 }
@@ -438,8 +443,15 @@ impl HistoryItem {
         let saved = self.saved.as_ref()?;
         match mode {
             PaletteMode::FailedHistory | PaletteMode::LiteralFailedHistory => saved.failed,
-            PaletteMode::ExitHistory { codes, .. } => codes.contains(saved.exit_code),
-            PaletteMode::CwdHistory { .. } => cwd?.find(saved.cwd.as_deref()?.as_bytes()).is_some(),
+            PaletteMode::FilteredHistory { codes, .. } => {
+                if codes.is_some_and(|codes| !codes.contains(saved.exit_code)) {
+                    return None;
+                }
+                if let Some(cwd) = cwd {
+                    cwd.find(saved.cwd.as_deref()?.as_bytes())?;
+                }
+                codes.is_some() || cwd.is_some()
+            }
             _ => false,
         }
         .then_some(saved.rank)
@@ -612,7 +624,9 @@ pub(crate) fn gather(
     if limit == 0
         || matches!(
             query.mode,
-            PaletteMode::InvalidExitHistory | PaletteMode::InvalidCwdHistory
+            PaletteMode::InvalidExitHistory
+                | PaletteMode::InvalidCwdHistory
+                | PaletteMode::DuplicateHistoryFilter
         )
     {
         return Vec::new();
@@ -626,8 +640,7 @@ pub(crate) fn gather(
         query.mode,
         PaletteMode::LiteralHistory
             | PaletteMode::LiteralFailedHistory
-            | PaletteMode::ExitHistory { literal: true, .. }
-            | PaletteMode::CwdHistory { literal: true }
+            | PaletteMode::FilteredHistory { literal: true, .. }
     ) {
         if query.text.is_empty() {
             return Vec::new();
@@ -874,7 +887,7 @@ fn history_entry(item: &HistoryItem, score: i64, match_start: usize, mode: Palet
     }
     let sublabel = item.sublabel(mode);
     // Success usually has no badge. Make a requested zero explicit too.
-    let sublabel = if matches!(mode, PaletteMode::ExitHistory { .. })
+    let sublabel = if matches!(mode, PaletteMode::FilteredHistory { codes: Some(_), .. })
         && item
             .saved
             .as_ref()
@@ -1273,8 +1286,8 @@ mod tests {
             let query = Query::parse(raw, PaletteMode::Workflows);
             assert_eq!(
                 query.mode,
-                PaletteMode::ExitHistory {
-                    codes: ExitCodes::parse("101").unwrap(),
+                PaletteMode::FilteredHistory {
+                    codes: Some(ExitCodes::parse("101").unwrap()),
                     literal: true
                 }
             );
@@ -1284,8 +1297,8 @@ mod tests {
             let query = Query::parse(raw, PaletteMode::History);
             assert_eq!(
                 query.mode,
-                PaletteMode::ExitHistory {
-                    codes: ExitCodes::parse("1").unwrap(),
+                PaletteMode::FilteredHistory {
+                    codes: Some(ExitCodes::parse("1").unwrap()),
                     literal: false
                 }
             );
@@ -1323,12 +1336,24 @@ mod tests {
             "@cwd:『my project』 =cargo test ",
         ] {
             let query = Query::parse(raw, PaletteMode::Workflows);
-            assert_eq!(query.mode, PaletteMode::CwdHistory { literal: true });
+            assert_eq!(
+                query.mode,
+                PaletteMode::FilteredHistory {
+                    codes: None,
+                    literal: true
+                }
+            );
             assert_eq!(query.cwd.as_deref(), Some("my project"));
             assert_eq!(query.text, "cargo test ");
         }
         let plain = Query::parse("目录：项目 cargo", PaletteMode::History);
-        assert_eq!(plain.mode, PaletteMode::CwdHistory { literal: false });
+        assert_eq!(
+            plain.mode,
+            PaletteMode::FilteredHistory {
+                codes: None,
+                literal: false
+            }
+        );
         assert_eq!(plain.cwd.as_deref(), Some("项目"));
         assert_eq!(plain.text, "cargo");
         assert_eq!(
@@ -1358,23 +1383,96 @@ mod tests {
     }
 
     #[test]
+    fn saved_filters_compose_only_before_the_command() {
+        for raw in [
+            "@cwd:\"my project\" exit:1,101 =cargo test ",
+            "@EXIT:1、101 目录：“my project”　= cargo test ",
+            "退出码：001，101 cwd:'my project' =cargo test ",
+        ] {
+            let query = Query::parse(raw, PaletteMode::History);
+            assert_eq!(
+                query.mode,
+                PaletteMode::FilteredHistory {
+                    codes: Some(ExitCodes::parse("1,101").unwrap()),
+                    literal: true,
+                }
+            );
+            assert_eq!(query.cwd.as_deref(), Some("my project"));
+            assert_eq!(query.text, "cargo test ");
+        }
+        for (raw, text) in [
+            ("@=exit:1 cwd:project", "exit:1 cwd:project"),
+            ("@!=cwd:project exit:1", "cwd:project exit:1"),
+            ("@exit:1 =cwd:project", "cwd:project"),
+            ("@cwd:project =exit:1", "exit:1"),
+            ("@exit:1 cwd:project =exit:1", "exit:1"),
+            ("@exit:1 echo cwd:project", "echo cwd:project"),
+            ("@cwd:project git exit:1", "git exit:1"),
+            ("@exit:1 cwdx:project", "cwdx:project"),
+            ("@cwd:\"exit:1 cwd:project\" =x", "x"),
+        ] {
+            assert_eq!(Query::parse(raw, PaletteMode::All).text, text, "{raw}");
+        }
+    }
+
+    #[test]
+    fn bad_second_filters_and_duplicate_aliases_never_fall_back_to_one_filter() {
+        let kb = KeybindingMap::from_defaults();
+        let item = HistoryItem::from_record((
+            0,
+            command_history::CommandHistoryRecord {
+                command: "cargo test".into(),
+                cwd: Some("/work".into()),
+                exit_code: 1,
+                end_time_ms: None,
+            },
+        ))
+        .unwrap();
+        for (raw, mode) in [
+            ("@cwd:work exit:", PaletteMode::InvalidExitHistory),
+            ("@cwd:work exit:1cargo", PaletteMode::InvalidExitHistory),
+            ("@cwd:work 退出码：1,256", PaletteMode::InvalidExitHistory),
+            ("@exit:1 目录：", PaletteMode::InvalidCwdHistory),
+            ("@exit:1 cwd:\"work", PaletteMode::InvalidCwdHistory),
+            ("@cwd:work 目录：work", PaletteMode::DuplicateHistoryFilter),
+            ("@exit:1 EXIT:1", PaletteMode::DuplicateHistoryFilter),
+            (
+                "@exit:1 cwd:work 退出码：1",
+                PaletteMode::DuplicateHistoryFilter,
+            ),
+            (
+                "@目录：work exit:1 CWD:work",
+                PaletteMode::DuplicateHistoryFilter,
+            ),
+        ] {
+            let query = Query::parse(raw, PaletteMode::All);
+            assert_eq!(query.mode, mode, "{raw}");
+            assert!(query.mode.history_only());
+            assert!(
+                gather(&query, &kb, std::slice::from_ref(&item), &[], 1).is_empty(),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
     fn directory_history_uses_full_latest_saved_paths_and_matches_commands_separately() {
         let path = std::env::temp_dir().join(format!("palette-cwd-{}.jsonl", uuid::Uuid::new_v4()));
         let distant = format!("/{}项目/my project", "深".repeat(2048));
         let records = [
-            ("cargo test", Some("/old")),
-            ("cargo moved", Some("/my project")),
-            ("cargo test", Some(distant.as_str())),
-            ("cargo check", Some("/项目/my project")),
-            ("cargo moved", None),
-            ("echo hello", Some("/my project/cargo")),
+            ("cargo test", Some("/old"), 1),
+            ("cargo moved", Some("/my project"), 101),
+            ("cargo test", Some(distant.as_str()), 101),
+            ("cargo check", Some("/项目/my project"), 0),
+            ("cargo moved", None, 101),
+            ("echo hello", Some("/my project/cargo"), 1),
         ];
         let data = records
             .into_iter()
-            .map(|(command, cwd)| {
+            .map(|(command, cwd, exit_code)| {
                 format!(
                     "{}\n",
-                    serde_json::json!({"command": command, "cwd": cwd, "exit_code": 101})
+                    serde_json::json!({"command": command, "cwd": cwd, "exit_code": exit_code})
                 )
             })
             .collect::<String>();
@@ -1401,7 +1499,15 @@ mod tests {
         assert_eq!(labels("@cwd:project =cargo", 1), ["cargo check"]);
         assert_eq!(labels("@cwd:\"my project\" cgt", 10), ["cargo test"]);
         assert_eq!(labels("@目录：项目 =cargo test", 10), ["cargo test"]);
-        let result = rows("@cwd:project =cargo test", 1);
+        assert_eq!(labels("@exit:101 目录：项目 cgt", 10), ["cargo test"]);
+        assert_eq!(labels("@cwd:project exit:0-1", 1), ["echo hello"]);
+        assert_eq!(labels("@cwd:project exit:0-1 =cargo", 1), ["cargo check"]);
+        assert!(rows("@exit:0 cwd:项目", 1)[0]
+            .sublabel
+            .as_deref()
+            .unwrap()
+            .contains("exit 0"));
+        let result = rows("@cwd:\"my project\" exit:1,101 =cargo test", 1);
         assert_eq!(
             HistoryItem::command_for_copy(&snapshot, &result[0].accept),
             Some("cargo test")
@@ -1423,6 +1529,14 @@ mod tests {
             "@cwd:project =cgt",
             "@cwd:exit",
             "@cwd:cargo cargo",
+            "@exit:101 cwd:old",
+            "@cwd:project exit:1 =cargo test",
+            "@exit:101 cwd:project =cargo moved",
+            "@exit:101 cwd:project =cargo live",
+            "@cwd:project exit:101 =",
+            "@cwd:project exit:101 101",
+            "@exit:1 cwd:cargo cargo",
+            "@exit:101 cwd:Project",
         ] {
             assert!(rows(raw, 10).is_empty(), "{raw}");
         }
@@ -1906,6 +2020,8 @@ mod tests {
             "@exit:255 =run",
             "@exit:127-255,0",
             "@exit:0,255 =run",
+            "@cwd:project exit:0,255 =run",
+            "@exit:255 cwd:project",
         ] {
             let query = Query::parse(raw, PaletteMode::All);
             assert!(gather(&query, &kb, &history, &[], 0).is_empty());

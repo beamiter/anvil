@@ -290,7 +290,7 @@ def run(binary, root, mode):
                     if (name := node.get_name()) in commands
                     and node.get_state_set().contains(Atspi.StateType.SHOWING)}
 
-        def check_exit_history():
+        def check_saved_history_filters():
             # The fuzzy letters "rvw" match all four commands, including the retry.
             xdotool('type', '--clearmodifiers', '@exit:130 rvw')
             wait_for('the latest interrupted command is the only exit 130 match',
@@ -317,14 +317,26 @@ def run(binary, root, mode):
                      lambda: subprocess.check_output(['xclip', '-selection', 'clipboard', '-o'],
                                                      timeout=5) == recalled.encode())
 
+            # The successful retry belongs to /work/retry. Pairing its latest
+            # status with a directory from an older run would match it here.
+            xdotool('key', '--clearmodifiers', 'ctrl+a')
+            xdotool('type', '--clearmodifiers', '@cwd:"beam project" exit:0 rvw')
+            wait_for('both filters apply to the same saved run',
+                     lambda: visible_commands() == {other_case})
+            xdotool('key', '--clearmodifiers', 'ctrl+a')
+            xdotool('type', '--clearmodifiers', '@exit:1,129-131 cwd:"beam project" =review-marker')
+            wait_for('an exit list and quoted directory also work in reverse order',
+                     lambda: visible_commands() == {recalled})
+
             # Race the delayed search update. Neither action may use the old row.
             clipboard('invalid exit marker')
+            invalid = '@cwd:"beam project" exit:1300'
             xdotool('key', '--clearmodifiers', 'ctrl+a')
-            xdotool('type', '--clearmodifiers', '--delay', '0', '@exit:1300')
+            xdotool('type', '--clearmodifiers', '--delay', '0', invalid)
             xdotool('key', '--clearmodifiers', 'ctrl+shift+c', 'Return')
             wait_for('a fourth digit invalidates the exit code and retires the match',
                      lambda: showing('Use exit codes from 0 to 255 without spaces, e.g. @exit:1,101,126-127 (max 64 characters)')
-                     and not visible_commands() and accessible_text(palette_entry()) == '@exit:1300')
+                     and not visible_commands() and accessible_text(palette_entry()) == invalid)
             assert subprocess.check_output(['xclip', '-selection', 'clipboard', '-o'],
                                            timeout=5) == b'invalid exit marker'
             assert not (root / 'first.input').exists()
@@ -333,7 +345,7 @@ def run(binary, root, mode):
             xdotool('key', '--clearmodifiers', 'F9')
             wait_for('palette opened before history reload', palette_entry)
             if expected == recalled:
-                check_exit_history()
+                check_saved_history_filters()
                 xdotool('key', '--clearmodifiers', 'ctrl+a')
             xdotool('type', '--clearmodifiers', '@!')
             wait_for('current history state ' + expected, lambda: showing(expected))
@@ -595,6 +607,10 @@ def run(binary, root, mode):
         xdotool('type', '--clearmodifiers', 'cwd:/retry rvw')
         wait_for('History searches the latest saved folder without an explicit prefix',
                  lambda: visible_commands() == {successful})
+        xdotool('key', '--clearmodifiers', 'ctrl+a')
+        xdotool('type', '--clearmodifiers', 'exit:0 cwd:tests =Review-marker')
+        wait_for('History supports both filters without the palette prefix',
+                 lambda: visible_commands() == {other_case})
         xdotool('key', '--clearmodifiers', 'ctrl+a')
         xdotool('type', '--clearmodifiers', 'exit:0 =review-marker')
         wait_for('exit 0 and literal text find the successful retry',
