@@ -1044,6 +1044,60 @@ fn bind_metadata_entry<T: 'static>(
     input
 }
 
+fn preserve_query_selection(
+    dialog: &adw::Dialog,
+    owner: &impl IsA<gtk::Widget>,
+    entry: &gtk::SearchEntry,
+) {
+    let Some(editor) = entry.delegate().and_downcast::<gtk::Text>() else {
+        return;
+    };
+    // AdwDialog's compact breakpoints swap the floating sheet for a
+    // bottom sheet between the first two frames. Start in that mode so
+    // GTK cannot select the prefix as it reparents an already active
+    // GtkText. A window may be active before its first allocation.
+    if owner
+        .root()
+        .and_downcast::<gtk::Window>()
+        .is_some_and(|host| {
+            host.width() > 0 && host.height() > 0 && (host.width() <= 450 || host.height() <= 360)
+        })
+    {
+        dialog.set_presentation_mode(adw::DialogPresentationMode::BottomSheet);
+        let weak = dialog.downgrade();
+        // Switching presentation inside the map signal can detach the
+        // sheet while GTK is still realizing its children. Hand control
+        // back to Adwaita on the first frame after mapping instead.
+        editor.add_tick_callback(move |editor, _| {
+            if !editor.is_mapped() {
+                return gtk::glib::ControlFlow::Continue;
+            }
+            if let Some(dialog) = weak.upgrade() {
+                dialog.set_presentation_mode(adw::DialogPresentationMode::Auto);
+            }
+            gtk::glib::ControlFlow::Break
+        });
+    }
+    // When resizing a mapped sheet, unparenting can lose the selection
+    // even with a comparison on top. Preserve the original direction.
+    let selection = Rc::new(Cell::new(None));
+    let before_unmap = selection.clone();
+    editor.connect_unmap(move |text| {
+        if text.is_focus() || text.selection_bounds().is_some() {
+            before_unmap.set(Some((text.selection_bound(), text.position())));
+        }
+    });
+    editor.connect_map(move |text| {
+        if let Some((anchor, caret)) = selection.take() {
+            if (text.is_focus() || anchor != caret)
+                && (text.selection_bound(), text.position()) != (anchor, caret)
+            {
+                text.select_region(anchor, caret);
+            }
+        }
+    });
+}
+
 fn search_entry() -> gtk::SearchEntry {
     let filter_entry = gtk::SearchEntry::new();
     filter_entry.set_placeholder_text(Some("Browse blocks or type to search…"));
@@ -2564,6 +2618,7 @@ pub(super) fn toggle(
 
     *dialog_slot.borrow_mut() = Some(dialog.clone());
     let parent = view.widget();
+    preserve_query_selection(&dialog, &parent, &filter_entry);
     dialog.present(Some(&parent));
     schedule_rebuild(false);
     if filter_entry.grab_focus() {
@@ -3072,6 +3127,10 @@ mod tests {
                         .is_some_and(|focus| focus.is_ancestor(&review))
             })
         });
+        window.set_default_size(400, 520);
+        wait("narrow search under comparison", || window.width() <= 420);
+        window.set_default_size(720, 520);
+        wait("wide search under comparison", || window.width() >= 700);
         send("Escape");
         wait("return to search", || {
             window.visible_dialog().as_ref() == Some(&dialog) && query.is_focus()
@@ -3542,6 +3601,23 @@ mod tests {
             assert_eq!(editor.selection_bounds(), None);
             send("o");
             wait("typing continues after mapping", || editor.text() == "echo");
+            // Reparenting an already visible sheet must also keep the
+            // direction of a selection, and an insertion point mid-query.
+            editor.select_region(3, 1);
+            window.set_default_size(720, 520);
+            wait("wider query editor keeps the reversed selection", || {
+                editor.is_mapped()
+                    && editor.width() > 450
+                    && (editor.selection_bound(), editor.position()) == (3, 1)
+            });
+            editor.set_position(2);
+            window.set_default_size(400, 520);
+            wait("narrow query editor keeps the insertion point", || {
+                editor.is_mapped()
+                    && editor.width() > 0
+                    && editor.width() < 400
+                    && (editor.selection_bound(), editor.position()) == (2, 2)
+            });
             fast.force_close();
             wait("fast opening closed", || slot.borrow().is_none());
         }

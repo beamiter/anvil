@@ -9,6 +9,11 @@ versioning for tagged releases while it remains experimental.
   with the previous run of the same command in the same folder. Use **Set
   baseline** (`Alt+B`) to compare two different blocks across searches
   and filters. The baseline clears when you reset or close search.
+- Keep the query and its selection when search opens in a narrow window,
+  switches between a dialog and a bottom sheet, or returns from a comparison.
+- Read only the requested output snapshots when comparing Unified runs.
+  Folding long stretches of unchanged output now keeps a fixed number of
+  line offsets.
 - Use **One per block** (`Alt+I`) in cross-block search to keep one
   verbose run from filling the 500-row list. Combine it with **Newest
   first** (`Alt+N`) to start with the latest runs. Copied lines and
