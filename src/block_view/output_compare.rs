@@ -5,11 +5,172 @@ use super::{BackendRecordRef, BlockState, TermView};
 use gtk::prelude::*;
 use jterm_core::output_compare::{compare, OutputSnapshot};
 use relm4::{adw, gtk};
-use std::collections::HashSet;
-use std::time::Duration;
+use std::{cell::Cell, collections::HashSet, ops::Range, rc::Rc, time::Duration};
 
 const MAX_SOURCE_BYTES: usize = 256 * 1024;
 const MAX_METADATA_BYTES: usize = 4096;
+
+// One replacement may contain a "No newline" annotation between its
+// deleted and inserted lines. Keep it in one stop, but don't highlight
+// the annotation. Offsets are GTK character positions, not UTF-8 bytes.
+type Change = Vec<Range<i32>>;
+
+fn displayed_changes(report: &str) -> Vec<Change> {
+    // jterm_core counts the entire bounded input, even when the display
+    // ends in a clipping notice. Only index the actual rendered body.
+    let mut changes = Vec::new();
+    let mut current = Change::new();
+    let mut offset = 0;
+    let mut body = false;
+    for line in report.split_inclusive('\n') {
+        let start = offset;
+        offset += line.chars().count() as i32;
+        if !body {
+            // Skip the ---/+++ file labels and any capture/alignment notices.
+            body = line.starts_with("@@ -");
+        } else if line.starts_with(['+', '-']) {
+            match current.last_mut() {
+                Some(span) if span.end == start => span.end = offset,
+                _ => current.push(start..offset),
+            }
+        } else if !line.starts_with("\\ ") && !current.is_empty() {
+            changes.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        changes.push(current);
+    }
+    changes
+}
+
+// GtkTextView initially estimates heights, especially for mixed scripts.
+// Wait for its layout idles and follow only the most recent key. Adjust
+// the viewport without replacing a user selection or changing PRIMARY.
+fn scroll_to_change(output: &gtk::TextView, pending: &Rc<Cell<Option<i32>>>, start: i32) {
+    if pending.replace(Some(start)).is_some() {
+        return;
+    }
+    let pending = pending.clone();
+    // The worker can finish while Adwaita is still mapping the sheet.
+    output.add_tick_callback(move |view, _| {
+        let pending = pending.clone();
+        let output = view.downgrade();
+        gtk::glib::idle_add_local_full(gtk::glib::Priority::LOW, move || {
+            if let (Some(view), Some(offset)) = (
+                output.upgrade().filter(|view| view.is_mapped()),
+                pending.take(),
+            ) {
+                if let Some(scroll) = view.vadjustment() {
+                    let (y, _) = view.line_yrange(&view.buffer().iter_at_offset(offset));
+                    scroll.set_value(f64::from(y) - scroll.page_size() * 0.2);
+                }
+                if let Some(scroll) = view.hadjustment() {
+                    scroll.set_value(0.0);
+                }
+            }
+            gtk::glib::ControlFlow::Break
+        });
+        gtk::glib::ControlFlow::Break
+    });
+}
+
+struct ChangeNavigation {
+    title: adw::WindowTitle,
+    previous: gtk::Button,
+    next: gtk::Button,
+}
+
+impl ChangeNavigation {
+    fn new(dialog: &adw::Dialog, toolbar: &adw::ToolbarView) -> Self {
+        use adw::prelude::*;
+        use gtk::gdk::{Key, ModifierType};
+
+        let header = adw::HeaderBar::new();
+        let title = adw::WindowTitle::new(&dialog.title(), "");
+        header.set_title_widget(Some(&title));
+        let previous = gtk::Button::from_icon_name("go-up-symbolic");
+        let next = gtk::Button::from_icon_name("go-down-symbolic");
+        for (button, hint) in [
+            (&previous, "Previous change (Shift+F3)"),
+            (&next, "Next change (F3)"),
+        ] {
+            button.set_sensitive(false);
+            button.set_tooltip_text(Some(hint));
+            button.update_property(&[gtk::accessible::Property::Label(hint)]);
+            header.pack_start(button);
+        }
+        toolbar.add_top_bar(&header);
+
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.connect_key_pressed({
+            let previous = previous.clone();
+            let next = next.clone();
+            move |_, key, _, state| {
+                let mods = state & gtk::accelerator_get_default_mod_mask();
+                if key != Key::F3 || !(mods.is_empty() || mods == ModifierType::SHIFT_MASK) {
+                    return false.into();
+                }
+                let button = if mods.is_empty() { &next } else { &previous };
+                if button.is_sensitive() {
+                    button.emit_clicked();
+                }
+                true.into()
+            }
+        });
+        dialog.add_controller(keys);
+        Self {
+            title,
+            previous,
+            next,
+        }
+    }
+
+    fn bind(&self, output: &gtk::TextView, changes: Vec<Change>) {
+        if changes.is_empty() {
+            self.title.set_subtitle("No changes shown");
+            return;
+        }
+        let title = self.title.clone();
+        let output = output.clone();
+        let buffer = output.buffer();
+        let highlight = gtk::TextTag::builder()
+            .paragraph_background_rgba(&gtk::gdk::RGBA::new(0.24, 0.36, 0.62, 0.34))
+            .build();
+        buffer.tag_table().add(&highlight);
+        let current = Cell::new(0);
+        let pending = Rc::new(Cell::new(None));
+        let reveal = Rc::new(move |step: i32| {
+            let index = (current.get() + step).rem_euclid(changes.len() as i32);
+            let old = current.replace(index);
+            let change = &changes[index as usize];
+            for span in &changes[old as usize] {
+                buffer.remove_tag(
+                    &highlight,
+                    &buffer.iter_at_offset(span.start),
+                    &buffer.iter_at_offset(span.end),
+                );
+            }
+            for span in change {
+                buffer.apply_tag(
+                    &highlight,
+                    &buffer.iter_at_offset(span.start),
+                    &buffer.iter_at_offset(span.end),
+                );
+            }
+            scroll_to_change(&output, &pending, change[0].start);
+            let count = format!("Change {} of {}", index + 1, changes.len());
+            title.set_subtitle(&count);
+            output.announce(&count, gtk::AccessibleAnnouncementPriority::Medium);
+        });
+        reveal(0);
+        for (button, step) in [(&self.previous, -1), (&self.next, 1)] {
+            let reveal = reveal.clone();
+            button.connect_clicked(move |_| reveal(step));
+            button.set_sensitive(true);
+        }
+    }
+}
 
 #[derive(Debug)]
 struct CapturedRecord {
@@ -198,17 +359,33 @@ pub(super) fn show<'a>(
     let [before, after] = capture_pair(records, ids)?;
     let dialog = adw::Dialog::builder()
         .title("Compare command output")
+        .width_request(260)
+        .height_request(300)
         .content_width(900)
         .content_height(640)
         .build();
     dialog.add_css_class("workspace-dialog");
     let toolbar = adw::ToolbarView::new();
-    toolbar.add_top_bar(&adw::HeaderBar::new());
+    let navigation = ChangeNavigation::new(&dialog, &toolbar);
     let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
     body.set_margin_start(12);
     body.set_margin_end(12);
     body.set_margin_top(12);
     body.set_margin_bottom(12);
+    let compact = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+        adw::BreakpointConditionLengthType::MaxWidth,
+        400.0,
+        adw::LengthUnit::Sp,
+    ));
+    compact.add_setter(
+        &navigation.title,
+        "title",
+        Some(&"Compare output".to_value()),
+    );
+    for property in ["spacing", "margin-top", "margin-bottom"] {
+        compact.add_setter(&body, property, Some(&4i32.to_value()));
+    }
+    dialog.add_breakpoint(compact);
     let context = gtk::Label::new(Some(&format!("{}\n\n{}", before.heading, after.heading)));
     context.set_wrap(true);
     context.set_wrap_mode(gtk::pango::WrapMode::WordChar);
@@ -235,6 +412,9 @@ pub(super) fn show<'a>(
     output.set_right_margin(8);
     body.append(
         &gtk::ScrolledWindow::builder()
+            // Let command metadata scroll first. A replacement can occupy
+            // four lines including both missing-final-newline notices.
+            .min_content_height(96)
             .vexpand(true)
             .child(&output)
             .build(),
@@ -278,7 +458,8 @@ pub(super) fn show<'a>(
                 },
             );
             if !cancelled.load(std::sync::atomic::Ordering::Acquire) {
-                let _ = tx.send(result);
+                let changes = displayed_changes(&result.text);
+                let _ = tx.send((result, changes));
             }
         })
         .map_err(|_| "The output comparison worker could not start. Try again.")?;
@@ -312,12 +493,13 @@ pub(super) fn show<'a>(
             return gtk::glib::ControlFlow::Break;
         }
         match rx.try_recv() {
-            Ok(result) => {
+            Ok((result, changes)) => {
                 status.set_text(&format!(
                     "{} · Retained text only; images and terminal layout are not compared.",
                     result.summary()
                 ));
                 output.buffer().set_text(&result.text);
+                navigation.bind(&output, changes);
                 copy.set_sensitive(true);
                 gtk::glib::ControlFlow::Break
             }
@@ -381,6 +563,207 @@ mod tests {
             "cwd": "/workspace/project", "command_exact": true,
         }))
         .unwrap()
+    }
+
+    fn snapshot(text: &str) -> OutputSnapshot<'_> {
+        OutputSnapshot {
+            text,
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn changes_cover_rendered_edits_only_and_group_final_newline_annotations() {
+        let before = "+++ unchanged\n--old\n\n中间 🦀\n--- unchanged\nold";
+        let after = "+++ unchanged\n++new\n中间 🦀\n--- unchanged\nnew";
+        let mut partial = snapshot(before);
+        partial.truncated = true;
+        let report = compare(partial, snapshot(after));
+        let chars: Vec<_> = report.text.chars().collect();
+        let stops: Vec<Vec<String>> = displayed_changes(&report.text)
+            .into_iter()
+            .map(|change| {
+                change
+                    .into_iter()
+                    .map(|span| {
+                        chars[span.start as usize..span.end as usize]
+                            .iter()
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            stops,
+            [vec!["---old\n-\n+++new\n"], vec!["-old\n", "+new\n"]]
+        );
+        for (old, new) in [("", "\n"), ("\n", ""), ("line", "line\n")] {
+            assert_eq!(
+                displayed_changes(&compare(snapshot(old), snapshot(new)).text).len(),
+                1
+            );
+        }
+        assert!(displayed_changes(&compare(partial, partial).text).is_empty());
+    }
+
+    #[test]
+    fn clipped_comparisons_never_navigate_to_unrendered_changes() {
+        let huge = "\u{1b}".repeat(MAX_SOURCE_BYTES / 2);
+        let before = format!("{huge}\nold\n");
+        let after = format!("{huge}\nnew\n");
+        let report = compare(snapshot(&before), snapshot(&after));
+        assert!(report.rendering_limited && report.added_lines > 0);
+        assert!(displayed_changes(&report.text).is_empty());
+        let report = compare(snapshot(""), snapshot(&after));
+        assert!(report.rendering_limited);
+        let changes = displayed_changes(&report.text);
+        assert_eq!(changes.len(), 1);
+        let last = changes[0].last().unwrap();
+        assert_eq!(report.text.chars().nth(last.end as usize), Some('['));
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GTK display"]
+    fn change_navigation_tracks_visible_edits_and_copies_the_full_report() {
+        use adw::prelude::*;
+        use gtk::gdk::{Key, ModifierType as Mods};
+
+        fn wait_for(description: &str, ready: impl Fn() -> bool) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !ready() {
+                assert!(std::time::Instant::now() < deadline, "{description}");
+                if !gtk::glib::MainContext::default().iteration(false) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
+        fn descendants<T: IsA<gtk::Widget>>(root: &gtk::Widget) -> Vec<T> {
+            let mut widgets: Vec<_> = root.clone().downcast::<T>().into_iter().collect();
+            let mut child = root.first_child();
+            while let Some(widget) = child {
+                widgets.extend(descendants::<T>(&widget));
+                child = widget.next_sibling();
+            }
+            widgets
+        }
+
+        adw::init().unwrap();
+        let owner = gtk::Entry::new();
+        let window = adw::Window::builder()
+            .width_request(300)
+            .default_width(320)
+            .default_height(400)
+            .content(&owner)
+            .build();
+        window.present();
+        wait_for("mapped owner", || owner.is_mapped());
+        let context = "不变的输出 🦀\n".repeat(80);
+        let before = format!("{context}old\n{context}gone");
+        let after = format!("{context}new\n{context}added");
+        let records = [record(1, "build", &before), record(2, "build", &after)];
+        show(
+            owner.upcast_ref(),
+            records.iter().map(BackendRecordRef::Block),
+            &HashSet::from([1, 2]),
+        )
+        .unwrap();
+        let dialog = window.visible_dialog().unwrap();
+        let view = descendants::<gtk::TextView>(dialog.upcast_ref()).remove(0);
+        let title = descendants::<adw::WindowTitle>(dialog.upcast_ref()).remove(0);
+        let buttons = descendants::<gtk::Button>(dialog.upcast_ref());
+        let previous = buttons
+            .iter()
+            .find(|b| b.tooltip_text().as_deref() == Some("Previous change (Shift+F3)"))
+            .unwrap();
+        let next = buttons
+            .iter()
+            .find(|b| b.tooltip_text().as_deref() == Some("Next change (F3)"))
+            .unwrap();
+        let copy = buttons
+            .iter()
+            .find(|b| b.label().as_deref() == Some("Copy displayed comparison"))
+            .unwrap();
+        let controllers = dialog.observe_controllers();
+        let keys = (0..controllers.n_items())
+            .filter_map(|i| {
+                controllers
+                    .item(i)
+                    .and_downcast::<gtk::EventControllerKey>()
+            })
+            .find(|k| k.propagation_phase() == gtk::PropagationPhase::Capture)
+            .unwrap();
+        let press =
+            |mods: Mods| keys.emit_by_name::<bool>("key-pressed", &[&Key::F3, &0u32, &mods]);
+        assert!(!previous.is_sensitive() && !next.is_sensitive() && !copy.is_sensitive());
+        assert!(press(Mods::empty()));
+        wait_for("comparison ready", || {
+            copy.is_sensitive() && view.is_mapped()
+        });
+        assert!(!view.is_editable());
+        assert!(previous.is_sensitive() && next.is_sensitive());
+        let buffer = view.buffer();
+        let expected = compare(snapshot(&before), snapshot(&after));
+        let visible = |index: usize, needle: &str| {
+            let (iter, _) = buffer
+                .start_iter()
+                .forward_search(needle, gtk::TextSearchFlags::empty(), None)
+                .unwrap();
+            assert_eq!(title.subtitle(), format!("Change {index} of 2"));
+            assert!(!iter.tags().is_empty());
+            wait_for(needle, || {
+                let rect = view.visible_rect();
+                let line = view.iter_location(&iter);
+                line.height() > 0
+                    && line.y() >= rect.y()
+                    && line.y() + line.height() <= rect.y() + rect.height()
+            });
+        };
+        visible(1, "-old");
+        wait_for("copy action fits below the report", || {
+            copy.compute_bounds(&window).is_some_and(|bounds| {
+                bounds.y() >= 0.0 && bounds.y() + bounds.height() <= window.height() as f32 + 0.5
+            })
+        });
+        wait_for("compact title and count fit", || {
+            title.title() == "Compare output"
+                && descendants::<gtk::Label>(title.upcast_ref())
+                    .iter()
+                    .all(|label| label.is_mapped() && !label.layout().is_ellipsized())
+        });
+        for button in [previous, next, copy] {
+            let bounds = button.compute_bounds(&window).unwrap();
+            assert!(
+                bounds.width() > 0.0
+                    && bounds.x() >= 0.0
+                    && bounds.x() + bounds.width() <= window.width() as f32 + 0.5
+            );
+        }
+        buffer.select_range(&buffer.start_iter(), &buffer.iter_at_offset(3));
+        assert!(!press(Mods::CONTROL_MASK));
+        assert!(press(Mods::SHIFT_MASK));
+        // A burst of keys can arrive before the new position is laid out.
+        assert!(press(Mods::empty()));
+        assert!(press(Mods::SHIFT_MASK));
+        visible(2, "-gone");
+        visible(2, "+added");
+        assert!(press(Mods::empty()));
+        visible(1, "-old");
+        next.emit_clicked();
+        visible(2, "-gone");
+        previous.emit_clicked();
+        visible(1, "-old");
+        let (start, end) = buffer.selection_bounds().unwrap();
+        assert_eq!((start.offset(), end.offset()), (0, 3));
+        copy.emit_clicked();
+        let copied = gtk::glib::MainContext::default()
+            .block_on(copy.clipboard().read_text_future())
+            .unwrap()
+            .unwrap();
+        assert!(copied.starts_with("Before · Block #1") && copied.ends_with(&expected.text));
+        assert!(!copied.contains("Change 1 of 2"));
+        assert!(owner.text().is_empty());
+        dialog.force_close();
+        window.close();
     }
 
     #[test]

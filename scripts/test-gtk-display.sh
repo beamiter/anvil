@@ -79,6 +79,7 @@ tests=(
     workspace_conversation::tests::user_capsules_follow_reading_edge_and_wrap_in_narrow_windows
     sidebar::layout_tests::sidebar_resize_and_vertical_scroll_keep_the_leading_edge_visible
     file_tree::tests::filter_changes_can_refilter_the_live_model
+    block_view::output_compare::tests::change_navigation_tracks_visible_edits_and_copies_the_full_report
     native_editor_clipboard_tests::editor_signals_keep_the_terminal_stack_on_its_own_route
     block_view::chat::tests::chat_completion_never_expands_between_shell_markers
     block_view::scroll::canvas_native_tests::capped_output_hands_remaining_pixels_to_retained_canvas
