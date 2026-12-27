@@ -34,6 +34,8 @@ restoration as the only copy of work in progress.
 
 在 **Files** 侧栏点放大镜，输入文件名，或用 `path:src/main.rs`、`路径：资料 夹/说明`
 筛选相对于当前根目录的路径。筛选只检查已加载的项目，未展开的目录需要先展开。
+在本地源码预览中，点击一行或用 **Find** 定位，再点 **Copy location** 即可复制
+绝对路径和行号，例如 `/work/app/src/main.rs:42`。
 
 按 `Ctrl+Shift+P` 打开命令面板，输入 `@git` 模糊查找历史。记得原文时可输入
 `@=git status`，这会按时间从新到旧列出包含这段文字的命令，例如
@@ -41,12 +43,19 @@ restoration as the only copy of work in progress.
 填入当前终端，确认后再按一次执行。命令超出显示上限且命中位置靠后时，结果会
 同时显示命令开头和匹配片段，省略处用 `…` 标出。
 
+输入 `@!` 查看最近一次已保存结果为失败的命令，用 `@!cargo` 进一步筛选。
+同一命令只显示一次。要查看当前窗格保留的每次失败记录，在会话导出窗口中选择
+**Failed commands**，检查脱敏预览后保存。中断、挂起和退出状态未知的命令会被跳过。
+
 按 `Ctrl+Shift+Space` 打开快速提取，输入 `目录：src 行号：8 列号：2-4`，
 可筛出 `src/lib.rs:8:2` 等带明确行列号的位置。按 `Enter` 复制原文，
 按 `Shift+Enter` 将所有匹配项复制为 JSON 数组。要整理受影响的文件清单，按
 `Ctrl+Shift+Enter` 或点 **Copy paths**，去掉行列号后按首次出现的顺序去重，
 每行一个路径。保留 Windows 盘符和 UNC 路径，跳过已识别的网址、`sandbox:`
 链接和 `host:/path` 形式的远端引用。
+
+要从日志中提取服务地址，可输入 `端口：443、3000-3100 -端口：3001`。只匹配地址和
+网址中明确写出的端口，跳过文件行号和未写明端口的网址。
 
 按 `Ctrl+Shift+G` 跨块搜索。在搜索框里用 `F3` 和 `Shift+F3` 循环选择下一条
 或上一条结果，按 `Enter` 再跳转。
@@ -661,10 +670,12 @@ The position counts only changes in the displayed report. Navigation keeps
 any text selection intact. **Copy displayed comparison** includes the full
 displayed report and its context.
 
-Session export now starts with the current visual selection when one exists;
-its range menu still offers all completed records, explicit IDs, and time ranges.
+Session export starts with the current visual selection when one exists.
 The selected IDs are captured when the dialog opens, so later navigation cannot
-change the target. Missing or duplicate IDs stop the whole export. See
+change the target. Missing or duplicate IDs stop the whole export. Choose
+**Failed commands** to include every retained failure in the pane, including
+repeated attempts. The menu also offers all completed records, explicit IDs
+and time ranges. Review the preview before saving. See
 [Reviewed session export](docs/session-export.md) for preview and saved formats.
 
 The supported Kitty subset is direct, static `a=T` display (`i`, `c/r/C`,
@@ -847,6 +858,10 @@ To search the displayed path relative to the current root, use
 parent directories visible. The filter uses loaded rows only and respects
 the hidden-file setting. Expand a directory first to load its children.
 
+In a [local source preview](docs/local-source-preview.md), click a line or
+step through **Find** results, then choose **Copy location** to copy the
+absolute path and highlighted line number, for example `/work/app/src/main.rs:42`.
+
 Press `Ctrl+Alt+P` twice to switch to the previous tab and back. Each tab
 keeps its selected split. Reordering tabs, changing splits and previewing a
 drop target leave the pair intact. Tab shortcuts follow the filtered tab list
@@ -876,6 +891,11 @@ with an ellipsis marking omitted text.
 Press `Enter` on a history result to insert the full command for editing.
 Press `Enter` again in the terminal to run it.
 
+Type `@!` to list commands whose latest saved run failed, newest first.
+Use `@!cargo` for fuzzy matching within those results. Each command appears
+once. A later saved success, interruption or suspension clears that failure.
+Live commands without a saved outcome cannot establish a failure.
+
 Press `Ctrl+Shift+Space` to open **Quick Select**. You can also press
 `Ctrl+Shift+P`, search for `Quick Select` and press `Enter`. The picker freezes
 matches from this pane when it opens. Filter by text or type, e.g. `path`,
@@ -890,6 +910,11 @@ Use `type:path,url src` or `类型：路径，网址 src` to find paths and URLs
 Chinese labels are `路径`, `网址` (or `链接`), `地址`, `哈希` and `标识符` (UUID).
 Use `,`, `，` or `、` without spaces inside a list. Separate terms must all
 match. An empty or unknown type displays `Invalid type` and disables copying.
+
+Use `port:443,3000-3100 -port:3001` or `端口：443、3000-3100 -端口：3001`
+to filter addresses and URLs by explicit port. This matches `[::1]:3000`
+and `https://example.org:443` but skips `src/app.rs:443` and URLs without an
+explicit port. Use numbers from 1 through 65535.
 
 Use `source:grid` or `来源：屏幕` for the displayed grid and `source:history`
 or `来源：历史` for items from completed command output. If a value occurs
@@ -1943,8 +1968,11 @@ Command-only history is enabled by default at
 `${XDG_STATE_HOME:-$HOME/.local/state}/anvil/history.jsonl`. It stores the
 command, working directory, exit status, and completion time, but not terminal
 output. Set `command_history_enabled = false` to disable it or configure an
-absolute `command_history_path`. Reads, appends, compaction, and shutdown flush
-are size-bounded and serialized across processes; malformed or unterminated
+absolute `command_history_path`. Disabling the index keeps the file in place.
+Changing the active path closes the palette and withdraws permission for
+pending chat questions to attach recent commands. Live terminal commands
+can still appear in the palette. Reads, appends, compaction and shutdown flush
+are size-bounded and serialized across processes. Malformed or unterminated
 records are skipped without allowing unbounded allocation.
 
 Each launch is an independent application instance with its own snapshot, so

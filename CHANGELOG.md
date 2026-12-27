@@ -5,6 +5,18 @@ versioning for tagged releases while it remains experimental.
 
 ## Unreleased
 
+- Type `@!` or `@!cargo` in the palette to find commands whose latest saved
+  run failed. Choose **Failed commands** in session export to review repeated
+  failures in the current pane.
+- Disabling command history or switching files clears stale palette results.
+  Pending chat questions cannot gain access to a new history file or another
+  chat's recent commands when authorization arrives.
+- Filter Quick Select addresses and URLs by explicit port with `port:443`,
+  `端口：3000-3100` or `-port:3001`.
+- Quick Select closes after an immediate copy on libadwaita 1.5, even when
+  the opening animation has just started.
+- Use **Copy location** in a local source preview to copy the highlighted
+  line's absolute path and line number.
 - Press `Enter` in Filter Tabs to focus the sole match for a nonempty query.
   In compact windows, `Esc` dismisses the drawer from the filter.
 - Filter loaded Files rows by relative path with `path:src/main.rs` or
