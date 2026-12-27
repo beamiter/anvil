@@ -179,6 +179,8 @@ jwm-remote terminal serve --apps anvil --allow-lan
 
 按 `Ctrl+Shift+G` 跨块搜索。在搜索框里用 `F3` 和 `Shift+F3` 循环选择下一条
 或上一条结果，用 `Ctrl+Home` 和 `Ctrl+End` 选择首条或末条，按 `Enter` 再跳转。
+鼠标悬停不会改选。点结果文字直接跳转，点右侧书签按钮只切换该块的书签。
+同一块的其他命中行也会同步更新。`Ctrl+Shift+B` 作用于键盘选中的结果。
 搜索框有文字时，`Home` 和 `End` 移动输入光标。输入查询并选中结果后，点 **Copy match**
 或按默认的 `Ctrl+Shift+C` 可复制完整命中行，包括预览中省略的文字。快捷键优先复制
 搜索框中选中的文字。命中行不做脱敏，分享前请检查。搜索尚未完成、命中行可能不完整
@@ -749,6 +751,11 @@ cards use the same line-by-line regular expression for the result, selection
 and highlights. Editing the query clears old results immediately. During a
 history refresh you can still move the selection, then jump once the results
 are current. Changing a bookmark leaves unfiltered results usable.
+
+Hovering over a result keeps the keyboard selection in place. Click the
+result text to jump or the bookmark button on the right to mark its block.
+Every matching line from that block shares the same bookmark. `Ctrl+Shift+B`
+acts on the selected result even when the pointer is over a different row.
 
 Cross-block search combines `Aa` (case sensitive), `.*` (regular expression),
 and `W` (Unicode whole word) controls. `Ctrl+I` / `Ctrl+R` / `Ctrl+W` toggle

@@ -4,6 +4,7 @@
 //! only exposes it through a GTK dialog while keeping the Relm4 app model
 //! backend-neutral.
 
+use jterm_gtk_view::search_results::{ResultList, ResultRow};
 use relm4::adw;
 use relm4::adw::prelude::*;
 use relm4::gtk;
@@ -154,6 +155,7 @@ fn set_announced_status(label: &gtk::Label, message: &str) {
 }
 
 fn sync_bookmark_button(button: &gtk::ToggleButton, bookmarked: bool) {
+    button.set_icon_name("user-bookmarks-symbolic");
     button.set_active(bookmarked);
     let label = bookmark_action_label(bookmarked);
     button.set_tooltip_text(Some(label));
@@ -375,15 +377,12 @@ fn query_has_focus(focused: &gtk::Widget, query: &gtk::SearchEntry) -> bool {
 fn focus_confirms_result(
     focused: Option<&gtk::Widget>,
     query: &gtk::SearchEntry,
-    results: &gtk::ListBox,
+    results: &ResultList,
 ) -> bool {
     let Some(focused) = focused else {
         return false;
     };
-    let results = results.upcast_ref::<gtk::Widget>();
-    query_has_focus(focused, query)
-        || focused == results
-        || (focused.is::<gtk::ListBoxRow>() && focused.is_ancestor(results))
+    query_has_focus(focused, query) || results.owns_row_focus(focused)
 }
 
 /// One physical F5 press may rebuild at most once. GTK reports auto-repeat as
@@ -627,8 +626,8 @@ impl SelectionAnchor {
         }
     }
 
-    fn capture(list: &gtk::ListBox, hits: &[CrossBlockHit]) -> Option<Self> {
-        let index = list.selected_row()?.index() as usize;
+    fn capture(list: &ResultList, hits: &[CrossBlockHit]) -> Option<Self> {
+        let index = list.selected_index()?;
         hits.get(index).map(|hit| Self::new(hit, index))
     }
 
@@ -724,36 +723,6 @@ fn hit_outcome_label(hit: &CrossBlockHit) -> Option<String> {
 /// Selection must leave keyboard focus and the editing caret in the entry.
 /// Use list coordinates so several key presses before a frame don't add
 /// offsets measured against the same (now stale) viewport allocation.
-fn select_result(list: &gtk::ListBox, scrolled: &gtk::ScrolledWindow, index: usize) {
-    let Some(row) = list.row_at_index(index as i32) else {
-        return;
-    };
-    list.select_row(Some(&row));
-    let adjustment = scrolled.vadjustment();
-    let reveal = move |row: &gtk::ListBoxRow| {
-        if let Some(bounds) = row.parent().and_then(|list| row.compute_bounds(&list)) {
-            adjustment.clamp_page(bounds.y() as f64, (bounds.y() + bounds.height()) as f64);
-        }
-    };
-    if row.height() > 0 {
-        reveal(&row);
-    } else {
-        // A rebuild may have just appended these rows. GTK ticks precede
-        // layout, so wait for an allocation between two ticks. A removed
-        // row drops the callback and a newer selection wins.
-        let first = Cell::new(true);
-        row.add_tick_callback(move |row, _| {
-            if first.replace(false) {
-                return gtk::glib::ControlFlow::Continue;
-            }
-            if row.is_selected() {
-                reveal(row);
-            }
-            gtk::glib::ControlFlow::Break
-        });
-    }
-}
-
 fn edge_move(key: gtk::gdk::Key) -> Option<SelectionMove> {
     use gtk::gdk::Key;
     match key {
@@ -768,8 +737,7 @@ fn edge_move(key: gtk::gdk::Key) -> Option<SelectionMove> {
 /// temporary last result while more rows are arriving.
 fn bind_query_navigation(
     query: &gtk::SearchEntry,
-    results: &gtk::ListBox,
-    scrolled: &gtk::ScrolledWindow,
+    results: &ResultList,
     input: crate::find_input::FindInput,
     ready_count: impl Fn() -> Option<usize> + 'static,
 ) -> gtk::EventControllerKey {
@@ -778,7 +746,6 @@ fn bind_query_navigation(
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let results = results.downgrade();
-    let scrolled = scrolled.downgrade();
     let entry = query.downgrade();
     keys.connect_key_pressed(move |_, key, _, state| {
         if input.composing()
@@ -807,12 +774,10 @@ fn bind_query_navigation(
         } else {
             return Propagation::Proceed;
         };
-        if let (Some(list), Some(scroll), Some(total)) =
-            (results.upgrade(), scrolled.upgrade(), ready_count())
-        {
-            let current = list.selected_row().map(|row| row.index() as usize);
+        if let (Some(list), Some(total)) = (results.upgrade(), ready_count()) {
+            let current = list.selected_index();
             if let Some(next) = selection_index(current, total, direction) {
-                select_result(&list, &scroll, next);
+                list.select(next);
             }
         }
         Propagation::Stop
@@ -825,32 +790,8 @@ fn jump_unavailable_status() -> &'static str {
     "This result is searchable, but it has no terminal location and no retained output."
 }
 
-/// Palette widgets and bookmark state shared by the initial and continued rows.
-struct CrossBlockHitRowContext<'a> {
-    list_box: &'a gtk::ListBox,
-    view: &'a Rc<TermView>,
-    row_bookmark_buttons: &'a Rc<RefCell<Vec<(u64, gtk::ToggleButton)>>>,
-    status_label: &'a gtk::Label,
-    filter_entry: &'a gtk::SearchEntry,
-    bookmark_changed: &'a BookmarkChangedCallback,
-    bookmarked_filter: &'a gtk::ToggleButton,
-}
-
-fn append_hit_row(
-    context: &CrossBlockHitRowContext<'_>,
-    hit: &CrossBlockHit,
-    jumpable: &std::collections::HashSet<(u64, bool)>,
-) {
-    let list_box = context.list_box;
-    let view = context.view;
-    let row_bookmark_buttons = context.row_bookmark_buttons;
-    let status_label = context.status_label;
-    let filter_entry = context.filter_entry;
-    let bookmark_changed = context.bookmark_changed;
-    let bookmarked_filter = context.bookmarked_filter;
+fn result_row(hit: &CrossBlockHit, jumpable: &std::collections::HashSet<(u64, bool)>) -> ResultRow {
     let surface = if hit.is_output { "out" } else { "cmd" };
-    // A hit whose record has no location and no retained
-    // output says so before the user activates it.
     let unreachable = if jumpable.contains(&(hit.block_id, hit.is_output)) {
         ""
     } else {
@@ -863,79 +804,58 @@ fn append_hit_row(
     };
     let subtitle = format!(
         "{surface} L{}{preview}{unreachable}: {}",
-        hit.line_no,
-        gtk::glib::markup_escape_text(&hit.line_text)
+        hit.line_no, hit.line_text
     );
-    let title = gtk::glib::markup_escape_text(&hit.cmd_preview);
-    let row = adw::ActionRow::builder()
-        .title(title.as_str())
-        .title_lines(1)
-        .subtitle(&subtitle)
-        .subtitle_lines(2)
-        .activatable(true)
-        .build();
-    row.set_tooltip_markup(Some(&format!("{title}\n{subtitle}")));
-    let bookmark_button = crate::immediate_button::toggle();
-    bookmark_button.set_icon_name("user-bookmarks-symbolic");
-    bookmark_button.set_valign(gtk::Align::Center);
-    bookmark_button.add_css_class("flat");
-    sync_bookmark_button(&bookmark_button, view.is_record_bookmarked(hit.block_id));
-    let record_id = hit.block_id;
-    let view_for_bookmark = view.clone();
-    // The registry owns each toggle. A strong callback reference would
-    // retain every row's button and terminal even after closing the dialog.
-    let buttons_for_bookmark = Rc::downgrade(row_bookmark_buttons);
-    let status_for_bookmark = status_label.clone();
-    let entry_for_bookmark = filter_entry.clone();
-    let bookmark_changed = bookmark_changed.clone();
-    let bookmarked_filter = bookmarked_filter.clone();
-    bookmark_button.connect_clicked(move |button| {
-        let Some(buttons_for_bookmark) = buttons_for_bookmark.upgrade() else {
-            return;
-        };
-        let requested = button.is_active();
-        let authoritative = match view_for_bookmark.set_record_bookmarked(record_id, requested) {
-            Some(authoritative) => {
-                for (id, sibling) in buttons_for_bookmark.borrow().iter() {
-                    if *id == record_id {
-                        sync_bookmark_button(sibling, authoritative);
-                    }
-                }
-                Some(authoritative)
-            }
-            None => {
-                sync_bookmark_button(button, false);
-                set_announced_status(&status_for_bookmark, "That block is no longer retained.");
-                None
-            }
-        };
-        if let Some(authoritative) = authoritative {
-            let callback = bookmark_changed.borrow().as_ref().and_then(Weak::upgrade);
-            if let Some(callback) = callback {
-                callback(authoritative, bookmarked_filter.is_active());
-            }
-        }
-        entry_for_bookmark.grab_focus();
-    });
-    row.add_suffix(&bookmark_button);
-    row_bookmark_buttons
-        .borrow_mut()
-        .push((record_id, bookmark_button));
-    // Outcome at a glance: telling the failing `cargo build`
-    // from the passing ones should not require visiting each.
-    if let Some(outcome) = hit_outcome_label(hit) {
-        let label = gtk::Label::new(Some(&outcome));
-        label.add_css_class(hit_outcome_class(hit.exit_code));
-        label.set_valign(gtk::Align::Center);
-        // Let the match and the badge share even a narrow row. A long
-        // directory component must not force the preview into one column.
-        label.set_single_line_mode(true);
-        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        label.set_max_width_chars(36);
-        label.set_tooltip_text(Some(&outcome));
-        row.add_suffix(&label);
+    ResultRow {
+        block_id: hit.block_id,
+        title: hit.cmd_preview.clone(),
+        tooltip: Some(format!("{}\n{subtitle}", hit.cmd_preview)),
+        subtitle,
+        badge: hit_outcome_label(hit).map(|label| (label, hit_outcome_class(hit.exit_code))),
+        activatable: true,
     }
-    list_box.append(&row);
+}
+
+fn new_result_list(
+    view: &Rc<TermView>,
+    status_label: &gtk::Label,
+    filter_entry: &gtk::SearchEntry,
+    bookmark_changed: BookmarkChangedCallback,
+    bookmarked_filter: &gtk::ToggleButton,
+) -> ResultList {
+    let bind_view = Rc::downgrade(view);
+    let click_view = bind_view.clone();
+    let status = status_label.downgrade();
+    let entry = filter_entry.downgrade();
+    let filter = bookmarked_filter.downgrade();
+    ResultList::new(
+        move |record_id, button| {
+            if let Some(view) = bind_view.upgrade() {
+                sync_bookmark_button(button, view.is_record_bookmarked(record_id));
+            }
+        },
+        move |list, record_id, button| {
+            let (Some(view), Some(status), Some(entry), Some(filter)) = (
+                click_view.upgrade(),
+                status.upgrade(),
+                entry.upgrade(),
+                filter.upgrade(),
+            ) else {
+                return;
+            };
+            if let Some(active) = view.set_record_bookmarked(record_id, button.is_active()) {
+                list.for_bookmarks(record_id, |button| sync_bookmark_button(button, active));
+                let callback = bookmark_changed.borrow().as_ref().and_then(Weak::upgrade);
+                if let Some(callback) = callback {
+                    callback(active, filter.is_active());
+                }
+            } else {
+                sync_bookmark_button(button, false);
+                set_announced_status(&status, "That block is no longer retained.");
+            }
+            entry.grab_focus();
+        },
+    )
 }
 
 fn header_buttons() -> (gtk::Button, gtk::Button) {
@@ -1192,13 +1112,6 @@ pub(super) fn toggle(
     newest_first.set_active(remembered.metadata.mode.newest_first);
     filter_entry.set_text(&remembered.query);
 
-    let list_box = gtk::ListBox::new();
-    list_box.set_selection_mode(gtk::SelectionMode::Single);
-    list_box.add_css_class("boxed-list");
-    list_box.set_margin_start(12);
-    list_box.set_margin_end(12);
-    list_box.set_margin_bottom(12);
-
     let status_label = gtk::Label::new(Some(idle_status()));
     status_label.add_css_class("dim-label");
     status_label.set_accessible_role(gtk::AccessibleRole::Status);
@@ -1217,10 +1130,22 @@ pub(super) fn toggle(
     status_label.set_margin_end(12);
     status_label.set_margin_bottom(6);
 
+    let bookmark_changed: BookmarkChangedCallback = Rc::new(RefCell::new(None));
+    let result_list = new_result_list(
+        &view,
+        &status_label,
+        &filter_entry,
+        bookmark_changed.clone(),
+        &bookmarked_toggle,
+    );
+    result_list.widget().set_margin_start(12);
+    result_list.widget().set_margin_end(12);
+    result_list.widget().set_margin_bottom(12);
     let scrolled = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
         .hexpand(true)
         .vexpand(true)
-        .child(&list_box)
+        .child(result_list.widget())
         .build();
     // Keep the three groups independently scrollable on narrow sheets.
     let matching_controls = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -1324,8 +1249,6 @@ pub(super) fn toggle(
 
     let hits: Rc<RefCell<Vec<CrossBlockHit>>> = Rc::new(RefCell::new(Vec::new()));
     let scan_incomplete = Rc::new(Cell::new(false));
-    let row_bookmark_buttons: Rc<RefCell<Vec<(u64, gtk::ToggleButton)>>> =
-        Rc::new(RefCell::new(Vec::new()));
     let retained_hit: Rc<RefCell<Option<SelectionAnchor>>> = Rc::new(RefCell::new(None));
     let pending_rebuild: Rc<RefCell<Option<gtk::glib::SourceId>>> = Rc::new(RefCell::new(None));
     let pending_scan_continue: Rc<RefCell<Option<gtk::glib::SourceId>>> =
@@ -1368,10 +1291,9 @@ pub(super) fn toggle(
         let baseline = baseline.clone();
         let baseline_button = baseline_button.clone();
         let compare_button = compare_button.clone();
-        move |list: &gtk::ListBox| {
-            let ready =
-                list.row_at_index(0).is_some() && !scan_incomplete.get() && results_current();
-            let selected = ready && list.selected_row().is_some();
+        move |list: &ResultList| {
+            let ready = !list.is_empty() && !scan_incomplete.get() && results_current();
+            let selected = ready && list.selected_index().is_some();
             baseline_button.set_sensitive(selected || baseline.get().is_some());
             compare_button.set_sensitive(selected);
             let text_matches = ready && !filter_entry.text().is_empty();
@@ -1381,7 +1303,6 @@ pub(super) fn toggle(
             export_button.set_sensitive(ready);
         }
     };
-    let bookmark_changed: BookmarkChangedCallback = Rc::new(RefCell::new(None));
     {
         let hits = hits.clone();
         let scan_incomplete = scan_incomplete.clone();
@@ -1389,11 +1310,11 @@ pub(super) fn toggle(
         let filter_entry = filter_entry.clone();
         let update_actions = update_actions.clone();
         let result_lease = result_lease.clone();
-        list_box.connect_row_selected(move |list, row| {
+        result_list.connect_selected(move |list, selected| {
             update_actions(list);
             status_label.set_text(&search_status_for_query(
                 hits.borrow().len(),
-                row.map(|row| row.index() as usize),
+                selected,
                 scan_incomplete.get(),
                 filter_entry.text().as_str(),
                 result_lease
@@ -1433,9 +1354,8 @@ pub(super) fn toggle(
         let view = view.clone();
         let observed_version = observed_version.clone();
         let result_lease = result_lease.clone();
-        let scrolled = scrolled.clone();
         let bookmarked_toggle = bookmarked_toggle.clone();
-        let list_box = list_box.clone();
+        let result_list = result_list.clone();
         let hits = hits.clone();
         let scan_incomplete = scan_incomplete.clone();
         let status_label = status_label.clone();
@@ -1445,9 +1365,6 @@ pub(super) fn toggle(
         let whole_word_toggle = whole_word_toggle.clone();
         let scope_dropdown = scope_dropdown.clone();
         let retained_hit = retained_hit.clone();
-        let row_bookmark_buttons = row_bookmark_buttons.clone();
-        let bookmark_changed = bookmark_changed.clone();
-        let bookmarked_filter = bookmarked_toggle.clone();
         let search_generation = search_generation.clone();
         let pending_scan_continue = pending_scan_continue.clone();
         Rc::new(move || {
@@ -1466,17 +1383,14 @@ pub(super) fn toggle(
             // Capture again when the rebuild actually executes so a key move
             // in that interval becomes the selection we restore.
             let retained_hit = retained_hit.borrow_mut().take().map(|scheduled| {
-                SelectionAnchor::capture(&list_box, &hits.borrow()).unwrap_or(scheduled)
+                SelectionAnchor::capture(&result_list, &hits.borrow()).unwrap_or(scheduled)
             });
             let options = crate::block_view::CrossBlockSearchOptions {
                 case_sensitive: case_toggle.is_active(),
                 regex: regex_toggle.is_active(),
                 whole_word: whole_word_toggle.is_active(),
             };
-            while let Some(child) = list_box.first_child() {
-                list_box.remove(&child);
-            }
-            row_bookmark_buttons.borrow_mut().clear();
+            result_list.clear();
             let metadata = read_metadata();
             let mode = metadata.mode;
             let filters = match metadata.filters(&query) {
@@ -1513,21 +1427,7 @@ pub(super) fn toggle(
                     );
                     status_label.set_text(&status);
                     let jumpable = view.jumpable_search_hits(&results);
-                    for hit in &results {
-                        append_hit_row(
-                            &CrossBlockHitRowContext {
-                                list_box: &list_box,
-                                view: &view,
-                                row_bookmark_buttons: &row_bookmark_buttons,
-                                status_label: &status_label,
-                                filter_entry: &filter_entry,
-                                bookmark_changed: &bookmark_changed,
-                                bookmarked_filter: &bookmarked_filter,
-                            },
-                            hit,
-                            &jumpable,
-                        );
-                    }
+                    result_list.append(results.iter().map(|hit| result_row(hit, &jumpable)));
                     let selected = refresh_selection_index(
                         &results,
                         retained_hit.as_ref(),
@@ -1538,26 +1438,21 @@ pub(super) fn toggle(
                     // that finished scanning, even during a later refresh.
                     result_lease.set(Some((generation, version, mode)));
                     if let Some(index) = selected {
-                        select_result(&list_box, &scrolled, index);
+                        result_list.select(index);
                     }
-                    update_actions(&list_box);
+                    update_actions(&result_list);
 
                     if let Some(initial_resume) = resume {
-                        let scrolled = scrolled.clone();
                         let update_actions = update_actions.clone();
                         let mut awaiting_selection = selected.is_none();
                         let cursor = Rc::new(RefCell::new(Some(initial_resume)));
                         let view = view.clone();
-                        let list_box = list_box.clone();
+                        let result_list = result_list.clone();
                         let hits = hits.clone();
                         let scan_incomplete = scan_incomplete.clone();
                         let status_label = status_label.clone();
                         let search_generation = search_generation.clone();
                         let pending_scan_continue = pending_scan_continue.clone();
-                        let row_bookmark_buttons = row_bookmark_buttons.clone();
-                        let filter_entry = filter_entry.clone();
-                        let bookmark_changed = bookmark_changed.clone();
-                        let bookmarked_filter = bookmarked_filter.clone();
                         let query = query.clone();
                         let pending_scan_continue_idle = pending_scan_continue.clone();
                         let source = gtk::glib::idle_add_local(move || {
@@ -1585,10 +1480,10 @@ pub(super) fn toggle(
                             let already = hits.borrow().len();
                             if already >= CROSS_BLOCK_SEARCH_LIMIT {
                                 scan_incomplete.set(false);
-                                update_actions(&list_box);
+                                update_actions(&result_list);
                                 status_label.set_text(&search_status_for_query(
                                     already,
-                                    list_box.selected_row().map(|row| row.index() as usize),
+                                    result_list.selected_index(),
                                     false,
                                     &query,
                                     mode,
@@ -1607,26 +1502,15 @@ pub(super) fn toggle(
                             ) {
                                 Ok(more) => {
                                     let jumpable = view.jumpable_search_hits(&more.hits);
-                                    for hit in more.hits.iter() {
-                                        append_hit_row(
-                                            &CrossBlockHitRowContext {
-                                                list_box: &list_box,
-                                                view: &view,
-                                                row_bookmark_buttons: &row_bookmark_buttons,
-                                                status_label: &status_label,
-                                                filter_entry: &filter_entry,
-                                                bookmark_changed: &bookmark_changed,
-                                                bookmarked_filter: &bookmarked_filter,
-                                            },
-                                            hit,
-                                            &jumpable,
-                                        );
-                                    }
+                                    result_list.append(
+                                        more.hits.iter().map(|hit| result_row(hit, &jumpable)),
+                                    );
                                     hits.borrow_mut().extend(more.hits.iter().cloned());
                                     let total = hits.borrow().len();
                                     scan_incomplete.set(more.scan_incomplete);
                                     // A user choice made during the scan wins.
-                                    if awaiting_selection && list_box.selected_row().is_some() {
+                                    if awaiting_selection && result_list.selected_index().is_some()
+                                    {
                                         awaiting_selection = false;
                                     }
                                     if awaiting_selection {
@@ -1637,13 +1521,13 @@ pub(super) fn toggle(
                                         );
                                         if let Some(index) = index {
                                             awaiting_selection = false;
-                                            select_result(&list_box, &scrolled, index);
+                                            result_list.select(index);
                                         }
                                     }
-                                    update_actions(&list_box);
+                                    update_actions(&result_list);
                                     status_label.set_text(&overlay_scan_status(
                                         total,
-                                        list_box.selected_row().map(|row| row.index() as usize),
+                                        result_list.selected_index(),
                                         more.scan_incomplete,
                                         || {
                                             view.bookmarked_empty_search_status(
@@ -1689,8 +1573,7 @@ pub(super) fn toggle(
         let rebuild = rebuild.clone();
         let hits = hits.clone();
         let scan_incomplete = scan_incomplete.clone();
-        let row_bookmark_buttons = row_bookmark_buttons.clone();
-        let list_box = list_box.clone();
+        let result_list = result_list.clone();
         let status_label = status_label.clone();
         let filter_entry = filter_entry.clone();
         let retained_hit = retained_hit.clone();
@@ -1698,7 +1581,7 @@ pub(super) fn toggle(
             cancel_refresh_tick(pending_refresh_tick.as_ref());
             let generation = search_generation.get().wrapping_add(1);
             search_generation.set(generation);
-            update_actions(&list_box);
+            update_actions(&result_list);
             if let Some(source) = pending_rebuild.borrow_mut().take() {
                 source.remove();
             }
@@ -1707,16 +1590,13 @@ pub(super) fn toggle(
             }
 
             *retained_hit.borrow_mut() = if preserve_selection {
-                SelectionAnchor::capture(&list_box, &hits.borrow())
+                SelectionAnchor::capture(&result_list, &hits.borrow())
             } else {
                 None
             };
             if let Err(message) = read_metadata().filters(filter_entry.text().as_str()) {
-                while let Some(child) = list_box.first_child() {
-                    list_box.remove(&child);
-                }
+                result_list.clear();
                 hits.borrow_mut().clear();
-                row_bookmark_buttons.borrow_mut().clear();
                 scan_incomplete.set(false);
                 status_label.set_text(message);
                 return;
@@ -1724,11 +1604,8 @@ pub(super) fn toggle(
             if preserve_selection {
                 status_label.set_text(refresh_status());
             } else {
-                while let Some(child) = list_box.first_child() {
-                    list_box.remove(&child);
-                }
+                result_list.clear();
                 hits.borrow_mut().clear();
-                row_bookmark_buttons.borrow_mut().clear();
                 status_label.set_text("Searching blocks…");
             }
 
@@ -1866,7 +1743,7 @@ pub(super) fn toggle(
         let pending_refresh_tick = pending_refresh_tick.clone();
         let search_generation = search_generation.clone();
         let retained_hit = retained_hit.clone();
-        let list_box = list_box.clone();
+        let result_list = result_list.clone();
         let hits = hits.clone();
         let status_label = status_label.clone();
         let filter_entry = filter_entry.clone();
@@ -1882,14 +1759,14 @@ pub(super) fn toggle(
             observed_version.set(view.cross_block_search_version());
             let generation = search_generation.get().wrapping_add(1);
             search_generation.set(generation);
-            update_actions(&list_box);
+            update_actions(&result_list);
             if let Some(source) = pending_rebuild.borrow_mut().take() {
                 source.remove();
             }
             if let Some(source) = pending_scan_continue.borrow_mut().take() {
                 source.remove();
             }
-            *retained_hit.borrow_mut() = SelectionAnchor::capture(&list_box, &hits.borrow());
+            *retained_hit.borrow_mut() = SelectionAnchor::capture(&result_list, &hits.borrow());
             status_label.set_text(refresh_status());
             status_label.announce(
                 refresh_status(),
@@ -1951,7 +1828,7 @@ pub(super) fn toggle(
         bind_metadata_entry(&duration_entry, &filter_entry, DurationFilter::parse),
         bind_metadata_entry(&directory_entry, &filter_entry, DirectoryFilter::parse),
     ];
-    bind_query_navigation(&filter_entry, &list_box, &scrolled, find_input, {
+    bind_query_navigation(&filter_entry, &result_list, find_input, {
         let results_current = results_current.clone();
         let hits = hits.clone();
         let scan_incomplete = scan_incomplete.clone();
@@ -1993,12 +1870,8 @@ pub(super) fn toggle(
         }
     };
     let selected_index = {
-        let list = list_box.downgrade();
-        move || {
-            list.upgrade()?
-                .selected_row()
-                .map(|row| row.index() as usize)
-        }
+        let list = result_list.downgrade();
+        move || list.upgrade()?.selected_index()
     };
     baseline_button.connect_clicked({
         let baseline = baseline.clone();
@@ -2105,7 +1978,7 @@ pub(super) fn toggle(
         let dialog = dialog.downgrade();
         let query = filter_entry.downgrade();
         let view = Rc::downgrade(&view);
-        let list = list_box.downgrade();
+        let list = result_list.downgrade();
         let bindings = shortcuts.map.clone();
         let status = status_label.clone();
         let hits = hits.clone();
@@ -2125,12 +1998,12 @@ pub(super) fn toggle(
             ) else {
                 return;
             };
-            let Some(row) = list.selected_row() else {
+            let Some(index) = list.selected_index() else {
                 return;
             };
             let context = {
                 let hits = hits.borrow();
-                let Some(hit) = hits.get(row.index() as usize) else {
+                let Some(hit) = hits.get(index) else {
                     return;
                 };
                 view.cross_block_match_context(hit)
@@ -2143,7 +2016,7 @@ pub(super) fn toggle(
     });
     let copy_lines = {
         let view = Rc::downgrade(&view);
-        let list_box = list_box.downgrade();
+        let result_list = result_list.downgrade();
         let filter_entry = filter_entry.downgrade();
         let hits = hits.clone();
         let status = status_label.clone();
@@ -2168,10 +2041,11 @@ pub(super) fn toggle(
                 let result = if all {
                     view.cross_block_match_lines(&hits)
                 } else {
-                    let Some(row) = list_box.upgrade().and_then(|list| list.selected_row()) else {
+                    let Some(index) = result_list.upgrade().and_then(|list| list.selected_index())
+                    else {
                         return;
                     };
-                    let Some(hit) = hits.get(row.index() as usize) else {
+                    let Some(hit) = hits.get(index) else {
                         return;
                     };
                     view.cross_block_match_line(hit)
@@ -2279,8 +2153,8 @@ pub(super) fn toggle(
     {
         let jump = jump.clone();
         let apply_jump_outcome = apply_jump_outcome.clone();
-        list_box.connect_row_activated(move |_, row| {
-            apply_jump_outcome(jump(row.index() as usize));
+        result_list.connect_activated(move |index| {
+            apply_jump_outcome(jump(index));
         });
     }
 
@@ -2292,8 +2166,7 @@ pub(super) fn toggle(
     let bookmark_key_latch = Rc::new(RefCell::new(BookmarkKeyLatch::default()));
     {
         let view = view.clone();
-        let list_box = list_box.clone();
-        let scrolled = scrolled.clone();
+        let result_list = result_list.clone();
         let hits = hits.clone();
         let filter_entry = filter_entry.clone();
         let jump = jump.clone();
@@ -2306,7 +2179,6 @@ pub(super) fn toggle(
         let refresh_button = refresh_button.clone();
         let refresh_key_latch = refresh_key_latch.clone();
         let bookmark_key_latch = bookmark_key_latch.clone();
-        let row_bookmark_buttons = row_bookmark_buttons.clone();
         let bookmarked_toggle = bookmarked_toggle.clone();
         let bookmark_changed_callback = bookmark_changed_callback.clone();
         let shortcuts = shortcuts.clone();
@@ -2391,7 +2263,7 @@ pub(super) fn toggle(
                     if let Some(text) = filter_entry.delegate().and_downcast::<gtk::Text>() {
                         text.emit_copy_clipboard();
                     }
-                } else if focus_confirms_result(focus.as_ref(), &filter_entry, &list_box)
+                } else if focus_confirms_result(focus.as_ref(), &filter_entry, &result_list)
                     || copy_button.has_focus()
                 {
                     if copy_button.is_sensitive() {
@@ -2415,19 +2287,15 @@ pub(super) fn toggle(
                     return gtk::glib::Propagation::Stop;
                 }
                 BookmarkKeyPress::Toggle => {
-                    let selected_id = list_box.selected_row().and_then(|row| {
-                        hits.borrow()
-                            .get(row.index() as usize)
-                            .map(|hit| hit.block_id)
-                    });
+                    let selected_id = result_list
+                        .selected_index()
+                        .and_then(|index| hits.borrow().get(index).map(|hit| hit.block_id));
                     if let Some(record_id) = selected_id {
                         let authoritative = match view.toggle_record_bookmark(record_id) {
                             Some(authoritative) => {
-                                for (id, button) in row_bookmark_buttons.borrow().iter() {
-                                    if *id == record_id {
-                                        sync_bookmark_button(button, authoritative);
-                                    }
-                                }
+                                result_list.for_bookmarks(record_id, |button| {
+                                    sync_bookmark_button(button, authoritative);
+                                });
                                 Some(authoritative)
                             }
                             None => {
@@ -2498,12 +2366,11 @@ pub(super) fn toggle(
                 return forward_opening_key(controller).into();
             }
             let confirmation_focused =
-                focus_confirms_result(focus.as_ref(), &filter_entry, &list_box);
+                focus_confirms_result(focus.as_ref(), &filter_entry, &result_list);
             match enter_key_route(key, confirmation_focused) {
                 EnterKeyRoute::Propagate => return gtk::glib::Propagation::Proceed,
                 EnterKeyRoute::ConfirmResult => {
-                    if let Some(row) = list_box.selected_row() {
-                        let index = row.index() as usize;
+                    if let Some(index) = result_list.selected_index() {
                         let outcome = jump(index);
                         if should_step(outcome, state.contains(ModifierType::SHIFT_MASK)) {
                             if let Some(next) = selection_index(
@@ -2511,7 +2378,7 @@ pub(super) fn toggle(
                                 hits.borrow().len(),
                                 SelectionMove::Next,
                             ) {
-                                select_result(&list_box, &scrolled, next);
+                                result_list.select(next);
                             }
                             filter_entry.grab_focus();
                         } else {
@@ -2543,9 +2410,9 @@ pub(super) fn toggle(
                     None => return gtk::glib::Propagation::Proceed,
                 },
             };
-            let current = list_box.selected_row().map(|row| row.index() as usize);
+            let current = result_list.selected_index();
             if let Some(next) = selection_index(current, hits.borrow().len(), movement) {
-                select_result(&list_box, &scrolled, next);
+                result_list.select(next);
             }
             gtk::glib::Propagation::Stop
         });
@@ -2797,6 +2664,29 @@ mod tests {
         );
     }
 
+    fn selected_row(view: &relm4::gtk::Widget) -> Option<relm4::gtk::Widget> {
+        use relm4::gtk::{prelude::*, StateFlags};
+        let mut next = view.first_child();
+        while let Some(row) = next {
+            if row.state_flags().contains(StateFlags::SELECTED) {
+                return Some(row);
+            }
+            next = row.next_sibling();
+        }
+        None
+    }
+
+    fn sample_match(index: u64) -> super::ResultRow {
+        super::ResultRow {
+            block_id: index,
+            title: format!("编译 error {index}"),
+            subtitle: "out L1".into(),
+            badge: None,
+            tooltip: None,
+            activatable: true,
+        }
+    }
+
     #[test]
     #[ignore = "requires DISPLAY"]
     fn enter_focus_classifier_allows_query_and_row_but_not_nested_or_header_controls() {
@@ -2804,11 +2694,17 @@ mod tests {
 
         relm4::gtk::init().expect("GTK display");
         let query = relm4::gtk::SearchEntry::new();
-        let results = relm4::gtk::ListBox::new();
-        let row = relm4::gtk::ListBoxRow::new();
-        let bookmark = relm4::gtk::ToggleButton::new();
-        row.set_child(Some(&bookmark));
-        results.append(&row);
+        let results = super::ResultList::new(|_, _| {}, |_, _, _| {});
+        results.append([sample_match(0)]);
+        let window = relm4::gtk::Window::builder()
+            .child(results.widget())
+            .build();
+        window.present();
+        let row = results.widget().first_child().expect("bound result");
+        let mut bookmark = None;
+        results.for_bookmarks(0, |button| bookmark = Some(button.clone()));
+        let bookmark = bookmark.expect("bound bookmark");
+        assert!(bookmark.is_ancestor(&row));
         let close = relm4::gtk::Button::from_icon_name("window-close-symbolic");
         let query_delegate = query.first_child().expect("SearchEntry text delegate");
 
@@ -2838,6 +2734,7 @@ mod tests {
             &results
         ));
         assert!(!focus_confirms_result(None, &query, &results));
+        window.close();
     }
 
     #[test]
@@ -2876,12 +2773,11 @@ mod tests {
             }
             None
         }
-        fn selected_result(widget: &gtk::Widget) -> Option<gtk::ListBoxRow> {
-            find(widget, &|w| {
-                w.is::<gtk::ListBox>() && w.has_css_class("boxed-list")
-            })
-            .and_downcast::<gtk::ListBox>()?
-            .selected_row()
+        fn selected_result(widget: &gtk::Widget) -> Option<gtk::Widget> {
+            let view = find(widget, &|w| {
+                w.is::<gtk::GridView>() && w.has_css_class("search-result-list")
+            })?;
+            selected_row(&view)
         }
 
         crate::child_env::capture_inherited_environment().unwrap();
@@ -3312,9 +3208,12 @@ mod tests {
         selected_result(dialog.upcast_ref())
             .unwrap()
             .parent()
-            .and_downcast::<gtk::ListBox>()
+            .and_downcast::<gtk::GridView>()
             .unwrap()
-            .unselect_all();
+            .model()
+            .and_downcast::<gtk::SingleSelection>()
+            .unwrap()
+            .set_selected(gtk::INVALID_LIST_POSITION);
         assert!(!copy.is_sensitive() && copy_matches.is_sensitive());
         assert!(!compare.is_sensitive() && !pin.is_sensitive());
         assert!(export.is_sensitive());
@@ -3696,12 +3595,11 @@ mod tests {
 
         relm4::adw::init().unwrap();
         let query = super::search_entry();
-        let list = gtk::ListBox::new();
-        list.add_css_class("boxed-list");
-        list.set_margin_bottom(12);
+        let list = super::ResultList::new(|_, _| {}, |_, _, _| {});
+        list.widget().set_margin_bottom(12);
         let scroll = gtk::ScrolledWindow::builder()
             .vexpand(true)
-            .child(&list)
+            .child(list.widget())
             .build();
         let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -3721,14 +3619,14 @@ mod tests {
         let input = crate::find_input::FindInput::default();
         input.bind(&query);
         let ready = Rc::new(Cell::new(None));
-        let keys = super::bind_query_navigation(&query, &list, &scroll, input, {
+        let keys = super::bind_query_navigation(&query, &list, input, {
             let ready = ready.clone();
             move || ready.get()
         });
         let activated = Rc::new(Cell::new(false));
-        list.connect_row_activated({
+        list.connect_activated({
             let activated = activated.clone();
-            move |_, _| activated.set(true)
+            move |_| activated.set(true)
         });
         window.present();
         assert!(query.grab_focus());
@@ -3776,17 +3674,19 @@ mod tests {
         query.set_position(2);
         let press =
             |key: Key, mods: Mods| keys.emit_by_name::<bool>("key-pressed", &[&key, &0u32, &mods]);
-        let selected = || list.selected_row().map(|row| row.index());
+        let selected = || list.selected_index();
         let visible = |index| {
             let until = Instant::now() + Duration::from_secs(3);
             loop {
-                let row = list.selected_row().unwrap();
-                assert_eq!(row.index(), index);
-                if row.compute_bounds(&scroll).is_some_and(|bounds| {
-                    bounds.height() > 0.0
-                        && bounds.y() >= -0.5
-                        && bounds.y() + bounds.height() <= scroll.height() as f32 + 0.5
-                }) {
+                assert_eq!(selected(), Some(index));
+                if selected_row(list.widget().upcast_ref())
+                    .and_then(|row| row.compute_bounds(&scroll))
+                    .is_some_and(|bounds| {
+                        bounds.height() > 0.0
+                            && bounds.y() >= -0.5
+                            && bounds.y() + bounds.height() <= scroll.height() as f32 + 0.5
+                    })
+                {
                     break;
                 }
                 assert!(Instant::now() < until, "row {index} should be visible");
@@ -3802,24 +3702,16 @@ mod tests {
         ready.set(Some(0));
         assert!(press(Key::F3, Mods::empty()));
         assert_eq!(selected(), None);
-        for index in 0..40 {
-            list.append(
-                &relm4::adw::ActionRow::builder()
-                    .title(format!("编译 error {index}"))
-                    .subtitle("out L1")
-                    .activatable(true)
-                    .build(),
-            );
-        }
-        list.select_row(list.row_at_index(0).as_ref());
+        list.append((0..500).map(sample_match));
+        list.select(0);
         ready.set(None); // old rows visible during refresh
         assert!(press(Key::F3, Mods::SHIFT_MASK));
         assert!(press(Key::End, Mods::CONTROL_MASK));
         assert_eq!(selected(), Some(0));
-        ready.set(Some(40));
+        ready.set(Some(500));
         // A key can arrive before the new rows have their first allocation.
         assert!(press(Key::F3, Mods::SHIFT_MASK));
-        visible(39);
+        visible(499);
         assert!(scroll.vadjustment().value() > 0.0);
         assert!(press(Key::F3, Mods::LOCK_MASK));
         visible(0);
@@ -3833,7 +3725,7 @@ mod tests {
         }
         assert_eq!(selected(), Some(1));
         assert!(press(Key::End, Mods::CONTROL_MASK));
-        visible(39);
+        visible(499);
         assert!(press(Key::KP_Home, Mods::CONTROL_MASK | Mods::LOCK_MASK));
         visible(0);
         assert!(press(Key::F3, Mods::empty()));
@@ -3858,7 +3750,7 @@ mod tests {
         visible(0);
         query.set_text("");
         assert!(press(Key::KP_End, Mods::empty()));
-        assert_eq!(selected(), Some(39));
+        assert_eq!(selected(), Some(499));
         assert!(press(Key::Home, Mods::empty()));
         assert_eq!(selected(), Some(0));
         assert!(!activated.get());
