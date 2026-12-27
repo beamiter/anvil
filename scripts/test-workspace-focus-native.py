@@ -38,6 +38,7 @@ def run_card_selection(binary, root, mode):
         '    cmd = input(prompt)\n'
         '    folder = ("Beam%20Project", "beam%20Project")[i - 1]\n'
         "    print(f'\\x1b]133;C;id=probe-{i};cmdline_url={cmd};cwd_url=%2Fwork%2F{folder}%2Fsrc\\x07{loc}: result-{i}')\n"
+        "    print('probe details', 'extra context', sep='\\n')\n"
         "    print(f'\\x1b]133;D;0;id=probe-{i}\\x07', end='')\n"
         "Path(__file__).with_name('receipt').write_text(input(prompt))\n"
         'input()\n'
@@ -52,7 +53,8 @@ def run_card_selection(binary, root, mode):
     config.chmod(0o600)
     with application(binary, config, native_environment(root), root / 'anvil.log', restore=False) as process:
         pid = process.pid
-        xdotool('windowsize', '--sync', window_for(pid), '1200', '720')
+        main_window = window_for(pid)
+        xdotool('windowsize', '--sync', main_window, '1200', '720')
 
         one = 'Review selected block'
         two = 'Review 2 selected blocks'
@@ -71,11 +73,11 @@ def run_card_selection(binary, root, mode):
                 for node in application_nodes(pid)))
 
         if mode == 'block':
-            def can_copy(name):
-                return any(node.get_role() == Atspi.Role.PUSH_BUTTON and node.get_name() == name
-                           and node.get_state_set().contains(Atspi.StateType.SHOWING)
-                           and node.get_state_set().contains(Atspi.StateType.SENSITIVE)
-                           for node in application_nodes(pid))
+            def enabled_button(name):
+                return next((node for node in application_nodes(pid)
+                             if node.get_role() == Atspi.Role.PUSH_BUTTON and node.get_name() == name
+                             and node.get_state_set().contains(Atspi.StateType.SHOWING)
+                             and node.get_state_set().contains(Atspi.StateType.SENSITIVE)), None)
 
             def clipboard_bytes():
                 return subprocess.run(['xclip', '-selection', 'clipboard', '-o'],
@@ -85,7 +87,7 @@ def run_card_selection(binary, root, mode):
             # lines, but only one destination when copying source positions.
             xdotool('key', '--clearmodifiers', 'ctrl+shift+g')
             xdotool('type', '--clearmodifiers', 'result-')
-            wait_for('complete results for both cards', lambda: can_copy('Copy matches'))
+            wait_for('complete results for both cards', lambda: enabled_button('Copy matches'))
             xdotool('key', '--clearmodifiers', 'alt+m')
             wait_for('all matching lines in session order',
                      lambda: clipboard_bytes() == b'src/probe.cs(8,3): result-1\nsrc/probe.cs:8:3: result-2')
@@ -93,18 +95,46 @@ def run_card_selection(binary, root, mode):
             # decoded space is literal and the text query stays intact.
             xdotool('key', '--clearmodifiers', 'alt+p')
             xdotool('type', '--clearmodifiers', 'Beam Project')
-            wait_for('one project is ready to copy', lambda: can_copy('Copy matches') and any(
+            wait_for('one project is ready to copy', lambda: enabled_button('Copy matches') and any(
                 node.get_name() == 'Folder' and node.get_state_set().contains(Atspi.StateType.FOCUSED)
                 and node.get_text_iface() is not None and accessible_text(node) == 'Beam Project'
                 for node in application_nodes(pid)))
             xdotool('key', '--clearmodifiers', 'Return', 'alt+m')
             wait_for('only the matching project reaches the clipboard',
                      lambda: clipboard_bytes() == b'src/probe.cs(8,3): result-1')
+            # Two matching lines from one block. The reviewed JSON must
+            # include its nonmatching context, never the other project's run.
+            xdotool('key', '--clearmodifiers', 'ctrl+a')
+            xdotool('type', '--clearmodifiers', 'probe')
+            wait_for('two matches in the filtered block', lambda: enabled_button('Export results') and any(
+                node.get_role() == Atspi.Role.STATUS_BAR and node.get_name() == '1 of 2 matches'
+                for node in application_nodes(pid)))
+            xdotool('key', '--clearmodifiers', 'alt+e')
+            prepare = wait_for('review search results', lambda: enabled_button('Prepare redacted/original preview'))
+            assert prepare.do_action(0)
+            copy = wait_for('complete redacted preview', lambda: enabled_button('Copy redacted export'))
+            assert copy.do_action(0)
+            raw = wait_for('redacted JSON clipboard', lambda: (data := clipboard_bytes()).startswith(b'{') and data)
+            report = json.loads(raw)
+            assert report['export_metadata']['selection'] == {
+                'kind': 'search_results', 'displayed_rows': 2, 'unique_blocks': 1, 'at_limit': False,
+            }
+            assert report['export_metadata']['privacy'] == 'redacted'
+            assert [record['cmd'] for record in report['records']] == ['first']
+            assert 'extra context' in report['records'][0]['output']
+            assert b'Beam Project' not in raw and b'result-2' not in raw
+            assert enabled_button('Cancel (write nothing)').do_action(0)
+            wait_for('review closed', lambda: not enabled_button('Copy redacted export'))
+            # In bare Xvfb no window manager reactivates the parent window.
+            xdotool('windowfocus', '--sync', main_window)
+            wait_for('search still open after review', lambda: enabled_button('Export results'))
+            assert not list(root.rglob('session-*.json'))
+            print('Anvil reviewed two search hits as one redacted block with context and wrote no file.')
             xdotool('key', '--clearmodifiers', 'Escape')
             wait_for('closing block search restores the prompt', lambda: shared_screen(pid))
 
             xdotool('key', '--clearmodifiers', 'ctrl+shift+space')
-            wait_for('Quick Select has source locations', lambda: can_copy('Copy locations'))
+            wait_for('Quick Select has source locations', lambda: enabled_button('Copy locations'))
             xdotool('key', '--clearmodifiers', 'alt+l')
             wait_for('normalized locations collapse both diagnostics and return focus',
                      lambda: clipboard_bytes() == b'src/probe.cs:8:3' and shared_screen(pid))
