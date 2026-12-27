@@ -1,6 +1,5 @@
 //! Quick Select works on a frozen, local snapshot. No query or candidate is
 //! a command, an OSC 8 target, a path to resolve, or a request to a provider.
-use jterm_core::quick_select::WildcardPattern;
 pub(crate) use jterm_core::quick_select::MAX_BYTES;
 #[cfg(test)]
 use jterm_core::quick_select::{grep_location, MAX_ITEMS, MAX_VALUE};
@@ -8,9 +7,9 @@ use jterm_core::quick_select::{
     local_root, matches_location, position, windows_path, Candidate, FileReference, GridLine,
     PositionGroup, PositionRange, Scanner, URL_SCHEMES,
 };
+use jterm_core::quick_select::{path_components, unique_lines, WildcardPattern};
 use std::{
     cell::OnceCell,
-    collections::HashSet,
     net::{IpAddr, Ipv6Addr, SocketAddrV6},
     sync::Arc,
 };
@@ -79,6 +78,10 @@ impl Item {
 
     fn local_path(&self) -> Option<&str> {
         Some(&self.value[..self.value.len() - self.local()?.suffix])
+    }
+
+    fn file_name(&self) -> Option<&str> {
+        Some(path_components(self.local_path()?)?.name)
     }
 
     fn local_path_key(&self) -> Option<&str> {
@@ -773,6 +776,10 @@ impl QuickSelect {
         self.results().any(|(_, item)| item.local().is_some())
     }
 
+    pub fn has_file_names(&self) -> bool {
+        self.results().any(|(_, item)| item.file_name().is_some())
+    }
+
     pub fn has_locations(&self) -> bool {
         self.results()
             .any(|(_, item)| item.local_location().is_some())
@@ -800,6 +807,10 @@ impl QuickSelect {
         self.copy_distinct(Item::local_path)
     }
 
+    pub fn copy_file_names(&self) -> Option<String> {
+        self.copy_distinct(Item::file_name)
+    }
+
     /// Normalize first, so equivalent anchors and compiler diagnostics
     /// share one row without collapsing different positions in the file.
     pub fn copy_locations(&self) -> Option<String> {
@@ -812,13 +823,7 @@ impl QuickSelect {
     }
 
     fn copy_distinct(&self, extract: fn(&Item) -> Option<&str>) -> Option<String> {
-        let mut seen = HashSet::new();
-        let values: Vec<_> = self
-            .results()
-            .filter_map(|(_, item)| extract(item))
-            .filter(|value| seen.insert(*value))
-            .collect();
-        (!values.is_empty()).then(|| values.join("\n"))
+        unique_lines(self.results().filter_map(|(_, item)| extract(item)))
     }
 
     /// Only original, visible values belong in the JSON array. Do not
@@ -3131,5 +3136,31 @@ mod tests {
         assert_eq!(picker.results().next().unwrap().1.hint(0), "Alt+1  ·  Path");
         picker.mark_limited();
         assert_eq!(picker.status(), "10 of 128 · Limited snapshot");
+    }
+
+    #[test]
+    fn file_names_are_distinct_after_stripping_only_valid_positions() {
+        let mut picker = QuickSelect::new();
+        assert!(!picker.has_file_names());
+        assert_eq!(picker.copy_file_names(), None);
+        picker.scan("src/İtem.RS:7:4 other/İtem.RS#L9 src/İtem.rs:2 README.md#L7");
+        picker.scan(r#"Program.cs(8,3): error "D:\My Files\主 程序.cs(21)" C:/src/Program.cs:8"#);
+        picker.scan(r#"\\host\share\sub\one.rs:2 //host/share/one.rs:9 C:\src/mixed.rs:3"#);
+        picker
+            .scan("https://site/name.rs#L4 file:///src/skip.rs ./file.rs:0 ./notes:todo ./folder/");
+        let original = picker.copy_all();
+        assert!(picker.has_file_names());
+        assert_eq!(
+            picker.copy_file_names().as_deref(),
+            Some("İtem.RS\nİtem.rs\nREADME.md\nProgram.cs\n主 程序.cs\none.rs\nmixed.rs\nfile.rs:0\nnotes:todo")
+        );
+        assert_eq!(picker.copy_all(), original);
+        for query in ["type:url", "line:7-", "no-such-directory", "-type:typo"] {
+            picker.filter(query);
+            assert!(!picker.has_file_names(), "{query}");
+            assert_eq!(picker.copy_file_names(), None, "{query}");
+        }
+        picker.filter("line:9");
+        assert_eq!(picker.copy_file_names().as_deref(), Some("İtem.RS\none.rs"));
     }
 }
