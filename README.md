@@ -177,6 +177,11 @@ jwm-remote terminal serve --apps anvil --allow-lan
 搜索框中选中的文字。命中行不做脱敏，分享前请检查。搜索尚未完成、命中行可能不完整
 或超过 64 KiB 时，剪贴板保持不变。
 
+点 **Context** 或按未改绑的 `Alt+K`，可查看命中行及其前后各两行。它只显示同一条命令或
+同一段输出中保留的完整行，用粗体标出命中行。窗口打开后内容固定，`Esc` 返回原搜索。
+点 **Copy context** 或按未改绑的 `Alt+C` 可复制显示的原文，含空行，不带行号。
+上下文不脱敏，合计最多 64 KiB。邻行过长或含不安全的控制字符时，可单独尝试 **Copy match**。
+
 如果一次构建的报错就占满了 500 行，按 `Alt+I` 开启 **One per block**，
 每个块只显示首条命中行。范围为 **All** 时先查命令，再查输出。
 按 `Alt+N` 开启 **Newest first**，从最近的块开始查找，块内行序保持不变。
@@ -849,6 +854,14 @@ the current results, up to 500. Each row contributes one full line, even
 when it contains several matches. Identical rows keep their places in the
 list. The combined text, including line separators, must fit in 64 KiB.
 If any line fails the checks above, the clipboard stays unchanged.
+
+Choose **Context** or press `Alt+K` if unassigned to review the matching
+line in bold with up to two complete lines on either side. The view stays
+within one command or one output and does not change as new output arrives.
+**Copy context** or an unassigned `Alt+C` copies the displayed text including
+blank lines, without line numbers or redaction. Press `Esc` to return to
+the search. If adjacent lines contain unsafe controls or the excerpt exceeds
+64 KiB, try **Copy match** for just the matching line.
 
 Choose **Export results** or press `Alt+E` if unassigned to review the
 blocks behind the displayed rows. This also works when browsing with an

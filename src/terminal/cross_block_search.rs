@@ -23,6 +23,9 @@ use crate::find_input::FindInput;
 
 use super::record_snapshot;
 
+#[path = "match_context.rs"]
+mod match_context;
+
 const CROSS_BLOCK_SEARCH_DEBOUNCE: Duration = Duration::from_millis(150);
 const CROSS_BLOCK_SEARCH_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 const CROSS_BLOCK_SEARCH_QUERY_LIMIT_BYTES: usize = 8 * 1024;
@@ -1061,32 +1064,57 @@ impl OpeningQuery {
             let changed = selection.clone();
             text.connect_changed(move |_| changed.set(None));
             let focus = selection.clone();
-            text.connect_has_focus_notify(move |_| focus.set(None));
+            text.connect_has_focus_notify(move |text| {
+                if !text.is_focus() {
+                    focus.set(None);
+                }
+            });
             let mapped = selection.clone();
-            text.connect_map(move |text| Self::restore(text, mapped.take()));
+            text.connect_map(move |text| {
+                Self::restore(text, mapped.get());
+                // The native sheet can grab focus again after mapping. Keep
+                // the last opening caret through that grab only. A real edit,
+                // focus move or mapped key invalidates the pending restore.
+                let mapped = mapped.clone();
+                let weak = text.downgrade();
+                gtk::glib::idle_add_local_once(move || {
+                    if let Some(text) = weak.upgrade() {
+                        Self::restore(&text, mapped.take());
+                    }
+                });
+            });
         }
         Self { editor, selection }
     }
 
     fn restore(text: &gtk::Text, selection: Option<(i32, i32)>) {
         if let Some((anchor, caret)) = selection {
-            if text.is_focus() && text.position() == anchor && text.selection_bound() == anchor {
+            if !text.is_focus() {
+                return;
+            }
+            // The late grab can still be selecting all or it may already
+            // have lost PRIMARY, collapsing that selection to byte zero.
+            if anchor == caret
+                && text.selection_bound() == 0
+                && (text.position() == 0 || text.position() == i32::from(text.text_length()))
+            {
+                text.set_position(caret);
+            } else if text.position() == anchor && text.selection_bound() == anchor {
                 text.select_region(anchor, caret);
             }
         }
     }
 
     fn opening_query_key(&self, forward: impl FnOnce() -> bool) -> bool {
-        let Some(text) = self
-            .editor
-            .as_ref()
-            .filter(|t| !t.is_mapped() && t.is_focus())
-        else {
+        let Some(text) = self.editor.as_ref().filter(|t| t.is_focus()) else {
             return forward();
         };
         Self::restore(text, self.selection.take());
+        if text.is_mapped() {
+            return forward();
+        }
         let handled = forward();
-        if handled && text.selection_bounds().is_some() {
+        if handled {
             self.selection
                 .set(Some((text.selection_bound(), text.position())));
         }
@@ -1351,6 +1379,14 @@ pub(super) fn toggle(
     let status_label = gtk::Label::new(Some(idle_status()));
     status_label.add_css_class("dim-label");
     status_label.set_accessible_role(gtk::AccessibleRole::Status);
+    // GTK 4.14 stops deriving the accessible name from the text after
+    // changing a label's role to Status. Keep visible and spoken counts equal.
+    let sync_status = |label: &gtk::Label| {
+        label.update_property(&[gtk::accessible::Property::Label(label.text().as_str())]);
+    };
+    sync_status(&status_label);
+    status_label.connect_label_notify(sync_status);
+
     status_label.set_xalign(0.0);
     status_label.set_wrap(true);
     status_label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
@@ -1411,6 +1447,12 @@ pub(super) fn toggle(
     let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     spacer.set_hexpand(true);
     result_controls.append(&spacer);
+    let context_button = result_action(
+        "Context",
+        "Review the full matching line and up to two lines on either side in this command or output (Alt+K if unassigned).",
+        Some("Alt+K"),
+    );
+    result_controls.append(&context_button);
     let copy_button = result_action(
         "Copy match",
         "Copy the full matching line, including text outside the preview (up to 64 KiB). Ctrl+Shift+C when assigned to Copy and no query text is selected.",
@@ -1496,6 +1538,7 @@ pub(super) fn toggle(
         let results_current = results_current.clone();
         let scan_incomplete = scan_incomplete.clone();
         let filter_entry = filter_entry.clone();
+        let context_button = context_button.clone();
         let copy_button = copy_button.clone();
         let copy_matches_button = copy_matches_button.clone();
         let export_button = export_button.clone();
@@ -1509,6 +1552,7 @@ pub(super) fn toggle(
             baseline_button.set_sensitive(selected || baseline.get().is_some());
             compare_button.set_sensitive(selected);
             let text_matches = ready && !filter_entry.text().is_empty();
+            context_button.set_sensitive(selected && text_matches);
             copy_button.set_sensitive(selected && text_matches);
             copy_matches_button.set_sensitive(text_matches);
             export_button.set_sensitive(ready);
@@ -2200,6 +2244,17 @@ pub(super) fn toggle(
                     query.grab_focus();
                 }
                 set_announced_status(&status, message);
+            } else if restore_query {
+                let review = dialog.root().and_then(|host| {
+                    if let Some(window) = host.downcast_ref::<adw::ApplicationWindow>() {
+                        window.visible_dialog()
+                    } else {
+                        host.downcast_ref::<adw::Window>()?.visible_dialog()
+                    }
+                });
+                if let Some(review) = review.filter(|review| *review != dialog) {
+                    match_context::restore_query_on_close(&dialog, &query, &review);
+                }
             }
         }
     });
@@ -2220,6 +2275,46 @@ pub(super) fn toggle(
             let selection = export_selection(&hits.borrow(), mode);
             if let Err(message) = selection.and_then(&on_export) {
                 set_announced_status(&status, message);
+            }
+        }
+    });
+    context_button.connect_clicked({
+        let dialog = dialog.downgrade();
+        let query = filter_entry.downgrade();
+        let view = Rc::downgrade(&view);
+        let list = list_box.downgrade();
+        let bindings = shortcuts.map.clone();
+        let status = status_label.clone();
+        let hits = hits.clone();
+        let action_ready = action_ready.clone();
+        move |button| {
+            if !action_ready(
+                button,
+                "Wait for the search to finish before reviewing context.",
+            ) {
+                return;
+            }
+            let (Some(dialog), Some(query), Some(view), Some(list)) = (
+                dialog.upgrade(),
+                query.upgrade(),
+                view.upgrade(),
+                list.upgrade(),
+            ) else {
+                return;
+            };
+            let Some(row) = list.selected_row() else {
+                return;
+            };
+            let context = {
+                let hits = hits.borrow();
+                let Some(hit) = hits.get(row.index() as usize) else {
+                    return;
+                };
+                view.cross_block_match_context(hit)
+            };
+            match context {
+                Ok(context) => match_context::present(&dialog, &query, context, bindings.clone()),
+                Err(message) => set_announced_status(&status, message),
             }
         }
     });
@@ -2433,6 +2528,7 @@ pub(super) fn toggle(
                 }
             }
             for (letter, button) in [
+                (Key::k, &context_button),
                 (Key::m, &copy_matches_button),
                 (Key::e, &export_button),
                 (Key::r, &compare_button),
@@ -3724,6 +3820,7 @@ mod tests {
                 editor.text() == "ech" && selected_result(fast.upcast_ref()).is_some()
             });
             assert_eq!(editor.selection_bounds(), None);
+            assert_eq!(editor.position(), 3);
             send("o");
             wait("typing continues after mapping", || editor.text() == "echo");
             fast.force_close();

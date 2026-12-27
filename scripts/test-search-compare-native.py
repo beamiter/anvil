@@ -77,9 +77,15 @@ input()
         def key(*keys):
             xdotool('key', '--clearmodifiers', *keys)
 
+        def status_value(node):
+            # GTK 4.14 exposes a Status label through Atspi.Text, with
+            # an empty accessible name. Newer versions also supply a name.
+            return accessible_text(node) or node.get_name()
+
         def shown(role, name):
             return next((node for node in application_nodes(pid)
-                         if node.get_role() == role and node.get_name() == name
+                         if node.get_role() == role
+                         and (status_value(node) if role == Atspi.Role.STATUS_BAR else node.get_name()) == name
                          and node.get_state_set().contains(Atspi.StateType.SHOWING)), None)
 
         def clipboard(selection='clipboard'):
@@ -124,6 +130,31 @@ input()
                 assert accessible_text(entry) == 'result-'
                 assert query_cursor() == cursor, (cursor, query_cursor())
                 check_primary(primary)
+
+        def review_context(value, primary=None):
+            nonlocal entry
+
+            def copy_context():
+                button = shown(Atspi.Role.PUSH_BUTTON, 'Copy context')
+                if button and button.get_state_set().contains(Atspi.StateType.SENSITIVE):
+                    return button
+
+            cursor = query_cursor()
+            key('alt+k')
+            wait_for('matching line and neighbors', copy_context)
+            if primary is not None:
+                for width, height in sizes:
+                    resize(window, copy_context, width, height)
+                    check_primary(primary)
+            key('alt+c')
+            expected = f'context\nresult-{value}\nmiddle\n++ extra\\path-{value}'.encode()
+            wait_for(f'context for {value}', lambda: clipboard() == expected)
+            key('Escape')
+            entry = wait_for('query restored after reviewing context', focused_query)
+            assert query_cursor() == cursor, (cursor, query_cursor())
+            if primary is not None:
+                check_primary(primary)
+            assert not receipt.exists()
 
         def check_copies(previous, current):
             # The middle addition starts with "+++" in the report. Keep
@@ -175,17 +206,18 @@ input()
             key('alt+p', 'ctrl+a')
             xdotool('type', '--clearmodifiers', folder)
             key('Return')
-            wait_for(f'one result in {folder}', lambda: status.get_name() == '1 of 1 match')
+            wait_for(f'one result in {folder}', lambda: status_value(status) == '1 of 1 match')
 
         # Skip the intervening run in a different case-sensitive folder.
         key('ctrl+End')
-        wait_for('latest hit', lambda: status.get_name() == '5 of 5 matches')
+        wait_for('latest hit', lambda: status_value(status) == '5 of 5 matches')
         assert query_cursor() == (len('result-'), []), query_cursor()
+        review_context('current')
         compare('nearest', 'current')
         key('alt+b')
         baseline = wait_for('pinned current run', lambda: shown(Atspi.Role.PUSH_BUTTON, 'Clear baseline'))
         key('alt+r')
-        wait_for('self comparison rejected', lambda: 'two different blocks' in status.get_name())
+        wait_for('self comparison rejected', lambda: 'two different blocks' in status_value(status))
 
         # The baseline is newer, has a different command and disappears
         # from the filtered list. The report must still show it second.
@@ -194,7 +226,7 @@ input()
         key('alt+b')
         wait_for('baseline cleared', lambda: baseline.get_name() == 'Set baseline')
         key('alt+r')
-        wait_for('no earlier run', lambda: 'No earlier retained run' in status.get_name())
+        wait_for('no earlier run', lambda: 'No earlier retained run' in status_value(status))
         # Reverse the roles. The baseline is now the earlier run.
         key('alt+b')
         wait_for('pinned older run', lambda: baseline.get_name() == 'Clear baseline')
@@ -229,6 +261,7 @@ input()
             wait_for('selected query prefix', lambda: query_cursor() == partial)
             check_primary(b'res')
             resize_query(b'res')
+            review_context('wrong-folder', b'res')
             key('ctrl+c')
             wait_for('query selection after resize', lambda: clipboard() == b'res')
             compare('manual', 'wrong-folder', resize_primary=b'res')

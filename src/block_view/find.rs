@@ -974,6 +974,7 @@ fn cross_block_match_count(regex: &regex::Regex, line: &str, whole_word: bool) -
 
 #[path = "cross_block_lines.rs"]
 mod copied_lines;
+pub(crate) use copied_lines::MatchContext;
 use copied_lines::{matching_lines_text, MatchedLine};
 #[cfg(test)]
 use copied_lines::{MATCH_CHANGED, MATCH_COPY_LIMIT};
@@ -3270,6 +3271,13 @@ impl TermView {
         hits: &[CrossBlockHit],
     ) -> Result<String, &'static str> {
         matching_lines_text(&self.render_backend.records(), hits)
+    }
+
+    pub(crate) fn cross_block_match_context(
+        &self,
+        hit: &CrossBlockHit,
+    ) -> Result<MatchContext, &'static str> {
+        copied_lines::match_context(&self.render_backend.records(), hit)
     }
 
     /// Snapshot-view payload for one metadata record, `None` when the record
@@ -7404,6 +7412,18 @@ mod tests {
             let hits = copy_hits_from(records.iter());
             assert_eq!(hits.len(), 4);
             assert_ne!(hits[1].line_text, full_line);
+            let context = |hit| super::copied_lines::match_context(&records, hit);
+            let command = context(&hits[0]).unwrap();
+            assert!(!command.is_output);
+            assert_eq!(command.text, "needle");
+            let output = context(&hits[1]).unwrap();
+            assert!(output.is_output);
+            assert_eq!(output.text, format!("ignored\n{full_line}\nneedle"));
+            assert_eq!(
+                (output.first_line, output.selected_line, output.last_line),
+                (1, 2, 3)
+            );
+
             assert_eq!(
                 matching_lines_text(&records, &hits).unwrap(),
                 format!("needle\n{full_line}\nneedle\nneedle last")
@@ -7412,11 +7432,16 @@ mod tests {
             let mut browse = hits.clone();
             browse[3].matched_line = None;
             assert!(matching_lines_text(&records, &browse).is_err());
+            assert!(context(&browse[3]).is_err());
             hits
         };
         // The first three matches are still available, but the full copy
         // cannot quietly omit the evicted snapshot or reuse its preview.
         store.borrow_mut().remove_snapshot(2);
+        assert_eq!(
+            super::copied_lines::match_context(&BackendRecords::Metadata(store.borrow()), &hits[3]),
+            Err(super::MATCH_CHANGED)
+        );
         let copy = |rows: &[super::CrossBlockHit]| {
             matching_lines_text(&BackendRecords::Metadata(store.borrow()), rows)
         };

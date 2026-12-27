@@ -88,11 +88,7 @@ impl MatchedLine {
         if line.is_empty() {
             return Err("The matching line is empty.");
         }
-        if line.chars().any(|ch| {
-            ch != '\t'
-                && (ch.is_control()
-                    || jterm_core::review_input::is_terminal_visual_spoofing_character(ch))
-        }) {
+        if unsafe_line(line) {
             return Err("Cannot copy a line containing unsafe control characters.");
         }
         Ok(line)
@@ -135,4 +131,187 @@ pub(super) fn matching_lines_text(
         text.push_str(line);
     }
     Ok(text)
+}
+
+/// A small, immutable excerpt for reviewing a result while the terminal
+/// continues. It contains only complete lines of one command or one output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MatchContext {
+    pub(crate) text: String,
+    pub(crate) first_line: usize,
+    pub(crate) selected_line: usize,
+    pub(crate) last_line: usize,
+    pub(crate) is_output: bool,
+    pub(crate) omitted_edges: bool,
+}
+
+const CONTEXT_RADIUS: usize = 2;
+const CONTEXT_TOO_LARGE: &str =
+    "Context exceeds 64 KiB. Use Copy match to copy just the matching line.";
+const CONTEXT_UNSAFE: &str = "Context contains unsafe control characters.";
+
+fn unsafe_line(line: &str) -> bool {
+    line.chars().any(|ch| {
+        ch != '\t'
+            && (ch.is_control()
+                || jterm_core::review_input::is_terminal_visual_spoofing_character(ch))
+    })
+}
+
+/// Avoid a full scan to the beginning of a large transcript. Each window
+/// includes enough slack for CRLF delimiters. Even if the window cuts a
+/// very long neighboring line, the byte budget below rejects it in full.
+fn excerpt(
+    surface: &str,
+    bytes: std::ops::Range<usize>,
+    selected_line: usize,
+    is_output: bool,
+    (head_lost, tail_lost): (bool, bool),
+) -> Result<MatchContext, &'static str> {
+    const WINDOW: usize = MATCH_COPY_LIMIT + 2 * CONTEXT_RADIUS + 1;
+    let left = surface.floor_char_boundary(bytes.start.saturating_sub(WINDOW));
+    let after = &surface[bytes.end..];
+    let after = after
+        .strip_prefix("\r\n")
+        .or_else(|| after.strip_prefix('\n'))
+        .unwrap_or(after);
+    let mut before = Vec::with_capacity(CONTEXT_RADIUS);
+    let mut omitted_edges = false;
+    for line in surface[left..bytes.start]
+        .lines()
+        .rev()
+        .take(CONTEXT_RADIUS)
+    {
+        if head_lost && selected_line == before.len() + 2 {
+            omitted_edges = true;
+            break;
+        }
+        before.push(line);
+    }
+    let first_line = selected_line
+        .checked_sub(before.len())
+        .filter(|n| *n > 0)
+        .ok_or(MATCH_CHANGED)?;
+    before.reverse();
+    let mut lines = before;
+    lines.push(&surface[bytes]);
+    for line in after[..after.ceil_char_boundary(WINDOW)]
+        .lines()
+        .take(CONTEXT_RADIUS)
+    {
+        // A trailing LF proves even the last retained line was complete.
+        if tail_lost && line.as_bytes().as_ptr_range().end == surface.as_bytes().as_ptr_range().end
+        {
+            omitted_edges = true;
+            break;
+        }
+        lines.push(line);
+    }
+    let bytes = lines.iter().map(|line| line.len()).sum::<usize>() + lines.len() - 1;
+    if bytes > MATCH_COPY_LIMIT {
+        return Err(CONTEXT_TOO_LARGE);
+    }
+    if lines.iter().any(|line| unsafe_line(line)) {
+        return Err(CONTEXT_UNSAFE);
+    }
+    Ok(MatchContext {
+        text: lines.join("\n"),
+        first_line,
+        selected_line,
+        last_line: first_line + lines.len() - 1,
+        is_output,
+        omitted_edges,
+    })
+}
+
+pub(super) fn match_context(
+    records: &BackendRecords<'_>,
+    hit: &CrossBlockHit,
+) -> Result<MatchContext, &'static str> {
+    let location = hit
+        .matched_line
+        .as_ref()
+        .ok_or("Type a query to review a match.")?;
+    let record = records.get(location.record_index).ok_or(MATCH_CHANGED)?;
+    location.resolve(record, hit)?;
+    let (surface, missing) = if hit.is_output {
+        (
+            record.output().ok_or(MATCH_CHANGED)?,
+            missing_output_edges(record),
+        )
+    } else {
+        (record.command(), (false, false))
+    };
+    excerpt(
+        surface,
+        location.bytes.clone(),
+        hit.line_no,
+        hit.is_output,
+        missing,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context(text: &str, missing: (bool, bool)) -> Result<MatchContext, &'static str> {
+        let start = text.find("needle").unwrap();
+        let end = start + text[start..].lines().next().unwrap().len();
+        let line = text[..start].lines().count() + 1;
+        excerpt(text, start..end, line, true, missing)
+    }
+
+    #[test]
+    fn context_uses_physical_line_numbers_and_normalizes_only_line_endings() {
+        let excerpt = context(
+            "hidden\r\n  α  \r\n\r\nneedle\t中\r\nafter\r\n\r\nskipped",
+            (false, false),
+        )
+        .unwrap();
+        assert_eq!(excerpt.text, "  α  \n\nneedle\t中\nafter\n");
+        assert_eq!(
+            (excerpt.first_line, excerpt.selected_line, excerpt.last_line),
+            (2, 4, 6)
+        );
+        assert!(!excerpt.omitted_edges);
+        for text in ["needle", "needle\n", "needle\r\n"] {
+            let one = context(text, (false, false)).unwrap();
+            assert_eq!(one.text, "needle");
+            assert_eq!((one.first_line, one.last_line), (1, 1));
+        }
+    }
+
+    #[test]
+    fn context_excludes_torn_neighbors_but_preserves_a_complete_final_line() {
+        let excerpt = context("cut\nbefore\nneedle\nafter\ncut", (true, true)).unwrap();
+        assert_eq!(excerpt.text, "before\nneedle\nafter");
+        assert_eq!((excerpt.first_line, excerpt.last_line), (2, 4));
+        assert!(excerpt.omitted_edges);
+        let complete = context("before\nneedle\nafter\n", (false, true)).unwrap();
+        assert_eq!(complete.text, "before\nneedle\nafter");
+        assert!(!complete.omitted_edges);
+    }
+
+    #[test]
+    fn context_budget_includes_utf8_and_delimiters_and_never_splits_a_line() {
+        let suffix = "界".repeat((MATCH_COPY_LIMIT - "needle\n".len()) / 3);
+        let at_limit = format!("needle\n{suffix}");
+        assert_eq!(at_limit.len(), MATCH_COPY_LIMIT);
+        assert_eq!(context(&at_limit, (false, false)).unwrap().text, at_limit);
+        for text in [
+            format!("{at_limit}a"),
+            format!("{}\nneedle", suffix.repeat(4)),
+            format!("needle\r\n{}", suffix.repeat(4)),
+        ] {
+            assert_eq!(context(&text, (false, false)), Err(CONTEXT_TOO_LARGE));
+        }
+        for text in [
+            "unsafe\u{202e}\nneedle",
+            "needle\nother\rtext",
+            "needle\n\u{1b}",
+        ] {
+            assert_eq!(context(text, (false, false)), Err(CONTEXT_UNSAFE));
+        }
+    }
 }
