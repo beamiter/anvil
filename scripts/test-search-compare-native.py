@@ -75,15 +75,15 @@ def run(binary, root, mode):
     shell.write_text(r'''#!/usr/bin/python3
 from pathlib import Path
 prompt = '\x1b]133;A\x07compare> \x1b]133;B\x07'
-for i, (folder, value) in enumerate((
-        ('Other', 'manual'), ('Beam', 'older'), ('Beam', 'nearest'),
-        ('beam', 'wrong-folder'), ('Beam', 'current')), start=1):
+for i, (folder, value, prefix) in enumerate((
+        ('Other', 'manual', '--'), ('Beam', 'older', '--'), ('Beam', 'nearest', '--'),
+        ('beam', 'wrong-folder', '++'), ('Beam', 'current', '++')), start=1):
     cmd = input(prompt)
     print(f'\x1b]133;C;id=run-{i};cmdline_url={cmd};cwd_url=%2Fwork%2F{folder}%20Project\x07context')
     print('result-' + value)
     for n in range(1, 10):
         print(f'检查 {n} · 成功 🦀')
-    print(r'++ extra\path-' + value)
+    print(prefix + r' extra\path-' + value)
     print('separator')
     print('tail-' + value)
     print('end')
@@ -184,13 +184,13 @@ input()
                 assert query_cursor() == cursor, (cursor, query_cursor())
                 check_primary(primary)
 
-        def check_copies(previous, current):
-            # The middle addition starts with "+++" in the report. Keep
-            # both literal plus signs and the displayed backslash escape.
-            def lines(value):
-                return (f'result-{value}', rf'++ extra\\path-{value}', f'tail-{value}')
+        def check_copies(previous, current, *, check_fold=False):
+            # The middle pair starts with "---" and "+++" in the report.
+            # Keep both literal signs and the displayed backslash escape.
+            def lines(value, prefix):
+                return (f'result-{value}', rf'{prefix} extra\\path-{value}', f'tail-{value}')
 
-            old, new = lines(previous), lines(current)
+            old, new = lines(previous, '--'), lines(current, '++')
             edits = '\n'.join(f'-{a}\n+{b}\n' for a, b in zip(old, new))
             added = '\n'.join(new) + '\n'
             removed = '\n'.join(old) + '\n'
@@ -201,8 +201,10 @@ input()
                     ('alt+equal', added), ('alt+KP_Subtract', removed), ('alt+KP_Add', added)):
                 key(shortcut)
                 wait_for(f'exact clipboard after {shortcut}', lambda: clipboard() == expected.encode())
+            if check_fold:
+                check_fold_selection(old, new)
 
-        def check_fold_selection():
+        def check_fold_selection(old, new):
             report = wait_for('focused comparison text', lambda: next((
                 node for node in application_nodes(pid) if node.get_role() == Atspi.Role.TEXT
                 and node.get_state_set().contains(Atspi.StateType.FOCUSED)
@@ -225,12 +227,24 @@ input()
                 key('ctrl+c')
                 wait_for('copied selected report text', lambda: clipboard() == sample.encode())
 
+            def check_change_sides():
+                # The shared line stays selected. Each shortcut must copy
+                # just one side of the highlighted change, including its LF.
+                for jump, before, after in zip(('alt+Home', 'F3', 'F3'), old, new):
+                    key(jump, 'alt+Right')
+                    wait_for(f'added line {after!r}', lambda: clipboard() == (after + '\n').encode())
+                    key('alt+Left')
+                    wait_for(f'removed line {before!r}', lambda: clipboard() == (before + '\n').encode())
+                key('alt+Home')
+
             check_range(start)
+            check_change_sides()
             key('alt+f')
             wait_for('folded context', lambda: 'unchanged lines folded' in accessible_text(report))
             folded_start = accessible_text(report).index(sample)
             assert folded_start < start
             check_range(folded_start)
+            check_change_sides()
             key('alt+f')
             wait_for('expanded context', lambda: accessible_text(report) == original)
             check_range(start)
@@ -240,8 +254,6 @@ input()
             cursor = query_cursor()
             key('alt+r')
             wait_for('comparison ready', copy_change)
-            if check_fold:
-                check_fold_selection()
             if resize_primary is not None:
                 for width, height in sizes:
                     resize(window, copy_change, width, height)
@@ -253,7 +265,7 @@ input()
                 wait_for('copied last change', lambda: clipboard() == tail)
                 key('alt+Home')
             else:
-                check_copies(previous, current)
+                check_copies(previous, current, check_fold=check_fold)
             key('alt+c')
             expected = f'-result-{previous}\n+result-{current}\n'.encode()
             wait_for(f'copied {previous} to {current} in session order', lambda: clipboard() == expected)

@@ -216,11 +216,15 @@ impl ChangeNavigation {
         changes: Changes,
         folded: Option<(FoldedContext, Changes)>,
         notice: String,
+        copies: Option<EditCopies>,
     ) {
-        if changes.is_empty() {
+        let Some(copies) = copies else {
             self.title.set_subtitle("None shown");
             return;
-        }
+        };
+        let set_copy_index =
+            self.copy_menu
+                .bind(&self.copy_change, &self.copy_all, &self.feedback, copies);
         let title = self.title.clone();
         let output = output.clone();
         let buffer = output.buffer();
@@ -293,6 +297,7 @@ impl ChangeNavigation {
         let reveal = Rc::new(move |index: i32, fold: Option<bool>| {
             let (buffer, changes) = pages.visible();
             let old = active.replace(index);
+            set_copy_index(index as usize);
             if old != index || fold.is_some() {
                 feedback.clear();
             }
@@ -844,12 +849,7 @@ pub(super) fn show_records(
                     format!("[Full comparison · {summary}]\n")
                 };
                 output.buffer().set_text(&result.text);
-                navigation.bind(&output, changes, folded, notice);
-                if let Some(copies) = edits {
-                    navigation
-                        .copy_menu
-                        .bind(&navigation.copy_all, &navigation.feedback, copies);
-                }
+                navigation.bind(&output, changes, folded, notice, edits);
                 copy.set_sensitive(true);
                 gtk::glib::ControlFlow::Break
             }
@@ -1397,6 +1397,15 @@ mod tests {
             assert!(!jump(Key::plus, mods));
             assert!(!jump(Key::minus, mods));
         }
+        for mods in [
+            Mods::empty(),
+            Mods::CONTROL_MASK,
+            Mods::ALT_MASK | Mods::SHIFT_MASK,
+            Mods::ALT_MASK | Mods::CONTROL_MASK,
+        ] {
+            assert!(!jump(Key::Left, mods));
+            assert!(!jump(Key::Right, mods));
+        }
         assert_eq!(clipboard(), "untouched");
         for (key, mods, expected) in [
             (Key::plus, Mods::ALT_MASK | Mods::SHIFT_MASK, "new\nadded"),
@@ -1494,6 +1503,17 @@ mod tests {
         assert!(jump(Key::KP_Home, Mods::ALT_MASK));
         assert!(tagged("-old", "removed") && tagged("+new", "added"));
         assert!(jump(Key::KP_End, Mods::ALT_MASK));
+        menu.activate_action("edits.current-added", None).unwrap();
+        assert_eq!(clipboard(), "added");
+        assert!(change.has_css_class("dialog-copied-feedback"));
+        assert!(jump(Key::Left, Mods::ALT_MASK));
+        assert_eq!(clipboard(), "gone");
+        assert!(press(Mods::empty()));
+        assert!(jump(Key::KP_Right, Mods::ALT_MASK));
+        assert_eq!(clipboard(), "new\n");
+        assert!(jump(Key::KP_Left, Mods::ALT_MASK));
+        assert_eq!(clipboard(), "old\n");
+        assert!(press(Mods::empty()));
         menu.activate_action("edits.removed", None).unwrap();
         assert_eq!(clipboard(), "old\ngone");
         menu.activate_action("edits.added", None).unwrap();
@@ -1568,6 +1588,7 @@ mod tests {
         owner.clipboard().set_text("keep");
         assert!(!menu.is_sensitive());
         let _ = menu.activate_action("edits.added", None);
+        let _ = menu.activate_action("edits.current-removed", None);
         change.emit_clicked();
         all.emit_clicked();
         copy.emit_clicked();
@@ -1603,6 +1624,9 @@ mod tests {
                 assert!(copied.starts_with("[Displayed additions only · "));
                 assert!(copied.contains("partial captured output") && copied.ends_with("]\nb\n"));
                 assert!(!copied.contains("private command"));
+                owner.clipboard().set_text("keep");
+                menu.activate_action("edits.current-added", None).unwrap();
+                assert_eq!(clipboard(), copied);
             }
             all.emit_clicked();
             if identical {
@@ -1626,6 +1650,44 @@ mod tests {
             dialog.force_close();
             wait_for("partial comparison closed", || dialog.parent().is_none());
         }
+        // A side can be absent at one stop but present in the report.
+        // Navigate and copy before the next frame to catch stale actions.
+        {
+            let pair = std::cell::RefCell::new(std::collections::VecDeque::from([
+                record(1, "before", "gone\nshared\n"),
+                record(2, "after", "shared\nnew\n"),
+            ]));
+            show_records(
+                owner.upcast_ref(),
+                BackendRecords::Blocks(pair.borrow()),
+                &HashSet::from([1, 2]),
+            )
+            .unwrap();
+            let dialog = window.visible_dialog().unwrap();
+            let menu = descendants::<gtk::MenuButton>(dialog.upcast_ref()).remove(0);
+            let next = descendants::<gtk::Button>(dialog.upcast_ref())
+                .into_iter()
+                .find(|b| b.tooltip_text().as_deref() == Some("Next change (F3)"))
+                .unwrap();
+            wait_for("mixed comparison", || {
+                menu.is_mapped() && menu.is_sensitive()
+            });
+            for (absent, present, expected) in [
+                ("edits.current-added", "edits.current-removed", "gone\n"),
+                ("edits.current-removed", "edits.current-added", "new\n"),
+                ("edits.current-added", "edits.current-removed", "gone\n"),
+            ] {
+                owner.clipboard().set_text("keep");
+                menu.activate_action(absent, None).unwrap();
+                assert_eq!(clipboard(), "keep");
+                menu.activate_action(present, None).unwrap();
+                assert_eq!(clipboard(), expected);
+                next.emit_clicked();
+            }
+            dialog.force_close();
+            wait_for("mixed comparison closed", || dialog.parent().is_none());
+        }
+
         // A missing side must not clear the clipboard or insert a bare notice.
         for (before, after, absent, present) in [
             ("x\n", "x\n\n", "edits.removed", "edits.added"),

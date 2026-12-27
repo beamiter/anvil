@@ -1,6 +1,7 @@
 //! Index only the rendered edits, even when a comparison has been clipped.
 
 use jterm_core::output_compare::OutputComparison;
+use std::borrow::Cow;
 use std::ops::Range;
 
 // GTK addresses characters. The worker also needs byte ranges to copy the
@@ -120,21 +121,72 @@ pub(super) fn all_changes(report: &OutputComparison, changes: &Changes) -> Optio
     Some(text)
 }
 
+// The whole side and its individual F3 stops share one UTF-8 payload.
+// Only boundaries between stops need storage. At most MAX_RENDER_BYTES
+// plus a short limit notice are addressable, so byte offsets fit in u32.
+pub(super) struct SideCopy {
+    pub all: String,
+    notice_len: usize,
+    ends: Vec<u32>,
+}
+
+impl SideCopy {
+    fn range(&self, index: usize) -> Range<usize> {
+        let start = if index == 0 {
+            self.notice_len
+        } else {
+            self.ends[index - 1] as usize
+        };
+        let end = self.ends.get(index).map_or(self.all.len(), |&n| n as usize);
+        start..end
+    }
+
+    pub fn has_change(&self, index: usize) -> bool {
+        !self.range(index).is_empty()
+    }
+
+    pub fn change(&self, index: usize) -> Option<Cow<'_, str>> {
+        let range = self.range(index);
+        if range.is_empty() {
+            return None;
+        }
+        if self.notice_len == 0 {
+            return Some(Cow::Borrowed(&self.all[range]));
+        }
+        // Every excerpt from a partial comparison must retain its notice.
+        if range.start == self.notice_len {
+            return Some(Cow::Borrowed(&self.all[..range.end]));
+        }
+        let mut text = String::with_capacity(self.notice_len + range.len());
+        text.push_str(&self.all[..self.notice_len]);
+        text.push_str(&self.all[range]);
+        Some(Cow::Owned(text))
+    }
+}
+
 /// Return additions and removals in display order, keeping escapes intact.
 /// Allocate each side only on its first visible byte. Clipping can leave
 /// just a marker, even when the report counts include more edits.
-pub(super) fn side_changes(report: &OutputComparison, changes: &Changes) -> [Option<String>; 2] {
-    let buffer = |side: &str, bytes| {
+pub(super) fn side_copies(report: &OutputComparison, changes: &Changes) -> [Option<SideCopy>; 2] {
+    let buffer = |side: &str, bytes, index| {
         let mut text = if report.is_complete() {
             String::new()
         } else {
             format!("[Displayed {side} only · {}]\n", report.summary())
         };
         text.reserve_exact(bytes);
-        text
+        let notice_len = text.len();
+        let mut ends = Vec::with_capacity(changes.len() - 1);
+        // Earlier stops carried no lines on this side.
+        ends.resize(index, notice_len as u32);
+        SideCopy {
+            all: text,
+            notice_len,
+            ends,
+        }
     };
     let (mut added, mut removed) = (None, None);
-    for group in &changes.groups {
+    for (index, group) in changes.groups.iter().enumerate() {
         let mut excerpt = &report.text[group.bytes.clone()];
         // A clipped edit borrows the LF at the start of the notice.
         if report.rendering_limited && report.text[group.bytes.end..].starts_with('[') {
@@ -152,11 +204,16 @@ pub(super) fn side_changes(report: &OutputComparison, changes: &Changes) -> [Opt
             };
             let body = &line[1..];
             if !body.is_empty() || newline {
-                let text = dest.get_or_insert_with(|| buffer(side, bytes));
+                let text = &mut dest.get_or_insert_with(|| buffer(side, bytes, index)).all;
                 text.push_str(body);
                 if newline {
                     text.push('\n');
                 }
+            }
+        }
+        if index + 1 < changes.len() {
+            for side in [&mut added, &mut removed].into_iter().flatten() {
+                side.ends.push(side.all.len() as u32);
             }
         }
     }
@@ -173,6 +230,56 @@ mod tests {
             text,
             truncated: false,
         }
+    }
+
+    fn side_changes(report: &OutputComparison, changes: &Changes) -> [Option<String>; 2] {
+        side_copies(report, changes).map(|side| side.map(|copy| copy.all))
+    }
+
+    #[test]
+    fn current_side_tracks_missing_groups_unicode_and_blank_lines() {
+        let report = compare(
+            snapshot("same\nold\nmid\n--gone\nend\n"),
+            snapshot("\nsame\nmid\n++界🦀\nend\nlast"),
+        );
+        let changes = displayed_changes(&report.text);
+        assert_eq!(changes.len(), 4);
+        let [added, removed] = side_copies(&report, &changes);
+        for (side, expected) in [
+            (
+                added.unwrap(),
+                [Some("\n"), None, Some("++界🦀\n"), Some("last")],
+            ),
+            (
+                removed.unwrap(),
+                [None, Some("old\n"), Some("--gone\n"), None],
+            ),
+        ] {
+            assert_eq!(side.ends.len(), 3);
+            for (i, text) in expected.into_iter().enumerate() {
+                assert_eq!(side.has_change(i), text.is_some());
+                assert_eq!(side.change(i).as_deref(), text);
+            }
+            assert_eq!(side.all, expected.into_iter().flatten().collect::<String>());
+        }
+    }
+
+    #[test]
+    fn current_side_keeps_one_limit_notice_without_inventing_a_clipped_line() {
+        let mut report = compare(snapshot("old\n"), snapshot("new\n"));
+        report.rendering_limited = true;
+        report.text =
+            "@@ -1 +1 @@\n-old\n+one\n shared\n+two\n more\n+\n[Comparison display clipped]\n"
+                .into();
+        let [added, removed] = side_copies(&report, &displayed_changes(&report.text));
+        let added = added.unwrap();
+        for (i, body) in ["one\n", "two\n"].into_iter().enumerate() {
+            let expected = format!("[Displayed additions only · {}]\n{body}", report.summary());
+            assert_eq!(added.change(i).unwrap(), expected);
+        }
+        assert!(!added.has_change(2));
+        assert!(added.change(2).is_none());
+        assert!(removed.unwrap().change(1).is_none());
     }
 
     #[test]
