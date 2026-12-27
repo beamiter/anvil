@@ -115,6 +115,9 @@ comparison covers retained text; it does not compare graphics or terminal
 layout.
 
 Use `F3` or `Shift+F3` to highlight the next or previous group of edits.
+Press `Alt+Home` or `Alt+End` to jump to the first or last displayed group,
+even when unchanged lines are folded. In the current group, red marks
+deletions and green marks additions. Missing-newline notes stay uncolored.
 **Copy change** (`Alt+C`) copies the highlighted group with its `-` and `+`
 markers and any attached missing-newline notes. A partial, coarse or clipped
 report adds a summary of the full comparison above the excerpt. This action

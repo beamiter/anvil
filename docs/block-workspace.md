@@ -94,6 +94,8 @@ always the earlier run, even with **Newest first** enabled. Two lines of
 one block or a background record cannot form a pair.
 
 The comparison uses retained text and shows any truncation warnings.
+Press `F3` or `Shift+F3` to step through changes. Use `Alt+Home` and
+`Alt+End` to jump to the first and last displayed changes.
 `Alt+C` copies the current change and `Alt+A` copies all displayed changes.
 The copied text is unredacted. Check it for sensitive values before sharing.
 

@@ -5,6 +5,13 @@ versioning for tagged releases while it remains experimental.
 
 ## Unreleased
 
+- Jump to the first or last displayed change with `Alt+Home` or `Alt+End`
+  in output comparisons. The active change highlights removals in red and
+  additions in green. Copying all changes skips unchanged text directly.
+- Preserve selections made with `Ctrl+A` or `Shift+Left` while cross-block
+  search opens. Resizing the search window on X11 now keeps the primary
+  selection available, including when another application owns it.
+
 - Choose **Compare** (`Alt+R`) in cross-block search to compare a result
   with the previous run of the same command in the same folder. Use **Set
   baseline** (`Alt+B`) to compare two different blocks across searches

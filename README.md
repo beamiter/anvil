@@ -215,7 +215,9 @@ JSON，也可选择 Markdown 或 **Command summary only**。检查预览后再�
 
 两次运行都有可靠计时时，对比窗口和完整报告会列出各自耗时及差值。
 即使两次输出相同，也能看出这次运行快了还是慢了。
+当前改动段里，红底 `-` 行是删除的内容，绿底 `+` 行是新增的内容。
 用 `F3` 或 `Shift+F3` 在改动段之间循环跳转。
+按 `Alt+Home` 跳到第一段，按 `Alt+End` 跳到最后一段。
 输出很长时，按 `Alt+F` 或点 **Fold unchanged lines** 可折叠连续未变行，
 保留每段首尾各三行并标出隐藏行数。再按一次展开。切换时保留当前改动，清除手动选区。
 复制整份对比时会采用当前显示方式。
@@ -910,8 +912,10 @@ commands, folders and exit statuses. When both durations are reliable it
 also shows the difference in elapsed time, even for identical output.
 The bounded worker reports added/removed lines and makes retained-output or
 comparison limits explicit. Images and terminal layout are outside text comparison.
-The view highlights the first change. Use the header arrows, `F3` or
-`Shift+F3` to move between groups of consecutive added or removed lines.
+The view starts at the first change. In the active group, removed lines
+have a red background and a `-` marker. Added lines have a green background
+and a `+` marker. Use the header arrows, `F3` or `Shift+F3` to move between
+groups. Press `Alt+Home` for the first group or `Alt+End` for the last.
 The position counts only changes in the displayed report. Navigation keeps
 any text selection intact. Press `Alt+C` or choose **Copy change** to copy
 only the active edits, including missing-newline and limit notices. Command
