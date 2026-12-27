@@ -39,7 +39,7 @@ fn snapshot() -> Snapshot {
     let mut history = String::new();
     for index in 0..40 {
         grid.push_str(&format!(
-            "https://example.test:{}/row/{index}\n",
+            "https://node-{index}.example.test:{}/row/{index}\n",
             3000 + index
         ));
         history.push_str(&format!(
@@ -202,6 +202,18 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     assert_visible(39);
     assert!(copy.is_sensitive());
     assert!(!paths.is_sensitive());
+    query.set_text("主机：*.example.test -host:node-39.* port:3038-3039");
+    assert_visible(1);
+    assert!(copy.is_sensitive());
+    assert!(!paths.is_sensitive());
+    query.set_text("-host:node-38.example.test:3038");
+    assert!(!copy.is_sensitive());
+    assert!(!button(&widgets, "JSON").is_sensitive());
+    assert!(!button(&widgets, "Copy all").is_sensitive());
+    assert!(!paths.is_sensitive());
+    query.set_text("host:node-38.example.test");
+    assert_visible(1);
+    assert!(copy.is_sensitive());
     query.set_text("-port:443,65536");
     assert!(!copy.is_sensitive());
     assert!(!button(&widgets, "JSON").is_sensitive());
