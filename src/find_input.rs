@@ -174,6 +174,27 @@ pub(crate) fn prepare_search_query(
     preserve_query_selection(entry)
 }
 
+/// Keep the same PRIMARY bytes available while GtkText detaches its live
+/// provider. Releasing PRIMARY and reclaiming it can deliver a stale X11
+/// SelectionClear after the next map, collapsing the restored selection.
+fn hold_primary(
+    primary: gtk::gdk::Clipboard,
+    owner: &gtk::gdk::ContentProvider,
+) -> Option<gtk::glib::WeakRef<gtk::gdk::ContentProvider>> {
+    let value = owner.value(String::static_type()).ok()?;
+    let hold = gtk::gdk::ContentProvider::for_value(&value);
+    primary.set_content(Some(&hold)).ok()?;
+    let weak = hold.downgrade();
+    // Closing the dialog instead of remapping must not leave a copy
+    // behind or clear a newer owner.
+    gtk::glib::idle_add_local_once(move || {
+        if primary.content().as_ref() == Some(&hold) {
+            let _ = primary.set_content(None::<&gtk::gdk::ContentProvider>);
+        }
+    });
+    Some(weak)
+}
+
 /// Keep the query and X11 PRIMARY intact when Adwaita moves the editor
 /// between a floating dialog and a narrow bottom sheet. Call the returned
 /// handler from the dialog's capture controller before dispatching an edit.
@@ -191,10 +212,16 @@ pub(crate) fn preserve_query_selection(
         move |text| {
             if text.is_focus() || text.selection_bounds().is_some() {
                 selection.set(Some((text.selection_bound(), text.position())));
-                *provider.borrow_mut() = text
-                    .selection_bounds()
-                    .and_then(|_| text.primary_clipboard().content())
-                    .map(|owner| owner.downgrade());
+                *provider.borrow_mut() = text.selection_bounds().and_then(|_| {
+                    let primary = text.primary_clipboard();
+                    let previous = primary.content()?;
+                    let temporary = if text.is_focus() && primary.is_local() {
+                        hold_primary(primary, &previous)
+                    } else {
+                        None
+                    };
+                    Some((previous.downgrade(), temporary))
+                });
             }
         }
     });
@@ -223,7 +250,10 @@ pub(crate) fn preserve_query_selection(
         let Some((anchor, caret)) = selection.take() else {
             return;
         };
-        let previous = provider.take().and_then(|weak| weak.upgrade());
+        let (previous, temporary) = provider
+            .take()
+            .map(|(owner, hold)| (owner.upgrade(), hold.and_then(|weak| weak.upgrade())))
+            .unwrap_or_default();
         // GtkText can keep the old caret's blink tick across unmap.
         // Before forwarding the first edit, let it recheck blinking
         // while unmapped. Collapsing a new selection instead would
@@ -238,9 +268,9 @@ pub(crate) fn preserve_query_selection(
         let primary = text.primary_clipboard();
         if anchor != caret
             && (!primary.is_local()
-                || primary
-                    .content()
-                    .is_some_and(|p| Some(&p) != previous.as_ref()))
+                || primary.content().is_some_and(|p| {
+                    Some(&p) != previous.as_ref() && Some(&p) != temporary.as_ref()
+                }))
         {
             return;
         }
@@ -249,7 +279,7 @@ pub(crate) fn preserve_query_selection(
         // its selection to the anchor. Only the focused editor reclaims it
         // automatically. Reattach that live provider while a review owns focus.
         if let Some(owner) = previous {
-            if current == (anchor, anchor) && primary.is_local() && primary.content().is_none() {
+            if current == (anchor, anchor) && primary.is_local() && primary.content() == temporary {
                 let _ = primary.set_content(Some(&owner));
             }
         }

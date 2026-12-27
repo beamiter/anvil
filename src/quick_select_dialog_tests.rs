@@ -273,6 +273,20 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
         text.is_mapped() && text.is_focus()
     });
     assert_eq!((text.selection_bound(), text.position()), backwards);
+    // A delayed X11 SelectionClear from the first sheet can otherwise
+    // collapse the next selection, even after it has already been mapped.
+    text.select_region(5, 12);
+    for (width, height) in [(1000, 610), (320, 410), (1000, 610), (320, 410)] {
+        window.set_default_size(width, height);
+        wait_for("remapped query selection", || {
+            (window.width() - width).abs() <= 20 && text.is_mapped() && text.is_focus()
+        });
+        let primary = gtk::glib::MainContext::default()
+            .block_on(text.primary_clipboard().read_text_future())
+            .unwrap();
+        assert_eq!(primary.as_deref(), Some("e:histo"));
+        assert_eq!((text.selection_bound(), text.position()), (5, 12));
+    }
     text.set_position(-1);
     check_layout();
     assert_visible(48);
