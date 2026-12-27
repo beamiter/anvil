@@ -24,10 +24,12 @@ impl EditCopies {
     // Prepare immutable clipboard data on the comparison worker. Both views
     // share these payloads because folding affects only unchanged lines.
     pub fn prepare(report: &OutputComparison, changes: &Changes) -> Option<Self> {
+        let all = all_changes(report, changes)?;
+        let [added, removed] = side_changes(report, changes);
         Some(Self {
-            all: all_changes(report, changes)?,
-            added: side_changes(report, changes, true),
-            removed: side_changes(report, changes, false),
+            all,
+            added,
+            removed,
         })
     }
 }

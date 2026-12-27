@@ -21,6 +21,10 @@ pub(super) struct Changes {
     groups: Vec<Change>,
     // One flat array avoids a separate allocation for every F3 stop.
     runs: Vec<Run>,
+    // Count bytes while indexing so the two clipboard buffers need only
+    // one pass over the edits. A synthetic final LF is an upper bound.
+    added_bytes: usize,
+    removed_bytes: usize,
 }
 
 impl Changes {
@@ -63,6 +67,11 @@ pub(super) fn displayed_changes(report: &str) -> Changes {
             _ => continue,
         };
         if let Some(added) = edit {
+            if added {
+                changes.added_bytes += line.len() - 1;
+            } else {
+                changes.removed_bytes += line.len() - 1;
+            }
             match changes.runs.last_mut() {
                 Some(run) if run.added == added && run.range.end == start => run.range.end = chars,
                 _ => changes.runs.push(Run {
@@ -111,53 +120,47 @@ pub(super) fn all_changes(report: &OutputComparison, changes: &Changes) -> Optio
     Some(text)
 }
 
-/// Copy one side of the displayed edits without reconstructing terminal
-/// input. The renderer has already escaped controls and literal backslashes.
-pub(super) fn side_changes(
-    report: &OutputComparison,
-    changes: &Changes,
-    added: bool,
-) -> Option<String> {
-    let marker = if added { '+' } else { '-' };
-    let lines = || {
-        changes.groups.iter().flat_map(|group| {
-            let mut excerpt = &report.text[group.bytes.clone()];
-            // If clipping interrupts an edit, the notice itself supplies
-            // the LF before '['. A complete line has its own LF as well.
-            if report.rendering_limited && report.text[group.bytes.end..].starts_with('[') {
-                excerpt = excerpt.strip_suffix('\n').unwrap_or(excerpt);
-            }
-            excerpt.split_inclusive('\n')
-        })
+/// Return additions and removals in display order, keeping escapes intact.
+/// Allocate each side only on its first visible byte. Clipping can leave
+/// just a marker, even when the report counts include more edits.
+pub(super) fn side_changes(report: &OutputComparison, changes: &Changes) -> [Option<String>; 2] {
+    let buffer = |side: &str, bytes| {
+        let mut text = if report.is_complete() {
+            String::new()
+        } else {
+            format!("[Displayed {side} only · {}]\n", report.summary())
+        };
+        text.reserve_exact(bytes);
+        text
     };
-    // Only size the selected payload. The opposite side can fill nearly
-    // the entire report, and clipped counts can include unshown lines.
-    let bytes: usize = lines()
-        .filter_map(|line| line.strip_prefix(marker))
-        .map(str::len)
-        .sum();
-    if bytes == 0 {
-        return None;
-    }
-    let mut text = if report.is_complete() {
-        String::new()
-    } else {
-        let side = if added { "additions" } else { "removals" };
-        format!("[Displayed {side} only · {}]\n", report.summary())
-    };
-    text.reserve_exact(bytes);
-    let mut lines = lines().peekable();
-    while let Some(line) = lines.next() {
-        if let Some(mut body) = line.strip_prefix(marker) {
-            // The annotation applies only to the immediately preceding
-            // line, even when a replacement has one on each side.
-            if lines.peek().is_some_and(|next| next.starts_with("\\ ")) {
-                body = body.strip_suffix('\n').unwrap_or(body);
+    let (mut added, mut removed) = (None, None);
+    for group in &changes.groups {
+        let mut excerpt = &report.text[group.bytes.clone()];
+        // A clipped edit borrows the LF at the start of the notice.
+        if report.rendering_limited && report.text[group.bytes.end..].starts_with('[') {
+            excerpt = excerpt.strip_suffix('\n').unwrap_or(excerpt);
+        }
+        while !excerpt.is_empty() {
+            let (line, rest) = excerpt.split_once('\n').unwrap_or((excerpt, ""));
+            // A missing-newline annotation belongs only to the preceding edit.
+            let newline = line.len() != excerpt.len() && !rest.starts_with("\\ ");
+            excerpt = rest;
+            let (dest, side, bytes) = match line.as_bytes() {
+                [b'+', ..] => (&mut added, "additions", changes.added_bytes),
+                [b'-', ..] => (&mut removed, "removals", changes.removed_bytes),
+                _ => continue,
+            };
+            let body = &line[1..];
+            if !body.is_empty() || newline {
+                let text = dest.get_or_insert_with(|| buffer(side, bytes));
+                text.push_str(body);
+                if newline {
+                    text.push('\n');
+                }
             }
-            text.push_str(body);
         }
     }
-    Some(text)
+    [added, removed]
 }
 
 #[cfg(test)]
@@ -180,12 +183,10 @@ mod tests {
         );
         let changes = displayed_changes(&report.text);
         assert_eq!(changes.len(), 2);
+        let [added, removed] = side_changes(&report, &changes);
+        assert_eq!(removed.as_deref(), Some("--旧\n\n  old\\tline\\r\nbefore"));
         assert_eq!(
-            side_changes(&report, &changes, false).as_deref(),
-            Some("--旧\n\n  old\\tline\\r\nbefore")
-        );
-        assert_eq!(
-            side_changes(&report, &changes, true).as_deref(),
+            added.as_deref(),
             Some("++新\n\\\\ No newline at end of compared text\n+after")
         );
     }
@@ -202,8 +203,8 @@ mod tests {
         ] {
             let report = compare(snapshot(before), snapshot(after));
             let changes = displayed_changes(&report.text);
-            assert_eq!(side_changes(&report, &changes, false).as_deref(), removed);
-            assert_eq!(side_changes(&report, &changes, true).as_deref(), added);
+            let sides = side_changes(&report, &changes);
+            assert_eq!(sides.each_ref().map(Option::as_deref), [added, removed]);
         }
     }
 
@@ -215,12 +216,8 @@ mod tests {
         let changes = displayed_changes(&report.text);
         assert_eq!(changes.len(), 511);
         assert_eq!(
-            side_changes(&report, &changes, true),
-            Some("新\n".repeat(511))
-        );
-        assert_eq!(
-            side_changes(&report, &changes, false),
-            Some("旧\n".repeat(511))
+            side_changes(&report, &changes),
+            [Some("新\n".repeat(511)), Some("旧\n".repeat(511))]
         );
     }
 
@@ -233,8 +230,9 @@ mod tests {
         let report = compare(partial, snapshot(&after));
         assert!(report.alignment_limited);
         let changes = displayed_changes(&report.text);
-        for (added, expected) in [(true, after), (false, before)] {
-            let copy = side_changes(&report, &changes, added).unwrap();
+        let sides = side_changes(&report, &changes);
+        for (value, expected) in sides.into_iter().zip([after, before]) {
+            let copy = value.unwrap();
             let (notice, body) = copy.split_once('\n').unwrap();
             assert!(
                 notice.contains("partial captured output") && notice.contains("coarse alignment")
@@ -249,18 +247,53 @@ mod tests {
         let report = compare(snapshot(""), snapshot(&huge));
         assert!(report.rendering_limited);
         let changes = displayed_changes(&report.text);
-        let copy = side_changes(&report, &changes, true).unwrap();
+        let [added, removed] = side_changes(&report, &changes);
+        let copy = added.unwrap();
         let (notice, body) = copy.split_once('\n').unwrap();
         assert!(notice.contains("display clipped"));
         assert!(body.starts_with("\\u{1b}") && !body.contains('\n'));
-        assert!(side_changes(&report, &changes, false).is_none());
+        assert!(removed.is_none());
 
         let before = format!("{huge}\nold\n");
         let after = format!("{huge}\nnew\n");
         let report = compare(snapshot(&before), snapshot(&after));
         assert!(report.rendering_limited && report.added_lines > 0 && report.removed_lines > 0);
         let changes = displayed_changes(&report.text);
-        assert!(side_changes(&report, &changes, true).is_none());
-        assert!(side_changes(&report, &changes, false).is_none());
+        assert_eq!(side_changes(&report, &changes), [None, None]);
+    }
+
+    #[test]
+    fn clipped_marker_cannot_invent_a_blank_line_or_a_notice_only_copy() {
+        let mut report = compare(snapshot("old\n"), snapshot("new\n"));
+        report.rendering_limited = true;
+        for (marker, body) in [("+", None), ("+\n+", Some("\n")), ("+界", Some("界"))] {
+            report.text = format!("@@ -1 +1 @@\n-old\n{marker}\n[Comparison display clipped]\n");
+            let [added, removed] = side_changes(&report, &displayed_changes(&report.text));
+            assert_eq!(
+                added,
+                body.map(|s| format!("[Displayed additions only · {}]\n{s}", report.summary()))
+            );
+            assert_eq!(
+                removed,
+                Some(format!(
+                    "[Displayed removals only · {}]\nold\n",
+                    report.summary()
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn dense_replacement_sizes_each_side_from_rendered_bytes() {
+        let before = "a\n".repeat(4096);
+        let after = "界\t\n".repeat(4096);
+        let report = compare(snapshot(&before), snapshot(&after));
+        let changes = displayed_changes(&report.text);
+        let escaped = "界\\t\n".repeat(4096);
+        assert_eq!(changes.added_bytes, escaped.len());
+        assert_eq!(changes.removed_bytes, before.len());
+        let [added, removed] = side_changes(&report, &changes);
+        assert!(added.unwrap().ends_with(&escaped));
+        assert!(removed.unwrap().ends_with(&before));
     }
 }
