@@ -17,6 +17,12 @@ impl BookmarkState {
         self.ids.borrow().contains(&id)
     }
 
+    /// Synchronous scans hold this only while reading the records. Never
+    /// keep it across a GTK callback or an idle continuation.
+    pub(super) fn borrow_ids(&self) -> std::cell::Ref<'_, HashSet<u64>> {
+        self.ids.borrow()
+    }
+
     pub(super) fn snapshot(&self) -> HashSet<u64> {
         self.ids.borrow().clone()
     }

@@ -5162,10 +5162,16 @@ impl<'a> Iterator for BackendRecordIter<'a> {
     type Item = BackendRecordRef<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        self.nth(0)
+    }
+
+    // A resumed search uses enumerate().skip(cursor.record_index). Delegate
+    // the skip to the deque so only the destination needs a snapshot lookup.
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
         match self {
-            Self::Blocks(records) => records.next().map(BackendRecordRef::Block),
+            Self::Blocks(records) => records.nth(n).map(BackendRecordRef::Block),
             Self::Metadata { records, store } => {
-                records.next().map(|record| BackendRecordRef::Metadata {
+                records.nth(n).map(|record| BackendRecordRef::Metadata {
                     record,
                     snapshot: store.snapshot(record.id),
                 })
