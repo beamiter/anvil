@@ -522,32 +522,85 @@ fn hit_outcome_label(hit: &CrossBlockHit) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-/// Bring `row` fully inside `scrolled` without moving keyboard focus.
-///
-/// Focus is what GTK scrolls to follow, and focus belongs to the search entry
-/// here — the whole point is that Down walks the list while typing still works.
-/// So the adjustment is driven directly: shift by the shortfall at whichever
-/// edge the row is past, and not at all when it is already visible.
-fn scroll_row_into_view(scrolled: &gtk::ScrolledWindow, row: &impl IsA<gtk::Widget>) {
-    let Some(bounds) = row.compute_bounds(scrolled) else {
+/// Selection must leave keyboard focus and the editing caret in the entry.
+/// Use list coordinates so several key presses before a frame don't add
+/// offsets measured against the same (now stale) viewport allocation.
+fn select_result(list: &gtk::ListBox, scrolled: &gtk::ScrolledWindow, index: usize) {
+    let Some(row) = list.row_at_index(index as i32) else {
         return;
     };
+    list.select_row(Some(&row));
     let adjustment = scrolled.vadjustment();
-    let page = adjustment.page_size();
-    let top = bounds.y() as f64;
-    let bottom = top + bounds.height() as f64;
-    let shift = if top < 0.0 {
-        top
-    } else if bottom > page {
-        bottom - page
-    } else {
-        return;
+    let reveal = move |row: &gtk::ListBoxRow| {
+        if let Some(bounds) = row.parent().and_then(|list| row.compute_bounds(&list)) {
+            adjustment.clamp_page(bounds.y() as f64, (bounds.y() + bounds.height()) as f64);
+        }
     };
-    let target = (adjustment.value() + shift).clamp(
-        adjustment.lower(),
-        (adjustment.upper() - page).max(adjustment.lower()),
-    );
-    adjustment.set_value(target);
+    if row.height() > 0 {
+        reveal(&row);
+    } else {
+        // A rebuild may have just appended these rows. GTK ticks precede
+        // layout, so wait for an allocation between two ticks. A removed
+        // row drops the callback and a newer selection wins.
+        let first = Cell::new(true);
+        row.add_tick_callback(move |row, _| {
+            if first.replace(false) {
+                return gtk::glib::ControlFlow::Continue;
+            }
+            if row.is_selected() {
+                reveal(row);
+            }
+            gtk::glib::ControlFlow::Break
+        });
+    }
+}
+
+/// Only the search entry owns plain F3 and Shift+F3. These keys move a
+/// selection without activating it, even on auto-repeat. Ignore an unsettled
+/// result set instead of wrapping around a partial list or queuing a step.
+fn bind_f3_navigation(
+    query: &gtk::SearchEntry,
+    results: &gtk::ListBox,
+    scrolled: &gtk::ScrolledWindow,
+    input: crate::find_input::FindInput,
+    ready_count: impl Fn() -> Option<usize> + 'static,
+) -> gtk::EventControllerKey {
+    use gtk::gdk::{Key, ModifierType};
+    use gtk::glib::Propagation;
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let results = results.downgrade();
+    let scrolled = scrolled.downgrade();
+    keys.connect_key_pressed(move |_, key, _, state| {
+        if key != Key::F3
+            || input.composing()
+            || state.intersects(
+                ModifierType::CONTROL_MASK
+                    | ModifierType::ALT_MASK
+                    | ModifierType::SUPER_MASK
+                    | ModifierType::META_MASK
+                    | ModifierType::HYPER_MASK,
+            )
+        {
+            return Propagation::Proceed;
+        }
+        if let (Some(list), Some(scroll), Some(total)) =
+            (results.upgrade(), scrolled.upgrade(), ready_count())
+        {
+            let direction = if state.contains(ModifierType::SHIFT_MASK) {
+                SelectionMove::Previous
+            } else {
+                SelectionMove::Next
+            };
+            let current = list.selected_row().map(|row| row.index() as usize);
+            if let Some(next) = selection_index(current, total, direction) {
+                select_result(&list, &scroll, next);
+            }
+        }
+        Propagation::Stop
+    });
+    query.add_controller(keys.clone());
+    keys
 }
 
 fn jump_unavailable_status() -> &'static str {
@@ -727,6 +780,10 @@ pub(super) fn toggle(
 
     let filter_entry = gtk::SearchEntry::new();
     filter_entry.set_placeholder_text(Some("Browse blocks or type to search…"));
+    filter_entry.set_tooltip_text(Some(
+        "Select next result (F3) or previous result (Shift+F3)",
+    ));
+    filter_entry.update_property(&[gtk::accessible::Property::KeyShortcuts("F3 Shift+F3")]);
     filter_entry.set_hexpand(true);
     filter_entry.set_margin_start(12);
     filter_entry.set_margin_end(12);
@@ -838,6 +895,7 @@ pub(super) fn toggle(
         let view = view.clone();
         let observed_version = observed_version.clone();
         let result_lease = result_lease.clone();
+        let scrolled = scrolled.clone();
         let failed_toggle = failed_toggle.clone();
         let slow_toggle = slow_toggle.clone();
         let bookmarked_toggle = bookmarked_toggle.clone();
@@ -950,7 +1008,7 @@ pub(super) fn toggle(
                     }
                     let selected = refresh_selection_index(&results, retained_hit.as_ref());
                     *hits.borrow_mut() = results;
-                    list_box.select_row(list_box.row_at_index(selected as i32).as_ref());
+                    select_result(&list_box, &scrolled, selected);
 
                     if let Some(initial_resume) = resume {
                         let cursor = Rc::new(RefCell::new(Some(initial_resume)));
@@ -1352,11 +1410,32 @@ pub(super) fn toggle(
     };
     let refresh_source = Rc::new(RefCell::new(Some(refresh_source)));
 
+    let results_current = {
+        let view = Rc::downgrade(&view);
+        let search_generation = search_generation.clone();
+        let bookmarked_toggle = bookmarked_toggle.downgrade();
+        Rc::new(move || {
+            let (Some(view), Some(bookmarked_toggle)) =
+                (view.upgrade(), bookmarked_toggle.upgrade())
+            else {
+                return false;
+            };
+            let version = view
+                .cross_block_search_version()
+                .for_results(bookmarked_toggle.is_active());
+            result_lease.get() == Some((search_generation.get(), version))
+        })
+    };
+    let find_input = crate::find_input::FindInput::default();
+    find_input.bind(&filter_entry);
+    bind_f3_navigation(&filter_entry, &list_box, &scrolled, find_input.clone(), {
+        let results_current = results_current.clone();
+        let hits = hits.clone();
+        move || (!scan_incomplete.get() && results_current()).then(|| hits.borrow().len())
+    });
+
     let jump = {
         let view = view.clone();
-        let result_lease = result_lease.clone();
-        let search_generation = search_generation.clone();
-        let bookmarked_toggle = bookmarked_toggle.clone();
         let hits = hits.clone();
         let filter_entry = filter_entry.clone();
         let regex_toggle = regex_toggle.clone();
@@ -1369,10 +1448,7 @@ pub(super) fn toggle(
             };
             // Retain arrow navigation during a refresh, but never apply an
             // occurrence from the old result list to a different record set.
-            let version = view
-                .cross_block_search_version()
-                .for_results(bookmarked_toggle.is_active());
-            if result_lease.get() != Some((search_generation.get(), version)) {
+            if !results_current() {
                 status_label.set_text(refresh_status());
                 filter_entry.grab_focus();
                 return JumpOutcome::KeepOpen;
@@ -1457,8 +1533,6 @@ pub(super) fn toggle(
         let row_bookmark_buttons = row_bookmark_buttons.clone();
         let bookmarked_toggle = bookmarked_toggle.clone();
         let bookmark_changed_callback = bookmark_changed_callback.clone();
-        let find_input = crate::find_input::FindInput::default();
-        find_input.bind(&filter_entry);
         key_controller.connect_key_pressed(move |_, key, _, state| {
             use gtk::gdk::{Key, ModifierType};
             if find_input.composing() {
@@ -1562,10 +1636,7 @@ pub(super) fn toggle(
                                 hits.borrow().len(),
                                 SelectionMove::Next,
                             ) {
-                                if let Some(next_row) = list_box.row_at_index(next as i32) {
-                                    list_box.select_row(Some(&next_row));
-                                    scroll_row_into_view(&scrolled, &next_row);
-                                }
+                                select_result(&list_box, &scrolled, next);
                             }
                             filter_entry.grab_focus();
                         } else {
@@ -1587,12 +1658,7 @@ pub(super) fn toggle(
             };
             let current = list_box.selected_row().map(|row| row.index() as usize);
             if let Some(next) = selection_index(current, hits.borrow().len(), movement) {
-                if let Some(row) = list_box.row_at_index(next as i32) {
-                    list_box.select_row(Some(&row));
-                    // Selection does not move focus away from the query, so
-                    // drive the viewport directly for page/edge navigation.
-                    scroll_row_into_view(&scrolled, &row);
-                }
+                select_result(&list_box, &scrolled, next);
             }
             gtk::glib::Propagation::Stop
         });
@@ -1861,6 +1927,121 @@ mod tests {
             &results
         ));
         assert!(!focus_confirms_result(None, &query, &results));
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GTK display"]
+    fn f3_navigation_preserves_query_focus_and_follows_layout() {
+        use relm4::gtk::{self, gdk::Key, gdk::ModifierType as Mods, prelude::*};
+        use std::{
+            cell::Cell,
+            rc::Rc,
+            time::{Duration, Instant},
+        };
+
+        relm4::adw::init().unwrap();
+        let query = gtk::SearchEntry::new();
+        let list = gtk::ListBox::new();
+        list.add_css_class("boxed-list");
+        list.set_margin_bottom(12);
+        let scroll = gtk::ScrolledWindow::builder()
+            .vexpand(true)
+            .child(&list)
+            .build();
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        body.append(&query);
+        body.append(&scroll);
+        let window = gtk::Window::builder()
+            .default_width(360)
+            .default_height(240)
+            .child(&body)
+            .build();
+        let input = crate::find_input::FindInput::default();
+        input.bind(&query);
+        let ready = Rc::new(Cell::new(None));
+        let keys = super::bind_f3_navigation(&query, &list, &scroll, input, {
+            let ready = ready.clone();
+            move || ready.get()
+        });
+        let activated = Rc::new(Cell::new(false));
+        list.connect_row_activated({
+            let activated = activated.clone();
+            move |_, _| activated.set(true)
+        });
+        window.present();
+        assert!(query.grab_focus());
+        query.set_text("编译 error");
+        query.set_position(2);
+        let text = query.delegate().and_downcast::<gtk::Text>().unwrap();
+        let press =
+            |key: Key, mods: Mods| keys.emit_by_name::<bool>("key-pressed", &[&key, &0u32, &mods]);
+        let selected = || list.selected_row().map(|row| row.index());
+        let visible = |index| {
+            let until = Instant::now() + Duration::from_secs(3);
+            loop {
+                let row = list.selected_row().unwrap();
+                assert_eq!(row.index(), index);
+                if row.compute_bounds(&scroll).is_some_and(|bounds| {
+                    bounds.height() > 0.0
+                        && bounds.y() >= -0.5
+                        && bounds.y() + bounds.height() <= scroll.height() as f32 + 0.5
+                }) {
+                    break;
+                }
+                assert!(Instant::now() < until, "row {index} should be visible");
+                if !gtk::glib::MainContext::default().iteration(false) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            assert!(text.is_focus());
+            assert_eq!(query.text(), "编译 error");
+            assert_eq!(query.position(), 2);
+        };
+
+        ready.set(Some(0));
+        assert!(press(Key::F3, Mods::empty()));
+        assert_eq!(selected(), None);
+        for index in 0..40 {
+            list.append(
+                &relm4::adw::ActionRow::builder()
+                    .title(format!("编译 error {index}"))
+                    .subtitle("out L1")
+                    .activatable(true)
+                    .build(),
+            );
+        }
+        list.select_row(list.row_at_index(0).as_ref());
+        ready.set(None); // old rows visible during refresh
+        assert!(press(Key::F3, Mods::SHIFT_MASK));
+        assert_eq!(selected(), Some(0));
+        ready.set(Some(40));
+        // A key can arrive before the new rows have their first allocation.
+        assert!(press(Key::F3, Mods::SHIFT_MASK));
+        visible(39);
+        assert!(scroll.vadjustment().value() > 0.0);
+        assert!(press(Key::F3, Mods::LOCK_MASK));
+        visible(0);
+        assert!(press(Key::F3, Mods::empty()));
+        visible(1);
+        for modifier in [
+            Mods::CONTROL_MASK,
+            Mods::ALT_MASK,
+            Mods::SUPER_MASK,
+            Mods::HYPER_MASK,
+            Mods::META_MASK,
+        ] {
+            assert!(!press(Key::F3, modifier | Mods::SHIFT_MASK));
+        }
+        assert!(!press(Key::Return, Mods::empty()));
+        text.emit_by_name::<()>("preedit-changed", &[&"zhong"]);
+        assert!(!press(Key::F3, Mods::empty()));
+        assert!(!press(Key::F3, Mods::SHIFT_MASK));
+        assert_eq!(selected(), Some(1));
+        text.emit_by_name::<()>("preedit-changed", &[&""]);
+        assert!(press(Key::F3, Mods::SHIFT_MASK));
+        visible(0);
+        assert!(!activated.get());
+        window.close();
     }
 
     #[test]

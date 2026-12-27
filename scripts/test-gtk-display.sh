@@ -54,6 +54,7 @@ fi
 
 tests=(
     composition_belongs_to_one_entry_and_clears_on_commit_cancel_or_unmap
+    terminal::cross_block_search::tests::f3_navigation_preserves_query_focus_and_follows_layout
     interrupted_paint_never_overwrites_a_new_query_or_replacement_document
     dialogs::command_palette::tests::composition_and_pending_filters_cannot_activate_stale_results
     dialogs::command_palette::tests::opening_editor_selects_to_bounds_and_routes_clipboard_once
