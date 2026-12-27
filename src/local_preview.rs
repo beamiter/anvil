@@ -316,6 +316,7 @@ struct PreviewPanel {
     copy_path: gtk4::Button,
     copy_text: gtk4::Button,
     copy_line: gtk4::Button,
+    copy_location: gtk4::Button,
     outline_scroll: gtk4::ScrolledWindow,
     outline_box: gtk4::Box,
     source_tools: gtk4::Box,
@@ -553,11 +554,6 @@ impl PreviewPanel {
         root.set_margin_end(8);
 
         let filename = gtk4::Label::builder()
-            .label(
-                path.file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Preview"),
-            )
             .xalign(0.0)
             .hexpand(true)
             .ellipsize(gtk4::pango::EllipsizeMode::End)
@@ -644,6 +640,12 @@ impl PreviewPanel {
         copy_line.set_tooltip_text(Some("Copy the selected line without its line number"));
         copy_line.set_visible(false);
         copy_line.set_sensitive(false);
+        let copy_location = gtk4::Button::with_label("Copy location");
+        copy_location.set_tooltip_text(Some(
+            "Copy the full local path and highlighted line number (path:line)",
+        ));
+        copy_location.set_visible(false);
+        copy_location.set_sensitive(false);
         copy_path.set_sensitive(false);
         tools.append(&reload);
         tools.append(&wrap_toggle);
@@ -652,6 +654,7 @@ impl PreviewPanel {
         tools.append(&copy_path);
         tools.append(&copy_text);
         tools.append(&copy_line);
+        tools.append(&copy_location);
         tools.set_visible(!from_terminal);
 
         let outline_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
@@ -865,6 +868,7 @@ impl PreviewPanel {
             copy_path,
             copy_text,
             copy_line,
+            copy_location,
             outline_scroll,
             outline_box,
             source_tools,
@@ -1097,7 +1101,7 @@ impl PreviewPanel {
             gtk4::glib::Propagation::Proceed
         });
         panel.find_query.add_controller(find_keys);
-        // Click any line in the TextView to select & highlight it for Copy line.
+        // Click a source line to highlight it for the line and location actions.
         let text_click = gtk4::GestureClick::new();
         let weak_click = Rc::downgrade(&panel);
         text_click.connect_released(move |_, n_press, x, y| {
@@ -1156,6 +1160,7 @@ impl PreviewPanel {
                         .set_visible(has_source && panel.find.is_active());
                     panel.wrap_toggle.set_visible(has_source);
                 }
+                panel.update_line_actions();
             }
         });
         let weak = Rc::downgrade(&panel);
@@ -1381,6 +1386,13 @@ impl PreviewPanel {
             }
         });
         let weak = Rc::downgrade(&panel);
+        panel.copy_location.connect_clicked(move |button| {
+            if let Some(location) = weak.upgrade().and_then(|panel| panel.selected_location()) {
+                button.clipboard().set_text(&location);
+                flash_copied(button, "Copy location");
+            }
+        });
+        let weak = Rc::downgrade(&panel);
         panel.zoom.connect_selected_notify(move |_| {
             if let Some(panel) = weak.upgrade() {
                 panel.resize_image(true);
@@ -1397,8 +1409,8 @@ impl PreviewPanel {
 
     fn show_path(&self, path: &Path) {
         let value = display_path(path);
-        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or(&value);
-        self.filename.set_text(name);
+        let name = path.file_name().map(|name| display_path(Path::new(name)));
+        self.filename.set_text(name.as_deref().unwrap_or(&value));
         self.filename.set_tooltip_text(Some(&value));
         self.path.set_text(&value);
         self.path.set_tooltip_text(Some(&value));
@@ -1639,13 +1651,36 @@ impl PreviewPanel {
     }
 
     fn selected_line(&self) -> Option<usize> {
-        self.seek.get().map(|(line, _)| line)
+        let (line, _) = self.seek.get()?;
+        (self.active.get()
+            && self.loaded.get()
+            && self.source_tools.get_visible()
+            && (1..=self.text.buffer().line_count() as usize).contains(&line))
+        .then_some(line)
+    }
+
+    fn selected_location(&self) -> Option<String> {
+        if self.remote.is_some() {
+            return None;
+        }
+        let line = self.selected_line()?;
+        // The loaded target is exact, even after a literal-first fallback.
+        // Display labels may escape bytes or truncate a long path.
+        let target = self.target.borrow();
+        location_text(&target.as_ref()?.path, line)
+    }
+
+    fn update_line_actions(&self) {
+        let visible = self.source_tools.get_visible();
+        self.copy_line.set_visible(visible);
+        self.copy_line.set_sensitive(self.selected_line().is_some());
+        self.copy_location
+            .set_visible(visible && self.remote.is_none());
+        self.copy_location
+            .set_sensitive(self.selected_location().is_some());
     }
 
     fn selected_source_line(&self) -> Option<gtk4::glib::GString> {
-        if !self.source_tools.is_visible() {
-            return None;
-        }
         let buffer = self.text.buffer();
         let line = self.selected_line()?.checked_sub(1)?;
         let start = buffer.iter_at_line(line as i32)?;
@@ -1762,7 +1797,7 @@ impl PreviewPanel {
         self.meta.set_visible(false);
         self.copy_path.set_sensitive(false);
         self.copy_text.set_sensitive(false);
-        self.copy_line.set_sensitive(false);
+        self.update_line_actions();
         self.show_read_status("Files source changed. Remote response discarded.");
     }
 
@@ -1976,8 +2011,6 @@ impl PreviewPanel {
                 self.texture.replace(None);
                 self.picture.set_paintable(None::<&gtk4::gdk::Texture>);
                 self.copy_text.set_visible(!source.is_empty());
-                self.copy_line.set_visible(!source.is_empty());
-                self.copy_line.set_sensitive(false);
                 self.wrap_toggle
                     .set_visible(!source.is_empty() && !showing_md);
                 self.source_tools
@@ -2043,7 +2076,7 @@ impl PreviewPanel {
                 self.text.buffer().set_text("");
                 self.gutter.buffer().set_text("");
                 self.copy_text.set_visible(false);
-                self.copy_line.set_visible(false);
+                self.seek.set(None);
                 self.source_tools.set_visible(false);
                 self.find_tools.set_visible(false);
                 self.update_matches();
@@ -2063,22 +2096,29 @@ impl PreviewPanel {
                 self.show_status(&format!("{} × {} pixels", image.width, image.height));
             }
         }
+        self.update_line_actions();
     }
 
     fn jump_from_entry(&self) {
         if !self.source_tools.is_visible() {
             return;
         }
+        self.matches.borrow_mut().clear_active();
+        self.update_active_match();
         match self.line.text().trim().parse() {
-            Ok(line) => {
-                if (1..=self.text.buffer().line_count() as usize).contains(&line) {
-                    self.matches.borrow_mut().clear_active();
-                    self.update_active_match();
-                }
-                self.jump_to(line, None, true);
+            Ok(line) => self.jump_to(line, None, true),
+            Err(_) => {
+                self.clear_highlight();
+                self.show_status("Enter a line number.");
             }
-            Err(_) => self.show_status("Enter a line number."),
         }
+    }
+
+    fn clear_highlight(&self) {
+        self.seek.set(None);
+        let buffer = self.text.buffer();
+        buffer.remove_tag(&self.highlight, &buffer.start_iter(), &buffer.end_iter());
+        self.update_line_actions();
     }
 
     fn jump_to(&self, line: usize, column: Option<usize>, reveal: bool) {
@@ -2089,6 +2129,7 @@ impl PreviewPanel {
             None => format!("Line {line}"),
         };
         if !(1..=count).contains(&line) {
+            self.clear_highlight();
             self.show_status(&format!(
                 "{location} is outside this file. Choose 1–{count}."
             ));
@@ -2110,7 +2151,7 @@ impl PreviewPanel {
                 self.scroll_to_line(start.line(), HorizontalTarget::Offset(0.0), None);
             }
             self.seek.set(Some((line, column)));
-            self.copy_line.set_sensitive(true);
+            self.update_line_actions();
             self.line.set_text(&line.to_string());
             self.show_status(&format!("{location} · {count} lines"));
         }
@@ -2120,6 +2161,12 @@ impl PreviewPanel {
         if let Some(callback) = self.pending_scroll.borrow_mut().take() {
             callback.remove();
         }
+    }
+
+    fn retire(&self) {
+        self.active.set(false);
+        self.update_line_actions();
+        self.cancel_scroll();
     }
 
     fn scroll_to_line(&self, line: i32, target: HorizontalTarget, offset: Option<f64>) {
@@ -2204,6 +2251,19 @@ fn display_path(path: &Path) -> String {
     crate::file_tree::display_full_path(path)
 }
 
+fn location_text(path: &Path, line: usize) -> Option<String> {
+    if !path.is_absolute() || line == 0 {
+        return None;
+    }
+    let path = path.to_str()?;
+    if path.chars().any(|c| {
+        c.is_control() || jterm_core::review_input::is_terminal_visual_spoofing_character(c)
+    }) {
+        return None;
+    }
+    Some(format!("{path}:{line}"))
+}
+
 impl PreviewState {
     fn observe_stack(self: &Rc<Self>, stack: &gtk4::Stack) {
         let state = Rc::downgrade(self);
@@ -2215,8 +2275,7 @@ impl PreviewState {
                 let retired = state.current.borrow_mut().take();
                 if let Some(retired) = retired {
                     state.restore.borrow_mut().take();
-                    retired.active.set(false);
-                    retired.cancel_scroll();
+                    retired.retire();
                     stack.remove(&retired.root);
                 }
             }
@@ -2240,8 +2299,7 @@ impl PreviewState {
         }
         let retired = self.current.borrow_mut().take();
         if let Some(retired) = retired {
-            retired.active.set(false);
-            retired.cancel_scroll();
+            retired.retire();
             stack.remove(&retired.root);
         }
         let weak_state = Rc::downgrade(self);
@@ -2278,8 +2336,7 @@ impl PreviewState {
             if stack.child_by_name(&previous).is_some() {
                 stack.set_visible_child_name(&previous);
             }
-            retired.active.set(false);
-            retired.cancel_scroll();
+            retired.retire();
             stack.remove(&retired.root);
         }
         if let Some(restore) = self.restore.borrow_mut().take() {
@@ -2371,6 +2428,33 @@ pub(crate) fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn location_text_preserves_literal_paths_and_rejects_unsafe_names() {
+        let path = Path::new(r"/tmp/示例 folder/a\b.rs:12:3");
+        assert_eq!(
+            location_text(path, 8).as_deref(),
+            Some(r"/tmp/示例 folder/a\b.rs:12:3:8")
+        );
+        assert!(location_text(path, 0).is_none());
+        for name in [
+            "relative.rs",
+            "/a\nb",
+            "/a\tb",
+            "/a\u{1b}b",
+            "/a\u{202e}b",
+            "/a\u{2028}b",
+        ] {
+            assert!(location_text(Path::new(name), 1).is_none(), "{name:?}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let non_utf8 = std::ffi::OsStr::from_bytes(b"/a\xffb");
+            assert!(location_text(Path::new(non_utf8), 1).is_none());
+        }
+    }
+
     #[test]
     fn conversation_links_keep_terminal_confirmation_and_path_guards() {
         let path = candidate("/tmp/report.png", true).expect("explicit local reference");
@@ -2441,6 +2525,18 @@ mod tests {
     #[test]
     #[ignore = "requires a GTK display"]
     fn mapped_preview_jumps_reloads_and_retires_the_page() {
+        fn check_copy(button: &gtk4::Button, expected: Option<&str>) {
+            let clipboard = button.clipboard();
+            clipboard.set_text("untouched");
+            assert_eq!(button.is_sensitive(), expected.is_some());
+            button.emit_clicked();
+            let copied = gtk4::glib::MainContext::default()
+                .block_on(clipboard.read_text_future())
+                .unwrap()
+                .unwrap();
+            assert_eq!(copied.as_str(), expected.unwrap_or("untouched"));
+        }
+
         gtk4::init().expect("GTK display");
         let fixture =
             std::env::temp_dir().join(format!("sidebar-preview-mapped-{}", std::process::id()));
@@ -2480,6 +2576,7 @@ mod tests {
         state.present_source(&stack, ReadTarget::terminal(reference.clone(), None), None);
         let panel = state.current.borrow().as_ref().unwrap().clone();
         assert!(panel.approval.is_visible() && !panel.loading.get());
+        check_copy(&panel.copy_location, None);
         panel.confirm.emit_clicked();
         let target_visible = || {
             let Some(scroll) = panel.text.vadjustment() else {
@@ -2509,6 +2606,13 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), source.as_bytes());
         assert!(panel.status.text().contains("column 3"));
         assert_eq!(panel.target.borrow().as_ref().unwrap().path, path);
+        let bounds = panel.copy_location.compute_bounds(&window).unwrap();
+        assert_eq!(window.width(), 280);
+        assert!(panel.copy_location.is_mapped() && bounds.width() > 0.0);
+        assert!(bounds.x() >= 0.0 && bounds.x() + bounds.width() <= 280.0);
+        check_copy(&panel.copy_line, Some("row 1400"));
+        let resolved = format!("{}:1400", path.display());
+        check_copy(&panel.copy_location, Some(&resolved));
 
         panel.find.set_active(true);
         panel.find_query.set_text("row 160");
@@ -2533,9 +2637,17 @@ mod tests {
             .has_tag(&panel.active_match_tag));
         panel.find_next.emit_clicked();
         assert_eq!(panel.selected_line(), Some(160));
+        check_copy(
+            &panel.copy_location,
+            Some(&format!("{}:160", path.display())),
+        );
         panel.find_previous.emit_clicked();
         assert_eq!(panel.find_count.text(), "Match 3 of 3");
         panel.find.set_active(false);
+        panel.line.set_text("0");
+        panel.line.emit_activate();
+        assert_eq!(panel.selected_line(), None);
+        check_copy(&panel.copy_location, None);
         panel.jump_to(1400, Some(3), true);
         wait("source navigation after find", &target_visible);
 
@@ -2550,6 +2662,7 @@ mod tests {
             .text()
             .contains("Showing the last preview"));
         assert_eq!(panel.text.buffer().line_count(), 1601);
+        check_copy(&panel.copy_location, Some(&resolved));
         std::fs::write(&path, format!("{source}updated\n")).unwrap();
         panel.reload.emit_clicked();
         wait("source reload", &|| {
@@ -2557,13 +2670,40 @@ mod tests {
         });
         assert_eq!(panel.target.borrow().as_ref().unwrap().path, path);
         assert_eq!(panel.text.buffer().line_count(), 1602);
+        check_copy(&panel.copy_location, Some(&resolved));
+        std::fs::write(&path, "shortened").unwrap();
+        panel.reload.emit_clicked();
+        wait("shortened source", &|| !panel.loading.get());
+        assert!(panel.status.text().contains("outside this file"));
+        check_copy(&panel.copy_location, None);
+        panel.line.set_text("1");
+        panel.line.emit_activate();
+        check_copy(&panel.copy_location, Some(&format!("{}:1", path.display())));
 
-        state.present_source(&stack, ReadTarget::exact(reference), None);
+        state.present_source(&stack, ReadTarget::exact(reference.clone()), None);
         let exact = state.current.borrow().as_ref().unwrap().clone();
         wait("exact filename read", &|| exact.loaded.get());
         assert_eq!(exact.text.buffer().line_count(), 1);
         assert_eq!(exact.seek.get(), None);
         assert!(!panel.active.get());
+        check_copy(&panel.copy_location, None);
+        check_copy(&exact.copy_location, None);
+        exact.jump_to(1, None, false);
+        check_copy(
+            &exact.copy_location,
+            Some(&format!("{}:1", reference.display())),
+        );
+
+        let unsafe_name = fixture.join("unsafe\nname.md");
+        std::fs::write(&unsafe_name, "# Example").unwrap();
+        let markdown = state.present_source(&stack, ReadTarget::exact(unsafe_name), None);
+        wait("Markdown source", &|| markdown.loaded.get());
+        markdown.jump_to(1, None, false);
+        assert!(!markdown.filename.text().contains('\n'));
+        check_copy(&markdown.copy_line, Some("# Example"));
+        check_copy(&markdown.copy_location, None);
+        markdown.markdown_toggle.set_active(true);
+        assert!(!markdown.copy_location.is_visible() && !markdown.copy_line.is_visible());
 
         let image_path = fixture.join("sample.png");
         image::RgbaImage::from_pixel(640, 480, image::Rgba([24, 80, 130, 255]))
@@ -2575,6 +2715,7 @@ mod tests {
             image.loaded.get() && image.image_scroll.width() > 0
         });
         assert_eq!(window.width(), 280);
+        assert!(!image.copy_location.is_visible());
         assert_eq!(image.status.text(), "640 × 480 pixels");
         assert_eq!(
             image.image_scroll.hscrollbar_policy(),

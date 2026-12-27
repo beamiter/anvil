@@ -20,19 +20,32 @@ remote URI, home expansion, or process cwd is used; parent components are reject
 The directory is locked after preparation. Close and reopen the preview to select
 a different directory.
 
-The read-only toolbar offers **Copy path**, **Copy text**, **Copy line**, and
-**Reload**. **Go to line** highlights a one-based source line. **Find** marks each
-literal occurrence, including multiple matches on one line. **Prev** and **Next**
-wrap through the matches and reveal the active occurrence horizontally. **Match
-case** is on by default. The preview indexes the first 4,096 matches and adds a
-plus sign to the count when more exist. **Copy line** copies the highlighted
-source line without its line break. Reload reads the resolved filename and keeps
-the previous preview available during a read or after an error. Images show
-pixel dimensions and offer **Fit image** and preset zoom levels from 25% to 400%.
-At 100%, a source pixel maps to a display pixel.
+Click a line in the source or enter its one-based number and press **Go** to
+highlight it. **Find** marks each literal occurrence, including multiple matches
+on one line. **Prev** and **Next** wrap through the matches and reveal the active
+occurrence horizontally. **Match case** is on by default. The preview indexes
+the first 4,096 matches and adds a plus sign to the count when more exist.
+
+Use **Copy path** for the displayed path or **Copy text** for the full source.
+Two actions follow the highlighted line, including when you step through matches.
+
+- **Copy line** copies the line's text without the line break.
+- **Copy location** copies the absolute local path and line number as plain text,
+  such as `/work/src/main.rs:42`. It uses the file actually read, preserves spaces
+  and literal colons in the filename, and omits any reported column. It is
+  disabled for non-UTF-8 paths and paths containing controls or hidden formatting.
+
+Both line actions require a valid highlight in source view. Submitting an invalid
+line number clears the highlight. **Reload** reads the resolved filename and
+keeps the previous preview available during a read or after an error. If the
+new file is shorter and the line is gone, choose another line before copying.
+For Markdown, turn off **Rendered** to return to the source and its line actions.
+
+Images show pixel dimensions and offer **Fit image** and preset zoom levels from
+25% to 400%. At 100%, a source pixel maps to a display pixel.
 
 The viewer shows bounded UTF-8 source text, including Markdown, TSX, HTML, and
-SVG, without evaluating or rendering those formats. There is no shell, editor,
+SVG, without executing code. There is no shell, editor,
 network fetch, or external opener. PNG/JPEG files (.png/.jpg/.jpeg,
 case-insensitive) are decoded on the single background worker and displayed as
 an inert RGBA texture. SVG and HTML remain plain source text, never rendered.
@@ -60,10 +73,8 @@ present; columns are informational because source tools may use different units
 and the viewer escapes controls. Out-of-range lines are not clamped. Non-numeric
 ambiguous bare colon forms and ordinary prose remain excluded.
 
-Not yet covered: automatic cwd inference, precise column navigation, other image codecs,
-syntax highlighting, Markdown rendering, remote files, and a full
-Codex GUI workflow. The initial source viewer does not imply these features are
-implemented or that native pointer propagation has been validated locally.
+This guide covers local files. The preview does not infer a working directory
+or jump to an exact column.
 
 ## Image resource bounds
 
