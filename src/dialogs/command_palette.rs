@@ -688,6 +688,11 @@ impl Component for PaletteModel {
                 }
             }
             PaletteMsg::AcceptSelected(_) => {
+                // Return can also come from a row that took focus while the
+                // editor still owns an unfinished candidate.
+                if self.filter_input.resume_preedit() {
+                    return;
+                }
                 self.refresh_filter(widgets);
                 let Some(row) = widgets.list_box.selected_row() else {
                     return;
@@ -1189,7 +1194,18 @@ mod tests {
             .unwrap()
             .downcast::<adw::ActionRow>()
             .unwrap();
-        row.grab_focus();
+        assert!(row.grab_focus());
+        assert!(controller.emit_by_name::<bool>(
+            "key-pressed",
+            &[
+                &gtk::gdk::Key::Return,
+                &0u32,
+                &gtk::gdk::ModifierType::empty()
+            ],
+        ));
+        wait(&|| text.is_focus());
+        assert!(outputs.borrow().is_empty());
+        assert!(row.grab_focus());
         row.emit_by_name::<()>("activated", &[]);
         wait(&|| text.is_focus());
         text.emit_by_name::<()>("preedit-changed", &[&""]);
