@@ -62,13 +62,12 @@ impl FindInput {
     }
 }
 
-/// Keep the query and X11 PRIMARY intact when Adwaita moves the editor
-/// between a floating dialog and a narrow bottom sheet. Call the returned
-/// handler from the dialog's capture controller before dispatching an edit.
-pub(crate) fn preserve_query_selection(
+/// A cross-block query can receive forwarded input before its first map.
+/// Choose the initial sheet before installing the regular selection guard.
+pub(crate) fn prepare_search_query(
     dialog: &adw::Dialog,
     owner: &impl IsA<gtk::Widget>,
-    entry: &impl IsA<gtk::Editable>,
+    entry: &gtk::SearchEntry,
 ) -> Option<impl Fn(&gtk::EventControllerKey)> {
     let editor = entry.delegate().and_downcast::<gtk::Text>()?;
     // AdwDialog's compact breakpoints swap the floating sheet for a
@@ -97,6 +96,16 @@ pub(crate) fn preserve_query_selection(
             gtk::glib::ControlFlow::Break
         });
     }
+    preserve_query_selection(entry)
+}
+
+/// Keep the query and X11 PRIMARY intact when Adwaita moves the editor
+/// between a floating dialog and a narrow bottom sheet. Call the returned
+/// handler from the dialog's capture controller before dispatching an edit.
+pub(crate) fn preserve_query_selection(
+    entry: &impl IsA<gtk::Editable>,
+) -> Option<impl Fn(&gtk::EventControllerKey)> {
+    let editor = entry.delegate().and_downcast::<gtk::Text>()?;
     // When resizing a mapped sheet, unparenting can lose the selection
     // even with a review on top. Preserve the original direction.
     let selection = Rc::new(Cell::new(None));

@@ -764,7 +764,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     // Escape must reach GtkText before the dialog navigates or dismisses.
     let find_input = crate::find_input::FindInput::default();
     find_input.bind(&query);
-    let restore_query = crate::find_input::preserve_query_selection(&dialog, window, &query);
+    let restore_query = crate::find_input::preserve_query_selection(&query);
     let closing = Rc::new(Cell::new(false));
     let finish = {
         let closing = closing.clone();

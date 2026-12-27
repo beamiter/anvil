@@ -19,7 +19,7 @@ use crate::dialogs::{close_sheet, forward_opening_key};
 use crate::directory_filter::{DirectoryFilter, DIRECTORY_FILTER_ERROR, DIRECTORY_FILTER_LIMIT};
 use crate::duration_filter::{DurationFilter, DURATION_FILTER_ERROR, DURATION_FILTER_LIMIT};
 use crate::exit_code::{ExitCodes, EXIT_FILTER_LIMIT};
-use crate::find_input::{preserve_query_selection, FindInput};
+use crate::find_input::{prepare_search_query, FindInput};
 
 use super::record_snapshot;
 
@@ -2360,7 +2360,7 @@ pub(super) fn toggle(
     }
 
     let parent = view.widget();
-    let restore_query = preserve_query_selection(&dialog, &parent, &filter_entry);
+    let restore_query = prepare_search_query(&dialog, &parent, &filter_entry);
     let key_controller = gtk::EventControllerKey::new();
     key_controller.set_propagation_phase(gtk::PropagationPhase::Capture);
     let refresh_key_latch = Rc::new(RefCell::new(RefreshKeyLatch::default()));
