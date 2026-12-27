@@ -87,9 +87,12 @@ jwm-remote terminal serve --apps anvil --allow-lan
 
 同一个命令在多个项目里运行过时，可用 `@目录：项目名 cargo` 或
 `@cwd:"my project" =cargo test` 查找。目录条件区分大小写，按最近一次保存的
-完整工作目录做子串匹配。目录含空格时请加引号。后面的文字只匹配命令正文，
+完整工作目录做子串匹配。目录含空格时请加引号。筛选条件后的文字只匹配命令正文，
 以 `=` 开头时查找区分大小写的原文。历史面板（`Ctrl+Shift+H`）里可省略 `@`。
-一次历史查询只能选目录或退出码其中一个条件。
+
+要找某个项目中失败的测试，输入 `@目录：“我的项目” 退出码：101 =cargo test`。
+两个条件可以交换顺序，各写一次，且必须匹配同一次保存的运行记录。
+例如先在项目 A 失败、再在项目 B 成功，历史只会按项目 B 和退出码 0 匹配。
 
 要按退出码排查，打开命令面板并输入 `@退出码：101 cargo`，或用
 `@exit:101 =cargo test` 在命令正文中区分大小写查找原文。历史面板
@@ -113,6 +116,10 @@ jwm-remote terminal serve --apps anvil --allow-lan
 会话导出中的 **Command duration** 接受相同写法。两端都包含在范围内，纯数字
 按毫秒计算。也可以写 `500毫秒..2秒` 或 `1分钟..`。仅匹配有可靠计时的前台命令。
 勾选 **Command summary only** 后，导出内容会省略具体耗时和筛选的上下限。
+
+要导出运行至少两秒、退出码为 1 或 101 的每次尝试，选择
+**Exit codes and duration**，按 `Alt+E` 输入 `1,101`，再按 `Alt+D` 输入
+`2s`。两项都要填。摘要会保留每条命令的实际退出码，省略筛选条件的具体值。
 
 按 `Ctrl+Shift+Space` 打开快速提取，输入 `目录：src 行号：8 列号：2-4`，
 可筛出 `src/lib.rs:8:2` 等带明确行列号的位置。按 `Enter` 复制原文，
@@ -844,7 +851,10 @@ change the target. Missing or duplicate IDs stop the whole export. Choose
 **Failed commands** to include every retained failure in the pane, including
 repeated attempts. Choose **Exit codes** to include each command with any
 listed status, even after a later retry. **Command duration** accepts the
-same runtime bounds as cross-block search. Choose **Bookmarked blocks**
+same runtime bounds as cross-block search. To require both, choose
+**Exit codes and duration**. Enter `1,101` with `Alt+E` and `2s` with
+`Alt+D` to collect runs that returned 1 or 101 after at least two seconds.
+Choose **Bookmarked blocks**
 to include the records starred in this pane when the dialog opened. They
 appear in session order. The menu also offers
 all completed records, explicit IDs and time ranges. Choose **Command summary
@@ -1107,11 +1117,17 @@ or read. Commands without a saved directory are skipped. With no command
 text, results appear in saved order, newest first.
 
 Quote a directory containing spaces, as in `@cwd:"my project" =cargo test`
-or `@目录：“my project” =cargo test`. The text after the folder searches
+or `@目录：“my project” =cargo test`. The text after the filters searches
 only the command, fuzzily by default or literally with `=`. History also
 accepts `cwd:project` without the `@`. To find a literal `cwd:` in the
-command, use `@=cwd:`. A history query can filter by either directory or
-exit code. It treats a second filter as command text.
+command, use `@=cwd:`.
+
+Combine the two filters in either order, for example
+`@cwd:"my project" exit:1,101 =cargo test`. Put each filter before the
+command text and use it once. Both must match the same latest saved run.
+If a command failed in one folder and later succeeded in another, only
+the second folder and status are searchable for that command. Use
+`@cwd:project =exit:101` to find the literal text `exit:101` in a command.
 
 Use `@exit:101 cargo` for a fuzzy search among commands whose latest saved
 run reported 101. Use `@exit:101 =cargo test` for case-sensitive text in the

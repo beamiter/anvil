@@ -69,6 +69,20 @@ for example `{"kind":"command_duration","min_ms":2000,"max_ms":null}`.
 A null endpoint is open. **Command summary only** keeps just the selection
 kind and omits both bounds as well as individual runtimes.
 
+Choose **Exit codes and duration** to require both conditions on the same
+run. For example, press `Alt+E` and enter `1,101`, then press `Alt+D` and
+enter `2s`. A fast failure and a slow success both drop out. Each matching
+attempt stays in session order. Both fields are required. If no record
+matches both, the window stays editable so you can adjust the range.
+
+In a full report the combined selection always stores a sorted array of
+unique codes, even for a single code. The example above produces
+`{"kind":"exit_codes_and_duration","codes":[1,101],"min_ms":2000,"max_ms":null}`.
+With **Command summary only**, the selection is
+`{"kind":"exit_codes_and_duration"}`. Each command keeps its actual exit
+status. To apply just one condition, switch to **Exit codes** or
+**Command duration**. Hidden fields have no effect.
+
 You can also choose all completed records, comma-separated block IDs, or an
 inclusive range of authoritative command-start timestamps in Unix milliseconds.
 The ID field accepts up to 25,000 characters. Each timestamp accepts up to 20

@@ -9,7 +9,10 @@ versioning for tagged releases while it remains experimental.
   minimum or `500ms..2s` for a range. **Command duration** in session export
   uses the same bounds and skips records without reliable foreground timing.
 - Find commands by their latest saved working directory with `@cwd:project`
-  or `@目录：“my project” =cargo test`. Quote folders containing spaces.
+  or `@目录：“my project” =cargo test`. Combine the directory with an exit
+  code in either order, as in `@cwd:project exit:101 cargo`.
+- Choose **Exit codes and duration** to export all attempts matching both
+  filters. Command summaries omit the filter values.
 - Select multiple lines in a local preview or jump to `12-16` with `Ctrl+G`.
   Copy the location with `Alt+C` and reopen it from terminal output after
   confirming the local path. Literal filenames still take precedence.
