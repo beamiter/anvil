@@ -1,9 +1,9 @@
-//! Physical Enter ownership for insert-only UI actions.
+//! Physical key ownership for Enter confirmations and picker shortcuts.
 //!
-//! GTK does not label repeated key-press signals. Observe presses before widgets
-//! consume them, then own a confirming press until its matching real release.
-//! Ownership survives focus loss; a missed release conservatively costs one
-//! extra press/release cycle rather than submitting freshly inserted text.
+//! GTK does not label repeated key presses. Hold each confirming key until
+//! its real release so repeats cannot reach the next focused widget.
+//! Enter also stays protected across window deactivation. A missed release
+//! can cost a fresh press, keeping text in the prompt until confirmation.
 
 use gtk::prelude::*;
 use relm4::gtk;
@@ -41,6 +41,9 @@ struct Release {
 }
 
 struct Presses {
+    // A closing shortcut can repeat as ordinary text once Alt is lifted.
+    // These physical keys never participate in the Enter uncertainty state.
+    shortcuts: HashSet<KeyId>,
     pressed: HashSet<KeyId>,
     kinds: HashMap<KeyId, EnterKind>,
     // A press may be an inherited repeat; only release proves this kind is up.
@@ -56,6 +59,7 @@ struct Presses {
 impl Default for Presses {
     fn default() -> Self {
         Self {
+            shortcuts: HashSet::new(),
             pressed: HashSet::new(),
             kinds: HashMap::new(),
             owned: HashSet::new(),
@@ -91,6 +95,7 @@ impl Presses {
         }
     }
     fn release(&mut self, key: KeyId, kind: Option<EnterKind>) -> Option<Release> {
+        self.shortcuts.remove(&key);
         let kind = self.kinds.get(&key).copied().or(kind)?;
         if !self.pressed.contains(&key)
             && !self.owned.contains(&key)
@@ -121,6 +126,8 @@ impl Presses {
         }
     }
     fn blur(&mut self) {
+        // A release outside this application must not eat the next letter.
+        self.shortcuts.clear();
         self.focus_epoch = self.focus_epoch.wrapping_add(1);
         self.pending.clear();
         self.uncertain = [true; 2];
@@ -166,6 +173,16 @@ fn key_id(key: gtk::gdk::Key, code: u32) -> Option<KeyId> {
     }
 }
 
+/// Suppress repeats of this exact physical shortcut until its real release.
+/// Synthetic activations without a keycode must never reserve a later key.
+pub(crate) fn claim_shortcut(code: u32) {
+    if code != 0 {
+        PRESSES.with(|state| {
+            state.borrow_mut().shortcuts.insert(KeyId::Hardware(code));
+        });
+    }
+}
+
 pub(crate) const RELEASE_HINT: &str = "Release Enter, then press it again.";
 
 /// Copying to the clipboard does not edit the prompt. Stop a confirming
@@ -194,6 +211,9 @@ pub(crate) fn install_controller_with_hint(
         };
         let (owned, unseen) = PRESSES.with(|state| {
             let mut state = state.borrow_mut();
+            if state.shortcuts.contains(&id) {
+                return (true, false);
+            }
             let kind = state.kinds.get(&id).copied().or_else(|| enter_kind(key));
             let unseen = kind
                 .is_some_and(|kind| state.unseen_owned[kind.index()] && !state.owned.contains(&id));
@@ -260,6 +280,27 @@ mod tests {
         let release = state.release(KeyId::Main, Some(EnterKind::Main)).unwrap();
         state.settle_release(release);
         assert!(!state.press(KeyId::Main, EnterKind::Main));
+    }
+
+    #[test]
+    fn picker_shortcuts_end_on_their_own_release_or_window_blur() {
+        reset_for_test();
+        claim_shortcut(0);
+        claim_shortcut(57);
+        claim_shortcut(10);
+        PRESSES.with(|state| {
+            let mut state = state.borrow_mut();
+            assert_eq!(state.shortcuts.len(), 2);
+            state.release(KeyId::Hardware(64), None); // Alt released first
+            assert!(state.shortcuts.contains(&KeyId::Hardware(57)));
+            state.release(KeyId::Hardware(57), None);
+            assert!(!state.shortcuts.contains(&KeyId::Hardware(57)));
+            assert!(state.shortcuts.contains(&KeyId::Hardware(10)));
+            assert!(!state.press(KeyId::Hardware(36), EnterKind::Main));
+            state.blur();
+            assert!(state.shortcuts.is_empty());
+        });
+        reset_for_test();
     }
 
     #[test]
