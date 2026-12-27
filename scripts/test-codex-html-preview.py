@@ -161,6 +161,47 @@ class HtmlPreview(unittest.TestCase):
         self.assertFalse(live.files)
         self.assertFalse(live.monitors)
 
+    def test_live_reload_reuses_only_approved_watches_and_ignores_backup_names(self):
+        gio, glib, refresh = Mock(), Mock(), Mock()
+        gio.File.new_for_path.side_effect = lambda _: Mock()
+        events = gio.FileMonitorEvent
+        live = viewer.LiveReload(self.root, refresh, Mock(), gio, glib)
+        page, style, script = Path("page.html"), Path("theme.css"), Path("main.js")
+        live.LIMIT = 2
+        live.enable(True)
+        live.reset(page)
+        live.served(page)
+        live.served(style)
+        original, css = live.monitors[page], live.monitors[style]
+        backup = Mock()
+        backup.get_path.return_value = str(self.root / "page.bak")
+        live.changed(original, None, None, events.CHANGED, page)
+        live.changed(original, None, None, events.DELETED, page)
+        live.changed(original, backup, None, events.CREATED, page)
+        live.changed(css, None, None, events.CHANGED, style)
+        self.assertIsNone(live.pending)
+        live.reset(page)
+        live.unavailable(page)
+        live.unavailable(script)
+        live.finished()
+        self.assertEqual(live.files, {page})
+        self.assertEqual(live.monitors, {page: original, style: css})
+        live.changed(css, None, None, events.CREATED, style)
+        self.assertIsNone(live.pending)
+        live.changed(original, None, None, events.CREATED, page)
+        self.assertIsNotNone(live.pending)
+        live.flush()
+        refresh.assert_called_once()
+        live.reset(page)
+        live.served(page)
+        live.served(script)
+        css.cancel.assert_called_once()
+        self.assertEqual(set(live.monitors), {page, script})
+        live.reset(Path("elsewhere.html"))
+        live.unavailable(script)
+        self.assertFalse(live.monitors)
+        original.cancel.assert_called_once()
+
     def test_page_find_debounces_steps_and_reports_bounded_counts(self):
         controller, status = Mock(), Mock()
         options = Mock(WRAP_AROUND=1, CASE_INSENSITIVE=2, BACKWARDS=4)
@@ -408,6 +449,69 @@ class HtmlPreview(unittest.TestCase):
         self.assertEqual(steps, [
             "open", "case", "edit", "next", "previous", "F3", "save", "reload", "loading", (False, "")
         ])
+
+    @unittest.skipUnless(os.environ.get("CODEX_TEST_WEBKIT") == "1", "needs WebKitGTK and a display")
+    def test_live_recovers_missing_page_and_styles_after_atomic_replacements(self):
+        style = self.root / "theme.css"
+        backup = self.root / "page.bak"
+        self.page.write_text(
+            '<!doctype html><link rel="stylesheet" href="theme.css">'
+            '<body><script>document.title = getComputedStyle(document.body)'
+            '.getPropertyValue("--theme") || "missing"</script>'
+        )
+
+        def replace(name):
+            temp = style.with_suffix(".tmp")
+            temp.write_text(f"body{{--theme:{name}}}")
+            temp.replace(style)
+
+        replace("original")
+        loads = []
+        stage = 0
+        since = 0
+
+        def check_page(window, view):
+            nonlocal stage, since
+            from gi.repository import WebKit2
+            title = view.get_title()
+            if stage == 0 and title == "original":
+                def record(_view, event):
+                    if event == WebKit2.LoadEvent.STARTED:
+                        loads.append(event)
+
+                view.connect("load-changed", record)
+                self.page.rename(backup)
+                replace("duringGap")
+                since = time.monotonic()
+                stage = 1
+            elif stage == 1 and time.monotonic() - since > .8:
+                self.assertEqual(loads, [], "keep the last good page during a rename")
+                self.assertEqual(title, "original")
+                view.reload_bypass_cache()
+                stage = 2
+            elif stage == 2 and loads and not view.is_loading():
+                self.assertIn("Cannot read page", window.get_titlebar().get_subtitle())
+                style.unlink()
+                backup.replace(self.page)
+                stage = 3
+            elif stage == 3 and title == "missing":
+                for name in ("first", "second", "third"):
+                    replace(name)
+                stage = 4
+            elif stage == 4 and title == "third":
+                replace("final")
+                stage = 5
+            elif stage == 5 and title == "final":
+                self.page.write_text("<title>standalone</title>")
+                stage = 6
+            elif stage == 6 and title == "standalone" and not view.is_loading():
+                replace("unused")
+                since = time.monotonic()
+                stage = 7
+            return stage == 7 and time.monotonic() - since > .8
+
+        self.preview_until(check_page)
+        self.assertEqual(len(loads), 5)
 
     @unittest.skipUnless(os.environ.get("CODEX_TEST_WEBKIT") == "1", "needs WebKitGTK and a display")
     def test_live_updates_keep_scroll_and_follow_atomic_saves(self):

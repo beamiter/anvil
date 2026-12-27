@@ -99,7 +99,7 @@ scrollTo({left: saved.x, top, behavior: "instant"});
 
 
 class LiveReload:
-    """Monitor only assets the local reader successfully served for this page."""
+    """Watch only files successfully served for the current local page."""
 
     LIMIT = 128
 
@@ -110,20 +110,48 @@ class LiveReload:
         self.gio = gio
         self.glib = glib
         self.enabled = False
+        self.page = None
+        self.page_missing = False
         self.files = set()
         self.overflow = False
         self.monitors = {}
         self.pending = None
 
-    def reset(self):
-        self.stop()
+    def reset(self, page=None):
+        # During a same-page reload a build may still be replacing the HTML
+        # or one of its assets. Keep the old watches until we know which of
+        # those files this request still needs, including transient failures.
+        if page is not None and page == self.page:
+            self.cancel_pending()
+        else:
+            self.stop()
+        self.page = page
+        self.page_missing = False
         self.files.clear()
         self.overflow = False
 
-    def stop(self):
+    def unavailable(self, relative):
+        # Never start a new watch on an unreadable or untrusted path.
+        if relative in self.monitors:
+            self.served(relative)
+            if relative == self.page:
+                self.page_missing = True
+
+    def finished(self):
+        # A 404 page cannot tell us which dependencies are still in use.
+        # Leave their previous watches dormant until the HTML returns.
+        if self.page_missing:
+            return
+        for relative in self.monitors.keys() - self.files:
+            self.monitors.pop(relative).cancel()
+
+    def cancel_pending(self):
         if self.pending is not None:
             self.glib.source_remove(self.pending)
             self.pending = None
+
+    def stop(self):
+        self.cancel_pending()
         monitors, self.monitors = self.monitors, {}
         for monitor in monitors.values():
             monitor.cancel()
@@ -153,6 +181,11 @@ class LiveReload:
     def watch(self, relative):
         if relative in self.monitors:
             return
+        if len(self.monitors) >= self.LIMIT:
+            # Make room for a new dependency without exceeding the cap,
+            # even while a previous page's watches await reconciliation.
+            stale = next(name for name in self.monitors if name not in self.files)
+            self.monitors.pop(stale).cancel()
         try:
             file = self.gio.File.new_for_path(str(self.root / relative))
             monitor = file.monitor_file(self.gio.FileMonitorFlags.NONE, None)
@@ -162,15 +195,26 @@ class LiveReload:
         self.monitors[relative] = monitor
         monitor.connect("changed", self.changed, relative)
 
-    def changed(self, monitor, _file, _other, event, relative):
-        if self.monitors.get(relative) is not monitor:
+    def changed(self, monitor, file, _other, event, relative):
+        if relative not in self.files or self.monitors.get(relative) is not monitor:
+            return
+        # GIO can report both names of a rename to a single-file monitor.
+        # Moving index.html to index.bak must not reload the missing page.
+        if file is not None and file.get_path() != str(self.root / relative):
             return
         events = self.gio.FileMonitorEvent
+        if relative == self.page and event == events.DELETED:
+            self.page_missing = True
+            self.cancel_pending()
+            return
         if event not in (events.CHANGED, events.CHANGES_DONE_HINT, events.CREATED):
             return
+        if relative == self.page:
+            self.page_missing = False
+        if self.page_missing:
+            return
         # Editors may replace a file atomically or save several assets together.
-        if self.pending is not None:
-            self.glib.source_remove(self.pending)
+        self.cancel_pending()
         self.pending = self.glib.timeout_add(300, self.flush)
 
     def flush(self):
@@ -378,7 +422,7 @@ def preview(path):
 
         def captured(web, result):
             nonlocal saved
-            if token != revision or not live.enabled or web.get_uri() != page:
+            if token != revision or not live.enabled or live.page_missing or web.get_uri() != page:
                 return
             try:
                 value = web.evaluate_javascript_finish(result)
@@ -393,6 +437,7 @@ def preview(path):
     live = LiveReload(root, reload_on_save, header.set_subtitle, Gio, GLib)
 
     def serve(request):
+        relative = None
         try:
             relative, mime = local_asset(request.get_uri(), path.name)
             data = read_asset(root, relative)
@@ -400,8 +445,9 @@ def preview(path):
             status = 200
         except (ValueError, KeyError, OSError):
             status, mime, data = 404, "text/plain", b"Local resource unavailable"
-            if request.get_uri() == uri:
-                header.set_subtitle("Cannot read page — try the system browser")
+            live.unavailable(relative)
+            if relative is not None and relative == live.page:
+                header.set_subtitle("Cannot read page — Reload to retry")
         stream = Gio.MemoryInputStream.new_from_bytes(GLib.Bytes.new(data))
         response = WebKit2.URISchemeResponse.new(stream, len(data))
         response.set_status(status, None)
@@ -539,7 +585,11 @@ def preview(path):
             find.begin_load()
             if saved and saved[0] != view.get_uri():
                 saved = None
-            live.reset()
+            try:
+                page, _ = local_asset(view.get_uri() or "", path.name)
+            except (ValueError, KeyError):
+                page = None
+            live.reset(page)
             header.set_subtitle("Local web preview")
         elif event == WebKit2.LoadEvent.COMMITTED:
             try:
@@ -548,6 +598,7 @@ def preview(path):
             except (ValueError, KeyError):
                 header.set_title(path.name)
         elif event == WebKit2.LoadEvent.FINISHED:
+            live.finished()
             token = find.loading
 
             def ready(*_):
