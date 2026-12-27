@@ -28,6 +28,14 @@ pub(crate) enum ExportSelection {
         #[serde(flatten)]
         duration: DurationFilter,
     },
+    /// Both filters apply to one completed command. Keep a single code
+    /// in the same canonical array as a list for this combined scope.
+    ExitCodesAndDuration {
+        #[serde(serialize_with = "serialize_codes")]
+        codes: ExitCodes,
+        #[serde(flatten)]
+        duration: DurationFilter,
+    },
     /// IDs are frozen at dialog open. Keep large sets out of the review prefix.
     Bookmarked {
         #[serde(skip)]
@@ -49,17 +57,35 @@ fn serialize_codes<S: serde::Serializer>(
     serializer.collect_seq(codes.iter())
 }
 
+fn parse_exit_codes(text: &str) -> Result<ExitCodes, &'static str> {
+    ExitCodes::parse(text).ok_or(
+        "Enter an exit code or list from 0 to 255 without spaces (e.g. 1,101,126-127, max 64 characters).",
+    )
+}
+
+fn parse_duration(text: &str) -> Result<DurationFilter, &'static str> {
+    DurationFilter::parse(text).ok_or(DURATION_FILTER_ERROR)
+}
+
 impl ExportSelection {
+    pub(crate) fn by_exit_and_duration(
+        exit_text: &str,
+        duration_text: &str,
+    ) -> Result<Self, &'static str> {
+        Ok(Self::ExitCodesAndDuration {
+            codes: parse_exit_codes(exit_text)?,
+            duration: parse_duration(duration_text)?,
+        })
+    }
+
     pub(crate) fn by_duration(text: &str) -> Result<Self, &'static str> {
-        DurationFilter::parse(text)
-            .map(|duration| Self::CommandDuration { duration })
-            .ok_or(DURATION_FILTER_ERROR)
+        Ok(Self::CommandDuration {
+            duration: parse_duration(text)?,
+        })
     }
 
     pub(crate) fn by_exit(text: &str) -> Result<Self, &'static str> {
-        let codes = ExitCodes::parse(text).ok_or(
-            "Enter an exit code or list from 0 to 255 without spaces (e.g. 1,101,126-127, max 64 characters).",
-        )?;
+        let codes = parse_exit_codes(text)?;
         // Keep the established single-code schema, even for equivalent lists.
         let mut values = codes.iter();
         match (values.next(), values.next()) {
@@ -270,6 +296,33 @@ mod tests {
             assert_eq!(
                 serde_json::to_value(selection).unwrap(),
                 serde_json::json!({"kind":"command_duration", "min_ms":min, "max_ms":max})
+            );
+        }
+    }
+
+    #[test]
+    fn combined_selection_requires_both_complete_filters() {
+        let combined = ExportSelection::by_exit_and_duration;
+        let invalid_exit = ExportSelection::by_exit("").unwrap_err();
+        let too_many = format!("{}012", "0、".repeat(31));
+        for codes in ["", "256", "0,2-1", "1\n", &too_many] {
+            assert_eq!(combined(codes, "0").unwrap_err(), invalid_exit);
+        }
+        assert_eq!(combined("", "").unwrap_err(), invalid_exit);
+        for duration in ["", "..", "1s..999", "0\n", &"0".repeat(65)] {
+            assert_eq!(combined("0", duration).unwrap_err(), DURATION_FILTER_ERROR);
+        }
+        for (codes, expected) in [
+            ("000,0-0", vec![0]),
+            ("255、130，126-127,127", vec![126, 127, 130, 255]),
+        ] {
+            let selection = combined(codes, "..1.5秒").unwrap();
+            assert_eq!(
+                serde_json::to_value(selection).unwrap(),
+                serde_json::json!({
+                    "kind": "exit_codes_and_duration", "codes": expected,
+                    "min_ms": null, "max_ms": 1500
+                })
             );
         }
     }

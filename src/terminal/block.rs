@@ -137,6 +137,7 @@ fn preview_session_export(
         &bookmark_label,
         "Exit codes",
         "Command duration",
+        "Exit codes and duration",
     ]);
     if visual_selection.is_some() {
         mode.set_selected(3);
@@ -178,10 +179,20 @@ fn preview_session_export(
     duration.update_property(&[gtk::accessible::Property::Label(
         "Command duration, e.g. 500ms..2s",
     )]);
+    // A bare number is valid in either field. Keep both labels visible
+    // after typing replaces the placeholders in the combined range.
+    let exit_label = gtk::Label::with_mnemonic("_Exit codes");
+    exit_label.set_xalign(0.0);
+    exit_label.set_mnemonic_widget(Some(&exit_code));
+    let duration_label = gtk::Label::with_mnemonic("_Duration");
+    duration_label.set_xalign(0.0);
+    duration_label.set_mnemonic_widget(Some(&duration));
     options.append(&ids);
     options.append(&start);
     options.append(&end);
+    options.append(&exit_label);
     options.append(&exit_code);
+    options.append(&duration_label);
     options.append(&duration);
     let summary = gtk::CheckButton::with_label("Command summary only");
     summary.set_tooltip_text(Some("Keep IDs, commands, capture flags and exit status. Leave out output, prompts and directory fields."));
@@ -228,8 +239,10 @@ fn preview_session_export(
             ids.set_visible(index == 1);
             start.set_visible(index == 2);
             end.set_visible(index == 2);
-            exit_code.set_visible(index == 6);
-            duration.set_visible(index == 7);
+            exit_label.set_visible(index == 8);
+            duration_label.set_visible(index == 8);
+            exit_code.set_visible(matches!(index, 6 | 8));
+            duration.set_visible(matches!(index, 7 | 8));
             hint.set_text(match index {
                 0 => "Include all completed records retained in this pane.",
                 1 => "Each ID must occur once and still be available.",
@@ -239,6 +252,7 @@ fn preview_session_export(
                 5 => "Keep this pane’s bookmarks from when this window opened. Reopen Export to include later changes.",
                 6 => "Include all attempts matching any listed code or inclusive range. Skip background output and unknown results.",
                 7 => "Verified foreground durations only. Use 2s for at least two seconds or 500ms..2s for an inclusive range. Numbers alone mean milliseconds.",
+                8 => "Require both a listed exit code and a verified foreground duration. Use 2s for a minimum or 500ms..2s for an inclusive range.",
                 _ => "Choose an export range.",
             });
             status.set_text("");
@@ -392,6 +406,7 @@ fn preview_session_export(
                 .ok_or("More than 4096 bookmarks. Choose fewer blocks and reopen Export."),
             6 => ExportSelection::by_exit(&exit_code.text()),
             7 => ExportSelection::by_duration(&duration.text()),
+            8 => ExportSelection::by_exit_and_duration(&exit_code.text(), &duration.text()),
             _ => Err("Choose an export range."),
         };
         let selection = match selection {
@@ -1854,6 +1869,7 @@ mod tests {
             (5, false),
             (6, false),
             (7, false),
+            (8, false),
         ] {
             wait(|| !PreviewPermit::is_running());
             let before_save = files();
@@ -1889,6 +1905,13 @@ mod tests {
             }
             mode.set_selected(1);
             entries[0].set_text(if range == 1 { "9001" } else { "9002" });
+            if matches!(range, 6 | 7) {
+                // Switching back to a single filter must ignore the hidden
+                // field, even when the combined range was invalid.
+                mode.set_selected(8);
+                entries[3].set_text("256");
+                entries[4].set_text("2s..1s");
+            }
             mode.set_selected(range);
             if range == 5 {
                 assert_eq!(view.set_record_bookmarked(9001, false), Some(false));
@@ -1897,31 +1920,72 @@ mod tests {
             assert_eq!(gtk::prelude::WidgetExt::is_visible(&entries[0]), range == 1);
             assert_eq!(gtk::prelude::WidgetExt::is_visible(&entries[1]), range == 2);
             assert_eq!(gtk::prelude::WidgetExt::is_visible(&entries[2]), range == 2);
-            assert_eq!(gtk::prelude::WidgetExt::is_visible(&entries[3]), range == 6);
-            assert_eq!(gtk::prelude::WidgetExt::is_visible(&entries[4]), range == 7);
+            assert_eq!(
+                gtk::prelude::WidgetExt::is_visible(&entries[3]),
+                matches!(range, 6 | 8)
+            );
+            assert_eq!(
+                gtk::prelude::WidgetExt::is_visible(&entries[4]),
+                matches!(range, 7 | 8)
+            );
+            let prepare = button(&window, "Prepare redacted/original preview");
+            let expect_rejected = |expected: &str| {
+                prepare.emit_clicked();
+                assert!(mode.is_sensitive() && prepare.is_sensitive());
+                assert!(visible_preview(&window).is_empty());
+                assert!(!button(&window, COPY_LABEL).is_sensitive());
+                assert!(!button(&window, "Save reviewed export").is_sensitive());
+                assert!(children(&window)
+                    .into_iter()
+                    .filter_map(|w| w.downcast::<gtk::Label>().ok())
+                    .any(|label| label.text().contains(expected)));
+            };
+            if range == 8 {
+                let (code, duration) = (&entries[3], &entries[4]);
+                window.set_default_size(320, 640);
+                wait(|| window.width() <= 320 && window.height() <= 640 && duration.is_mapped());
+                assert!(code.grab_focus());
+                assert!(window.child_focus(gtk::DirectionType::TabForward));
+                assert!(gtk::prelude::GtkWindowExt::focus(&window)
+                    .is_some_and(|focus| focus.is_ancestor(duration)));
+                for (codes, time, expected) in [
+                    ("", "100", "Enter an exit code"),
+                    ("256", "100", "Enter an exit code"),
+                    ("1", "", crate::duration_filter::DURATION_FILTER_ERROR),
+                    ("1", "2s..1s", crate::duration_filter::DURATION_FILTER_ERROR),
+                    // Both fields match independently, on different records.
+                    ("1", "2s", "No retained foreground commands match both"),
+                    ("0", "..100", "No retained foreground commands match both"),
+                ] {
+                    code.set_text(codes);
+                    duration.set_text(time);
+                    expect_rejected(expected);
+                    assert!(code.is_sensitive() && duration.is_sensitive());
+                }
+                code.set_text("101,0-1");
+                duration.set_text("100ms..0.1s");
+                mode.set_selected(0);
+                assert!(entries
+                    .iter()
+                    .all(|entry| !gtk::prelude::WidgetExt::is_visible(entry)));
+                mode.set_selected(8);
+                assert_eq!(code.text(), "101,0-1");
+                assert_eq!(duration.text(), "100ms..0.1s");
+                assert!(duration.grab_focus());
+            }
             if range == 7 {
                 let duration = &entries[4];
-                let prepare = button(&window, "Prepare redacted/original preview");
                 let overflow = format!(
                     "{}1",
                     "0".repeat(crate::duration_filter::DURATION_FILTER_LIMIT)
                 );
                 for input in ["", "1s..2", "1s\n0", &overflow, "1m"] {
                     duration.set_text(input);
-                    prepare.emit_clicked();
-                    assert!(mode.is_sensitive() && prepare.is_sensitive());
-                    assert!(visible_preview(&window).is_empty());
-                    assert!(!button(&window, COPY_LABEL).is_sensitive());
-                    assert!(!button(&window, "Save reviewed export").is_sensitive());
-                    let expected = if input == "1m" {
+                    expect_rejected(if input == "1m" {
                         "No retained foreground commands"
                     } else {
                         crate::duration_filter::DURATION_FILTER_ERROR
-                    };
-                    assert!(children(&window)
-                        .into_iter()
-                        .filter_map(|w| w.downcast::<gtk::Label>().ok())
-                        .any(|label| label.text().contains(expected)));
+                    });
                 }
                 duration.set_text("..0.1s");
                 window.set_default_size(340, 640);
@@ -1930,25 +1994,15 @@ mod tests {
             }
             if range == 6 {
                 let code = &entries[3];
-                let prepare = button(&window, "Prepare redacted/original preview");
                 for input in [
                     "", "-1", "256", "001234", "1 ", "1\n0", "1,2-", "1,256", "1,3-2", "130",
                 ] {
                     code.set_text(input);
-                    prepare.emit_clicked();
-                    assert!(mode.is_sensitive() && prepare.is_sensitive());
-                    assert!(visible_preview(&window).is_empty());
-                    assert!(!button(&window, COPY_LABEL).is_sensitive());
-                    assert!(!button(&window, "Save reviewed export").is_sensitive());
-                    let expected = if input == "130" {
+                    expect_rejected(if input == "130" {
                         "No retained commands"
                     } else {
                         "Enter an exit code"
-                    };
-                    assert!(children(&window)
-                        .into_iter()
-                        .filter_map(|w| w.downcast::<gtk::Label>().ok())
-                        .any(|label| label.text().contains(expected)));
+                    });
                 }
                 code.set_text("001");
                 assert!(code.grab_focus());
@@ -1957,7 +2011,7 @@ mod tests {
                 entries[1].set_text("100");
                 entries[2].set_text("100");
             }
-            button(&window, "Prepare redacted/original preview").emit_clicked();
+            prepare.emit_clicked();
             let save = button(&window, "Save reviewed export");
             wait(|| save.is_sensitive());
             assert!(!original(&window).is_sensitive());
@@ -1971,13 +2025,13 @@ mod tests {
                 .into_iter()
                 .filter_map(|w| w.downcast::<gtk::Label>().ok())
                 .any(|label| label.text().starts_with("1 record · ")));
-            if range == 6 || range == 7 {
-                let entry = &entries[if range == 6 { 3 } else { 4 }];
-                assert!(!entry.is_sensitive());
+            if matches!(range, 6..=8) {
+                assert!(!entries[3].is_sensitive() && !entries[4].is_sensitive());
                 assert!(gtk::prelude::GtkWindowExt::focus(&window)
                     .is_some_and(|focus| focus.is::<gtk::TextView>()));
                 // Even a programmatic edit cannot retarget the reviewed report.
-                entry.set_text("0");
+                entries[3].set_text("0");
+                entries[4].set_text("2s");
                 button(&window, COPY_LABEL).emit_clicked();
                 assert_eq!(clipboard().as_str(), preview);
                 assert!(children(&window)
@@ -2016,6 +2070,14 @@ mod tests {
                     serde_json::json!({"kind":"command_duration", "min_ms":null, "max_ms":100})
                 );
             }
+            if range == 8 {
+                assert_eq!(
+                    json["export_metadata"]["selection"],
+                    serde_json::json!({
+                        "kind":"exit_codes_and_duration", "codes":[0,1,101], "min_ms":100, "max_ms":100
+                    })
+                );
+            }
             if range == 4 || range == 5 {
                 let expected_kind = if range == 4 { "failed" } else { "bookmarked" };
                 assert_eq!(json["export_metadata"]["selection"]["kind"], expected_kind);
@@ -2029,7 +2091,7 @@ mod tests {
         }
         // Summary scope is independent of redaction. Neither policy can
         // restore excluded fields between Prepare and Save.
-        for unfiltered in [false, true] {
+        for (range, unfiltered) in [(7, false), (7, true), (8, false), (8, true)] {
             wait(|| !PreviewPermit::is_running());
             let before_save = files();
             let window = open();
@@ -2041,12 +2103,21 @@ mod tests {
                 .find_map(|w| w.downcast::<gtk::DropDown>().ok())
                 .unwrap();
             assert_eq!(mode.selected(), 0);
-            mode.set_selected(7);
-            let duration = children(&window)
+            mode.set_selected(range);
+            let mut fields = children(&window)
                 .into_iter()
                 .filter_map(|w| w.downcast::<gtk::Entry>().ok())
-                .find(gtk::prelude::WidgetExt::is_visible)
-                .unwrap();
+                .filter(gtk::prelude::WidgetExt::is_visible);
+            let kind = if range == 8 {
+                let code = fields.next().unwrap();
+                assert!(code.text().is_empty());
+                code.set_text("0-1,101");
+                "exit_codes_and_duration"
+            } else {
+                "command_duration"
+            };
+            let duration = fields.next().unwrap();
+            assert!(fields.next().is_none());
             assert!(duration.text().is_empty());
             duration.set_text("100ms..2s");
             original(&window).set_active(unfiltered);
@@ -2061,7 +2132,7 @@ mod tests {
             assert_eq!(json["export_metadata"]["content"], "command_summary");
             assert_eq!(
                 json["export_metadata"]["selection"],
-                serde_json::json!({"kind":"command_duration"})
+                serde_json::json!({"kind":kind})
             );
             assert!(!duration.is_sensitive() && !preview.contains("duration_ms"));
             assert_eq!(json["records"][0]["exit_code"], 1);

@@ -321,6 +321,7 @@ enum SelectionMetadata {
     },
     TimeRange,
     CommandDuration,
+    ExitCodesAndDuration,
     #[serde(untagged)]
     Range(ExportSelection),
 }
@@ -446,6 +447,10 @@ impl SessionExportSnapshot {
             ExportSelection::CommandDuration { duration } => {
                 record.duration_ms().is_some_and(|ms| duration.contains(ms))
             }
+            ExportSelection::ExitCodesAndDuration { codes, duration } => {
+                record.exit_code().is_some_and(|code| codes.contains(code))
+                    && record.duration_ms().is_some_and(|ms| duration.contains(ms))
+            }
             ExportSelection::Ids { .. } | ExportSelection::Bookmarked { .. } => {
                 selected_ids.contains(&record.id())
             }
@@ -488,6 +493,9 @@ impl SessionExportSnapshot {
                 )),
                 ExportSelection::CommandDuration { .. } => return Err(io::Error::other(
                     "No retained foreground commands have a verified duration in this range. Choose another range.",
+                )),
+                ExportSelection::ExitCodesAndDuration { .. } => return Err(io::Error::other(
+                    "No retained foreground commands match both the exit codes and the verified duration range.",
                 )),
                 _ => {}
             }
@@ -560,6 +568,9 @@ impl SessionExportSnapshot {
                     // A tight range can disclose an exact duration. Keep
                     // timing out of summaries, including filter endpoints.
                     ExportSelection::CommandDuration { .. } if summary => SelectionMetadata::CommandDuration,
+                    // Keep each command's reported status, but omit the
+                    // requested code list and duration bounds together.
+                    ExportSelection::ExitCodesAndDuration { .. } if summary => SelectionMetadata::ExitCodesAndDuration,
                     _ => SelectionMetadata::Range(selection.clone()),
                 },
                 privacy: ExportPrivacy::Redacted,
@@ -1218,12 +1229,112 @@ mod tests {
     }
 
     #[test]
+    fn combined_export_intersects_status_and_trusted_duration_on_each_attempt() {
+        use super::{ExportContent, ExportPrivacy, ExportSelection, SessionExportSnapshot};
+        use crate::block_view::CompletionProvenance;
+
+        let mut store = UnifiedZoneStore::new();
+        for (id, code, ms) in [
+            (9, Some(101), Some(500)),
+            (2, Some(101), Some(1000)),
+            (3, Some(101), Some(1000)),
+            (4, Some(101), Some(1000)),
+            (5, Some(101), None),
+            (6, None, Some(1000)),
+            (7, Some(0), Some(1000)),
+            (8, Some(101), Some(2001)),
+            (1, Some(130), Some(2000)),
+        ] {
+            let mut record = metadata_record(id);
+            record.exit_code = code;
+            record.duration_ms = ms;
+            record.end_time_ms = ms.map(|value| value + 10);
+            match id {
+                1 => record.completion_provenance = CompletionProvenance::JournalRecovered,
+                2 => record.is_background = true,
+                3 => record.start_mark_seen = false,
+                4 => record.completion_provenance = CompletionProvenance::BoundaryInferred,
+                _ => {}
+            }
+            store.records.push_back(record);
+        }
+        let store = RefCell::new(store);
+        let records = BackendRecords::Metadata(store.borrow());
+        let before = records_json(&records);
+        let combined = ExportSelection::by_exit_and_duration;
+        for content in [ExportContent::Full, ExportContent::CommandSummary] {
+            let capture = |selection| {
+                SessionExportSnapshot::capture_selected(&records, &selection, Some(content))
+            };
+            // Each filter alone has hits, but no verified 101 lasted exactly 1 s.
+            assert!(capture(ExportSelection::by_exit("101").unwrap()).is_ok());
+            assert!(capture(ExportSelection::by_duration("1s..1s").unwrap()).is_ok());
+            assert!(capture(combined("101", "1s..1s").unwrap()).is_err());
+            assert_eq!(
+                capture(combined("0-255", "1s..1s").unwrap())
+                    .unwrap()
+                    .record_count(),
+                1
+            );
+            for privacy in [ExportPrivacy::Original, ExportPrivacy::Redacted] {
+                let prepare = |format| {
+                    capture(combined("130、100-101,101", "500ms..2s").unwrap())
+                        .unwrap()
+                        .prepare(privacy, format)
+                        .unwrap()
+                };
+                let json = prepare(SessionExportFormat::Json);
+                assert_eq!(
+                    json.clipboard_text().is_ok(),
+                    privacy == ExportPrivacy::Redacted
+                );
+                let data: serde_json::Value = serde_json::from_str(&json.preview).unwrap();
+                let meta = &data["export_metadata"];
+                let rows = data["records"].as_array().unwrap();
+                assert_eq!(meta["omitted_records"], 7);
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[0]["id"], 9);
+                assert_eq!(rows[0]["exit_code"], 101);
+                assert_eq!(rows[1]["id"], 1);
+                assert_eq!(rows[1]["exit_code"], 130);
+                let expected = if content.is_full() {
+                    serde_json::json!({
+                        "kind":"exit_codes_and_duration", "codes":[100,101,130],
+                        "min_ms":500, "max_ms":2000
+                    })
+                } else {
+                    assert!(
+                        !json.preview.contains("duration_ms") && !json.preview.contains("time_ms")
+                    );
+                    serde_json::json!({"kind":"exit_codes_and_duration"})
+                };
+                assert_eq!(meta["selection"], expected);
+                let md = prepare(SessionExportFormat::Markdown);
+                let preamble = md
+                    .preview
+                    .split("```")
+                    .nth(1)
+                    .unwrap()
+                    .strip_prefix("json\n")
+                    .unwrap();
+                assert_eq!(
+                    &serde_json::from_str::<serde_json::Value>(preamble).unwrap(),
+                    meta
+                );
+                assert_eq!(md.preview.contains("**Duration:**"), content.is_full());
+                assert!(md.preview.contains("**Exit Code:** 130"));
+            }
+        }
+        assert_eq!(records_json(&records), before);
+    }
+
+    #[test]
     fn block_duration_export_does_not_infer_time_or_admit_background_output() {
         use super::{ExportContent, ExportSelection, SessionExportSnapshot};
         let block: crate::block_view::BlockData = serde_json::from_value(serde_json::json!({
             "id": 1, "prompt":"", "cmd":"build", "output":"", "estimated_height":20, "line_count":1,
             "completion_provenance":"shell_reported", "start_mark_seen":true,
-            "start_time_ms":100, "end_time_ms":600, "duration_ms":500
+            "start_time_ms":100, "end_time_ms":600, "duration_ms":500, "exit_code":0
         }))
         .unwrap();
         let mut background = block.clone();
@@ -1235,16 +1346,19 @@ mod tests {
         let blocks = RefCell::new(std::collections::VecDeque::from([
             background, unknown, inferred,
         ]));
-        let capture = || {
+        let capture = |selection| {
             SessionExportSnapshot::capture_selected(
                 &BackendRecords::Blocks(blocks.borrow()),
-                &ExportSelection::by_duration("0.5s..500").unwrap(),
+                selection,
                 Some(ExportContent::Full),
             )
         };
-        assert!(capture().is_err());
+        let duration = ExportSelection::by_duration("0.5s..500").unwrap();
+        let combined = ExportSelection::by_exit_and_duration("0", "0.5s..500").unwrap();
+        assert!(capture(&duration).is_err() && capture(&combined).is_err());
         blocks.borrow_mut().push_back(block);
-        assert_eq!(capture().unwrap().record_count(), 1);
+        assert_eq!(capture(&duration).unwrap().record_count(), 1);
+        assert_eq!(capture(&combined).unwrap().record_count(), 1);
     }
 
     #[test]
