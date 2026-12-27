@@ -55,7 +55,8 @@ def run(binary, root, mode):
         directory = root / key
         directory.mkdir(mode=0o700)
         env[key] = str(directory)
-    env.update(GDK_BACKEND='x11', GSK_RENDERER='cairo', GTK_A11Y='atspi')
+    # Use GTK's own Unicode preedit for the Enter and Escape candidate checks.
+    env.update(GDK_BACKEND='x11', GSK_RENDERER='cairo', GTK_A11Y='atspi', GTK_IM_MODULE='gtk-im-context-simple')
 
     with application(binary, config, env, root / 'anvil.log', restore=False) as process:
         pid = process.pid
@@ -73,6 +74,12 @@ def run(binary, root, mode):
                          if node.get_name() == 'Filter loaded files by name or relative path'
                          and node.get_state_set().contains(state)
                          and node.get_text_iface() is not None), None)
+
+        def tab_filter():
+            return next((node for node in application_nodes(pid)
+                         if node.get_role() == Atspi.Role.ENTRY
+                         and node.get_state_set().contains(Atspi.StateType.FOCUSED)
+                         and node.get_attributes().get('placeholder-text') == 'Filter tabs…'), None)
 
         def showing(name, role=None):
             return any(node.get_name() == name and (role is None or node.get_role() == role)
@@ -211,6 +218,79 @@ def run(binary, root, mode):
         assert not (root / 'first.input').exists()
         print('Anvil keyboard shortcuts preserved the docked sidebar setting and focused Saved Agent Sessions in the compact drawer.')
 
+        def activate_only_match(query, key, slot):
+            # Replace a different unique match and confirm before GTK's
+            # delayed search-changed. Keep the key down across focus transfer.
+            xdotool('key', '--clearmodifiers', 'ctrl+a')
+            xdotool('type', '--clearmodifiers', '--delay', '0', query)
+            xdotool('keydown', key)
+            try:
+                wait_for(f'{key} focuses the current match in the terminal',
+                         lambda: screen(slot, Atspi.StateType.FOCUSED) and not showing('Close sidebar drawer'))
+                time.sleep(.85)  # Include X11 key repeat in the destination.
+            finally:
+                xdotool('keyup', key)
+            assert not (root / 'first.input').exists() and not (root / 'second.input').exists()
+
+        xdotool('key', '--clearmodifiers', 'ctrl+shift+l')
+        wait_for('docked Filter Tabs has focus', tab_filter)
+        xdotool('type', '--clearmodifiers', 'workspace-tab')
+        xdotool('key', '--clearmodifiers', 'Return')
+        wait_for('ambiguous matches leave the filter focused',
+                 lambda: tab_filter() and showing('workspace-tab-first', Atspi.Role.TOGGLE_BUTTON)
+                 and showing(renamed, Atspi.Role.TOGGLE_BUTTON))
+        xdotool('key', '--clearmodifiers', 'ctrl+a')
+        xdotool('type', '--clearmodifiers', 'fir')
+        wait_for('one matching row before IME confirmation',
+                 lambda: showing('workspace-tab-first', Atspi.Role.TOGGLE_BUTTON)
+                 and not showing(renamed, Atspi.Role.TOGGLE_BUTTON))
+        xdotool('key', '--clearmodifiers', 'ctrl+shift+u', '7', '3', 'Return')
+        wait_for('Enter commits the Unicode candidate in the filter',
+                 lambda: tab_filter() and accessible_text(tab_filter()) == 'firs')
+        activate_only_match('RETITLED', 'Return', 'second')
+
+        xdotool('windowsize', '--sync', window, '700', '640')
+        wait_for('compact navigation is initially closed', lambda: not showing('Agent Workspace'))
+        xdotool('key', '--clearmodifiers', 'ctrl+shift+l')
+        wait_for('the drawer retains the active tab filter',
+                 lambda: showing('Close sidebar drawer') and tab_filter()
+                 and accessible_text(tab_filter()) == 'RETITLED')
+        activate_only_match('FIRST', 'KP_Enter', 'first')
+
+        def reopen_and_escape(query):
+            xdotool('key', '--clearmodifiers', 'ctrl+backslash')
+            # Saved Agent Sessions previously owned focus in this drawer.
+            # Its search handles Escape itself, so verify the current owner.
+            wait_for('the ordinary sidebar shortcut restores focus to Filter Tabs',
+                     lambda: showing('Close sidebar drawer') and (entry := tab_filter())
+                     and entry.get_state_set().contains(Atspi.StateType.SHOWING)
+                     and accessible_text(entry) == query)
+            xdotool('key', '--clearmodifiers', 'Escape')
+            wait_for('Escape returns to the selected terminal',
+                     lambda: not showing('Close sidebar drawer') and screen('first', Atspi.StateType.FOCUSED))
+
+        reopen_and_escape('FIRST')
+        xdotool('key', '--clearmodifiers', 'ctrl+shift+l')
+        wait_for('reopen the filter to clear it', tab_filter)
+        # GTK selects the query on focus. Start composition at the end so
+        # preedit does not replace the selection before we cancel it.
+        xdotool('key', '--clearmodifiers', 'End', 'ctrl+shift+u', '7', '3', 'Escape')
+        wait_for('Escape cancels only the IME candidate',
+                 lambda: tab_filter() and accessible_text(tab_filter()) == 'FIRST')
+        xdotool('key', '--clearmodifiers', 'ctrl+a', 'BackSpace')
+        wait_for('clearing the query restores both rows',
+                 lambda: showing('workspace-tab-first', Atspi.Role.TOGGLE_BUTTON)
+                 and showing(renamed, Atspi.Role.TOGGLE_BUTTON))
+        xdotool('key', '--clearmodifiers', 'ctrl+backslash')
+        wait_for('the first terminal keeps focus after filter cleanup',
+                 lambda: not showing('Close sidebar drawer') and screen('first', Atspi.StateType.FOCUSED))
+        # Closing a focused entry via Ctrl+backslash saves its focus for the next open.
+        reopen_and_escape('')
+        print('Anvil Filter Tabs followed the current text in dock and drawer without repeating Enter into either PTY.')
+
+        xdotool('windowsize', '--sync', window, '1200', '720')
+        wait_for('the sidebar docks again', lambda: showing('Agent Workspace'))
+
         xdotool('key', '--clearmodifiers', 'ctrl+Page_Down')
         wait_for('second tab is active', lambda: screen('second', Atspi.StateType.FOCUSED))
         activate('Files')
@@ -317,25 +397,23 @@ def run(binary, root, mode):
         assert Path(f'/proc/{first}/fd/0').readlink() == tty
         print('Anvil clipboard shortcuts left the hidden terminal untouched and pasted after it was revealed.')
 
-        def tab_filter():
-            return next((node for node in application_nodes(pid)
-                         if node.get_role() == Atspi.Role.ENTRY
-                         and node.get_state_set().contains(Atspi.StateType.FOCUSED)
-                         and node.get_attributes().get('placeholder-text') == 'Filter tabs…'), None)
-
         xdotool('key', '--clearmodifiers', 'ctrl+shift+l')
         wait_for('Filter Tabs opens the compact drawer and focuses its entry',
                  lambda: showing('Close sidebar drawer') and tab_filter())
+        xdotool('key', '--clearmodifiers', 'Return')
+        wait_for('an empty query leaves the filter focused even with one tab', tab_filter)
         xdotool('type', '--clearmodifiers', 'missing-workspace-tab')
         wait_for('the filter hides nonmatching rows while typing stays in its editor',
                  lambda: accessible_text(tab_filter()) == 'missing-workspace-tab'
                  and not showing('workspace-tab-first', Atspi.Role.TOGGLE_BUTTON))
+        xdotool('key', '--clearmodifiers', 'KP_Enter')
+        wait_for('an unmatched query leaves the filter focused', tab_filter)
         xdotool('key', '--clearmodifiers', 'ctrl+a')
         xdotool('type', '--clearmodifiers', 'WORKSPACE-TAB-FIRST')
         wait_for('the case-insensitive query reveals the matching tab',
                  lambda: showing('workspace-tab-first', Atspi.Role.TOGGLE_BUTTON) and tab_filter())
-        xdotool('key', '--clearmodifiers', 'ctrl+backslash')
-        wait_for('closing the filter drawer restores the same terminal',
+        xdotool('key', '--clearmodifiers', 'Return')
+        wait_for('confirming the already-active tab refocuses its terminal',
                  lambda: not showing('Close sidebar drawer') and screen('first', Atspi.StateType.FOCUSED))
         print('Anvil Filter Tabs reveals its editor in compact navigation and filters the live tab list.')
 

@@ -191,6 +191,8 @@ pub(crate) enum AppMsg {
     ReorderTab(u64, usize),
     TabRowAction(u64, crate::tab_strip::TabAction),
     SetTabFilter(String),
+    ActivateTabFilter(String),
+    DismissTabFilterDrawer,
     FileTreeActivateFile(std::path::PathBuf),
     FileTreePreview {
         path: std::path::PathBuf,

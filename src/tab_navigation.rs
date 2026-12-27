@@ -46,6 +46,13 @@ impl TabNavigation {
             .find(|id| visible.contains(id))
     }
 
+    pub(crate) fn sole_match(&self, filter: &str) -> Option<u64> {
+        match self.visible.as_slice() {
+            [(_, id)] if !filter.trim().is_empty() => Some(*id),
+            _ => None,
+        }
+    }
+
     pub(crate) fn step(&self, active: usize, delta: i32) -> Option<u64> {
         if self.visible.is_empty() || delta == 0 {
             return None;
@@ -116,6 +123,21 @@ mod tests {
         assert_eq!(tabs.last_used(), Some(8));
         tabs.refresh(Some(2), std::iter::empty());
         assert_eq!(tabs.last_used(), None);
+    }
+
+    #[test]
+    fn filter_activation_needs_a_query_and_exactly_one_visible_row() {
+        let mut tabs = TabNavigation::default();
+        tabs.refresh(Some(9), std::iter::empty());
+        assert_eq!(tabs.sole_match("work"), None);
+        tabs.refresh(Some(9), [(1, 9), (4, 17)].into_iter());
+        assert_eq!(tabs.sole_match("work"), None);
+        tabs.refresh(Some(9), [(4, 17)].into_iter());
+        assert_eq!(tabs.sole_match(""), None);
+        assert_eq!(tabs.sole_match("   "), None);
+        assert_eq!(tabs.sole_match("work"), Some(17));
+        tabs.refresh(Some(9), [(1, 9)].into_iter());
+        assert_eq!(tabs.sole_match("local"), Some(9));
     }
 
     #[test]

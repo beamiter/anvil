@@ -211,6 +211,39 @@ impl AppModel {
         }
     }
 
+    fn tab_filter_focused(&self) -> bool {
+        let entry = self.tab_filter_control.widget();
+        entry.is_mapped()
+            && gtk::prelude::RootExt::focus(&self.window)
+                .is_some_and(|focus| widget_is_within(focus, entry.upcast_ref()))
+    }
+
+    pub(crate) fn dismiss_tab_filter_drawer(&self) {
+        // GtkSearchEntry consumes Escape before the drawer's bubble handler.
+        if !self.shell.navigation_can_dock() && self.tab_filter_focused() {
+            self.shell.toggle_navigation_drawer();
+        }
+    }
+
+    pub(crate) fn set_tab_filter(&mut self, text: String) {
+        if text != self.tab_filter {
+            self.tab_filter = text;
+            self.sync_tab_strip();
+        }
+    }
+
+    pub(crate) fn activate_tab_filter(&mut self, text: String, sender: &ComponentSender<AppModel>) {
+        if !self.tab_filter_focused() || self.tab_filter_control.widget().text().as_str() != text {
+            return;
+        }
+        // Project the current text through the strip's normal visibility
+        // rules, including private titles and dedicated agent attachments.
+        self.set_tab_filter(text);
+        if let Some(id) = self.tab_navigation.sole_match(&self.tab_filter) {
+            self.select_tab(id, sender);
+        }
+    }
+
     /// Apply sidebar visibility and optionally persist the user's choice.
     pub(crate) fn set_sidebar_visible(&mut self, visible: bool, persist: bool) {
         if persist {

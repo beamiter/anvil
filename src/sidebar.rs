@@ -45,6 +45,8 @@ pub(crate) enum TabFilterMsg {
 #[derive(Debug)]
 pub(crate) enum TabFilterOutput {
     Changed(String),
+    Activate(String),
+    Stop,
 }
 
 pub(crate) struct TabFilterModel;
@@ -59,8 +61,20 @@ impl Component for TabFilterModel {
     view! {
         root = gtk::SearchEntry {
             set_placeholder_text: Some("Filter tabs…"),
+            set_tooltip_text: Some("Press Enter to focus the only matching tab"),
             connect_search_changed[sender] => move |entry| {
                 let _ = sender.output(TabFilterOutput::Changed(entry.text().to_string()));
+            },
+            connect_activate[sender, find_input] => move |entry| {
+                if !find_input.composing() {
+                    // GtkSearchEntry delays search-changed while typing.
+                    let _ = sender.output(TabFilterOutput::Activate(entry.text().to_string()));
+                }
+            },
+            connect_stop_search[sender, find_input] => move |_| {
+                if !find_input.composing() {
+                    let _ = sender.output(TabFilterOutput::Stop);
+                }
             },
         }
     }
@@ -71,6 +85,8 @@ impl Component for TabFilterModel {
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
         let model = Self;
+        let find_input = crate::find_input::FindInput::default();
+        find_input.bind(&root);
         let widgets = view_output!();
         ComponentParts { model, widgets }
     }

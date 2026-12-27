@@ -1328,6 +1328,8 @@ impl SimpleComponent for AppModel {
             sender.input_sender(),
             |output| match output {
                 sidebar::TabFilterOutput::Changed(filter) => AppMsg::SetTabFilter(filter),
+                sidebar::TabFilterOutput::Activate(filter) => AppMsg::ActivateTabFilter(filter),
+                sidebar::TabFilterOutput::Stop => AppMsg::DismissTabFilterDrawer,
             },
         );
 
@@ -2180,6 +2182,11 @@ impl SimpleComponent for AppModel {
             let ksender = sender.clone();
             let window = root.clone();
             let ai_panel_root = model.ai_panel.widget().clone().upcast::<gtk::Widget>();
+            let tab_filter = model
+                .tab_filter_control
+                .widget()
+                .clone()
+                .upcast::<gtk::Widget>();
             let terminal_stack = model.stack.clone().upcast::<gtk::Widget>();
             let file_tree_header_root = model.file_header.widget().clone().upcast::<gtk::Widget>();
             let file_tree_root = model.file_tree_view.clone().upcast::<gtk::Widget>();
@@ -2250,6 +2257,19 @@ impl SimpleComponent for AppModel {
                         FileTreeNavigationShortcut::OpenPath => AppMsg::FileTreeOpenPathEntry,
                     });
                     return glib::Propagation::Stop;
+                }
+                // Let GtkText confirm IME candidates before activating the
+                // filter. A held confirmation must not repeat into the PTY.
+                if matches!(
+                    keyval,
+                    gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter | gtk::gdk::Key::ISO_Enter
+                ) && !state.intersects(gtk::accelerator_get_default_mod_mask())
+                    && focused
+                        .as_ref()
+                        .is_some_and(|focus| widget_is_within(focus.clone(), &tab_filter))
+                {
+                    crate::enter_ownership::claim_pressed();
+                    return glib::Propagation::Proceed;
                 }
                 // Composer/search/list Enter semantics and IME candidate
                 // confirmation belong to the focused AI child before any
@@ -3346,10 +3366,9 @@ impl SimpleComponent for AppModel {
                 };
                 self.execute_action(action, &sender);
             }
-            AppMsg::SetTabFilter(text) => {
-                self.tab_filter = text;
-                self.sync_tab_strip();
-            }
+            AppMsg::SetTabFilter(text) => self.set_tab_filter(text),
+            AppMsg::ActivateTabFilter(text) => self.activate_tab_filter(text, &sender),
+            AppMsg::DismissTabFilterDrawer => self.dismiss_tab_filter_drawer(),
             AppMsg::FileTreeActivateFile(path) => {
                 if let Some(path) = path.to_str() {
                     let snippet = format!("{} ", process::shell_quote_path(path));

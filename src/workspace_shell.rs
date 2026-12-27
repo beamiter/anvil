@@ -3128,8 +3128,13 @@ fn install_responsive_sidebars(
                 None => return,
             };
             if let (Some(panel), Some(focus)) = (panel, gtk::prelude::RootExt::focus(window)) {
-                if !crate::widget_is_within(focus, &panel) {
+                if !crate::widget_is_within(focus.clone(), &panel) {
                     drawers.dismiss_for_canvas();
+                } else if drawers.shown.get() == Some(SidebarEdge::Navigation) && focus.is_mapped()
+                {
+                    // Returning directly to the canvas dismisses the drawer
+                    // after focus has left it. Remember the actual child now.
+                    *drawers.navigation_focus.borrow_mut() = Some(focus.downgrade());
                 }
             }
         });
