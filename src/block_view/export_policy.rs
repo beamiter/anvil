@@ -16,6 +16,7 @@ pub(crate) const SEARCH_RESULT_LIMIT: usize = 500;
 pub(crate) struct SearchResults {
     ids: Vec<u64>,
     displayed_rows: usize,
+    newest_first: bool,
 }
 
 impl SearchResults {
@@ -38,7 +39,17 @@ impl SearchResults {
         Ok(Self {
             ids,
             displayed_rows,
+            newest_first: false,
         })
+    }
+
+    pub(crate) fn with_newest_first(mut self, newest_first: bool) -> Self {
+        self.newest_first = newest_first;
+        self
+    }
+
+    pub(crate) fn newest_first(&self) -> bool {
+        self.newest_first
     }
 
     pub(crate) fn block_count(&self) -> usize {
@@ -57,11 +68,15 @@ impl SearchResults {
 impl serde::Serialize for SearchResults {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut counts = serializer.serialize_struct("SearchResults", 3)?;
-        counts.serialize_field("displayed_rows", &self.row_count())?;
-        counts.serialize_field("unique_blocks", &self.block_count())?;
-        counts.serialize_field("at_limit", &self.at_limit())?;
-        counts.end()
+        let mut fields =
+            serializer.serialize_struct("SearchResults", 3 + usize::from(self.newest_first()))?;
+        fields.serialize_field("displayed_rows", &self.row_count())?;
+        fields.serialize_field("unique_blocks", &self.block_count())?;
+        fields.serialize_field("at_limit", &self.at_limit())?;
+        if self.newest_first() {
+            fields.serialize_field("order", "newest_first")?;
+        }
+        fields.end()
     }
 }
 
@@ -356,7 +371,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn search_results_bound_rows_before_deduplication_and_only_serialize_counts() {
+    fn search_results_bound_rows_before_deduplication_and_omit_ids() {
         assert!(SearchResults::from_rows([]).is_err());
         let results = SearchResults::from_rows([42, 7, 42, 9, 7]).unwrap();
         assert_eq!(results.ids, [42, 7, 9]);
@@ -375,6 +390,28 @@ mod tests {
             })
         );
         assert!(SearchResults::from_rows([42; SEARCH_RESULT_LIMIT + 1]).is_err());
+    }
+
+    #[test]
+    fn newest_first_is_optional_and_does_not_change_membership() {
+        let results = SearchResults::from_rows([50, 7, 15, 7]).unwrap();
+        assert!(!results.newest_first());
+        let default_scope = serde_json::to_value(&results).unwrap();
+        assert!(default_scope.get("order").is_none());
+        let reversed = results.with_newest_first(true);
+        assert!(reversed.newest_first());
+        assert_eq!(reversed.ids, [50, 7, 15]);
+        assert_eq!(
+            serde_json::to_value(&reversed).unwrap(),
+            serde_json::json!({
+                "displayed_rows": 4, "unique_blocks": 3, "at_limit": false,
+                "order": "newest_first"
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(reversed.with_newest_first(false)).unwrap(),
+            default_scope
+        );
     }
 
     #[test]

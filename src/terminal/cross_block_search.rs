@@ -41,6 +41,12 @@ pub(super) struct Memory {
     metadata: Metadata,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ResultMode {
+    one_per_block: bool,
+    newest_first: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Metadata {
     // Keep the bounded text, including an overflow character from a clipped
@@ -52,6 +58,7 @@ struct Metadata {
     slow_only: bool,
     bookmarked_only: bool,
     background_only: bool,
+    mode: ResultMode,
 }
 
 const EXIT_ERROR: &str =
@@ -89,6 +96,8 @@ impl Metadata {
             slow_only: self.slow_only,
             bookmarked_only: self.bookmarked_only,
             background_only: self.background_only,
+            one_per_block: self.mode.one_per_block,
+            newest_first: self.mode.newest_first,
             slow_threshold_ms: crate::block_view::SLOW_BLOCK_THRESHOLD_MS,
             ..Default::default()
         })
@@ -186,8 +195,12 @@ fn copied_matches_status(count: usize) -> String {
     }
 }
 
-fn export_selection(hits: &[CrossBlockHit]) -> Result<SearchResults, &'static str> {
+fn export_selection(
+    hits: &[CrossBlockHit],
+    mode: ResultMode,
+) -> Result<SearchResults, &'static str> {
     SearchResults::from_rows(hits.iter().map(|hit| hit.block_id))
+        .map(|results| results.with_newest_first(mode.newest_first))
 }
 
 fn is_selected_bookmark_key(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
@@ -449,7 +462,7 @@ fn dialog_toggle_plan<T: Clone>(claimed: &Option<T>) -> DialogTogglePlan<T> {
 fn search_status(total: usize, selected: Option<usize>, scan_incomplete: bool) -> String {
     if total == 0 {
         if scan_incomplete {
-            "No matches in the scanned prefix — history scan budget reached; narrow the scope or refine the query.".to_string()
+            "No matches in the scanned portion — history scan budget reached. Narrow the scope or refine the query.".to_string()
         } else {
             "No matches.".to_string()
         }
@@ -462,7 +475,7 @@ fn search_status(total: usize, selected: Option<usize>, scan_incomplete: bool) -
         if total == CROSS_BLOCK_SEARCH_LIMIT {
             format!("{position}{total} {noun} (capped) — refine your query.")
         } else if scan_incomplete {
-            format!("{position}{total} {noun} (scan budget reached — later blocks not examined)")
+            format!("{position}{total} {noun} (scan budget reached — more blocks to examine)")
         } else {
             format!("{position}{total} {noun}")
         }
@@ -474,15 +487,21 @@ fn search_status_for_query(
     selected: Option<usize>,
     scan_incomplete: bool,
     query: &str,
+    mode: ResultMode,
 ) -> String {
-    let status = search_status(total, selected, scan_incomplete);
-    if query.is_empty() {
-        status
+    let mut status = search_status(total, selected, scan_incomplete);
+    if query.is_empty() || mode.one_per_block {
+        status = status
             .replace("matches", "blocks")
-            .replace("match", "block")
-    } else {
-        status
+            .replace("match", "block");
     }
+    if mode.one_per_block && !query.is_empty() {
+        status.push_str(" · One per block");
+    }
+    if mode.newest_first {
+        status.push_str(" · Newest first");
+    }
+    status
 }
 
 /// Continue slices share the same empty-state copy as the first rebuild so a
@@ -494,6 +513,7 @@ fn overlay_scan_status(
     scan_incomplete: bool,
     bookmarked_empty: impl FnOnce() -> Option<&'static str>,
     query: &str,
+    mode: ResultMode,
 ) -> String {
     if total == 0 && !scan_incomplete {
         // Explaining an empty selection walks retained history. Avoid
@@ -502,7 +522,7 @@ fn overlay_scan_status(
             return message.to_string();
         }
     }
-    search_status_for_query(total, selected, scan_incomplete, query)
+    search_status_for_query(total, selected, scan_incomplete, query, mode)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -634,12 +654,9 @@ fn hit_outcome_class(exit_code: Option<i32>) -> &'static str {
 /// `exit:1 · 2.4s · …/anvil` for one hit, or `None` when the record carried
 /// none of the three.
 ///
-/// The status goes through the same [`crate::block_view::record_exit_badge_text`]
-/// the two block backends paint, because this row and those cards describe the
-/// same record: a search summary reading `exit:137` beside a Block card reading
-/// `exit:137 SIGKILL` is the terminal telling a user two things about one
-/// command. There is no tooltip on this row, so the badge text is all the
-/// explanation the signal gets here.
+/// Keep the card's [`crate::block_view::record_exit_badge_text`] first so the
+/// exit code and signal take precedence over the duration and directory when
+/// space is tight. The tooltip retains the entire badge.
 fn hit_outcome_label(hit: &CrossBlockHit) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     match hit.exit_code {
@@ -797,16 +814,19 @@ fn append_hit_row(
         ""
     };
     let subtitle = format!(
-        "{surface} L{}{preview}: {}{unreachable}",
+        "{surface} L{}{preview}{unreachable}: {}",
         hit.line_no,
         gtk::glib::markup_escape_text(&hit.line_text)
     );
     let title = gtk::glib::markup_escape_text(&hit.cmd_preview);
     let row = adw::ActionRow::builder()
         .title(title.as_str())
+        .title_lines(1)
         .subtitle(&subtitle)
+        .subtitle_lines(2)
         .activatable(true)
         .build();
+    row.set_tooltip_markup(Some(&format!("{title}\n{subtitle}")));
     let bookmark_button = crate::immediate_button::toggle();
     bookmark_button.set_icon_name("user-bookmarks-symbolic");
     bookmark_button.set_valign(gtk::Align::Center);
@@ -859,6 +879,12 @@ fn append_hit_row(
         let label = gtk::Label::new(Some(&outcome));
         label.add_css_class(hit_outcome_class(hit.exit_code));
         label.set_valign(gtk::Align::Center);
+        // Let the match and the badge share even a narrow row. A long
+        // directory component must not force the preview into one column.
+        label.set_single_line_mode(true);
+        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        label.set_max_width_chars(36);
+        label.set_tooltip_text(Some(&outcome));
         row.add_suffix(&label);
     }
     list_box.append(&row);
@@ -881,6 +907,27 @@ fn filter_toggle(label: &str, tooltip: &str) -> gtk::ToggleButton {
     toggle.set_label(label);
     toggle.set_tooltip_text(Some(tooltip));
     toggle
+}
+
+fn mode_toggle(label: &str, hint: &str, shortcut: &str) -> gtk::ToggleButton {
+    let toggle = filter_toggle(label, hint);
+    toggle.update_property(&[
+        gtk::accessible::Property::Description(hint),
+        gtk::accessible::Property::KeyShortcuts(shortcut),
+    ]);
+    toggle
+}
+
+fn scroll_controls(row: &gtk::Box) -> gtk::ScrolledWindow {
+    row.set_margin_start(12);
+    row.set_margin_end(12);
+    row.set_margin_bottom(6);
+    gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Automatic)
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .child(row)
+        .build()
 }
 
 fn result_action(label: &str, hint: &str, shortcut: Option<&str>) -> gtk::Button {
@@ -1011,6 +1058,16 @@ pub(super) fn toggle(
     ]);
     let background_toggle =
         filter_toggle("Background", "Only commandless background-output blocks");
+    let one_per_block = mode_toggle(
+        "One per block",
+        "Show only the first matching line of each block before applying the result limit (Alt+I if unassigned).",
+        "Alt+I",
+    );
+    let newest_first = mode_toggle(
+        "Newest first",
+        "Start with the most recent block. Keep lines within each block in their original order (Alt+N if unassigned).",
+        "Alt+N",
+    );
 
     let filter_entry = search_entry();
     let exit_label = gtk::Label::new(Some("Exit"));
@@ -1066,6 +1123,8 @@ pub(super) fn toggle(
     slow_toggle.set_active(remembered.metadata.slow_only);
     bookmarked_toggle.set_active(remembered.metadata.bookmarked_only);
     background_toggle.set_active(remembered.metadata.background_only);
+    one_per_block.set_active(remembered.metadata.mode.one_per_block);
+    newest_first.set_active(remembered.metadata.mode.newest_first);
     filter_entry.set_text(&remembered.query);
 
     let list_box = gtk::ListBox::new();
@@ -1090,60 +1149,49 @@ pub(super) fn toggle(
         .vexpand(true)
         .child(&list_box)
         .build();
-    // Keep metadata controls together. Both rows can scroll
-    // horizontally so focusing a field still works on a narrow sheet.
+    // Keep the three groups independently scrollable on narrow sheets.
     let matching_controls = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    matching_controls.set_margin_start(12);
-    matching_controls.set_margin_end(12);
     matching_controls.append(&scope_dropdown);
     matching_controls.append(&case_toggle);
     matching_controls.append(&regex_toggle);
     matching_controls.append(&whole_word_toggle);
     matching_controls.append(&bookmarked_toggle);
+    matching_controls.append(&failed_toggle);
+    matching_controls.append(&slow_toggle);
+    matching_controls.append(&background_toggle);
+    let metadata_controls = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    metadata_controls.append(&exit_label);
+    metadata_controls.append(&exit_entry);
+    metadata_controls.append(&duration_label);
+    metadata_controls.append(&duration_entry);
+    metadata_controls.append(&directory_label);
+    directory_entry.set_hexpand(true);
+    metadata_controls.append(&directory_entry);
+
+    let result_controls = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    result_controls.append(&one_per_block);
+    result_controls.append(&newest_first);
+    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    result_controls.append(&spacer);
     let copy_button = result_action(
         "Copy match",
         "Copy the full matching line, including text outside the preview (up to 64 KiB). Ctrl+Shift+C when assigned to Copy and no query text is selected.",
         None,
     );
-    matching_controls.append(&copy_button);
+    result_controls.append(&copy_button);
     let copy_matches_button = result_action(
         "Copy matches",
         &format!("Copy full lines in displayed order, including repeats and text outside previews (Alt+M if unassigned). Up to {CROSS_BLOCK_SEARCH_LIMIT} matches, 64 KiB total. Text is not redacted."),
         Some("Alt+M"),
     );
-    matching_controls.append(&copy_matches_button);
+    result_controls.append(&copy_matches_button);
     let export_button = result_action(
         "Export results",
         &format!("Review whole blocks from up to {CROSS_BLOCK_SEARCH_LIMIT} displayed rows (Alt+E if unassigned). Each block appears once with its retained output, including lines outside the matches."),
         Some("Alt+E"),
     );
-    matching_controls.append(&export_button);
-    let matching_controls_scroll = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::Automatic)
-        .vscrollbar_policy(gtk::PolicyType::Never)
-        .propagate_natural_height(true)
-        .child(&matching_controls)
-        .build();
-    let metadata_controls = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    metadata_controls.set_margin_start(12);
-    metadata_controls.set_margin_end(12);
-    metadata_controls.set_margin_top(6);
-    metadata_controls.set_margin_bottom(6);
-    metadata_controls.append(&failed_toggle);
-    metadata_controls.append(&exit_label);
-    metadata_controls.append(&exit_entry);
-    metadata_controls.append(&slow_toggle);
-    metadata_controls.append(&duration_label);
-    metadata_controls.append(&duration_entry);
-    metadata_controls.append(&directory_label);
-    metadata_controls.append(&directory_entry);
-    metadata_controls.append(&background_toggle);
-    let metadata_controls_scroll = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::Automatic)
-        .vscrollbar_policy(gtk::PolicyType::Never)
-        .propagate_natural_height(true)
-        .child(&metadata_controls)
-        .build();
+    result_controls.append(&export_button);
     let search_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
     // On narrow sheets a remembered directory can be outside the visible
     // metadata row. Signal the filter beside the query without echoing a path.
@@ -1160,8 +1208,9 @@ pub(super) fn toggle(
     query_row.append(&filter_entry);
     query_row.append(&folder_indicator);
     search_box.append(&query_row);
-    search_box.append(&matching_controls_scroll);
-    search_box.append(&metadata_controls_scroll);
+    for row in [&matching_controls, &metadata_controls, &result_controls] {
+        search_box.append(&scroll_controls(row));
+    }
     search_box.append(&status_label);
     search_box.append(&scrolled);
 
@@ -1198,7 +1247,9 @@ pub(super) fn toggle(
             let version = view
                 .cross_block_search_version()
                 .for_results(bookmarked_toggle.is_active());
-            result_lease.get() == Some((search_generation.get(), version))
+            result_lease.get().is_some_and(|(generation, scanned, _)| {
+                generation == search_generation.get() && scanned == version
+            })
         })
     };
     // Metadata-only rows represent whole blocks but have no lines to copy.
@@ -1226,6 +1277,7 @@ pub(super) fn toggle(
         let status_label = status_label.clone();
         let filter_entry = filter_entry.clone();
         let update_actions = update_actions.clone();
+        let result_lease = result_lease.clone();
         list_box.connect_row_selected(move |list, row| {
             update_actions(list);
             status_label.set_text(&search_status_for_query(
@@ -1233,6 +1285,10 @@ pub(super) fn toggle(
                 row.map(|row| row.index() as usize),
                 scan_incomplete.get(),
                 filter_entry.text().as_str(),
+                result_lease
+                    .get()
+                    .map(|(_, _, mode)| mode)
+                    .unwrap_or_default(),
             ));
         });
     }
@@ -1244,6 +1300,8 @@ pub(super) fn toggle(
         let slow_toggle = slow_toggle.clone();
         let bookmarked_toggle = bookmarked_toggle.clone();
         let background_toggle = background_toggle.clone();
+        let one_per_block = one_per_block.clone();
+        let newest_first = newest_first.clone();
         move || Metadata {
             exit: exit_entry.text().to_string(),
             duration: duration_entry.text().to_string(),
@@ -1252,6 +1310,10 @@ pub(super) fn toggle(
             slow_only: slow_toggle.is_active(),
             bookmarked_only: bookmarked_toggle.is_active(),
             background_only: background_toggle.is_active(),
+            mode: ResultMode {
+                one_per_block: one_per_block.is_active(),
+                newest_first: newest_first.is_active(),
+            },
         }
     };
     let rebuild = {
@@ -1304,7 +1366,9 @@ pub(super) fn toggle(
                 list_box.remove(&child);
             }
             row_bookmark_buttons.borrow_mut().clear();
-            let filters = match read_metadata().filters(&query) {
+            let metadata = read_metadata();
+            let mode = metadata.mode;
+            let filters = match metadata.filters(&query) {
                 Ok(filters) => filters,
                 Err(message) => {
                     hits.borrow_mut().clear();
@@ -1334,6 +1398,7 @@ pub(super) fn toggle(
                         report.scan_incomplete,
                         || view.bookmarked_empty_search_status(&query, scope, &filters),
                         &query,
+                        mode,
                     );
                     status_label.set_text(&status);
                     let jumpable = view.jumpable_search_hits(&results);
@@ -1358,7 +1423,9 @@ pub(super) fn toggle(
                         report.scan_incomplete,
                     );
                     *hits.borrow_mut() = results;
-                    result_lease.set(Some((generation, version)));
+                    // Export and navigation must use the order of the rows
+                    // that finished scanning, even during a later refresh.
+                    result_lease.set(Some((generation, version, mode)));
                     if let Some(index) = selected {
                         select_result(&list_box, &scrolled, index);
                     }
@@ -1413,6 +1480,7 @@ pub(super) fn toggle(
                                     list_box.selected_row().map(|row| row.index() as usize),
                                     false,
                                     &query,
+                                    mode,
                                 ));
                                 pending_scan_continue_idle.borrow_mut().take();
                                 return gtk::glib::ControlFlow::Break;
@@ -1472,6 +1540,7 @@ pub(super) fn toggle(
                                             )
                                         },
                                         &query,
+                                        mode,
                                     ));
                                     *cursor.borrow_mut() = more.resume;
                                     if cursor.borrow().is_some() {
@@ -1622,6 +1691,8 @@ pub(super) fn toggle(
             &slow_toggle,
             &bookmarked_toggle,
             &background_toggle,
+            &one_per_block,
+            &newest_first,
         ] {
             let changed = option_changed.clone();
             toggle.connect_toggled(move |_| changed());
@@ -1638,6 +1709,8 @@ pub(super) fn toggle(
         let slow_toggle = slow_toggle.clone();
         let bookmarked_toggle = bookmarked_toggle.clone();
         let background_toggle = background_toggle.clone();
+        let one_per_block = one_per_block.clone();
+        let newest_first = newest_first.clone();
         let fields = [
             exit_entry.clone(),
             duration_entry.clone(),
@@ -1656,6 +1729,8 @@ pub(super) fn toggle(
             slow_toggle.set_active(false);
             bookmarked_toggle.set_active(false);
             background_toggle.set_active(false);
+            one_per_block.set_active(false);
+            newest_first.set_active(false);
             filter_entry.grab_focus();
         });
     }
@@ -1797,13 +1872,17 @@ pub(super) fn toggle(
         let action_ready = action_ready.clone();
         let hits = hits.clone();
         let status = status_label.clone();
+        let result_lease = result_lease.clone();
         move |button| {
             if !action_ready(button, "Wait for the search to finish before exporting.") {
                 return;
             }
+            let Some((_, _, mode)) = result_lease.get() else {
+                return;
+            };
             // The review may synchronously change focus, search or pane
             // state. Release the row borrow and pass only the frozen IDs.
-            let selection = export_selection(&hits.borrow());
+            let selection = export_selection(&hits.borrow(), mode);
             if let Err(message) = selection.and_then(&on_export) {
                 set_announced_status(&status, message);
             }
@@ -2010,6 +2089,12 @@ pub(super) fn toggle(
             if is_unassigned_alt_key(key, Key::p, state, action) {
                 directory_entry.grab_focus();
                 return gtk::glib::Propagation::Stop;
+            }
+            for (letter, toggle) in [(Key::i, &one_per_block), (Key::n, &newest_first)] {
+                if is_unassigned_alt_key(key, letter, state, action) {
+                    toggle.set_active(!toggle.is_active());
+                    return gtk::glib::Propagation::Stop;
+                }
             }
             for (letter, button) in [(Key::m, &copy_matches_button), (Key::e, &export_button)] {
                 if is_unassigned_alt_key(key, letter, state, action) {
@@ -2551,9 +2636,11 @@ mod tests {
                 memory.clone(),
                 crate::WindowShortcuts::for_test(),
                 move |results| {
-                    reviews
-                        .borrow_mut()
-                        .push((results.row_count(), results.block_count()));
+                    reviews.borrow_mut().push((
+                        results.row_count(),
+                        results.block_count(),
+                        results.newest_first(),
+                    ));
                     if reject_next.replace(false) {
                         return Err(BUSY);
                     }
@@ -2572,6 +2659,15 @@ mod tests {
                     .is_some_and(|entry| entry.placeholder_text().as_deref() == Some(placeholder))
             })
             .and_downcast::<gtk::Entry>()
+            .unwrap()
+        };
+        let mode_button = |dialog: &adw::Dialog, label: &str| {
+            find(dialog.upcast_ref(), &|widget| {
+                widget
+                    .downcast_ref::<gtk::ToggleButton>()
+                    .is_some_and(|button| button.label().as_deref() == Some(label))
+            })
+            .and_downcast::<gtk::ToggleButton>()
             .unwrap()
         };
         let dialog = open();
@@ -2712,7 +2808,7 @@ mod tests {
         copy.emit_clicked();
         copy_matches.emit_clicked();
         assert!(WidgetExt::activate(&export));
-        assert_eq!(reviews.take(), [(2, 2)]);
+        assert_eq!(reviews.take(), [(2, 2, false)]);
         assert_eq!(copied(), "keep");
 
         // A command and an output hit in one block produce a single
@@ -2726,7 +2822,7 @@ mod tests {
         query.select_region(1, 4);
         send("alt+e");
         wait("export shortcut", || !reviews.borrow().is_empty());
-        assert_eq!(reviews.take(), [(2, 1)]);
+        assert_eq!(reviews.take(), [(2, 1, false)]);
         assert_eq!(query.text(), "fixture");
         assert_eq!(query.selection_bounds(), Some((1, 4)));
         assert_eq!(selected_result(dialog.upcast_ref()).unwrap(), selected);
@@ -2734,15 +2830,56 @@ mod tests {
         reject_next.set(true);
         export.emit_clicked();
         assert!(has_status(BUSY) && export.is_sensitive());
-        assert_eq!(reviews.take(), [(2, 1)]);
+        assert_eq!(reviews.take(), [(2, 1, false)]);
         assert_eq!(copied(), "keep");
 
         // Re-entry clears the result vector before the callback returns.
         edit_during_review.set(Some(query.clone()));
         export.emit_clicked();
-        assert_eq!(reviews.take(), [(2, 1)]);
+        assert_eq!(reviews.take(), [(2, 1, false)]);
         assert_eq!(query.text(), "MARKER");
         assert!(!export.is_sensitive());
+
+        let one = mode_button(&dialog, "One per block");
+        let newest = mode_button(&dialog, "Newest first");
+        assert!(!one.is_active() && !newest.is_active());
+        // The second record matches in its command and output. Retain
+        // the first line before reordering across blocks.
+        query.set_text("record");
+        wait("command and output matches", || {
+            has_status("1 of 2 matches")
+        });
+        send("alt+i");
+        wait("one matching block", || {
+            one.is_active() && has_status("1 of 1 block · One per block")
+        });
+        send("alt+m");
+        wait("first matching line", || {
+            copied() == "echo second safe record"
+        });
+        query.set_text("MARKER");
+        send("alt+n");
+        wait("newest matching blocks", || {
+            newest.is_active() && has_status("1 of 2 blocks · One per block · Newest first")
+        });
+        send("alt+m");
+        let reversed = "SECOND_RECORD_MARKER\nSAFE_NATIVE_EXPORT_MARKER";
+        wait("visible order on clipboard", || copied() == reversed);
+        export.emit_clicked();
+        assert_eq!(reviews.take(), [(2, 2, true)]);
+        newest.set_active(false);
+        assert!(!export.is_sensitive() && !copy_matches.is_sensitive());
+        assert!(selected_result(dialog.upcast_ref()).is_none());
+        copy_matches.emit_clicked();
+        export.emit_clicked();
+        assert!(reviews.borrow().is_empty());
+        assert_eq!(copied(), reversed);
+        newest.set_active(true);
+        send("ctrl+shift+u");
+        wait("reset clears both result options", || {
+            !one.is_active() && !newest.is_active() && query.text().is_empty()
+        });
+        query.set_text("MARKER");
 
         // Both output lines are copied in result order. Alt+M leaves the
         // query selection intact for native copy and subsequent editing.
@@ -2768,7 +2905,29 @@ mod tests {
         wait("narrow match toolbar", || {
             toolbar.width() > 0 && toolbar.width() <= 420
         });
-        for button in [&copy_matches, &export] {
+        {
+            let row = selected_result(dialog.upcast_ref()).unwrap();
+            let badge = find(row.upcast_ref(), &|w| w.has_css_class("block-status-bad"))
+                .and_downcast::<gtk::Label>()
+                .unwrap();
+            assert_eq!(badge.ellipsize(), gtk::pango::EllipsizeMode::End);
+            assert_eq!(badge.tooltip_text().as_deref(), Some(badge.text().as_str()));
+            assert!(badge.text().starts_with("exit:1"));
+            let preview = find(row.upcast_ref(), &|w| {
+                w.downcast_ref::<gtk::Label>()
+                    .is_some_and(|label| label.text().contains("SAFE_NATIVE_EXPORT_MARKER"))
+            })
+            .unwrap();
+            wait("the match and badge share a narrow row", || {
+                preview.width() >= 64 && badge.width() >= 48 && row.width() <= toolbar.width()
+            });
+        }
+        for button in [
+            copy_matches.upcast_ref::<gtk::Widget>(),
+            export.upcast_ref(),
+            one.upcast_ref(),
+            newest.upcast_ref(),
+        ] {
             assert!(button.grab_focus());
             wait("batch action visible", || {
                 button.compute_bounds(&toolbar).is_some_and(|bounds| {
@@ -2787,7 +2946,7 @@ mod tests {
         assert!(!copy.is_sensitive() && copy_matches.is_sensitive());
         assert!(export.is_sensitive());
         assert!(WidgetExt::activate(&export));
-        assert_eq!(reviews.take(), [(2, 2)]);
+        assert_eq!(reviews.take(), [(2, 2, false)]);
         assert!(WidgetExt::activate(&copy_matches));
         assert_eq!(copied(), both);
         assert!(query.grab_focus_without_selecting());
@@ -2995,7 +3154,7 @@ mod tests {
         assert!(!copy.is_sensitive() && !copy_matches.is_sensitive());
         assert!(export.is_sensitive());
         export.emit_clicked();
-        assert_eq!(reviews.take(), [(1, 1)]);
+        assert_eq!(reviews.take(), [(1, 1, false)]);
         query.set_text("echo");
         exit.set_text("0,126-127");
         duration.set_text("500ms..2s");
@@ -3004,6 +3163,13 @@ mod tests {
         wait("Folder returns to search", || {
             query.is_focus() && copy.is_sensitive()
         });
+        assert!(WidgetExt::activate(&one));
+        assert!(WidgetExt::activate(&newest));
+        wait("result modes combine with all metadata fields", || {
+            has_status("1 of 1 block · One per block · Newest first") && copy.is_sensitive()
+        });
+        drop(one);
+        drop(newest);
         assert_eq!(query.text(), "echo");
         drop(folder_text);
         drop(folder);
@@ -3027,6 +3193,8 @@ mod tests {
         assert_eq!(memory.borrow().metadata.exit, "0,126-127");
         assert_eq!(memory.borrow().metadata.duration, "500ms..2s");
         assert_eq!(memory.borrow().metadata.directory, "Beam Project");
+        assert!(memory.borrow().metadata.mode.one_per_block);
+        assert!(memory.borrow().metadata.mode.newest_first);
         copy.emit_clicked();
         copy_matches.emit_clicked();
         export.emit_clicked();
@@ -3052,6 +3220,8 @@ mod tests {
         assert_eq!(field(&dialog, "Any").text(), "0,126-127");
         assert_eq!(field(&dialog, "500ms..2s").text(), "500ms..2s");
         assert_eq!(field(&dialog, "Part of path").text(), "Beam Project");
+        assert!(mode_button(&dialog, "One per block").is_active());
+        assert!(mode_button(&dialog, "Newest first").is_active());
         let second = dialog.downgrade();
         // Host destruction can skip the closed signal. Retire the poll and
         // the debounced initial scan even if the new sheet never draws.
@@ -3287,7 +3457,13 @@ mod tests {
         use crate::keybindings::Action;
         use relm4::gtk::gdk::{Key, ModifierType as Mods};
         let alt = Mods::ALT_MASK;
-        for (key, upper) in [(Key::m, Key::M), (Key::p, Key::P), (Key::e, Key::E)] {
+        for (key, upper) in [
+            (Key::m, Key::M),
+            (Key::p, Key::P),
+            (Key::e, Key::E),
+            (Key::i, Key::I),
+            (Key::n, Key::N),
+        ] {
             let press =
                 |input, state, action| super::is_unassigned_alt_key(input, key, state, action);
             assert!(press(key, alt, None));
@@ -3316,15 +3492,23 @@ mod tests {
 
     #[test]
     fn export_selection_counts_displayed_rows_before_deduplicating_blocks() {
-        assert!(super::export_selection(&[]).is_err());
+        assert!(super::export_selection(&[], Default::default()).is_err());
         let mut rows = vec![hit(None, None, None); CROSS_BLOCK_SEARCH_LIMIT];
         rows.last_mut().unwrap().block_id = 2;
-        let selection = super::export_selection(&rows).unwrap();
+        let selection = super::export_selection(&rows, Default::default()).unwrap();
         assert_eq!(selection.row_count(), CROSS_BLOCK_SEARCH_LIMIT);
         assert_eq!(selection.block_count(), 2);
         assert!(selection.at_limit());
+        assert!(!selection.newest_first());
+        let mode = super::ResultMode {
+            one_per_block: false,
+            newest_first: true,
+        };
+        let reverse = super::export_selection(&rows, mode).unwrap();
+        assert!(reverse.newest_first());
+        assert_eq!(reverse.block_count(), 2);
         rows.push(hit(None, None, None));
-        assert!(super::export_selection(&rows).is_err());
+        assert!(super::export_selection(&rows, Default::default()).is_err());
     }
 
     #[test]
@@ -3710,6 +3894,10 @@ mod tests {
                 slow_only: true,
                 bookmarked_only: true,
                 background_only: true,
+                mode: super::ResultMode {
+                    one_per_block: true,
+                    newest_first: true,
+                },
             },
         );
         assert_eq!(remembered.query, "needle");
@@ -3722,6 +3910,8 @@ mod tests {
         assert!(remembered.metadata.slow_only);
         assert!(remembered.metadata.bookmarked_only);
         assert!(remembered.metadata.background_only);
+        let filters = remembered.metadata.filters(&remembered.query).unwrap();
+        assert!(filters.one_per_block && filters.newest_first);
 
         let oversized = memory(
             &"x".repeat(CROSS_BLOCK_SEARCH_QUERY_LIMIT_BYTES + 1),
@@ -3735,6 +3925,7 @@ mod tests {
                 slow_only: false,
                 bookmarked_only: true,
                 background_only: true,
+                mode: Default::default(),
             },
         );
         assert!(oversized.query.is_empty());
@@ -3758,6 +3949,37 @@ mod tests {
     }
 
     #[test]
+    fn result_modes_are_independent_for_search_and_browsing() {
+        for one_per_block in [false, true] {
+            for newest_first in [false, true] {
+                let mode = super::ResultMode {
+                    one_per_block,
+                    newest_first,
+                };
+                let metadata = super::Metadata {
+                    mode,
+                    ..Default::default()
+                };
+                for query in ["", "build"] {
+                    let filters = metadata.filters(query).unwrap();
+                    assert_eq!(filters.one_per_block, one_per_block);
+                    assert_eq!(filters.newest_first, newest_first);
+                    let status = search_status_for_query(2, Some(1), false, query, mode);
+                    assert_eq!(
+                        status.contains("One per block"),
+                        one_per_block && !query.is_empty()
+                    );
+                    assert_eq!(status.contains("Newest first"), newest_first);
+                    assert_eq!(
+                        status.starts_with("2 of 2 blocks"),
+                        one_per_block || query.is_empty()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn search_status_and_navigation_report_position_and_stay_bounded() {
         use SelectionMove as Move;
 
@@ -3769,6 +3991,7 @@ mod tests {
                 false,
                 || Some("No bookmarked blocks in retained history."),
                 "needle",
+                Default::default(),
             ),
             "No bookmarked blocks in retained history."
         );
@@ -3779,6 +4002,7 @@ mod tests {
                 true,
                 || panic!("only completed empty scans may inspect bookmark history"),
                 "needle",
+                Default::default(),
             ),
             search_status(0, None, true),
             "an incomplete scan keeps the budget copy even under Bookmarked"
@@ -3790,15 +4014,19 @@ mod tests {
                 false,
                 || panic!("only completed empty scans may inspect bookmark history"),
                 "needle",
+                Default::default(),
             ),
             "1 of 1 match"
         );
         assert_eq!(search_status(1, Some(0), false), "1 of 1 match");
         assert_eq!(
-            search_status_for_query(2, Some(0), false, ""),
+            search_status_for_query(2, Some(0), false, "", Default::default()),
             "1 of 2 blocks"
         );
-        assert_eq!(search_status_for_query(0, None, false, ""), "No blocks.");
+        assert_eq!(
+            search_status_for_query(0, None, false, "", Default::default()),
+            "No blocks."
+        );
         assert_eq!(
             search_status(CROSS_BLOCK_SEARCH_LIMIT, Some(36), false),
             "37 of 500 matches (capped) — refine your query."

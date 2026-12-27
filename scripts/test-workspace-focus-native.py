@@ -83,14 +83,52 @@ def run_card_selection(binary, root, mode):
                 return subprocess.run(['xclip', '-selection', 'clipboard', '-o'],
                                       capture_output=True, timeout=5).stdout
 
-            # The same location in two compiler dialects is two matching
-            # lines, but only one destination when copying source positions.
+            def review_results():
+                xdotool('key', '--clearmodifiers', 'alt+e')
+                prepare = wait_for('review search results', lambda: enabled_button('Prepare redacted/original preview'))
+                assert prepare.do_action(0)
+                copy = wait_for('complete redacted preview', lambda: enabled_button('Copy redacted export'))
+                assert copy.do_action(0)
+                raw = wait_for('redacted JSON clipboard', lambda: (data := clipboard_bytes()).startswith(b'{') and data)
+                report = json.loads(raw)
+                assert report['export_metadata']['privacy'] == 'redacted'
+                assert all('extra context' in record['output'] for record in report['records'])
+                assert b'Beam Project' not in raw and b'beam Project' not in raw
+                assert enabled_button('Cancel (write nothing)').do_action(0)
+                wait_for('review closed', lambda: not enabled_button('Copy redacted export'))
+                # In bare Xvfb no window manager reactivates the parent window.
+                xdotool('windowfocus', '--sync', main_window)
+                wait_for('search still open after review', lambda: enabled_button('Export results'))
+                assert not list(root.rglob('session-*.json'))
+                return report
+
+            def check_lines(description, *lines):
+                wait_for('search results ready', lambda: enabled_button('Copy matches'))
+                xdotool('key', '--clearmodifiers', 'alt+m')
+                wait_for(description, lambda: clipboard_bytes() == b'\n'.join(lines))
+
+            first = b'src/probe.cs(8,3): result-1'
+            second = b'src/probe.cs:8:3: result-2'
+            # Newest first changes only the block order. One per block
+            # narrows the copy to the first match but keeps the full report.
             xdotool('key', '--clearmodifiers', 'ctrl+shift+g')
+            xdotool('type', '--clearmodifiers', 'probe')
+            check_lines('four hits in session order', first, b'probe details', second, b'probe details')
+            xdotool('key', '--clearmodifiers', 'alt+n')
+            check_lines('reverse blocks with stable lines', second, b'probe details', first, b'probe details')
+            xdotool('key', '--clearmodifiers', 'alt+i')
+            check_lines('one hit per block, newest first', second, first)
+            report = review_results()
+            assert report['export_metadata']['selection'] == {
+                'kind': 'search_results', 'displayed_rows': 2, 'unique_blocks': 2,
+                'at_limit': False, 'order': 'newest_first',
+            }
+            assert [record['cmd'] for record in report['records']] == ['second', 'first']
+            print('Anvil copied one match per block and reviewed both complete runs newest first.')
+
+            xdotool('key', '--clearmodifiers', 'ctrl+shift+u')
             xdotool('type', '--clearmodifiers', 'result-')
-            wait_for('complete results for both cards', lambda: enabled_button('Copy matches'))
-            xdotool('key', '--clearmodifiers', 'alt+m')
-            wait_for('all matching lines in session order',
-                     lambda: clipboard_bytes() == b'src/probe.cs(8,3): result-1\nsrc/probe.cs:8:3: result-2')
+            check_lines('reset restores session order', first, second)
             # Only case distinguishes these two working directories. The
             # decoded space is literal and the text query stays intact.
             xdotool('key', '--clearmodifiers', 'alt+p')
@@ -101,7 +139,7 @@ def run_card_selection(binary, root, mode):
                 for node in application_nodes(pid)))
             xdotool('key', '--clearmodifiers', 'Return', 'alt+m')
             wait_for('only the matching project reaches the clipboard',
-                     lambda: clipboard_bytes() == b'src/probe.cs(8,3): result-1')
+                     lambda: clipboard_bytes() == first)
             # Two matching lines from one block. The reviewed JSON must
             # include its nonmatching context, never the other project's run.
             xdotool('key', '--clearmodifiers', 'ctrl+a')
@@ -109,26 +147,12 @@ def run_card_selection(binary, root, mode):
             wait_for('two matches in the filtered block', lambda: enabled_button('Export results') and any(
                 node.get_role() == Atspi.Role.STATUS_BAR and node.get_name() == '1 of 2 matches'
                 for node in application_nodes(pid)))
-            xdotool('key', '--clearmodifiers', 'alt+e')
-            prepare = wait_for('review search results', lambda: enabled_button('Prepare redacted/original preview'))
-            assert prepare.do_action(0)
-            copy = wait_for('complete redacted preview', lambda: enabled_button('Copy redacted export'))
-            assert copy.do_action(0)
-            raw = wait_for('redacted JSON clipboard', lambda: (data := clipboard_bytes()).startswith(b'{') and data)
-            report = json.loads(raw)
+            report = review_results()
             assert report['export_metadata']['selection'] == {
                 'kind': 'search_results', 'displayed_rows': 2, 'unique_blocks': 1, 'at_limit': False,
             }
-            assert report['export_metadata']['privacy'] == 'redacted'
             assert [record['cmd'] for record in report['records']] == ['first']
-            assert 'extra context' in report['records'][0]['output']
-            assert b'Beam Project' not in raw and b'result-2' not in raw
-            assert enabled_button('Cancel (write nothing)').do_action(0)
-            wait_for('review closed', lambda: not enabled_button('Copy redacted export'))
-            # In bare Xvfb no window manager reactivates the parent window.
-            xdotool('windowfocus', '--sync', main_window)
-            wait_for('search still open after review', lambda: enabled_button('Export results'))
-            assert not list(root.rglob('session-*.json'))
+            assert 'result-2' not in report['records'][0]['output']
             print('Anvil reviewed two search hits as one redacted block with context and wrote no file.')
             xdotool('key', '--clearmodifiers', 'Escape')
             wait_for('closing block search restores the prompt', lambda: shared_screen(pid))

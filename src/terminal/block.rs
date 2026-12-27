@@ -313,6 +313,9 @@ fn search_export_options(options: &gtk::Box, results: SearchResults) -> ReadExpo
         if rows == 1 { "row" } else { "rows" },
         if blocks == 1 { "block" } else { "blocks" },
     );
+    if results.newest_first() {
+        message.push_str(" · Newest first");
+    }
     if results.at_limit() {
         message.push_str(&format!(
             "\nOnly blocks from the first {rows} displayed rows are included."
@@ -2516,13 +2519,21 @@ mod tests {
         stale.close();
         wait(|| dialogs.borrow().is_none());
 
-        // At the cap, explain the bounded scope even for a single block.
+        // The cap and order are visible together and survive summary export.
         assert!(SearchResults::from_rows([9002; SEARCH_RESULT_LIMIT + 1]).is_err());
-        handoff(SearchResults::from_rows([9002; SEARCH_RESULT_LIMIT]).unwrap()).unwrap();
+        let mut rows = [9002; SEARCH_RESULT_LIMIT];
+        rows[SEARCH_RESULT_LIMIT - 1] = 9001;
+        handoff(
+            SearchResults::from_rows(rows)
+                .unwrap()
+                .with_newest_first(true),
+        )
+        .unwrap();
         let limited = dialogs.borrow().as_ref().unwrap().clone();
         assert!(children(&limited).iter().any(|child| child
             .downcast_ref::<gtk::Label>()
-            .is_some_and(|label| label.text().contains("first 500 displayed rows"))));
+            .is_some_and(|label| label.text().contains("first 500 displayed rows")
+                && label.text().contains("2 distinct blocks · Newest first"))));
         option(&limited, "Command summary only").set_active(true);
         original(&limited).set_active(true);
         button(&limited, "Prepare redacted/original preview").emit_clicked();
@@ -2535,11 +2546,12 @@ mod tests {
             json["export_metadata"]["selection"],
             serde_json::json!({
                 "kind": "search_results", "displayed_rows": SEARCH_RESULT_LIMIT,
-                "unique_blocks": 1, "at_limit": true
+                "unique_blocks": 2, "at_limit": true, "order": "newest_first"
             })
         );
-        assert_eq!(json["records"].as_array().unwrap().len(), 1);
+        assert_eq!(json["records"].as_array().unwrap().len(), 2);
         assert_eq!(json["records"][0]["id"], 9002);
+        assert_eq!(json["records"][1]["id"], 9001);
         assert!(!preview.contains("SECOND_RECORD_MARKER"));
         let copy = button(&limited, COPY_LABEL);
         assert!(!copy.is_sensitive());
@@ -2568,6 +2580,7 @@ mod tests {
                     |child| child.downcast_ref::<gtk::Label>().is_some_and(|label| label
                         .text()
                         .contains("2 displayed rows · 1 distinct block")
+                        && !label.text().contains("Newest first")
                         && label.text().contains("context outside the matches"))
                 ));
             let mut dropdowns = controls

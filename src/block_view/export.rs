@@ -536,6 +536,12 @@ impl SessionExportSnapshot {
                 ));
             }
         }
+        // Session order is authoritative. Reverse whole validated blocks,
+        // independent of their numeric IDs and the order of individual hits.
+        if matches!(selection, ExportSelection::SearchResults { results } if results.newest_first())
+        {
+            selected.reverse();
+        }
         let omitted_records = records.len() - selected.len();
         let mut bytes = selected
             .len()
@@ -1553,13 +1559,14 @@ mod tests {
     }
 
     #[test]
-    fn search_results_export_whole_blocks_in_terminal_order_including_background() {
+    fn search_results_export_whole_blocks_in_both_session_orders_including_background() {
         use super::{ExportContent, ExportPrivacy, ExportSelection, SessionExportSnapshot};
         use crate::block_view::export_policy::SearchResults;
 
         let mut store = UnifiedZoneStore::new();
         let mut blocks = std::collections::VecDeque::new();
-        for id in [30, 1, 2] {
+        // Neither numeric ID order nor the order of hits is session order.
+        for id in [30, 1, 99, 2] {
             let mut record = metadata_record(id);
             let output = if id == 2 {
                 record.is_background = true;
@@ -1588,15 +1595,21 @@ mod tests {
         }
         let blocks = RefCell::new(blocks);
         let store = RefCell::new(store);
-        let selection = ExportSelection::SearchResults {
-            results: SearchResults::from_rows([2, 30, 2]).unwrap(),
-        };
+        let results = SearchResults::from_rows([2, 30, 2, 99]).unwrap();
         for records in [
             BackendRecords::Blocks(blocks.borrow()),
             BackendRecords::Metadata(store.borrow()),
         ] {
             let before = records_json(&records);
-            for content in [ExportContent::Full, ExportContent::CommandSummary] {
+            for (content, newest_first) in [
+                (ExportContent::Full, false),
+                (ExportContent::Full, true),
+                (ExportContent::CommandSummary, false),
+                (ExportContent::CommandSummary, true),
+            ] {
+                let selection = ExportSelection::SearchResults {
+                    results: results.clone().with_newest_first(newest_first),
+                };
                 for privacy in [ExportPrivacy::Original, ExportPrivacy::Redacted] {
                     let prepare = |format| {
                         SessionExportSnapshot::capture_selected(&records, &selection, Some(content))
@@ -1608,20 +1621,33 @@ mod tests {
                     let md = prepare(SessionExportFormat::Markdown);
                     let data: serde_json::Value = serde_json::from_str(&json.preview).unwrap();
                     let rows = data["records"].as_array().unwrap();
-                    assert_eq!(rows.len(), 2);
-                    assert_eq!(rows[0]["id"], 30);
-                    assert_eq!(rows[1]["id"], 2);
+                    let expected = if newest_first {
+                        [2, 99, 30]
+                    } else {
+                        [30, 99, 2]
+                    };
+                    assert_eq!(rows.len(), expected.len());
+                    for (row, id) in rows.iter().zip(expected) {
+                        assert_eq!(row["id"], id);
+                    }
                     if content == ExportContent::CommandSummary {
-                        assert_eq!(rows[1]["is_background"], true);
+                        assert_eq!(
+                            rows[if newest_first { 0 } else { 2 }]["is_background"],
+                            true
+                        );
                     }
                     let meta = &data["export_metadata"];
                     assert_eq!(meta["omitted_records"], 1);
-                    assert_eq!(
-                        meta["selection"],
-                        serde_json::json!({
-                            "kind": "search_results", "displayed_rows": 3, "unique_blocks": 2, "at_limit": false
-                        })
-                    );
+                    let mut scope = serde_json::json!({
+                        "kind": "search_results", "displayed_rows": 4, "unique_blocks": 3, "at_limit": false
+                    });
+                    if newest_first {
+                        scope["order"] = "newest_first".into();
+                    }
+                    assert_eq!(meta["selection"], scope);
+                    let marker_30 = md.preview.find("marker-30").unwrap();
+                    let marker_99 = md.preview.find("marker-99").unwrap();
+                    assert_eq!(marker_99 < marker_30, newest_first);
                     let header = md
                         .preview
                         .split("```")
@@ -1659,23 +1685,27 @@ mod tests {
         use crate::block_view::export_policy::SearchResults;
 
         let store = RefCell::new(UnifiedZoneStore::new());
-        let capture = || {
-            SessionExportSnapshot::capture_selected(
-                &BackendRecords::Metadata(store.borrow()),
-                &ExportSelection::SearchResults {
-                    results: SearchResults::from_rows([2, 30, 2]).unwrap(),
-                },
-                Some(ExportContent::Full),
-            )
+        let assert_rejected = || {
+            for newest_first in [false, true] {
+                let results = SearchResults::from_rows([2, 30, 2])
+                    .unwrap()
+                    .with_newest_first(newest_first);
+                assert!(SessionExportSnapshot::capture_selected(
+                    &BackendRecords::Metadata(store.borrow()),
+                    &ExportSelection::SearchResults { results },
+                    Some(ExportContent::Full),
+                )
+                .is_err());
+            }
         };
-        assert!(capture().is_err());
+        assert_rejected();
         store.borrow_mut().records.push_back(metadata_record(2));
-        assert!(capture().is_err());
+        assert_rejected();
         // Two retained copies of one ID cannot substitute for a missing ID.
         store.borrow_mut().records.push_back(metadata_record(2));
-        assert!(capture().is_err());
+        assert_rejected();
         store.borrow_mut().records.push_back(metadata_record(30));
-        assert!(capture().is_err());
+        assert_rejected();
     }
 
     #[test]
