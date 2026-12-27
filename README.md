@@ -2153,6 +2153,10 @@ Node installations managed by NVM when a desktop launcher supplies a minimal
 
 **HTML 网页预览**　在源码侧栏按 `o` 或双击标签上的文件名，用独立的 WebKitGTK 窗口渲染本地 `.html`、`.htm` 或 `.xhtml`。单击文件链接只看源码，不运行脚本。按 `Ctrl+R` 或 `F5` 刷新，用 `Esc` 或 `Ctrl+W` 关闭网页，原会话和源码仍保留。
 
+网页预览默认开启 **Live**。保存 HTML 或已加载的本地资源后，预览会自动更新。连续保存会合并为一次刷新，每页最多监听 128 个文件。若正在阅读的区域有稳定的 HTML `id`，即使上方增删了内容，预览也会尽量把它留在屏幕原处。找不到该区域时恢复滚动偏移，旧版 WebKit 使用内置的位置恢复功能。
+
+刷新会重新运行脚本，可能重置表单。点击 **Live** 或按 `Ctrl+Shift+R` 可暂停或恢复自动更新。用 `Alt+←` 和 `Alt+→` 在本地页面间后退和前进。标题栏显示当前文件，**Open in browser** 始终打开最初的文件。
+
 预览支持 JavaScript，可加载页面同目录及子目录中的常用资源（不跟随符号链接，单个文件上限 64 MiB）。页面依赖 CDN 或上级目录资源时，点 **Open in browser** 或按 `Ctrl+O` 用系统浏览器打开原文件。Linux 原生预览使用 `/usr/bin/python3`，Debian/Ubuntu 上的可选依赖为 `python3-gi`、`gir1.2-gtk-3.0` 和 `gir1.2-webkit2-4.1`。预览组件不可用时，优先使用系统浏览器，最后交给 `xdg-open`。
 
 | 操作 | 效果 |

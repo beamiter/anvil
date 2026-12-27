@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -99,6 +99,141 @@ class HtmlPreview(unittest.TestCase):
                     self.assertEqual(viewer.main(), 1)
             preview.assert_not_called()
             browser.assert_not_called()
+
+    def test_live_reload_is_bounded_and_cancels_pending_work(self):
+        gio, glib, refresh, warn = Mock(), Mock(), Mock(), Mock()
+        monitor = gio.File.new_for_path.return_value.monitor_file.return_value
+        live = viewer.LiveReload(self.root, refresh, warn, gio, glib)
+        live.LIMIT = 1
+        relative = Path("a.css")
+        live.served(relative)
+        gio.File.new_for_path.assert_not_called()
+        live.enable(True)
+        live.served(relative)
+        live.served(Path("other.js"))
+        gio.File.new_for_path.assert_called_once_with(str(self.root / relative))
+        warn.assert_called_once()
+        changed = gio.FileMonitorEvent.CHANGED
+        live.changed(monitor, None, None, changed, relative)
+        live.changed(monitor, None, None, changed, relative)
+        glib.source_remove.assert_called_once_with(glib.timeout_add.return_value)
+        self.assertFalse(live.flush())
+        refresh.assert_called_once()
+        live.changed(monitor, None, None, changed, relative)
+        live.enable(False)
+        monitor.cancel.assert_called_once()
+        self.assertIsNone(live.pending)
+        self.assertEqual(glib.source_remove.call_count, 2)
+        live.changed(monitor, None, None, changed, relative)
+        self.assertIsNone(live.pending)
+        live.enable(True)
+        live.reset()
+        self.assertFalse(live.files)
+        self.assertFalse(live.monitors)
+
+    @unittest.skipUnless(os.environ.get("CODEX_TEST_WEBKIT") == "1", "needs WebKitGTK and a display")
+    def test_live_updates_keep_scroll_and_follow_atomic_saves(self):
+        from gi.repository import GLib
+
+        css = self.root / "theme.css"
+        css.write_text("body { color: rgb(1, 2, 3) }")
+        self.page.write_text(
+            '<!doctype html><link rel="stylesheet" href="theme.css?v=1">'
+            '<body style="height:4000px"><script>'
+            'const color = getComputedStyle(document.body).color;'
+            'if (color === "rgb(1, 2, 3)") scrollTo(0, 900);'
+            'setTimeout(() => document.title = color + "/" + scrollY, 450);'
+            '</script></body>'
+        )
+        deadline = time.monotonic() + 15
+        titles = []
+        saved = 0
+
+        def check_page():
+            nonlocal saved
+            from gi.repository import Gtk, WebKit2
+
+            for window in Gtk.Window.list_toplevels():
+                view = window.get_child()
+                if not isinstance(view, WebKit2.WebView):
+                    continue
+                title = view.get_title()
+                if title and title.startswith("rgb(") and title not in titles:
+                    titles.append(title)
+                if not saved and title == "rgb(1, 2, 3)/900":
+                    for button in window.get_titlebar().get_children():
+                        if isinstance(button, Gtk.ToggleButton) and button.get_label() == "Live":
+                            if not button.get_active():
+                                window.destroy()
+                                return False
+                            saved = 1
+                            temp = css.with_suffix(".tmp")
+                            temp.write_text("body { color: rgb(11, 22, 33) }")
+                            temp.replace(css)
+                if saved == 1 and title == "rgb(11, 22, 33)/900":
+                    saved = 2
+                    self.page.write_text(self.page.read_text().replace(
+                        "const color = getComputedStyle(document.body).color;",
+                        "const color = 'rgb(7, 8, 9)';"
+                    ))
+                if len(titles) == 3 or time.monotonic() >= deadline:
+                    window.destroy()
+                    return False
+            return True
+
+        GLib.timeout_add(100, check_page)
+        self.assertTrue(viewer.preview(self.page))
+        self.assertEqual(titles, ["rgb(1, 2, 3)/900", "rgb(11, 22, 33)/900", "rgb(7, 8, 9)/900"])
+
+    @unittest.skipUnless(os.environ.get("CODEX_TEST_WEBKIT") == "1", "needs WebKitGTK and a display")
+    def test_reading_anchor_survives_insertions_above_it_and_live_can_pause(self):
+        from gi.repository import GLib
+
+        def write_page(height):
+            self.page.write_text(
+                '<!doctype html><body style="margin:0">'
+                f'<div style="height:{height}px"></div>'
+                '<section id="章节 &quot;A&quot;" style="height:3000px">Reading</section>'
+                '<script>history.scrollRestoration = "manual";'
+                f'const height = {height};'
+                'if (height === 800) scrollTo(0, 900);'
+                'setTimeout(() => document.title = height + "/" + scrollY, 450);'
+                '</script></body>'
+            )
+
+        write_page(800)
+        deadline = time.monotonic() + 15
+        titles = []
+        paused = None
+
+        def check_page():
+            nonlocal paused
+            from gi.repository import Gtk, WebKit2
+
+            for window in Gtk.Window.list_toplevels():
+                view = window.get_child()
+                if not isinstance(view, WebKit2.WebView):
+                    continue
+                title = view.get_title()
+                if title and title[:1].isdigit() and title not in titles:
+                    titles.append(title)
+                    if title == "800/900":
+                        write_page(1100)
+                    elif title == "1100/1200":
+                        for button in window.get_titlebar().get_children():
+                            if isinstance(button, Gtk.ToggleButton) and button.get_label() == "Live":
+                                button.set_active(False)
+                                paused = time.monotonic()
+                                write_page(1400)
+                if (paused and time.monotonic() - paused > 1.4) or time.monotonic() >= deadline:
+                    window.destroy()
+                    return False
+            return True
+
+        GLib.timeout_add(100, check_page)
+        self.assertTrue(viewer.preview(self.page))
+        self.assertIsNotNone(paused, titles)
+        self.assertEqual(titles, ["800/900", "1100/1200"])
 
     @unittest.skipUnless(os.environ.get("CODEX_TEST_WEBKIT") == "1", "needs WebKitGTK and a display")
     def test_webkit_renders_local_styles_scripts_and_utf8(self):

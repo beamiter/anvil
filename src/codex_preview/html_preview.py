@@ -64,6 +64,120 @@ def read_asset(root, relative):
         return data
 
 
+# Use an isolated WebKit world. Only the current document's position crosses
+# the reload, never a page script, a DOM reference or a persisted preference.
+WORLD = "codex-local-reading-position"
+CAPTURE = """
+(() => {
+    const position = {x: scrollX, y: scrollY};
+    if (scrollY > 0) {
+        const stack = document.elementsFromPoint(innerWidth / 2, innerHeight / 4);
+        for (const element of stack) {
+            if (!element.id || element.id.length > 512 ||
+                element === document.body || element === document.documentElement ||
+                /^(sticky|fixed)$/.test(getComputedStyle(element).position)) continue;
+            if (document.getElementById(element.id) !== element) continue;
+            position.id = element.id;
+            position.top = element.getBoundingClientRect().top;
+            break;
+        }
+    }
+    return JSON.stringify(position);
+})()
+"""
+RESTORE = """
+const saved = JSON.parse(position);
+const anchor = saved.id && document.getElementById(saved.id);
+let top = saved.y;
+if (anchor && anchor.getClientRects().length &&
+    !/^(sticky|fixed)$/.test(getComputedStyle(anchor).position)) {
+    top = scrollY + anchor.getBoundingClientRect().top - saved.top;
+}
+scrollTo({left: saved.x, top, behavior: "instant"});
+"""
+
+
+class LiveReload:
+    """Monitor only assets the local reader successfully served for this page."""
+
+    LIMIT = 128
+
+    def __init__(self, root, reload_page, warn, gio, glib):
+        self.root = root
+        self.reload_page = reload_page
+        self.warn = warn
+        self.gio = gio
+        self.glib = glib
+        self.enabled = False
+        self.files = set()
+        self.overflow = False
+        self.monitors = {}
+        self.pending = None
+
+    def reset(self):
+        self.stop()
+        self.files.clear()
+        self.overflow = False
+
+    def stop(self):
+        if self.pending is not None:
+            self.glib.source_remove(self.pending)
+            self.pending = None
+        monitors, self.monitors = self.monitors, {}
+        for monitor in monitors.values():
+            monitor.cancel()
+
+    def enable(self, active):
+        self.enabled = active
+        if active:
+            for relative in self.files:
+                self.watch(relative)
+            if self.overflow:
+                self.warn("Live preview limit reached — use Reload for other files")
+        else:
+            self.stop()
+
+    def served(self, relative):
+        if relative in self.files:
+            return
+        if len(self.files) >= self.LIMIT:
+            if self.enabled and not self.overflow:
+                self.warn("Live preview limit reached — use Reload for other files")
+            self.overflow = True
+            return
+        self.files.add(relative)
+        if self.enabled:
+            self.watch(relative)
+
+    def watch(self, relative):
+        if relative in self.monitors:
+            return
+        try:
+            file = self.gio.File.new_for_path(str(self.root / relative))
+            monitor = file.monitor_file(self.gio.FileMonitorFlags.NONE, None)
+        except self.glib.Error:
+            self.warn("Live preview unavailable for some files — use Reload")
+            return
+        self.monitors[relative] = monitor
+        monitor.connect("changed", self.changed, relative)
+
+    def changed(self, monitor, _file, _other, event, relative):
+        if self.monitors.get(relative) is not monitor:
+            return
+        events = self.gio.FileMonitorEvent
+        if event not in (events.CHANGED, events.CHANGES_DONE_HINT, events.CREATED):
+            return
+        # Editors may replace a file atomically or save several assets together.
+        if self.pending is not None:
+            self.glib.source_remove(self.pending)
+        self.pending = self.glib.timeout_add(300, self.flush)
+
+    def flush(self):
+        self.pending = None
+        self.reload_page()
+        return False
+
+
 def browser(path):
     # Some desktops associate text/html with an editor. Ask for the default
     # web browser explicitly and pass the original file as one encoded URI.
@@ -110,11 +224,39 @@ def preview(path):
     settings.set_allow_file_access_from_file_urls(False)
     settings.set_allow_universal_access_from_file_urls(False)
     window.add(view)
+    revision = 0
+    saved = None
+
+    def reload_on_save():
+        nonlocal revision
+        revision += 1
+        token, page = revision, view.get_uri()
+        if (view.is_loading() or not hasattr(view, "evaluate_javascript")
+                or not hasattr(view, "call_async_javascript_function")):
+            view.reload_bypass_cache()
+            return
+
+        def captured(web, result):
+            nonlocal saved
+            if token != revision or not live.enabled or web.get_uri() != page:
+                return
+            try:
+                value = web.evaluate_javascript_finish(result)
+                if value.is_string():
+                    saved = (page, value.to_string())
+            except GLib.Error:
+                pass  # WebKit still has its normal scroll restoration.
+            web.reload_bypass_cache()
+
+        view.evaluate_javascript(CAPTURE, -1, WORLD, None, None, captured)
+
+    live = LiveReload(root, reload_on_save, header.set_subtitle, Gio, GLib)
 
     def serve(request):
         try:
             relative, mime = local_asset(request.get_uri(), path.name)
             data = read_asset(root, relative)
+            live.served(relative)
             status = 200
         except (ValueError, KeyError, OSError):
             status, mime, data = 404, "text/plain", b"Local resource unavailable"
@@ -159,22 +301,70 @@ def preview(path):
         (header.pack_end if end else header.pack_start)(button)
         return button
 
-    back = add_button("go-previous-symbolic", "Back", lambda _: view.go_back())
-    back.set_sensitive(False)
+    back = add_button("go-previous-symbolic", "Back (Alt+Left)", lambda _: view.go_back())
+    forward = add_button("go-next-symbolic", "Forward (Alt+Right)", lambda _: view.go_forward())
     add_button("view-refresh-symbolic", "Reload (Ctrl+R)", lambda _: view.reload_bypass_cache())
+    toggle = Gtk.ToggleButton(label="Live")
+    toggle.set_tooltip_text("Reload on save (Ctrl+Shift+R)")
+
+    def toggle_live(button):
+        nonlocal revision, saved
+        revision += 1
+        saved = None
+        header.set_subtitle("Local web preview")
+        live.enable(button.get_active())
+        view.grab_focus()
+
+    toggle.connect("toggled", toggle_live)
+    toggle.set_active(True)
+    header.pack_start(toggle)
     external = add_button("web-browser-symbolic", "Open original file in browser (Ctrl+O)", open_browser, True)
     external.set_label("Open in browser")
     external.set_always_show_image(True)
+
+    def update_history(*_):
+        back.set_sensitive(view.can_go_back())
+        forward.set_sensitive(view.can_go_forward())
+
+    def loading(_view, event):
+        nonlocal revision, saved
+        if event == WebKit2.LoadEvent.STARTED:
+            revision += 1
+            if saved and saved[0] != view.get_uri():
+                saved = None
+            live.reset()
+            header.set_subtitle("Local web preview")
+        elif event == WebKit2.LoadEvent.COMMITTED:
+            try:
+                current, _ = local_asset(view.get_uri(), path.name)
+                header.set_title(str(current))
+            except (ValueError, KeyError):
+                header.set_title(path.name)
+        elif event == WebKit2.LoadEvent.FINISHED and saved:
+            page, position = saved
+            saved = None
+            if live.enabled and view.get_uri() == page:
+                # IDs may contain quotes and Unicode. Pass them as data, never code.
+                args = GLib.Variant("a{sv}", {"position": GLib.Variant("s", position)})
+                view.call_async_javascript_function(RESTORE, -1, args, WORLD, None, None, None)
 
     def key(_window, event):
         if event.keyval == Gdk.KEY_Escape:
             window.destroy()
         elif event.keyval == Gdk.KEY_F5:
             view.reload_bypass_cache()
+        elif event.state & Gdk.ModifierType.MOD1_MASK and event.keyval == Gdk.KEY_Left:
+            if view.can_go_back():
+                view.go_back()
+        elif event.state & Gdk.ModifierType.MOD1_MASK and event.keyval == Gdk.KEY_Right:
+            if view.can_go_forward():
+                view.go_forward()
         elif event.state & Gdk.ModifierType.CONTROL_MASK:
             k = Gdk.keyval_to_lower(event.keyval)
             if k == Gdk.KEY_w:
                 window.destroy()
+            elif k == Gdk.KEY_r and event.state & Gdk.ModifierType.SHIFT_MASK:
+                toggle.set_active(not toggle.get_active())
             elif k == Gdk.KEY_r:
                 view.reload_bypass_cache()
             elif k == Gdk.KEY_o:
@@ -194,9 +384,12 @@ def preview(path):
     view.connect("decide-policy", decide)
     view.connect("permission-request", lambda _, permission: permission.deny() or True)
     view.connect("run-file-chooser", lambda _, request: request.cancel() or True)
-    view.connect("load-changed", lambda v, _: back.set_sensitive(v.can_go_back()))
+    update_history()
+    view.get_back_forward_list().connect("changed", update_history)
+    view.connect("load-changed", loading)
     view.connect("web-process-terminated", lambda *_: header.set_subtitle("Page stopped — reload or open in browser"))
     window.connect("key-press-event", key)
+    window.connect("destroy", lambda *_: live.enable(False))
     window.connect("destroy", Gtk.main_quit)
     window.show_all()
     view.grab_focus()

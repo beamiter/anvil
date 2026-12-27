@@ -414,16 +414,25 @@ fn width(text: &str) -> usize {
 // contain wide characters, and the path itself may contain '│'.
 fn panel(row: &str, divider: Option<usize>) -> Option<&str> {
     let text = if let Some(column) = divider {
-        let index = row
-            .char_indices()
-            .scan(0usize, |x, (index, ch)| {
-                let start = *x;
-                *x += cached_char_width(ch);
-                Some((index, start))
-            })
-            .find(|&(_, x)| x == column)?
-            .0;
-        row[index..].strip_prefix('│')?
+        // Padded chat rows usually reach the divider without a width lookup.
+        // For mixed text, measure up to each actual bar, including zero-width
+        // marks on the previous glyph. A bar inside source text is not a split.
+        let prefix = row.as_bytes().get(..column)?;
+        if prefix.iter().all(|b| matches!(b, b' '..=b'~')) {
+            row[column..].strip_prefix('│')?
+        } else {
+            let mut rest = row;
+            let mut remaining = column;
+            loop {
+                let (left, right) = rest.split_once('│')?;
+                remaining = remaining.checked_sub(width(left))?;
+                if remaining == 0 {
+                    break right;
+                }
+                remaining -= 1;
+                rest = right;
+            }
+        }
     } else {
         row
     };
@@ -447,14 +456,25 @@ fn tab_at(header: &str, mut col: usize) -> Option<&str> {
     } else {
         header
     };
-    while let Some((tab, next)) = rest.split_once('×') {
-        let start = width(tab) - width(tab.trim_start());
-        let title = tab.trim();
-        if (start..start + width(title)).contains(&col) {
+    // Only a standalone close glyph ends a tab. Dimensions such as
+    // 640×480 are common in the filenames of generated pictures and pages.
+    while let Some((index, _)) = rest.match_indices('×').find(|&(i, _)| {
+        let after = &rest[i + '×'.len_utf8()..];
+        rest[..i].ends_with(' ') && (after.is_empty() || after.starts_with(' '))
+    }) {
+        let tab = &rest[..index];
+        let start = tab.len() - tab.trim_start_matches(' ').len();
+        let title = tab.trim_matches(' ');
+        if title.is_empty() {
+            return None;
+        }
+        let end = start + width(title);
+        if (start..end).contains(&col) {
             return Some(title);
         }
-        col = col.checked_sub(width(tab) + 1)?;
-        rest = next;
+        let padding = tab.len() - tab.trim_end_matches(' ').len();
+        col = col.checked_sub(end + padding + 1)?;
+        rest = &rest[index + '×'.len_utf8()..];
     }
     None
 }
@@ -692,6 +712,13 @@ fn focused_panel(rows: &[&str], click: Option<(usize, usize)>) -> Option<Focused
 
 impl Preview {
     pub(crate) fn begin(screen: &str, pid: i32, action: Action) -> Option<Self> {
+        // Most candidate keys are ordinary composer input. Inspect only the
+        // footer in that case, without indexing the entire painted screen.
+        if !screen.lines().rev().take(4).any(|row| {
+            row.contains("c copy path") || (action == Action::Edit && row.contains("enter open"))
+        }) {
+            return None;
+        }
         let rows: Vec<_> = screen.lines().collect();
         // Only e may promote a highlighted file to a reader for editing.
         if action == Action::Edit {
@@ -1425,6 +1452,31 @@ mod tests {
         assert!(Preview::begin(&rows.join("\n"), -1, Action::Open).is_none());
         rows[2] = "    │ focus sidebar · c copy path";
         assert!(focused_panel(&rows, None).is_none());
+    }
+
+    #[test]
+    fn sidebar_boundaries_follow_display_cells_including_combining_marks() {
+        assert_eq!(panel("abc │ main.rs ×", Some(4)), Some("main.rs ×"));
+        assert_eq!(panel("中│e\u{301}│ a│b ", Some(4)), Some("a│b"));
+        assert_eq!(panel("中│e\u{301}│ a│b", Some(3)), None);
+        assert_eq!(panel("中│e\u{301}│ a│b", Some(1)), None);
+        assert_eq!(panel("short", Some(80)), None);
+    }
+
+    #[test]
+    fn dimensions_inside_titles_are_not_close_buttons() {
+        let first = "图表 640×480.html";
+        let next = "数据.csv";
+        let header = format!("{first}  ×  {next} ×    +  ›");
+        for col in 0..width(first) {
+            assert_eq!(tab_at(&header, col), Some(first));
+        }
+        let end = width(first);
+        for col in end..end + 5 {
+            assert_eq!(tab_at(&header, col), None);
+        }
+        assert_eq!(tab_at(&header, end + 5), Some(next));
+        assert_eq!(tab_at("draft×2.html", 2), None);
     }
 
     #[test]
