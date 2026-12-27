@@ -56,11 +56,13 @@ fn reset_copy_hint(button: &gtk::Button, bindings: &KeybindingMap) {
 struct PaletteRowInit {
     entry: Entry,
     generation: u64,
+    query_revision: Rc<Cell<u64>>,
 }
 
 #[derive(Debug)]
 struct PaletteRow {
     generation: u64,
+    query_revision: Rc<Cell<u64>>,
     label: String,
     sublabel: Option<String>,
     right: Option<String>,
@@ -70,7 +72,7 @@ struct PaletteRow {
 
 #[derive(Debug)]
 enum PaletteRowOutput {
-    Activate(u64, Accept),
+    Activate(u64, u64, Accept),
 }
 
 #[relm4::factory]
@@ -87,8 +89,8 @@ impl FactoryComponent for PaletteRow {
             set_subtitle: &escape_markup(self.sublabel.as_deref().unwrap_or("")),
             set_activatable: true,
             add_css_class: self.row_class,
-            connect_activated[sender, accept = self.accept.clone(), generation = self.generation] => move |_| {
-                let _ = sender.output(PaletteRowOutput::Activate(generation, accept.clone()));
+            connect_activated[sender, accept = self.accept.clone(), generation = self.generation, revision = self.query_revision.clone()] => move |_| {
+                let _ = sender.output(PaletteRowOutput::Activate(generation, revision.get(), accept.clone()));
             },
 
             add_suffix = &gtk::Label {
@@ -110,6 +112,7 @@ impl FactoryComponent for PaletteRow {
         };
         Self {
             generation: entry.generation,
+            query_revision: entry.query_revision,
             label: entry.entry.label,
             sublabel: entry.entry.sublabel,
             right: entry.entry.right,
@@ -151,9 +154,9 @@ pub(crate) enum PaletteMsg {
         generation: u64,
         result: Result<Vec<palette_data::HistoryItem>, String>,
     },
-    Activate(u64, Accept),
+    Activate(u64, u64, Accept),
     Move(u64, i32),
-    AcceptSelected(u64),
+    AcceptSelected(u64, u64),
     CopySelected {
         generation: u64,
         revision: u64,
@@ -312,6 +315,9 @@ pub(crate) struct PaletteModel {
     filter_input: crate::find_input::FindInput,
     workflow_target: Option<u64>,
     history_load: HistoryLoadState,
+    // Confirmation follows pending search results for the same edit. A
+    // delayed rebuild selecting its first row must not cancel that Enter.
+    query_revision: Rc<Cell<u64>>,
     // A queued copy must still refer to the same selection and filter.
     copy_revision: Rc<Cell<u64>>,
     query: String,
@@ -442,7 +448,7 @@ impl Component for PaletteModel {
             add_controller = gtk::EventControllerKey {
                 set_name: Some("anvil-palette-keyboard"),
                 set_propagation_phase: gtk::PropagationPhase::Capture,
-                connect_key_pressed[sender, generation = model.opening.active.clone(), keybindings = model.keybindings.clone(), filter_input = model.filter_input.clone(), revision = model.copy_revision.clone(), sheet = model.sheet.clone()] => move |controller, key, _, state| {
+                connect_key_pressed[sender, generation = model.opening.active.clone(), keybindings = model.keybindings.clone(), filter_input = model.filter_input.clone(), revision = model.copy_revision.clone(), query_revision = model.query_revision.clone(), sheet = model.sheet.clone()] => move |controller, key, _, state| {
                     let Some(generation) = generation.get() else {
                         if key == gtk::gdk::Key::Escape {
                             Sheet::cancel_action(&sheet);
@@ -471,7 +477,7 @@ impl Component for PaletteModel {
                         _ if history_copy_shortcut(key, state) && history_copy_enabled(&keybindings.borrow()) => Some(PaletteMsg::CopySelected {
                             generation, revision: revision.get(), shortcut: true,
                         }),
-                        Key::Return | Key::KP_Enter => Some(PaletteMsg::AcceptSelected(generation)),
+                        Key::Return | Key::KP_Enter => Some(PaletteMsg::AcceptSelected(generation, query_revision.get())),
                         Key::Down | Key::KP_Down => Some(PaletteMsg::Move(generation, 1)),
                         Key::Up | Key::KP_Up => Some(PaletteMsg::Move(generation, -1)),
                         Key::Page_Down | Key::KP_Page_Down => Some(PaletteMsg::Move(generation, 8)),
@@ -507,8 +513,8 @@ impl Component for PaletteModel {
             FactoryVecDeque::builder()
                 .launch_default()
                 .forward(sender.input_sender(), |output| match output {
-                    PaletteRowOutput::Activate(generation, accept) => {
-                        PaletteMsg::Activate(generation, accept)
+                    PaletteRowOutput::Activate(generation, revision, accept) => {
+                        PaletteMsg::Activate(generation, revision, accept)
                     }
                 });
         let model = Self {
@@ -523,6 +529,7 @@ impl Component for PaletteModel {
             filter_input: crate::find_input::FindInput::default(),
             workflow_target: None,
             history_load: HistoryLoadState::default(),
+            query_revision: Rc::default(),
             copy_revision: Rc::default(),
             query: String::new(),
             rows,
@@ -543,8 +550,12 @@ impl Component for PaletteModel {
             }
         };
         widgets.filter_entry.connect_changed({
+            let query_revision = model.query_revision.clone();
             let invalidate = invalidate.clone();
-            move |_| invalidate()
+            move |_| {
+                query_revision.set(query_revision.get().wrapping_add(1));
+                invalidate();
+            }
         });
         widgets.list_box.connect_row_selected({
             let copy = widgets.copy_command.clone();
@@ -567,11 +578,18 @@ impl Component for PaletteModel {
         root: &Self::Root,
     ) {
         let generation = match &msg {
+            PaletteMsg::Activate(generation, revision, _)
+            | PaletteMsg::AcceptSelected(generation, revision) => {
+                // The GTK signal and this queued update can straddle an edit.
+                // A later valid query must never inherit an earlier action.
+                if *revision != self.query_revision.get() {
+                    return;
+                }
+                Some(*generation)
+            }
             PaletteMsg::Search(generation)
-            | PaletteMsg::Activate(generation, _)
             | PaletteMsg::Move(generation, _)
             | PaletteMsg::CopySelected { generation, .. }
-            | PaletteMsg::AcceptSelected(generation)
             | PaletteMsg::Close(generation) => Some(*generation),
             _ => None,
         };
@@ -734,7 +752,7 @@ impl Component for PaletteModel {
                     self.spawn_admitted_history_load(request, &sender, widgets);
                 }
             }
-            PaletteMsg::Activate(_, accept) => {
+            PaletteMsg::Activate(_, _, accept) => {
                 // A click can move focus off a composing editor. Also discard
                 // activations queued by a row removed during a delayed search.
                 if self.filter_input.resume_preedit() {
@@ -778,7 +796,7 @@ impl Component for PaletteModel {
                     }
                 }
             }
-            PaletteMsg::AcceptSelected(_) => {
+            PaletteMsg::AcceptSelected(_, _) => {
                 // Return can also come from a row that took focus while the
                 // editor still owns an unfinished candidate.
                 if self.filter_input.resume_preedit() {
@@ -922,7 +940,11 @@ impl PaletteModel {
             {
                 continue;
             }
-            rows.push_back(PaletteRowInit { entry, generation });
+            rows.push_back(PaletteRowInit {
+                entry,
+                generation,
+                query_revision: self.query_revision.clone(),
+            });
         }
     }
 
@@ -1552,12 +1574,25 @@ mod tests {
                 && list.row_at_index(0).is_none()
                 && list.selected_row().is_none()
         });
-        assert!(press(Key::KP_Enter, Mods::empty()));
         assert_eq!(clipboard(), "untouched");
         assert_eq!(outputs.borrow().len(), 1);
+        // Don't yield (even to a clipboard read) between the invalid Enter
+        // and this valid replacement. The queued key must not insert it.
+        assert!(press(Key::KP_Enter, Mods::empty()));
         filter.set_text("@=git status");
         wait(&|| list.selected_row().is_some() && copy.is_visible());
         assert!(!palette.widgets().empty_state.is_visible());
+        assert!(palette.model().opening.active().is_some());
+
+        // A row signal also crosses a queue. Even when the same command
+        // matches both queries, an intervening edit cancels the click.
+        list.selected_row()
+            .unwrap()
+            .emit_by_name::<()>("activated", &[]);
+        filter.set_text("@=--short");
+        wait(&|| palette.model().query == "@=--short");
+        assert!(palette.model().opening.active().is_some());
+        assert_eq!(outputs.borrow().len(), 1);
 
         // A copy in the delay between editing and search-changed can use
         // neither the old selection nor the unseen replacement.
@@ -1588,21 +1623,12 @@ mod tests {
         assert_eq!(filter.selection_bounds(), Some((4, 6)));
         assert_eq!(filter.text(), "@=--完整");
         assert_eq!(outputs.borrow().len(), 1);
+        // A fresh Return should apply the current edit immediately. The
+        // previous selection disappearing is not another query edit.
         filter.set_text("@=git status");
-        wait(&|| {
-            list.selected_row()
-                .and_downcast::<adw::ActionRow>()
-                .is_some_and(|row| row.title() == "git status --short")
-        });
+        assert!(press(Key::Return, Mods::empty()));
+        list.unselect_all();
         assert!(copy.label().unwrap().contains("Ctrl+Shift+C"));
-        assert!(controller.emit_by_name::<bool>(
-            "key-pressed",
-            &[
-                &gtk::gdk::Key::Return,
-                &0u32,
-                &gtk::gdk::ModifierType::empty()
-            ],
-        ));
         wait(&|| outputs.borrow().len() >= 2);
         assert!(matches!(
             outputs.borrow().as_slice(),
@@ -1982,9 +2008,10 @@ mod tests {
             .next()
             .unwrap();
         assert!(source.contains("generation = self.generation"));
-        assert!(source.contains("PaletteRowOutput::Activate(generation, accept.clone())"));
-        assert!(source.contains("PaletteMsg::Activate(generation, accept)"));
-        assert!(source.contains("rows.push_back(PaletteRowInit { entry, generation })"));
+        assert!(source
+            .contains("PaletteRowOutput::Activate(generation, revision.get(), accept.clone())"));
+        assert!(source.contains("PaletteMsg::Activate(generation, revision, accept)"));
+        assert!(source.contains("query_revision: self.query_revision.clone()"));
         // Check the signal owners individually. A captured key release can
         // forward an early edit but must never target a closed dialog.
         for signal in [
@@ -2016,7 +2043,7 @@ mod tests {
         }
         for message in [
             "sender.input(PaletteMsg::Search(generation))",
-            "AcceptSelected(generation)",
+            "AcceptSelected(generation, query_revision.get())",
             "Move(generation,",
             "Close(generation)",
             "Closed(generation)",
@@ -2155,11 +2182,11 @@ mod tests {
         for (start, end, action) in [
             (
                 "PaletteMsg::Move(_, delta) => {",
-                "PaletteMsg::AcceptSelected(_) => {",
+                "PaletteMsg::AcceptSelected(_, _) => {",
                 "widgets.list_box.select_row(",
             ),
             (
-                "PaletteMsg::AcceptSelected(_) => {",
+                "PaletteMsg::AcceptSelected(_, _) => {",
                 "PaletteMsg::Close(_) => {",
                 "self.accept(accept,",
             ),
