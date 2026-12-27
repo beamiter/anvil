@@ -36,7 +36,8 @@ def run_card_selection(binary, root, mode):
         "prompt = '\\x1b]133;A\\x07select> \\x1b]133;B\\x07'\n"
         'for i, loc in enumerate(("src/probe.cs(8,3)", "src/probe.cs:8:3"), start=1):\n'
         '    cmd = input(prompt)\n'
-        "    print(f'\\x1b]133;C;id=probe-{i};cmdline_url={cmd}\\x07{loc}: result-{i}')\n"
+        '    folder = ("Beam%20Project", "beam%20Project")[i - 1]\n'
+        "    print(f'\\x1b]133;C;id=probe-{i};cmdline_url={cmd};cwd_url=%2Fwork%2F{folder}%2Fsrc\\x07{loc}: result-{i}')\n"
         "    print(f'\\x1b]133;D;0;id=probe-{i}\\x07', end='')\n"
         "Path(__file__).with_name('receipt').write_text(input(prompt))\n"
         'input()\n'
@@ -88,6 +89,17 @@ def run_card_selection(binary, root, mode):
             xdotool('key', '--clearmodifiers', 'alt+m')
             wait_for('all matching lines in session order',
                      lambda: clipboard_bytes() == b'src/probe.cs(8,3): result-1\nsrc/probe.cs:8:3: result-2')
+            # Only case distinguishes these two working directories. The
+            # decoded space is literal and the text query stays intact.
+            xdotool('key', '--clearmodifiers', 'alt+p')
+            xdotool('type', '--clearmodifiers', 'Beam Project')
+            wait_for('one project is ready to copy', lambda: can_copy('Copy matches') and any(
+                node.get_name() == 'Folder' and node.get_state_set().contains(Atspi.StateType.FOCUSED)
+                and node.get_text_iface() is not None and accessible_text(node) == 'Beam Project'
+                for node in application_nodes(pid)))
+            xdotool('key', '--clearmodifiers', 'Return', 'alt+m')
+            wait_for('only the matching project reaches the clipboard',
+                     lambda: clipboard_bytes() == b'src/probe.cs(8,3): result-1')
             xdotool('key', '--clearmodifiers', 'Escape')
             wait_for('closing block search restores the prompt', lambda: shared_screen(pid))
 
@@ -97,7 +109,7 @@ def run_card_selection(binary, root, mode):
             wait_for('normalized locations collapse both diagnostics and return focus',
                      lambda: clipboard_bytes() == b'src/probe.cs:8:3' and shared_screen(pid))
             assert not (root / 'receipt').exists()
-            print('Anvil copied two matching output lines and one normalized source location.')
+            print('Anvil copied both lines, one folder match and one normalized source location.')
 
         xdotool('key', '--clearmodifiers', 'ctrl+Up')
         wait_for('Ctrl+Up selects one card', lambda: review_button() == one)
@@ -282,19 +294,24 @@ def run(binary, root, mode):
         if mode == 'unified':
             # The duration field can own focus before Adwaita maps the sheet.
             # GTK exposes a regular entry as TEXT on some AT-SPI versions.
-            def duration_value():
+            def metadata_value(name):
                 return next((accessible_text(node) for node in application_nodes(pid)
-                             if node.get_name() == 'Duration'
+                             if node.get_name() == name
                              and node.get_state_set().contains(Atspi.StateType.FOCUSED)
                              and node.get_text_iface() is not None), None)
 
             xdotool('key', '--clearmodifiers', '--delay', '2', 'ctrl+shift+g', 'alt+d', '2', 's')
-            wait_for('Alt+D and the first duration keys survive opening', lambda: duration_value() == '2s')
+            wait_for('Alt+D and the first duration keys survive opening', lambda: metadata_value('Duration') == '2s')
             xdotool('key', '--clearmodifiers', 'ctrl+a')
             xdotool('type', '--clearmodifiers', '500ms..1.5s')
-            wait_for('duration edits after mapping', lambda: duration_value() == '500ms..1.5s')
+            wait_for('duration edits after mapping', lambda: metadata_value('Duration') == '500ms..1.5s')
             xdotool('key', '--clearmodifiers', 'Return')
             wait_for('duration Enter returns to the same query without jumping',
+                     lambda: (field := block_search()) and accessible_text(field) == 'axyzcb')
+            xdotool('key', '--clearmodifiers', '--delay', '2', 'alt+p', 's', 'r', 'c')
+            wait_for('Alt+P preserves the first folder keys', lambda: metadata_value('Folder') == 'src')
+            xdotool('key', '--clearmodifiers', 'Return')
+            wait_for('folder Enter preserves the saved query',
                      lambda: (field := block_search()) and accessible_text(field) == 'axyzcb')
             xdotool('key', '--clearmodifiers', 'ctrl+shift+g')
             wait_for('a fresh toggle returns terminal focus', lambda: screen('first', Atspi.StateType.FOCUSED))
