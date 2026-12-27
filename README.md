@@ -139,6 +139,11 @@ jwm-remote terminal serve --apps anvil --allow-lan
 `Ctrl+Shift+Enter` 或点 **Copy paths**，去掉行列号后按首次出现的顺序去重，
 每行一个路径。保留 Windows 盘符和 UNC 路径，跳过已识别的网址、`sandbox:`
 链接和 `host:/path` 形式的远端引用。
+
+按 `Alt+N` 或点 **Copy file names**，只复制筛选结果中的本地文件名。比如
+`src/main.rs:8` 和 `tests/main.rs#L42` 只会输出一行 `main.rs`。大小写不同
+的文件名分别保留。没有可复制的文件名时，剪贴板保持原样。
+
 要提取 `src` 下的 Rust 文件并跳过生成目录，可输入
 `path:src/* -路径：src/generated/* ext:rs`。`path:*` 只保留可用 **Copy paths**
 复制的本地路径，匹配时忽略大小写和已识别的行列号。`*` 可跨目录，含空格时可写
@@ -155,7 +160,9 @@ jwm-remote terminal serve --apps anvil --allow-lan
 
 只需父目录时，按 `Alt+Enter` 或点 **Copy dirs**。`src/a.rs:7` 和
 `src/b.rs:9` 只会输出一行 `src`。没有明确目录的文件名会被跳过。
-在窄窗口里，路径、目录和主机按钮分别简写为 **Paths**、**Dirs** 和 **Hosts**。
+在窄窗口里，路径、文件名、目录和主机按钮分别简写为 **Paths**、**Names**、
+**Dirs** 和 **Hosts**。按 `Ctrl+F1` 或点键盘图标查看快捷键，按 `Page Down`
+向下翻页，按 `Esc` 回到原筛选框。
 快速提取的筛选条件最多为 2,048 个字符。若提示 **Filter too long**，请检查粘贴内容
 末尾的排除条件，缩短后再复制。
 
@@ -1287,6 +1294,8 @@ matches from this pane when it opens. Filter by text or type, e.g. `path`,
 `url`, `address`, `hash` or `uuid`. Use ↑/↓ or Page Up/Down, then `Enter`
 to copy. `Alt+1` through `Alt+9` copy the corresponding filtered item.
 `Ctrl+Enter` copies all matches once each, one per line. `Esc` cancels.
+Press `Ctrl+F1` or click the keyboard icon to see all shortcuts. Use
+`Page Down` to scroll and `Esc` to return to the filter.
 Filters can contain up to 2,048 characters. If **Filter too long** appears,
 check for missing exclusions at the end of the paste and shorten the filter
 before copying.
@@ -1400,6 +1409,12 @@ Windows drive letters and UNC paths are preserved. Quick Select skips
 recognized URLs, `sandbox:` links and `host:/path` references. It does
 not look up files or hosts. With no eligible paths the clipboard stays
 unchanged.
+
+Press `Alt+N` or choose **Copy file names** (**Names** in a narrow window)
+to copy just the file names in display order. For example, `src/main.rs:8`
+and `tests/main.rs#L42` yield one line, `main.rs`. Different spellings,
+including differences in case, stay separate. With no eligible names the
+clipboard stays unchanged.
 
 Press `Alt+L` or choose **Copy locations** to collect distinct positions in
 display order. For example, `src/App.cs(8,3)` and `src/App.cs:8:3` yield
