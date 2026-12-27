@@ -4803,6 +4803,10 @@ pub struct TermView {
     /// cursor into it, so Ctrl+F highlights all hits and Next/Prev step through
     /// them (Warp's FindWithinBlock). Tags are stripped on close via clear_find.
     find_state: Rc<RefCell<FindState>>,
+    /// Per-pane clock for the exact navigation fixture. Other GTK tests
+    /// (including the delayed selection test) keep the real scan clock.
+    #[cfg(all(test, anvil_vte_oracle))]
+    test_completed_find_elapsed: Option<std::time::Duration>,
     /// One compiled cross-block query reused by scan slices and refreshes.
     prepared_search: RefCell<prepared_search::PreparedSearch>,
     current_cwd: Rc<RefCell<String>>,
@@ -17335,6 +17339,8 @@ impl TermView {
             scroll_debouncer: scroll_debouncer.clone(),
             sticky_organism_slot,
             find_state,
+            #[cfg(all(test, anvil_vte_oracle))]
+            test_completed_find_elapsed: None,
             prepared_search: RefCell::new(prepared_search::PreparedSearch::default()),
             current_cwd: current_cwd.clone(),
             menu_keybindings,

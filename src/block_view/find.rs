@@ -1778,6 +1778,13 @@ impl TermView {
         #[allow(unused_mut)]
         let mut live_anchor = None;
         let mut scan_budget = FindScanBudget::new();
+        let completed_time_exhausted = |budget: &FindScanBudget| {
+            #[cfg(all(test, anvil_vte_oracle))]
+            if let Some(elapsed) = self.test_completed_find_elapsed {
+                return elapsed >= budget.time_limit;
+            }
+            budget.time_exhausted()
+        };
         let mut deadline_stopped = false;
         let completed_batch = if scope == FindScope::LiveScreen {
             super::BackendSearchBatch {
@@ -1788,7 +1795,7 @@ impl TermView {
             }
         } else {
             let mut deadline_exhausted = || {
-                deadline_stopped = scan_budget.time_exhausted();
+                deadline_stopped = completed_time_exhausted(&scan_budget);
                 deadline_stopped
             };
             self.render_backend
@@ -1882,7 +1889,7 @@ impl TermView {
                 }
             }
             // A deadline between surfaces cannot truncate one already counted.
-            if completed.len() > 0 && scan_budget.time_exhausted() {
+            if completed.len() > 0 && completed_time_exhausted(&scan_budget) {
                 deadline_stopped = true;
                 scan_limited = true;
                 break;

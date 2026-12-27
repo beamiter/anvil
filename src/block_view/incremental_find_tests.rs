@@ -563,7 +563,19 @@ fn progress(current: usize, total: usize) -> find::FindProgress {
 }
 
 fn navigation_reveals_exact_occurrence(mode: crate::config::TerminalMode) {
-    let fixture = Fixture::new(mode);
+    let mut fixture = Fixture::new(mode);
+    // Check the deadline boundary, then hold elapsed time fixed so a scheduler
+    // pause or X11 selection callback cannot truncate the five-hit fixture.
+    // Real elapsed-time interruption and recovery are exercised separately by
+    // navigation_recovers_both_edges_after_a_slow_native_selection.
+    fixture.view.test_completed_find_elapsed =
+        Some(jterm_core::cross_block_search::FIND_OVERLAY_SCAN_TIME_LIMIT);
+    assert_eq!(
+        fixture.search("needle-C", false),
+        find::FindSearchResult::ScanLimit
+    );
+    fixture.assert_open_outputs(&[]);
+    fixture.view.test_completed_find_elapsed = Some(Duration::ZERO);
     assert_eq!(
         fixture.search("needle-C", false),
         find::FindSearchResult::Matches(progress(1, 1))
