@@ -334,17 +334,23 @@ mod tests {
         let after = "new\n".repeat(1024);
         let mut partial = snapshot(&before);
         partial.truncated = true;
-        let report = compare(partial, snapshot(&after));
-        assert!(report.alignment_limited);
-        let changes = displayed_changes(&report.text);
-        let sides = side_changes(&report, &changes);
-        for (value, expected) in sides.into_iter().zip([after, before]) {
-            let copy = value.unwrap();
-            let (notice, body) = copy.split_once('\n').unwrap();
-            assert!(
-                notice.contains("partial captured output") && notice.contains("coarse alignment")
-            );
-            assert_eq!(body, expected);
+        let mut report = compare(partial, snapshot(&after));
+        // Repeated rows now fit the core's exact alignment budget. Also
+        // exercise the disclosure path with an explicitly limited report.
+        assert!(!report.alignment_limited);
+        for coarse in [false, true] {
+            report.alignment_limited = coarse;
+            let changes = displayed_changes(&report.text);
+            let sides = side_changes(&report, &changes);
+            for (value, expected) in sides.into_iter().zip([&after, &before]) {
+                let copy = value.unwrap();
+                let (notice, body) = copy.split_once('\n').unwrap();
+                assert!(
+                    notice.contains("partial captured output")
+                        && notice.contains("coarse alignment") == coarse
+                );
+                assert_eq!(body, expected);
+            }
         }
     }
 

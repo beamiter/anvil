@@ -1071,15 +1071,23 @@ mod tests {
         let new = "new\n".repeat(1024);
         let mut before = snapshot(&old);
         before.truncated = true;
-        let report = compare(before, snapshot(&new));
-        assert!(report.alignment_limited);
-        let copied = all_changes(&report, &displayed_changes(&report.text)).unwrap();
-        let (notice, body) = copied.split_once('\n').unwrap();
-        assert!(notice.contains("partial captured output") && notice.contains("coarse alignment"));
-        assert_eq!(
-            body,
-            format!("{}{}", "-old\n".repeat(1024), "+new\n".repeat(1024))
-        );
+        let mut report = compare(before, snapshot(&new));
+        // Repeated rows now fit the core's exact alignment budget. Also
+        // exercise the disclosure path with an explicitly limited report.
+        assert!(!report.alignment_limited);
+        for coarse in [false, true] {
+            report.alignment_limited = coarse;
+            let copied = all_changes(&report, &displayed_changes(&report.text)).unwrap();
+            let (notice, body) = copied.split_once('\n').unwrap();
+            assert!(
+                notice.contains("partial captured output")
+                    && notice.contains("coarse alignment") == coarse
+            );
+            assert_eq!(
+                body,
+                format!("{}{}", "-old\n".repeat(1024), "+new\n".repeat(1024))
+            );
+        }
     }
 
     #[test]

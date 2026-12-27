@@ -1476,7 +1476,13 @@ mod tests {
                 )
             })
             .collect::<String>();
-        std::fs::write(&path, data).unwrap();
+        // The reader rejects group-writable files, including those created
+        // with a developer's 0002 umask. Match a private history writer.
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        std::io::Write::write_all(&mut options.open(&path).unwrap(), data.as_bytes()).unwrap();
         let snapshot = history_snapshot(Some(&path), &["cargo live".into(), "cargo test".into()]);
         std::fs::remove_file(path).unwrap();
         let kb = KeybindingMap::from_defaults();
