@@ -2547,18 +2547,18 @@ mod tests {
         assert!(output.windows(ready.len()).any(|part| part == ready));
         let shell = pty.foreground_group().expect("shell foreground");
         assert_eq!(pty.shell_is_foreground(), Some(true));
-        pty.try_write_bytes(b"sleep 2\r").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let child = loop {
-            if let Some(group) = pty.foreground_group().filter(|group| *group != shell) {
-                break group;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "shell did not hand foreground to sleep"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        };
+        // A foreground-group change precedes exec and signal setup. Wait
+        // for the child itself before exercising Ctrl+C. Its prompt cannot
+        // be satisfied by the echoed command and it never exits on a timer.
+        pty.try_write_bytes(
+            b"sh -c 'trap \"exit 130\" INT; printf \"guarded-%s\\n\" child; read -r value'\r",
+        )
+        .unwrap();
+        let marker = b"guarded-child";
+        let output = read_until(pty.master_fd_raw(), marker, Duration::from_secs(5));
+        assert!(output.windows(marker.len()).any(|part| part == marker));
+        let child = pty.foreground_group().expect("child foreground");
+        assert_ne!(child, shell);
         assert_eq!(pty.shell_is_foreground(), Some(false));
         // A captured ready-prompt token cannot send Enter to the new real
         // foreground job, even when its UI generation callback still agrees.
