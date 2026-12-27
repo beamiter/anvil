@@ -2,26 +2,58 @@
 //! shortcuts navigate the previous query or close the surrounding UI.
 use gtk::prelude::*;
 use relm4::gtk;
-use std::{cell::Cell, rc::Rc};
+use std::rc::Rc;
 
-/// One flag per entry. Controllers may outlive the entry, so they must
-/// retain neither the GTK widget nor any of the uncommitted text.
+/// Track the preedit owner weakly. A controller can outlive its entry and
+/// must retain neither the widget nor any uncommitted text.
 #[derive(Clone, Default)]
-pub(crate) struct FindInput(Rc<Cell<bool>>);
+pub(crate) struct FindInput(Rc<gtk::glib::WeakRef<gtk::Text>>);
 
 impl FindInput {
     pub(crate) fn bind(&self, entry: &impl IsA<gtk::Editable>) {
         if let Some(text) = entry.delegate().and_downcast::<gtk::Text>() {
             let active = self.clone();
-            text.connect_preedit_changed(move |_, value| active.0.set(!value.is_empty()));
-            // A hidden search field may be reused without receiving a final
-            // empty preedit from the old input context.
+            text.connect_preedit_changed(move |text, value| {
+                active.0.set((!value.is_empty()).then_some(text));
+            });
+            // GtkText may keep a pending commit across unmap. Cancel it in
+            // the delegate's own IM context so the first key after reopening
+            // cannot insert a candidate from the previous search.
             let active = self.clone();
-            text.connect_unmap(move |_| active.0.set(false));
+            text.connect_unmap(move |text| {
+                if active.0.upgrade().is_none() {
+                    return;
+                }
+                active.0.set(None);
+                let controllers = text.observe_controllers();
+                for index in 0..controllers.n_items() {
+                    if let Some(im) = controllers
+                        .item(index)
+                        .and_downcast::<gtk::EventControllerKey>()
+                        .and_then(|keys| keys.im_context())
+                    {
+                        im.reset();
+                    }
+                }
+            });
         }
     }
 
+    /// A pointer press may move focus to a button without ending preedit.
+    /// Keep a copy action from using results for the previous filter.
+    pub(crate) fn resume_preedit(&self) -> bool {
+        let Some(text) = self.0.upgrade() else {
+            return false;
+        };
+        if !text.is_focus() {
+            text.grab_focus_without_selecting();
+        }
+        true
+    }
+
     pub(crate) fn composing(&self) -> bool {
-        self.0.get()
+        // A temporary focus change can leave preedit alive in GtkText.
+        // Let other controls handle their own Escape and navigation keys.
+        self.0.upgrade().is_some_and(|text| text.is_focus())
     }
 }

@@ -153,6 +153,12 @@ struct FindResume {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RebuildReason {
+    SurfaceChanged,
+    Deadline,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FindFocusResult {
     Selected,
     Invalidated,
@@ -345,6 +351,9 @@ pub(crate) struct FindState {
     total: usize,
     capped: bool,
     scan_limited: bool,
+    /// Only a transient deadline during completed-record scanning can be
+    /// retried by another navigation key. Byte and match caps stay final.
+    deadline_stopped: bool,
     /// Exact terminals with regexes installed by the current pass. Several
     /// logical Unified records can map to the same persistent VTE, so cleanup
     /// must deduplicate these handles rather than reconstructing them from the
@@ -810,6 +819,33 @@ fn validated_native_cursor_action(
         .flatten()
 }
 
+fn retry_deadline_at_edge(state: &FindState, direction: FindDirection) -> bool {
+    if !state.deadline_stopped || state.invalidated || state.total >= FIND_MATCH_LIMIT {
+        return false;
+    }
+    if state.total == 0 {
+        return true;
+    }
+    let at_edge = match direction {
+        FindDirection::Next => state.cursor.global + 1 == state.total,
+        FindDirection::Previous => state.cursor.global == 0,
+    };
+    at_edge
+        && state
+            .surfaces
+            .get(state.cursor.surface)
+            .is_some_and(|surface| surface.complete && !surface.is_live)
+}
+
+fn retry_extends_prefix(
+    previous_total: usize,
+    surfaces: &[FindSurface],
+    total: usize,
+    anchor: FindResume,
+) -> bool {
+    total > previous_total && resumed_find_cursor(surfaces, anchor).is_some()
+}
+
 fn find_progress(state: &FindState) -> Option<FindProgress> {
     (!state.surfaces.is_empty() && state.total > 0).then_some(FindProgress {
         current: state.cursor.global + 1,
@@ -875,6 +911,7 @@ fn pattern_options(options: CrossBlockSearchOptions) -> super::prepared_search::
     }
 }
 
+#[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
 fn cross_block_pattern(pattern: &str, options: CrossBlockSearchOptions) -> String {
     if options.regex {
         pattern.to_string()
@@ -883,6 +920,7 @@ fn cross_block_pattern(pattern: &str, options: CrossBlockSearchOptions) -> Strin
     }
 }
 
+#[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
 fn vte_cross_block_pattern(pattern: &str, options: CrossBlockSearchOptions) -> String {
     let pattern = cross_block_pattern(pattern, options);
     if options.whole_word {
@@ -1235,7 +1273,7 @@ fn metadata_filter_hits_with_bookmarks<'a>(
         filters,
         bookmarks,
         &mut FindScanBudget::for_cross_block(),
-        0,
+        None,
     )
     .0
 }
@@ -1247,14 +1285,15 @@ fn metadata_filter_hits_with_budget<'a>(
     filters: &BlockFilters,
     bookmarks: &HashSet<u64>,
     scan_budget: &mut FindScanBudget,
-    start_index: usize,
+    resume: Option<&CrossBlockSearchCursor>,
 ) -> (Vec<CrossBlockHit>, Option<CrossBlockSearchCursor>) {
+    let start_index = resume.map_or(0, |cursor| cursor.record_index);
     let mut hits = Vec::new();
     for (index, record) in records.into_iter().enumerate().skip(start_index) {
         if hits.len() >= max_hits {
             break;
         }
-        if scan_budget.exhausted() {
+        if !must_advance_resumed_record(index, resume, scan_budget) && scan_budget.exhausted() {
             return (
                 hits,
                 Some(CrossBlockSearchCursor {
@@ -1304,6 +1343,17 @@ fn metadata_filter_hits_with_budget<'a>(
     (hits, None)
 }
 
+// Seeking to a resume point can itself use up a slow idle slice. Process
+// one pending record (or one line for text queries) before yielding the
+// same cursor again. Empty byte budgets and the result cap still stop work.
+fn must_advance_resumed_record(
+    index: usize,
+    resume: Option<&CrossBlockSearchCursor>,
+    budget: &FindScanBudget,
+) -> bool {
+    resume.is_some_and(|cursor| cursor.record_index == index) && budget.remaining_bytes() > 0
+}
+
 /// Immutable query inputs shared by each budget slice of a pattern search.
 struct PatternSearchQuery<'a> {
     re: &'a dyn super::prepared_search::LinePattern,
@@ -1339,7 +1389,8 @@ fn pattern_search_hits_with_budget<'a>(
         if hits.len() >= max_hits {
             break;
         }
-        if scan_budget.exhausted() {
+        let mut must_advance = must_advance_resumed_record(index, resume, scan_budget);
+        if !must_advance && scan_budget.exhausted() {
             return (
                 hits,
                 Some(CrossBlockSearchCursor {
@@ -1404,11 +1455,11 @@ fn pattern_search_hits_with_budget<'a>(
         // `occurrence` counts matches, not matching lines, because that is
         // the unit VTE's search cursor advances by.
         if !skip_command && scope.includes_command() {
-            for (ln_idx, line) in command.lines().enumerate().skip(start_line) {
+            for (ln_idx, line) in super::cross_block_matches::lines_from(command, start_line) {
                 if hits.len() >= max_hits {
                     return (hits, None);
                 }
-                if scan_budget.exhausted() {
+                if !must_advance && scan_budget.exhausted() {
                     return (
                         hits,
                         Some(CrossBlockSearchCursor {
@@ -1421,6 +1472,7 @@ fn pattern_search_hits_with_budget<'a>(
                         }),
                     );
                 }
+                must_advance = false;
                 scan_budget.consume_bytes(line.len());
                 if let Some((line_text, matches)) =
                     super::cross_block_matches::line_hit(re, line, options.whole_word)
@@ -1448,17 +1500,12 @@ fn pattern_search_hits_with_budget<'a>(
         if scope.includes_output() {
             let output_start = if skip_command { start_line } else { 0 };
             let mut occurrence = if skip_command { occurrence } else { 0usize };
-            for (ln_idx, line) in record
-                .output()
-                .unwrap_or("")
-                .lines()
-                .enumerate()
-                .skip(output_start)
-            {
+            let output = record.output().unwrap_or("");
+            for (ln_idx, line) in super::cross_block_matches::lines_from(output, output_start) {
                 if hits.len() >= max_hits {
                     return (hits, None);
                 }
-                if scan_budget.exhausted() {
+                if !must_advance && scan_budget.exhausted() {
                     return (
                         hits,
                         Some(CrossBlockSearchCursor {
@@ -1471,6 +1518,7 @@ fn pattern_search_hits_with_budget<'a>(
                         }),
                     );
                 }
+                must_advance = false;
                 scan_budget.consume_bytes(line.len());
                 if let Some((line_text, matches)) =
                     super::cross_block_matches::line_hit(re, line, options.whole_word)
@@ -1669,7 +1717,7 @@ impl TermView {
         case_sensitive: bool,
     ) -> FindSearchResult {
         self.clear_unified_navigation_cursor();
-        self.find_in_blocks_at(query, use_regex, case_sensitive, None, true)
+        self.find_in_blocks_at(query, use_regex, case_sensitive, None)
     }
 
     /// A reveal may synchronously re-feed VTE when its hidden output maps.
@@ -1680,10 +1728,15 @@ impl TermView {
         query: &str,
         use_regex: bool,
         case_sensitive: bool,
-        resume: Option<FindResume>,
-        allow_rebuild: bool,
+        resume: Option<(FindResume, RebuildReason)>,
     ) -> FindSearchResult {
-        self.clear_find();
+        let retry = matches!(resume, Some((_, RebuildReason::Deadline)));
+        let resume = resume.map(|(anchor, _)| anchor);
+        // Keep the old selection intact until a deadline retry proves it
+        // reached the same completed occurrence.
+        if !retry {
+            self.clear_find();
+        }
         let scope = self.find_scope();
         if query.is_empty()
             || (scope == FindScope::LiveScreen && !self.uses_shared_active_terminal())
@@ -1739,6 +1792,7 @@ impl TermView {
         #[allow(unused_mut)]
         let mut live_anchor = None;
         let mut scan_budget = FindScanBudget::new();
+        let mut deadline_stopped = false;
         let completed_batch = if scope == FindScope::LiveScreen {
             super::BackendSearchBatch {
                 surfaces: Vec::new(),
@@ -1747,7 +1801,10 @@ impl TermView {
                 native_fallback: None,
             }
         } else {
-            let mut deadline_exhausted = || scan_budget.time_exhausted();
+            let mut deadline_exhausted = || {
+                deadline_stopped = scan_budget.time_exhausted();
+                deadline_stopped
+            };
             self.render_backend
                 .completed_search_surfaces(scan_budget.remaining_bytes(), &mut deadline_exhausted)
         };
@@ -1780,13 +1837,18 @@ impl TermView {
                 plan_document_matches(&re, window, remaining, &mut spans)
             };
             if let Some(plan) = selected {
-                if backend_surface.reset_cursor && backend_surface.presentation.is_native() {
+                if !retry
+                    && backend_surface.reset_cursor
+                    && backend_surface.presentation.is_native()
+                {
                     backend_surface.presentation.clear_selection();
                 }
                 #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
                 if let Some(terminal) = backend_surface.presentation.native() {
-                    terminal.search_set_regex(Some(&vte_re), 0);
-                    terminal.search_set_wrap_around(false);
+                    if !retry {
+                        terminal.search_set_regex(Some(&vte_re), 0);
+                        terminal.search_set_wrap_around(false);
+                    }
                     if !highlighted_terminals.contains(terminal) {
                         highlighted_terminals.push(terminal.clone());
                     }
@@ -1828,12 +1890,35 @@ impl TermView {
             }
             // A deadline between surfaces cannot truncate one already counted.
             if completed.len() > 0 && scan_budget.time_exhausted() {
+                deadline_stopped = true;
                 scan_limited = true;
                 break;
             }
         }
         if !match_limited && !scan_limited && completed_incomplete {
             scan_limited = true;
+        }
+        let deadline_stopped = deadline_stopped
+            && scan_limited
+            && !match_limited
+            && scan_budget.remaining_bytes() > 0
+            && !completed_owns_live_surface;
+        if let Some(anchor) = resume.filter(|_| retry) {
+            // A second interruption can occur earlier than the first one.
+            // Never replace a proved position with a shorter partial pass or
+            // an unrelated hit that happens to have the same global ordinal.
+            if deadline_stopped
+                && !retry_extends_prefix(self.find_state.borrow().total, &surfaces, total, anchor)
+            {
+                return FindSearchResult::ScanLimit;
+            }
+            self.clear_find();
+            #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
+            for terminal in &highlighted_terminals {
+                terminal.unselect_all();
+                terminal.search_set_regex(Some(&vte_re), 0);
+                terminal.search_set_wrap_around(false);
+            }
         }
 
         // If trusted rows are unavailable (or a bounded snapshot stopped
@@ -2014,6 +2099,7 @@ impl TermView {
             st.total = total;
             st.capped = capped;
             st.scan_limited = scan_limited;
+            st.deadline_stopped = deadline_stopped;
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             {
                 st.highlighted_terminals = highlighted_terminals;
@@ -2053,8 +2139,8 @@ impl TermView {
             resume.is_some(),
         ) {
             FindFocusResult::Selected => {}
-            FindFocusResult::Revealed if allow_rebuild => {
-                return self.rebuild_find_after_reveal(cursor);
+            FindFocusResult::Revealed if resume.is_none() => {
+                return self.rebuild_find_at(cursor, RebuildReason::SurfaceChanged);
             }
             FindFocusResult::Invalidated | FindFocusResult::Revealed => {
                 self.clear_find();
@@ -2135,7 +2221,7 @@ impl TermView {
         })
     }
 
-    fn rebuild_find_after_reveal(&self, cursor: FindCursor) -> FindSearchResult {
+    fn rebuild_find_at(&self, cursor: FindCursor, reason: RebuildReason) -> FindSearchResult {
         let target = {
             let state = self.find_state.borrow();
             state.query.clone().zip(
@@ -2157,8 +2243,7 @@ impl TermView {
             &query.text,
             query.use_regex,
             query.case_sensitive,
-            Some(resume),
-            false,
+            Some((resume, reason)),
         )
     }
 
@@ -2395,7 +2480,7 @@ impl TermView {
     }
 
     fn rebuild_find_navigation(&self, cursor: FindCursor) -> FindNavigationResult {
-        match self.rebuild_find_after_reveal(cursor) {
+        match self.rebuild_find_at(cursor, RebuildReason::SurfaceChanged) {
             FindSearchResult::Matches(progress) => FindNavigationResult::Progress(progress),
             _ => {
                 self.clear_find();
@@ -2526,7 +2611,7 @@ impl TermView {
             if allow_refresh && self.completed_find_cursor_is_current() {
                 let cursor = self.find_state.borrow().cursor;
                 if matches!(
-                    self.rebuild_find_after_reveal(cursor),
+                    self.rebuild_find_at(cursor, RebuildReason::SurfaceChanged),
                     FindSearchResult::Matches(_)
                 ) {
                     // Reconcile the same block/occurrence before applying this
@@ -2551,6 +2636,27 @@ impl TermView {
             .is_some_and(|before| before != scope)
             || (scope == FindScope::LiveScreen && !self.uses_shared_active_terminal())
         {
+            self.clear_find();
+            return FindNavigationResult::Invalidated;
+        }
+        if allow_refresh && retry_deadline_at_edge(&self.find_state.borrow(), direction) {
+            if self.completed_find_cursor_is_current() {
+                let cursor = self.find_state.borrow().cursor;
+                match self.rebuild_find_at(cursor, RebuildReason::Deadline) {
+                    FindSearchResult::Matches(_) => {
+                        // Apply this key exactly once, even if the new pass
+                        // hit another deadline at its own boundary.
+                        return self.step_find_with_refresh(direction, false);
+                    }
+                    FindSearchResult::ScanLimit => {
+                        if let Some(progress) = find_progress(&self.find_state.borrow()) {
+                            return FindNavigationResult::Progress(progress);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // No confirmed anchor. Let the bar reapply its current entry.
             self.clear_find();
             return FindNavigationResult::Invalidated;
         }
@@ -2959,7 +3065,6 @@ impl TermView {
         resume: Option<&CrossBlockSearchCursor>,
     ) -> Result<CrossBlockSearchReport, String> {
         if pattern.is_empty() {
-            let start_index = resume.map(|cursor| cursor.record_index).unwrap_or(0);
             let bookmarks = self.bookmarks.snapshot();
             let records = self.render_backend.records();
             let mut scan_budget = FindScanBudget::for_cross_block();
@@ -2970,7 +3075,7 @@ impl TermView {
                 filters,
                 &bookmarks,
                 &mut scan_budget,
-                start_index,
+                resume,
             );
             return Ok(match resume {
                 Some(cursor) => CrossBlockSearchReport::budget_stopped(hits, cursor),
@@ -3150,11 +3255,9 @@ impl TermView {
         })
     }
 
-    /// Light up the chosen block's command/output VTE with a PCRE2 search
-    /// for `pattern` and advance its internal search cursor to the first
-    /// hit. Other blocks keep whatever highlight state they had — this is
-    /// the "jump to this hit" companion for `cross_block_search`. Returns
-    /// `false` when the id is unknown or the pattern can't compile.
+    /// Select the palette row's exact occurrence on the chosen surface.
+    /// Completed documents use the same Rust regex as the scan. Only a
+    /// native VTE target requires PCRE2 syntax.
     pub fn focus_match_in_block(
         &self,
         block_id: u64,
@@ -3166,20 +3269,6 @@ impl TermView {
         if pattern.is_empty() {
             return false;
         }
-        let compiled = vte_cross_block_pattern(pattern, options);
-        if !valid_search_pattern(&compiled, options.case_sensitive) {
-            return false;
-        }
-        #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
-        let flags = if options.case_sensitive {
-            VTE_SEARCH_FLAGS & !pcre2_sys::PCRE2_CASELESS
-        } else {
-            VTE_SEARCH_FLAGS
-        };
-        #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
-        let Ok(vte_re) = vte4::Regex::for_search(&compiled, flags) else {
-            return false;
-        };
         let records = self.render_backend.records();
         let Some(block_index) = records.iter().position(|record| record.id() == block_id) else {
             return false;
@@ -3244,6 +3333,18 @@ impl TermView {
         #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
         {
             let Some(vte) = target.presentation.native().cloned() else {
+                return false;
+            };
+            let compiled = vte_cross_block_pattern(pattern, options);
+            if !valid_search_pattern(&compiled, options.case_sensitive) {
+                return false;
+            }
+            let flags = if options.case_sensitive {
+                VTE_SEARCH_FLAGS & !pcre2_sys::PCRE2_CASELESS
+            } else {
+                VTE_SEARCH_FLAGS
+            };
+            let Ok(vte_re) = vte4::Regex::for_search(&compiled, flags) else {
                 return false;
             };
             // Re-establish the cursor from the top of this surface. Reusing VTE's
@@ -3496,6 +3597,60 @@ mod tests {
             wrap_before: complete.then_some(0),
             render_stamp: crate::block_view::blocks::NEUTRAL_RENDER_STAMP,
         }
+    }
+
+    #[test]
+    fn only_a_deadline_can_retry_a_completed_edge_in_the_requested_direction() {
+        let mut state = super::FindState {
+            surfaces: vec![surface(3, true)],
+            total: 3,
+            capped: true,
+            scan_limited: true,
+            ..Default::default()
+        };
+        use super::{retry_deadline_at_edge as retry, FindDirection::*};
+        // Byte cap or truncated history without a deadline.
+        assert!(!retry(&state, Previous));
+        state.deadline_stopped = true;
+        assert!(retry(&state, Previous));
+        assert!(!retry(&state, Next));
+        state.cursor.global = 1;
+        assert!(!retry(&state, Previous));
+        assert!(!retry(&state, Next));
+        state.cursor.global = 2;
+        assert!(!retry(&state, Previous));
+        assert!(retry(&state, Next));
+        state.surfaces[0].is_live = true;
+        assert!(!retry(&state, Next));
+        state.surfaces[0].is_live = false;
+        state.surfaces[0].complete = false;
+        assert!(!retry(&state, Next));
+        state.surfaces[0].complete = true;
+        state.total = super::FIND_MATCH_LIMIT;
+        state.cursor.global = state.total - 1;
+        assert!(!retry(&state, Next));
+        state.total = 0;
+        state.surfaces.clear();
+        assert!(retry(&state, Next) && retry(&state, Previous));
+        state.invalidated = true;
+        assert!(!retry(&state, Next));
+    }
+
+    #[test]
+    fn a_shorter_deadline_retry_cannot_replace_the_confirmed_occurrence() {
+        let anchor = super::FindResume {
+            block_id: 7,
+            is_output: true,
+            occurrence: 1,
+        };
+        let mut output = surface(2, true);
+        output.block_id = 7;
+        output.is_output = true;
+        let mut prefix = vec![surface(4, true)];
+        assert!(!super::retry_extends_prefix(3, &prefix, 4, anchor));
+        prefix.push(output);
+        assert!(!super::retry_extends_prefix(6, &prefix, 6, anchor));
+        assert!(super::retry_extends_prefix(3, &prefix, 6, anchor));
     }
 
     #[test]
@@ -6805,7 +6960,7 @@ mod tests {
             &filters,
             &HashSet::new(),
             &mut budget,
-            0,
+            None,
         );
         assert!(resume.is_some());
     }
@@ -7003,7 +7158,7 @@ mod tests {
             &BlockFilters::default(),
             &HashSet::new(),
             &mut FindScanBudget::for_cross_block(),
-            0,
+            None,
         );
         assert_eq!(hits.len(), 2);
         assert!(
@@ -7103,26 +7258,40 @@ mod tests {
             &filters,
             &HashSet::new(),
             &mut first_budget,
-            0,
+            None,
         );
         assert_eq!(first_hits.len(), 1);
         let resume = first_resume.expect("budget must stop with a resume cursor");
-        assert!(resume.record_index >= 1);
+        assert_eq!(resume.record_index, 1);
 
-        let mut second_budget = FindScanBudget {
-            remaining_bytes: 1024,
-            started: Instant::now(),
-            time_limit: Duration::from_secs(5),
+        let browse = |resume, remaining_bytes, time_limit| {
+            metadata_filter_hits_with_budget(
+                backend_records.iter().copied(),
+                CrossBlockSearchScope::Command,
+                8,
+                &filters,
+                &HashSet::new(),
+                &mut FindScanBudget {
+                    remaining_bytes,
+                    started: Instant::now(),
+                    time_limit,
+                },
+                resume,
+            )
         };
-        let (rest_hits, rest_resume) = metadata_filter_hits_with_budget(
-            backend_records.iter().copied(),
-            CrossBlockSearchScope::Command,
-            8,
-            &filters,
-            &HashSet::new(),
-            &mut second_budget,
-            resume.record_index,
-        );
+        // A fresh scan can yield before the very first record. Resuming at
+        // that same zero index must be distinguishable from starting fresh.
+        let (none, initial) = browse(None, 1024, Duration::ZERO);
+        assert!(none.is_empty());
+        assert_eq!(initial.as_ref().unwrap().record_index, 0);
+        let (none, stopped) = browse(initial.as_ref(), 0, Duration::ZERO);
+        assert!(none.is_empty());
+        assert_eq!(stopped, initial);
+        let (delayed_hits, next) = browse(initial.as_ref(), 1024, Duration::ZERO);
+        assert_eq!(delayed_hits, first_hits);
+        assert_eq!(next.as_ref(), Some(&resume));
+
+        let (rest_hits, rest_resume) = browse(Some(&resume), 1024, Duration::from_secs(5));
         assert!(rest_resume.is_none());
         assert_eq!(first_hits.len() + rest_hits.len(), 3);
     }
@@ -7747,24 +7916,38 @@ mod tests {
         assert_eq!(mid.next_line, 1);
         assert_eq!(mid.occurrence, 0);
 
-        let mut second_budget = FindScanBudget {
-            remaining_bytes: 1024,
-            started: Instant::now(),
-            time_limit: Duration::from_secs(5),
+        let resume_with = |remaining_bytes, time_limit| {
+            pattern_search_hits_with_budget(
+                backend.iter().copied(),
+                PatternSearchQuery {
+                    re: &re,
+                    options,
+                    scope: CrossBlockSearchScope::All,
+                    max_hits: 8,
+                    filters: &BlockFilters::default(),
+                    bookmarks: &HashSet::new(),
+                },
+                &mut FindScanBudget {
+                    remaining_bytes,
+                    started: Instant::now(),
+                    time_limit,
+                },
+                Some(&resume),
+            )
         };
-        let (rest_hits, rest_resume) = pattern_search_hits_with_budget(
-            backend.iter().copied(),
-            PatternSearchQuery {
-                re: &re,
-                options,
-                scope: CrossBlockSearchScope::All,
-                max_hits: 8,
-                filters: &BlockFilters::default(),
-                bookmarks: &HashSet::new(),
-            },
-            &mut second_budget,
-            Some(&resume),
-        );
+        let (empty, stopped) = resume_with(0, Duration::ZERO);
+        assert!(empty.is_empty());
+        assert_eq!(stopped.as_ref(), Some(&resume));
+
+        // Even when locating the saved row exhausts the time slice, the
+        // next idle callback must not repeat this same cursor forever.
+        let (delayed_hits, delayed_resume) = resume_with(1024, Duration::ZERO);
+        let next = delayed_resume.unwrap().mid.unwrap();
+        assert!(next.on_output);
+        assert_eq!((next.next_line, next.occurrence), (2, 1));
+
+        let (rest_hits, rest_resume) = resume_with(1024, Duration::from_secs(5));
+        assert_eq!(delayed_hits, rest_hits);
         assert!(rest_resume.is_none());
         assert_eq!(rest_hits.len(), 1);
         assert!(rest_hits[0].is_output);

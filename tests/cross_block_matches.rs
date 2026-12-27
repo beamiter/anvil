@@ -187,3 +187,104 @@ fn repeated_ascii_jumps_keep_crlf_offsets_and_original_paint_budget() {
     assert_eq!(last.selected, text.len() - 7..text.len());
     assert!(activation(&re, text, true, 5, 2).is_none());
 }
+
+#[test]
+fn repeated_unicode_words_agree_with_the_full_boundary_expression() {
+    use cross_block_matches::line_matches;
+
+    for (word, line) in [
+        (
+            "错误",
+            "错误 （错误） 超错误 错误号 错误_ 错误² 错误¾ 错误🙂",
+        ),
+        ("目录/目录", "目录/目录 旧目录/目录/目录 ²目录/目录/目录"),
+        ("e", "e e\u{301} \u{200d}e e\u{200c} e‿ e² e ①e e"),
+        ("K", "K k K K² K Kx K"),
+        ("K", "K k K k"),
+        ("ſ", "s S s S"),
+        ("Σ", "Σ ς σ Σ"),
+        ("🙂/🙂", "🙂/🙂 ²🙂/🙂/🙂 🙂/🙂"),
+        ("++", "++ +++ x+++ 中文++ ++🙂"),
+    ] {
+        // A noncapturing group forces the general regex path, including
+        // retries after a superscript or fraction rejected an earlier start.
+        let grouped = format!("(?:{})", regex::escape(word));
+        for case_sensitive in [false, true] {
+            let ranges = |query: &str, regex| {
+                let mut cache = PreparedSearch::default();
+                let re = cache
+                    .prepare(
+                        query,
+                        PatternOptions {
+                            regex,
+                            whole_word: true,
+                            case_sensitive,
+                        },
+                        2 * 1024 * 1024,
+                    )
+                    .unwrap();
+                line_matches(re, line, true).collect::<Vec<_>>()
+            };
+            let expected = ranges(&grouped, true);
+            assert_eq!(ranges(word, false), expected, "{word:?}, {line:?}");
+            if !word.chars().any(regex_syntax::is_meta_character) {
+                assert_eq!(ranges(word, true), expected, "{word:?}, {line:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn dense_unicode_words_preserve_jump_offsets_beyond_the_paint_limit() {
+    let re = whole_word("错误", false);
+    let line = format!("{}（错误） 错误² 超错误", "错误 ".repeat(12_000));
+    let text = format!("{line}\r\n错误");
+    assert_eq!(line_hit(&re, &line, true).unwrap().1, 12_001);
+    let hit = activation(&re, &text, true, 12_001, 3).unwrap();
+    assert_eq!(hit.highlights, vec![0..6, 7..13, 14..20]);
+    assert_eq!(hit.selected, line.len() + 2..text.len());
+    assert!(activation(&re, &text, true, 12_002, 3).is_none());
+}
+
+#[test]
+fn direct_regex_counts_keep_the_next_lines_first_jump_ordinal() {
+    for (pattern, line) in [
+        (r"^|$", "界🙂"),
+        (r"界*|a", "界界a🙂界"),
+        (r"\b", "e\u{301} 中文"),
+        (r"(?i)k|s", "KKk ſs"),
+        (r"(?P<word>错误|警告)+", "错误警告 错误"),
+    ] {
+        let re = regex::Regex::new(pattern).unwrap();
+        let spans = re.find_iter(line).map(|m| m.range()).collect::<Vec<_>>();
+        let count = line_hit(&re, line, false).unwrap().1;
+        assert_eq!(count, spans.len(), "{pattern:?}");
+        let text = format!("{line}\r\n{line}");
+        let next = activation(&re, &text, false, count, 1).unwrap();
+        let base = line.len() + 2;
+        assert_eq!(next.selected, base + spans[0].start..base + spans[0].end);
+    }
+}
+
+#[test]
+fn resuming_lines_matches_str_lines_across_split_scalars_and_crlf() {
+    use cross_block_matches::lines_from;
+    for text in [
+        String::new(),
+        "\r\n\n尾行\r".to_owned(),
+        format!("{}🙂\r\n第二行\n", "a".repeat(4095)),
+        format!("{}\r\n第二行\r\n", "a".repeat(4095)),
+        format!("{}终点", "\n".repeat(12_000)),
+        "甲\n乙\r\n🙂\n".repeat(4096),
+    ] {
+        let rows: Vec<_> = text.lines().enumerate().collect();
+        for start in [0, 1, 2, 511, 4095, 4096, 4097, 8192, rows.len(), usize::MAX] {
+            assert_eq!(
+                lines_from(&text, start).collect::<Vec<_>>(),
+                rows.get(start..).unwrap_or_default(),
+                "resuming at {start} of {} rows",
+                rows.len()
+            );
+        }
+    }
+}

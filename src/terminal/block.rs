@@ -569,10 +569,14 @@ fn find_step(search_live: bool, live_now: bool, block_hits: bool, has_query: boo
 fn block_navigation_status(
     previous: &SearchStatus,
     result: FindNavigationResult,
-    use_regex: bool,
+    query: Option<&(String, bool, bool)>,
 ) -> SearchStatus {
     match result {
-        FindNavigationResult::Progress(progress) => progress_status(progress, use_regex),
+        FindNavigationResult::Progress(progress) => {
+            // A literal search can finish counting on a later navigation key.
+            // Only the query's regex mode survives a complete new pass.
+            progress_status(progress, query.is_some_and(|(_, use_regex, _)| *use_regex))
+        }
         FindNavigationResult::Invalidated => SearchStatus::results(0, 0),
         FindNavigationResult::Inactive => previous.clone(),
     }
@@ -1276,13 +1280,6 @@ impl Component for BlockTerminal {
                         },
                     );
                 } else {
-                    let partial = matches!(
-                        self.search_status,
-                        SearchStatus::Results {
-                            truncated: true,
-                            ..
-                        }
-                    );
                     // Even an old zero-hit result can be invalidated by new
                     // output. Ask the view before deciding to keep its count.
                     let result = if step > 0 {
@@ -1304,7 +1301,11 @@ impl Component for BlockTerminal {
                             },
                         )
                     } else {
-                        block_navigation_status(&self.search_status, result, partial)
+                        block_navigation_status(
+                            &self.search_status,
+                            result,
+                            self.search_query.as_ref(),
+                        )
                     };
                 }
                 let _ = sender.output(VteOutput::SearchStatus(self.search_status.clone()));
@@ -1842,9 +1843,32 @@ mod tests {
     fn invalid_search_stays_an_error_when_navigation_is_requested() {
         let error = SearchStatus::Error("Invalid regex: missing closing parenthesis".into());
         assert_eq!(
-            block_navigation_status(&error, FindNavigationResult::Inactive, false),
+            block_navigation_status(&error, FindNavigationResult::Inactive, None),
             error
         );
+    }
+
+    #[test]
+    fn block_navigation_replaces_a_partial_count_when_a_literal_scan_finishes() {
+        let partial = SearchStatus::partial_results(1, 1);
+        let complete = FindNavigationResult::Progress(FindProgress {
+            current: 2,
+            total: 5,
+            capped: false,
+            scan_limited: false,
+        });
+        for case_sensitive in [false, true] {
+            let literal = ("needle".to_string(), false, case_sensitive);
+            let regex = ("needle".to_string(), true, case_sensitive);
+            assert_eq!(
+                block_navigation_status(&partial, complete, Some(&literal)),
+                SearchStatus::results(2, 5)
+            );
+            assert_eq!(
+                block_navigation_status(&partial, complete, Some(&regex)),
+                SearchStatus::partial_results(2, 5)
+            );
+        }
     }
 
     #[test]

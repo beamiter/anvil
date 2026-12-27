@@ -5,6 +5,16 @@ versioning for tagged releases while it remains experimental.
 
 ## Unreleased
 
+- Keep the selected Quick Select row visible after filtering or resizing.
+  While text is being composed, pause copy and refresh actions.
+- Retry timed-out Find scans of completed commands when navigating past
+  the known results.
+  Closing Find clears unfinished input-method text.
+- Use `source:grid` or `source:history` to separate displayed values from older output.
+- Press `F5` in Quick Select to refresh the current pane and keep the filter.
+- Copy locations such as `src/lib.rs:8:2` from search results that include matching code.
+- Filter Quick Select by source line or range with `line:8` or `行号：12-20`.
+  Scanning skips ordinary log words and avoids rechecking duplicate values.
 - Quick Select recognizes Windows compiler diagnostics and keeps line
   and column numbers when copying a filtered filename.
 - Speed up repeated short ASCII whole-word matches across command blocks.

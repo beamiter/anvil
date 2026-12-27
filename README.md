@@ -475,6 +475,10 @@ conventional VTE panes never show it.
 With the terminal Find field focused (`Ctrl+Shift+F`), use `F3` or `Enter` for
 the next match and `Shift+F3` or `Shift+Enter` for the previous match. The
 Find shortcut leaves F3 available to applications when the terminal has focus.
+A `+` after the count marks partial results. If a timed scan of completed
+commands stops early, move past the last known match or back from the
+first to retry it. Hard limits still apply. Closing Find discards
+unfinished IME input.
 
 In cross-block search (`Ctrl+Shift+G`), a long result line shows the first
 match with nearby text. An ellipsis marks each clipped end. Completed text
@@ -800,6 +804,12 @@ Chinese labels are `路径`, `网址` (or `链接`), `地址`, `哈希` and `标
 Use `,`, `，` or `、` without spaces inside a list. Separate terms must all
 match. An empty or unknown type displays `Invalid type` and disables copying.
 
+Use `source:grid` or `来源：屏幕` for the displayed grid and `source:history`
+or `来源：历史` for items from completed command output. If a value occurs
+in both, the grid copy wins. For example, `source:history ext:rs line:8`
+finds Rust locations covering line 8 in older output. Use `-source:history`
+to exclude older output. An empty or unknown source disables copying.
+
 A displayed path such as `“./monthly report.pdf”` stays in one piece. Use
 `type:path "monthly report"` to match that sequence, including the space.
 Quoted phrases search only the value you would copy, ignoring case. Use
@@ -822,7 +832,22 @@ UNC paths such as `\\server\share\Main.cpp` also work. At the start of a
 diagnostic line, `C:\My Project\Main.cpp(42): error` can contain spaces.
 Elsewhere, quote the entire path when it contains spaces.
 
-Press `Shift+Enter` or choose **Copy JSON** to copy all filtered values
+For a search result such as `src/lib.rs:8:2:let value = 1;`, Quick Select
+offers `src/lib.rs:8:2` and scans the rest of the line separately. This
+also works with `rg -n` output without a column. The location must start
+the line with an unquoted path containing a directory and an extension.
+For `net/config.ini:16:192.0.2.7:8080`, use `line:16` to select the file
+location or `type:address` to select the address with its port.
+
+Use `line:8` or `行号：8` to find `src/lib.rs:8:2`, `Program.cs(8,3)` and
+file links whose anchor spans line 8, such as `README.md#L7-L12`.
+Try `ext:rs line:7,12-20 -line:15` to select Rust locations on line 7
+or lines 12 through 20 and exclude any span that covers line 15.
+Only positive line numbers count. Columns, ports and URL query values
+are ignored. Incomplete or reversed ranges disable copying.
+
+Press `Shift+Enter` or choose **Copy JSON** (**JSON** in a narrow window)
+to copy all filtered values
 as a JSON array of strings in display order. Even a single match keeps
 its brackets, for example `["./src/main.rs:7:2"]`. Empty results and
 invalid filters leave the clipboard unchanged.
@@ -844,7 +869,12 @@ never runs a command, opens a link or types into the shell.
 The snapshot starts with the terminal grid and can include output from
 up to 32 recent completed commands. Alternate-screen programs only
 contribute their own grid. The picker scans up to 128 KiB and shows at most
-128 distinct values, skipping tokens over 2,048 bytes. Reopen to refresh.
+128 distinct values, skipping tokens over 2,048 bytes.
+The list stays fixed as new text arrives. Press `F5` to refresh this pane,
+keep the filter and select the first match. Refresh clears old results.
+If the pane is temporarily unavailable, press `F5` to retry.
+Finish or cancel any input-method composition before copying or refreshing.
+After filtering, use the arrow keys to bring the selected path into view.
 A **Limited snapshot** can also mean a line was clipped or had hidden
 text. Links are matched by visible text. The picker never copies an
 invisible OSC 8 destination in place of its label.

@@ -771,6 +771,41 @@ fn resized_reveal_preserves_last_filtered_occurrence(mode: crate::config::Termin
 
 #[test]
 #[ignore = "requires an isolated GTK process and display"]
+fn navigation_recovers_both_edges_after_a_slow_native_selection() {
+    let fixture = Fixture::new(crate::config::TerminalMode::Block);
+    for (forward, current, block) in [(true, 2, 2), (false, 5, 3)] {
+        fixture.view.clear_find();
+        fixture.collapse_all();
+        fixture.query.set_text("needle");
+        fixture.focus_query();
+        let terminal = fixture.view.finished_blocks.borrow()[0]
+            .command_vte_for_test()
+            .clone();
+        terminal.select_all();
+        assert!(terminal.has_selection());
+        let delayed = Rc::new(Cell::new(false));
+        let once = delayed.clone();
+        let handler = terminal.connect_selection_changed(move |terminal| {
+            if !terminal.has_selection() && !once.replace(true) {
+                // Interrupt the real pass after it counts the first command.
+                // Leave the next key's fresh scan at the production budget.
+                std::thread::sleep(
+                    jterm_core::cross_block_search::FIND_OVERLAY_SCAN_TIME_LIMIT
+                        + Duration::from_millis(1),
+                );
+            }
+        });
+        let first = fixture.view.find_in_blocks("needle", false, false);
+        terminal.disconnect(handler);
+        assert!(delayed.get());
+        assert!(matches!(first, find::FindSearchResult::Matches(p)
+            if p.current == 1 && p.total == 1 && p.capped && p.scan_limited));
+        fixture.step(forward, current, 5, block, true, "needle");
+    }
+}
+
+#[test]
+#[ignore = "requires an isolated GTK process and display"]
 fn block_resized_reveal_restores_last_filtered_occurrence() {
     resized_reveal_preserves_last_filtered_occurrence(crate::config::TerminalMode::Block);
 }

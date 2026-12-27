@@ -1360,6 +1360,29 @@ mod tests {
         view.clear_find();
         assert!(selection().is_none());
 
+        // A completed card uses the palette's Rust regex, including syntax
+        // such as (?u:...) that a native VTE search need not understand.
+        let query = r"(?u:needle)";
+        let options = CrossBlockSearchOptions {
+            regex: true,
+            whole_word: true,
+            ..Default::default()
+        };
+        let scan = view
+            .cross_block_search(query, options, 1, &Default::default())
+            .unwrap();
+        let hit = scan.hits.first().expect("matching command");
+        assert_eq!((hit.block_id, hit.is_output), (card_id, false));
+        assert!(view.focus_match_in_block(
+            hit.block_id,
+            query,
+            options,
+            hit.is_output,
+            hit.occurrence
+        ));
+        assert_eq!(selection(), Some((5, 11)));
+        view.clear_find();
+
         if let TerminalTextSurface::Document(output) = &output {
             assert_eq!(
                 TerminalTextSurface::Document(output.clone())

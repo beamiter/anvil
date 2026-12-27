@@ -127,19 +127,19 @@ impl AppModel {
             self.show_toast("Open Quick Select in a visible terminal pane.");
             return;
         };
-        let snapshot = match terminal {
-            TermCtl::Block(_) => terminal.term_view().map(|view| view.quick_select().into()),
+        let source = match terminal {
+            TermCtl::Block(_) => terminal
+                .term_view()
+                .map(|view| quick_select_dialog::block(&view)),
             #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
-            TermCtl::Shared(view) => view
-                .pane()
-                .and_then(|pane| quick_select_dialog::screen(pane)),
+            TermCtl::Shared(view) => view.pane().and_then(quick_select_dialog::screen),
             #[cfg(all(anvil_shared_terminal, not(target_os = "linux")))]
             TermCtl::Shared(_) => None,
             #[cfg(anvil_legacy_renderer)]
             TermCtl::Vte(_) => None,
         };
-        if let Some(snapshot) = snapshot {
-            quick_select_dialog::present(&self.window, &terminal.widget(), snapshot);
+        if let Some(source) = source {
+            quick_select_dialog::present(&self.window, &terminal.widget(), source);
         } else {
             self.show_toast("Quick Select needs an attached terminal.");
         }

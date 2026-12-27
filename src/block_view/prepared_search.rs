@@ -44,21 +44,27 @@ pub(super) fn whole_word_body(pattern: &str) -> Result<String, String> {
 #[derive(Clone, Debug)]
 pub(super) struct CompiledPattern {
     fast: regex::Regex,
-    numeric: Option<Rc<NumericPattern>>,
+    whole_word: Option<Rc<WholeWordPattern>>,
 }
 
 #[derive(Debug)]
-struct NumericPattern {
+struct WholeWordPattern {
     body: String,
-    ascii_literal: Option<Box<str>>,
+    literal: Option<Box<str>>,
     case_sensitive: bool,
     size_limit: usize,
-    compiled: OnceCell<Result<regex::Regex, String>>,
+    repeated: OnceCell<Option<regex::Regex>>,
+    numeric: OnceCell<Result<regex::Regex, String>>,
+}
+
+pub(super) enum RepeatedLiteral<'a> {
+    Ascii { word: &'a [u8], sensitive: bool },
+    Unicode(&'a regex::Regex),
 }
 
 impl CompiledPattern {
     pub(super) fn check_numeric_budget(&self) -> Result<(), String> {
-        if let Some(Err(error)) = self.numeric.as_ref().and_then(|n| n.compiled.get()) {
+        if let Some(Err(error)) = self.whole_word.as_ref().and_then(|n| n.numeric.get()) {
             return Err(error.clone());
         }
         Ok(())
@@ -72,7 +78,7 @@ impl CompiledPattern {
 
 pub(super) trait LinePattern {
     fn fast(&self) -> &regex::Regex;
-    fn ascii_literal(&self) -> Option<(&str, bool)> {
+    fn repeated_literal(&self, _line: &str) -> Option<RepeatedLiteral<'_>> {
         None
     }
     fn numeric(&self) -> Option<&regex::Regex> {
@@ -92,20 +98,33 @@ impl LinePattern for CompiledPattern {
         &self.fast
     }
 
-    fn ascii_literal(&self) -> Option<(&str, bool)> {
-        let pattern = self.numeric.as_ref()?;
-        Some((pattern.ascii_literal.as_deref()?, pattern.case_sensitive))
+    fn repeated_literal(&self, line: &str) -> Option<RepeatedLiteral<'_>> {
+        let pattern = self.whole_word.as_ref()?;
+        let word = pattern.literal.as_deref()?;
+        if word.is_ascii() && line.is_ascii() {
+            return Some(RepeatedLiteral::Ascii {
+                word: word.as_bytes(),
+                sensitive: pattern.case_sensitive,
+            });
+        }
+        // Search the literal without the costly Unicode boundary assertions.
+        // Reuse the engine's case folding (e.g. K and K). If the optional
+        // matcher exceeds the budget, keep using the original expression.
+        pattern
+            .repeated
+            .get_or_init(|| build(&pattern.body, pattern.case_sensitive, pattern.size_limit).ok())
+            .as_ref()
+            .map(RepeatedLiteral::Unicode)
     }
 
     fn numeric(&self) -> Option<&regex::Regex> {
-        let numeric = self.numeric.as_ref()?;
-        numeric
-            .compiled
+        let word = self.whole_word.as_ref()?;
+        word.numeric
             .get_or_init(|| {
                 // Group one is the user's match. The two optional line edges
                 // consume at most one scalar each and never enter the selection.
-                let pattern = format!(r"(?:\A|[^\w\p{{N}}])({})(?:\z|[^\w\p{{N}}])", numeric.body);
-                build(&pattern, numeric.case_sensitive, numeric.size_limit)
+                let pattern = format!(r"(?:\A|[^\w\p{{N}}])({})(?:\z|[^\w\p{{N}}])", word.body);
+                build(&pattern, word.case_sensitive, word.size_limit)
             })
             .as_ref()
             .ok()
@@ -133,26 +152,26 @@ fn compile(
     } else {
         query.to_owned()
     };
-    let (fast, numeric) = if options.whole_word {
+    let (fast, whole_word) = if options.whole_word {
         let wrapped = format!(r"\b{{start-half}}(?:{pattern})\b{{end-half}}");
         let fast = build(&wrapped, options.case_sensitive, size_limit)?;
-        let numeric = NumericPattern {
+        let whole_word = WholeWordPattern {
             body: pattern,
-            // Bound work for repeated prefixes. Only plain regex text has
-            // the same semantics as a byte-for-byte literal on ASCII lines.
-            ascii_literal: ((1..=64).contains(&query.len())
-                && query.is_ascii()
+            // Bound work for repeated prefixes. A nonempty literal has only
+            // one possible ending at each start, even with case folding.
+            literal: ((1..=64).contains(&query.len())
                 && (!options.regex || !query.chars().any(regex_syntax::is_meta_character)))
             .then(|| Box::from(query)),
             case_sensitive: options.case_sensitive,
             size_limit,
-            compiled: OnceCell::new(),
+            repeated: OnceCell::new(),
+            numeric: OnceCell::new(),
         };
-        (fast, Some(Rc::new(numeric)))
+        (fast, Some(Rc::new(whole_word)))
     } else {
         (build(&pattern, options.case_sensitive, size_limit)?, None)
     };
-    Ok(CompiledPattern { fast, numeric })
+    Ok(CompiledPattern { fast, whole_word })
 }
 
 impl PreparedSearch {
@@ -320,6 +339,35 @@ mod tests {
     }
 
     #[test]
+    fn repeated_literals_share_one_lazy_unicode_matcher_with_activation() {
+        let mut cache = PreparedSearch::default();
+        let options = PatternOptions {
+            whole_word: true,
+            ..Default::default()
+        };
+        let expression = cache.prepare("K", options, SIZE_LIMIT).unwrap();
+        let jump = expression.clone();
+        let word = expression.whole_word.as_ref().unwrap();
+        for line in ["K k K", "没有命中", "末尾 K"] {
+            let _ = super::super::cross_block_matches::line_hit(expression, line, true);
+        }
+        assert!(word.repeated.get().is_none());
+        let line = "K K k";
+        assert_eq!(
+            super::super::cross_block_matches::line_hit(expression, line, true)
+                .unwrap()
+                .1,
+            3
+        );
+        let first = word.repeated.get().unwrap().as_ref().unwrap();
+        let Some(RepeatedLiteral::Unicode(later)) = jump.repeated_literal(line) else {
+            panic!("jump lost Unicode folding");
+        };
+        assert!(std::ptr::eq(first, later));
+        assert!(word.numeric.get().is_none());
+    }
+
+    #[test]
     fn numeric_boundaries_are_lazy_shared_and_bounded() {
         let options = PatternOptions {
             whole_word: true,
@@ -332,10 +380,10 @@ mod tests {
             let _ = super::super::cross_block_matches::line_hit(expression, text, true);
         }
         assert!(expression
-            .numeric
+            .whole_word
             .as_ref()
             .unwrap()
-            .compiled
+            .numeric
             .get()
             .is_none());
         assert!(super::super::cross_block_matches::line_hit(expression, "foo²", true).is_none());

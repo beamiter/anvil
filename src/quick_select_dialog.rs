@@ -57,7 +57,34 @@ impl QuickSelect {
     }
 }
 
-pub(crate) struct Snapshot {
+/// Pin refreshes to the opening pane without extending its lifetime.
+pub(crate) struct Source {
+    initial: Snapshot,
+    reload: Box<dyn Fn() -> Option<Snapshot>>,
+}
+
+pub(crate) fn block(view: &Rc<crate::block_view::TermView>) -> Source {
+    let initial = view.quick_select().into();
+    let view = Rc::downgrade(view);
+    Source {
+        initial,
+        reload: Box::new(move || Some(view.upgrade()?.quick_select().into())),
+    }
+}
+
+#[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+pub(crate) fn screen(
+    pane: &Rc<jterm_gtk_view::TerminalPane<crate::pty::OwnedPty>>,
+) -> Option<Source> {
+    let initial = capture_screen(pane)?;
+    let pane = Rc::downgrade(pane);
+    Some(Source {
+        initial,
+        reload: Box::new(move || capture_screen(pane.upgrade()?.as_ref())),
+    })
+}
+
+struct Snapshot {
     ready: QuickSelect,
     #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
     alternate: Option<Alternate>,
@@ -150,9 +177,7 @@ impl Snapshot {
 /// the surrounding lines, OSC 8 URI or an unrelated live grid. Never move
 /// the cursor or change the selection to retrieve text.
 #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
-pub(crate) fn screen(
-    pane: &jterm_gtk_view::TerminalPane<crate::pty::OwnedPty>,
-) -> Option<Snapshot> {
+fn capture_screen(pane: &jterm_gtk_view::TerminalPane<crate::pty::OwnedPty>) -> Option<Snapshot> {
     use unicode_width::UnicodeWidthStr;
     let view = pane.screen();
     if !view.is_mapped() || view.is_editable() || !pane.view_is_attached() {
@@ -282,12 +307,206 @@ pub(crate) fn owns_keyboard(window: &adw::ApplicationWindow) -> bool {
         .is_some_and(|dialog| dialog.has_css_class("quick-select"))
 }
 
-pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, source: Snapshot) {
+struct ResultRow {
+    row: gtk::ListBoxRow,
+    hint: gtk::Label,
+    last_slot: Cell<Option<usize>>,
+}
+
+struct Results {
+    snapshot: Rc<RefCell<QuickSelect>>,
+    rows: RefCell<Vec<ResultRow>>,
+    generation: Cell<u64>,
+    loading: Cell<bool>,
+    reveal_ticks: Cell<u8>,
+    footer: gtk::Box,
+    list: gtk::ListBox,
+    scroll: gtk::ScrolledWindow,
+    empty: gtk::Label,
+    status: gtk::Label,
+    copy: gtk::Button,
+    all: gtk::Button,
+    json: gtk::Button,
+}
+
+impl Results {
+    fn load(self: &Rc<Self>, query: &gtk::Entry, source: Option<Snapshot>) {
+        // A delayed alternate-screen observation may complete after a new
+        // refresh. Invalidate its rows and copy targets before awaiting it.
+        let generation = self.generation.get().wrapping_add(1);
+        self.generation.set(generation);
+        self.loading.set(true);
+        *self.snapshot.borrow_mut() = QuickSelect::new();
+        for result in self.rows.take() {
+            self.list.remove(&result.row);
+        }
+        self.copy.set_sensitive(false);
+        self.all.set_sensitive(false);
+        self.json.set_sensitive(false);
+        self.status.set_text("");
+        let Some(source) = source else {
+            self.populate(QuickSelect::unavailable());
+            self.filter(&query.text());
+            return;
+        };
+        self.empty.set_text("Reading terminal…");
+        let results = Rc::downgrade(self);
+        let query = query.downgrade();
+        source.resolve(move |picker| {
+            let (Some(results), Some(query)) = (results.upgrade(), query.upgrade()) else {
+                return;
+            };
+            if results.generation.get() == generation {
+                results.populate(picker);
+                results.filter(&query.text());
+            }
+        });
+    }
+
+    fn reveal_selected(&self) {
+        let Some(row) = self.list.selected_row().filter(|row| row.is_visible()) else {
+            return;
+        };
+        if let Some(bounds) = row.compute_bounds(&self.list) {
+            self.scroll
+                .vadjustment()
+                .clamp_page(bounds.y() as f64, (bounds.y() + bounds.height()) as f64);
+        }
+    }
+
+    // Filtering and refreshing can leave rows at their previous coordinates
+    // until the next layout, even when both result sets have the same size.
+    // Follow the latest selection once. Manual scrolling stays independent.
+    fn reveal_after_layout(self: &Rc<Self>) {
+        // GTK ticks run before allocation. Always wait for a fresh layout
+        // between two ticks, including edits made late in the current frame.
+        // Another edit restarts the wait without adding a second callback.
+        if self.reveal_ticks.replace(2) != 0 {
+            return;
+        }
+        let results = Rc::downgrade(self);
+        self.list.add_tick_callback(move |_, _| {
+            let Some(results) = results.upgrade() else {
+                return gtk::glib::ControlFlow::Break;
+            };
+            if results.reveal_ticks.get() == 2 {
+                results.reveal_ticks.set(1);
+                return gtk::glib::ControlFlow::Continue;
+            }
+            results.reveal_ticks.set(0);
+            results.reveal_selected();
+            gtk::glib::ControlFlow::Break
+        });
+    }
+
+    fn populate(&self, picker: QuickSelect) {
+        // Allocate each row once. Its immutable index identifies the original
+        // value even across a query edit between pointer press and release.
+        let mut rows = Vec::new();
+        for (index, item) in picker.results() {
+            let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+            // The compact footer and each row share the same breakpoint.
+            // Binding also covers rows created by F5 while already narrow.
+            self.footer
+                .bind_property("orientation", &line, "orientation")
+                .sync_create()
+                .build();
+            self.footer
+                .bind_property("spacing", &line, "spacing")
+                .sync_create()
+                .build();
+            line.set_margin_start(10);
+            line.set_margin_end(10);
+            line.set_margin_top(8);
+            line.set_margin_bottom(8);
+            let value = gtk::Label::builder()
+                .label(&*item.value)
+                .xalign(0.0)
+                .ellipsize(if item.kind == "Path" {
+                    // Keep the diagnostic's trailing line and column visible.
+                    gtk::pango::EllipsizeMode::Start
+                } else {
+                    gtk::pango::EllipsizeMode::Middle
+                })
+                .hexpand(true)
+                .build();
+            value.add_css_class("monospace");
+            value.set_tooltip_text(Some(&item.value));
+            let hint = gtk::Label::new(Some(&item.hint(index)));
+            hint.set_xalign(0.0);
+            hint.add_css_class("dim-label");
+            hint.add_css_class("caption");
+            line.append(&value);
+            line.append(&hint);
+            let row = gtk::ListBoxRow::builder()
+                .child(&line)
+                .focusable(false)
+                .build();
+            self.list.append(&row);
+            rows.push(ResultRow {
+                row,
+                hint,
+                last_slot: Cell::new((index < 9).then_some(index)),
+            });
+        }
+        *self.rows.borrow_mut() = rows;
+        *self.snapshot.borrow_mut() = picker;
+        self.loading.set(false);
+    }
+
+    fn filter(self: &Rc<Self>, text: &str) {
+        if self.loading.get() {
+            return;
+        }
+        let rows = self.rows.borrow();
+        let mut snapshot = self.snapshot.borrow_mut();
+        snapshot.filter(text);
+        let mut visible = snapshot.results().enumerate().peekable();
+        for (id, result) in rows.iter().enumerate() {
+            let ResultRow {
+                row,
+                hint,
+                last_slot,
+            } = result;
+            let show = visible.peek().is_some_and(|(_, (index, _))| *index == id);
+            row.set_visible(show);
+            if let Some((pos, (_, item))) = show.then(|| visible.next()).flatten() {
+                // Only the first nine positions have numbered hints.
+                // Hidden rows keep their last label until shown again.
+                let slot = (pos < 9).then_some(pos);
+                if last_slot.replace(slot) != slot {
+                    hint.set_text(&item.hint(pos));
+                }
+                if pos == 0 {
+                    self.list.select_row(Some(row));
+                }
+            }
+        }
+        self.empty
+            .set_text(if let Some(hint) = snapshot.filter_hint() {
+                hint
+            } else if rows.is_empty() {
+                "No copyable values in this terminal snapshot"
+            } else {
+                "No matches. Try a shorter filter."
+            });
+        self.status.set_text(&snapshot.status());
+        self.copy.set_sensitive(snapshot.len() != 0);
+        self.all.set_sensitive(snapshot.len() != 0);
+        self.json.set_sensitive(snapshot.len() != 0);
+        self.scroll.vadjustment().set_value(0.0);
+        self.reveal_after_layout();
+    }
+}
+
+pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, source: Source) {
     if !owner.is_mapped() || owns_keyboard(window) {
         return;
     }
     let dialog = adw::Dialog::builder()
         .title("Quick Select")
+        .width_request(250)
+        .height_request(300)
         .content_width(640)
         .content_height(480)
         .build();
@@ -300,12 +519,20 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     body.set_margin_end(14);
     body.set_margin_bottom(12);
     let query = gtk::Entry::builder()
-        .placeholder_text("Filter, e.g. ext:rs -name:*test*")
+        .placeholder_text("Filter, e.g. ext:rs line:7-20")
         .max_length(2048)
         .build();
     query.set_icon_from_icon_name(
         gtk::EntryIconPosition::Primary,
         Some("system-search-symbolic"),
+    );
+    query.set_icon_from_icon_name(
+        gtk::EntryIconPosition::Secondary,
+        Some("view-refresh-symbolic"),
+    );
+    query.set_icon_tooltip_text(
+        gtk::EntryIconPosition::Secondary,
+        Some("Refresh terminal snapshot (F5)"),
     );
     let list = gtk::ListBox::new();
     list.add_css_class("boxed-list");
@@ -336,15 +563,33 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     all.set_tooltip_text(Some("Copy all filtered results, one per line (Ctrl+Enter)"));
     let copy = gtk::Button::with_label("Copy");
     copy.add_css_class("suggested-action");
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    actions.set_halign(gtk::Align::End);
+    actions.append(&json);
+    actions.append(&all);
+    actions.append(&copy);
     footer.append(&status);
-    footer.append(&json);
-    footer.append(&all);
-    footer.append(&copy);
+    footer.append(&actions);
+    let compact = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+        adw::BreakpointConditionLengthType::MaxWidth,
+        450.0,
+        adw::LengthUnit::Sp,
+    ));
+    compact.add_setter(
+        &footer,
+        "orientation",
+        Some(&gtk::Orientation::Vertical.to_value()),
+    );
+    compact.add_setter(&footer, "spacing", Some(&3i32.to_value()));
+    compact.add_setter(&json, "label", Some(&"JSON".to_value()));
+    compact.add_setter(&all, "label", Some(&"Copy all".to_value()));
+    dialog.add_breakpoint(compact);
     body.append(&query);
     body.append(&scroll);
     body.append(&footer);
+    // Keep each shortcut and its description on the same line.
     let help = gtk::Label::builder()
-        .label("↑ ↓  Navigate    Enter  Copy    Ctrl+Enter  Copy matches    Shift+Enter  JSON    Esc  Cancel")
+        .label("F5 Refresh   ↑ ↓ Navigate   Enter Copy   Alt+1–9 Copy   Ctrl+Enter Copy matches   Shift+Enter JSON   Esc Cancel")
         .wrap(true)
         .build();
     help.add_css_class("caption");
@@ -353,86 +598,42 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     dialog.set_child(Some(&toolbar));
 
     let snapshot = Rc::new(RefCell::new(QuickSelect::new()));
-    copy.set_sensitive(false);
-    all.set_sensitive(false);
-    json.set_sensitive(false);
-    source.resolve({
-        let scroll = scroll.clone();
-        let query = query.clone();
-        let list = list.clone();
-        let snapshot = snapshot.clone();
-        let copy = copy.clone();
-        let all = all.clone();
-        let json = json.clone();
-        move |picker| {
-            // Allocate each row once. Its immutable index identifies the original
-            // value even across a query edit between pointer press and release.
-            let mut rows = Vec::new();
-            for (_, item) in picker.results() {
-                let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-                line.set_margin_start(10);
-                line.set_margin_end(10);
-                line.set_margin_top(8);
-                line.set_margin_bottom(8);
-                let value = gtk::Label::builder()
-                    .label(&*item.value)
-                    .xalign(0.0)
-                    .ellipsize(gtk::pango::EllipsizeMode::Middle)
-                    .hexpand(true)
-                    .build();
-                value.add_css_class("monospace");
-                value.set_tooltip_text(Some(&item.value));
-                let hint = gtk::Label::new(Some(item.kind));
-                hint.add_css_class("dim-label");
-                hint.add_css_class("caption");
-                line.append(&value);
-                line.append(&hint);
-                let row = gtk::ListBoxRow::builder()
-                    .child(&line)
-                    .focusable(false)
-                    .build();
-                list.append(&row);
-                rows.push((row, hint, Cell::new(None)));
+    let results = Rc::new(Results {
+        snapshot: snapshot.clone(),
+        rows: RefCell::default(),
+        generation: Cell::new(0),
+        loading: Cell::new(false),
+        reveal_ticks: Cell::new(0),
+        footer,
+        list: list.clone(),
+        scroll: scroll.clone(),
+        empty,
+        status,
+        copy: copy.clone(),
+        all: all.clone(),
+        json: json.clone(),
+    });
+    scroll.vadjustment().connect_changed({
+        let results = Rc::downgrade(&results);
+        move |_| {
+            if let Some(results) = results.upgrade() {
+                results.reveal_after_layout();
             }
-            *snapshot.borrow_mut() = picker;
-            let filter = move |text: &str| {
-                let mut snapshot = snapshot.borrow_mut();
-                snapshot.filter(text);
-                let mut visible = snapshot.results().enumerate().peekable();
-                for (id, (row, hint, last_slot)) in rows.iter().enumerate() {
-                    let show = visible.peek().is_some_and(|(_, (index, _))| *index == id);
-                    row.set_visible(show);
-                    if let Some((pos, (_, item))) = show.then(|| visible.next()).flatten() {
-                        // Only the first nine positions have numbered hints.
-                        // Hidden rows keep their last label until shown again.
-                        let slot = (pos < 9).then_some(pos);
-                        if last_slot.replace(slot) != slot {
-                            hint.set_text(&item.hint(pos));
-                        }
-                        if pos == 0 {
-                            list.select_row(Some(row));
-                        }
-                    }
-                }
-                empty.set_text(if let Some(hint) = snapshot.filter_hint() {
-                    hint
-                } else if rows.is_empty() {
-                    "No copyable values in this terminal snapshot"
-                } else {
-                    "No matches. Try a shorter filter."
-                });
-                status.set_text(&snapshot.status());
-                copy.set_sensitive(snapshot.len() != 0);
-                all.set_sensitive(snapshot.len() != 0);
-                json.set_sensitive(snapshot.len() != 0);
-                scroll.vadjustment().set_value(0.0);
-            };
-            filter(&query.text());
-            query.connect_changed(move |entry| filter(&entry.text()));
         }
     });
+    let Source { initial, reload } = source;
+    results.load(&query, Some(initial));
+    query.connect_changed({
+        let results = results.clone();
+        move |entry| results.filter(&entry.text())
+    });
 
+    // Candidate selection belongs to the IME. In particular, arrows and
+    // Escape must reach GtkText before the dialog navigates or dismisses.
+    let find_input = crate::find_input::FindInput::default();
+    find_input.bind(&query);
     let finish = {
+        let find_input = find_input.clone();
         let dialog = dialog.downgrade();
         let owner = owner.downgrade();
         Rc::new(move |text: Option<String>| {
@@ -440,19 +641,24 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
             else {
                 return;
             };
-            if dialog.is_mapped() && owner.is_mapped() {
+            if dialog.is_mapped() && owner.is_mapped() && !find_input.resume_preedit() {
                 owner.clipboard().set_text(&text);
                 crate::enter_ownership::claim_pressed();
                 dialog.force_close();
             }
         })
     };
-    let accept = {
+    list.connect_row_activated({
         let snapshot = snapshot.clone();
         let finish = finish.clone();
-        move |row: &gtk::ListBoxRow| finish(snapshot.borrow().copy_row(row.index() as usize))
-    };
-    list.connect_row_activated(move |_, row| accept(row));
+        move |list, row| {
+            let index = row.index();
+            if index >= 0 && list.row_at_index(index).as_ref() == Some(row) {
+                let text = snapshot.borrow().copy_row(index as usize);
+                finish(text);
+            }
+        }
+    });
     let selected = {
         let list = list.clone();
         move || {
@@ -461,10 +667,27 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
             }
         }
     };
-    // Candidate selection belongs to the IME. In particular, arrows and
-    // Escape must reach GtkText before the dialog navigates or dismisses.
-    let find_input = crate::find_input::FindInput::default();
-    find_input.bind(&query);
+    let refresh = {
+        let results = results.clone();
+        let find_input = find_input.clone();
+        let owner = owner.downgrade();
+        Rc::new(move |entry: &gtk::Entry| {
+            if owner.upgrade().is_some_and(|owner| owner.is_mapped())
+                && !find_input.resume_preedit()
+            {
+                results.load(entry, reload());
+                entry.grab_focus_without_selecting();
+            }
+        })
+    };
+    query.connect_icon_release({
+        let refresh = refresh.clone();
+        move |entry, icon| {
+            if icon == gtk::EntryIconPosition::Secondary {
+                refresh(entry);
+            }
+        }
+    });
     query.connect_activate({
         let selected = selected.clone();
         let find_input = find_input.clone();
@@ -478,17 +701,34 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     json.connect_clicked({
         let finish = finish.clone();
         let snapshot = snapshot.clone();
-        move |_| finish(snapshot.borrow().copy_json())
+        move |_| {
+            let text = snapshot.borrow().copy_json();
+            finish(text);
+        }
     });
     all.connect_clicked({
         let finish = finish.clone();
         let snapshot = snapshot.clone();
-        move |_| finish(snapshot.borrow().copy_all())
+        move |_| {
+            let text = snapshot.borrow().copy_all();
+            finish(text);
+        }
     });
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let weak_dialog = dialog.downgrade();
+    let weak_query = query.downgrade();
+    let f5_held = Rc::new(Cell::new(false));
+    keys.connect_key_released({
+        let f5_held = f5_held.clone();
+        move |_, key, _, _| {
+            if key == Key::F5 {
+                f5_held.set(false);
+            }
+        }
+    });
     keys.connect_key_pressed(move |_, key, _, state| {
+        let repeat = key == Key::F5 && f5_held.replace(true);
         if find_input.composing() {
             return false.into();
         }
@@ -496,7 +736,13 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
             return false.into();
         };
         let mods = state & gtk::accelerator_get_default_mod_mask();
-        if key == Key::Escape {
+        if key == Key::F5 && mods.is_empty() {
+            if !repeat {
+                if let Some(query) = weak_query.upgrade() {
+                    refresh(&query);
+                }
+            }
+        } else if key == Key::Escape {
             dialog.force_close();
         } else if mods == ModifierType::ALT_MASK {
             let Some(number) = key
@@ -506,11 +752,14 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
             else {
                 return false.into();
             };
-            finish(snapshot.borrow().copy_at(number as usize - 1));
+            let text = snapshot.borrow().copy_at(number as usize - 1);
+            finish(text);
         } else if mods == ModifierType::SHIFT_MASK && matches!(key, Key::Return | Key::KP_Enter) {
-            finish(snapshot.borrow().copy_json());
+            let text = snapshot.borrow().copy_json();
+            finish(text);
         } else if mods == ModifierType::CONTROL_MASK && matches!(key, Key::Return | Key::KP_Enter) {
-            finish(snapshot.borrow().copy_all());
+            let text = snapshot.borrow().copy_all();
+            finish(text);
         } else {
             let delta = match key {
                 Key::Down => 1,
@@ -531,10 +780,8 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
             if let Some((id, _)) = snapshot.results().nth(next) {
                 if let Some(row) = list.row_at_index(id as i32) {
                     list.select_row(Some(&row));
-                    if let Some(bounds) = row.compute_bounds(&list) {
-                        scroll
-                            .vadjustment()
-                            .clamp_page(bounds.y() as f64, (bounds.y() + bounds.height()) as f64);
+                    if results.reveal_ticks.get() == 0 {
+                        results.reveal_selected();
                     }
                 }
             };
@@ -585,3 +832,7 @@ fn alternate_wraps_require_identical_painted_text_and_geometry() {
     concealed.scan_cell_frame(&terminal.frame().unwrap(), false);
     assert_eq!(concealed.copy_all(), None);
 }
+
+#[cfg(test)]
+#[path = "quick_select_dialog_tests.rs"]
+mod interaction_tests;

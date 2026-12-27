@@ -10,21 +10,32 @@ pub(crate) const MAX_BYTES: usize = 128 * 1024;
 const MAX_ITEMS: usize = 128;
 const MAX_VALUE: usize = 2048;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Grid = 1,
+    History = 2,
+}
+
 pub(crate) struct Item {
     pub kind: &'static str,
     pub value: Arc<str>,
     search: String,
-    // Offsets in the immutable lowercased value. Derive only on a filename
-    // or extension query, then reuse for every edit of the same snapshot.
-    filename: Option<std::ops::Range<usize>>,
+    origin: Origin,
+    // Filename offsets and source lines are derived together on the first
+    // file filter and reused across edits to the same frozen snapshot.
+    file: Option<FileParts>,
 }
 
 impl Item {
     pub fn hint(&self, position: usize) -> String {
+        let suffix = match self.origin {
+            Origin::Grid => "",
+            Origin::History => "  ·  History",
+        };
         if position < 9 {
-            format!("Alt+{}  ·  {}", position + 1, self.kind)
+            format!("Alt+{}  ·  {}{suffix}", position + 1, self.kind)
         } else {
-            self.kind.to_owned()
+            format!("{}{suffix}", self.kind)
         }
     }
 }
@@ -50,10 +61,13 @@ impl GridLine {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FilterError {
+    Unavailable,
     Type,
+    Source,
     Phrase,
     Extension,
     Filename,
+    Line,
 }
 
 struct ExtensionGroup<'a> {
@@ -90,49 +104,138 @@ impl<'a> ExtensionGroup<'a> {
     }
 }
 
+fn position(value: &str) -> Option<u32> {
+    value
+        .parse()
+        .ok()
+        .filter(|&n| n > 0 && !value.starts_with('+'))
+}
+
+#[derive(Clone, Copy)]
+struct LineRange {
+    first: u32,
+    last: u32,
+}
+
+impl LineRange {
+    fn single(line: u32) -> Self {
+        Self {
+            first: line,
+            last: line,
+        }
+    }
+
+    fn parse(text: &str, separator: &str) -> Option<Self> {
+        let Some((first, last)) = text.split_once(separator) else {
+            return position(text).map(Self::single);
+        };
+        let (first, last) = (position(first)?, position(last)?);
+        (first <= last).then_some(Self { first, last })
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        self.first <= other.last && other.first <= self.last
+    }
+}
+
+struct LineGroup {
+    exclude: bool,
+    ranges: Vec<LineRange>,
+}
+
+impl LineGroup {
+    fn parse(list: &str, exclude: bool) -> Option<Self> {
+        let ranges = list
+            .split([',', '，', '、'])
+            .map(|part| LineRange::parse(part, "-"))
+            .collect::<Option<_>>()?;
+        Some(Self { exclude, ranges })
+    }
+
+    fn matches(&self, lines: Option<LineRange>) -> bool {
+        lines.is_some_and(|span| self.ranges.iter().any(|range| range.overlaps(span)))
+            != self.exclude
+    }
+}
+
 // Inspect only the lowercased search key. Never rewrite what gets copied.
-fn filename_range(kind: &str, value: &str) -> std::ops::Range<usize> {
-    let path = match kind {
-        "URL" => {
-            // A dotted host or query value is not a filename.
-            let path = value.split(['?', '#']).next().unwrap_or_default();
+#[derive(Default)]
+struct FileParts {
+    name: std::ops::Range<usize>,
+    lines: Option<LineRange>,
+}
+
+fn file_parts(kind: &str, value: &str) -> FileParts {
+    if kind == "URL" || (kind == "Path" && value.starts_with(crate::artifact_uri::PREFIX)) {
+        // Only a complete fragment on a nonempty filename can supply a
+        // location. Ports and numbers inside a query are not diagnostics.
+        let (path, fragment) = value.split_once('#').unwrap_or((value, ""));
+        let path = if kind == "URL" {
+            let path = path.split_once('?').map_or(path, |(path, _)| path);
             if !path
                 .split_once("://")
                 .is_some_and(|(_, rest)| rest.contains('/'))
             {
-                return 0..0;
+                return FileParts::default();
             }
             path
+        } else {
+            path
+        };
+        let start = path.rfind('/').map_or(0, |slash| slash + 1);
+        let lines = fragment
+            .strip_prefix('l')
+            .filter(|_| start < path.len())
+            .and_then(|range| LineRange::parse(range, "-l"));
+        return FileParts {
+            name: start..path.len(),
+            lines,
+        };
+    }
+    if kind != "Path" {
+        return FileParts::default();
+    }
+    let leaf = value.rsplit(['/', '\\']).next().unwrap_or_default();
+    let start = value.len() - leaf.len();
+    let (name, lines) = local_file_parts(leaf);
+    FileParts {
+        name: start..start + name.len(),
+        lines,
+    }
+}
+
+fn local_file_parts(mut leaf: &str) -> (&str, Option<LineRange>) {
+    if let Some((name, fragment)) = leaf.rsplit_once("#l") {
+        if let Some(lines) = LineRange::parse(fragment, "-l") {
+            return (
+                name,
+                (!name.is_empty() && !name.contains('#')).then_some(lines),
+            );
         }
-        "Path" if value.starts_with(crate::artifact_uri::PREFIX) => {
-            // A fragment may itself contain a slash or a dotted name.
-            value.split_once('#').map_or(value, |(path, _)| path)
+    }
+    if let Some((name, line)) = diagnostic_location(leaf) {
+        return (name, Some(LineRange::single(line)));
+    }
+    // Preserve the filename filter's treatment of numeric suffixes, even
+    // for tools that report zero. Only complete, positive coordinates supply
+    // a line. Never reinterpret a malformed column as the line number.
+    let mut line = None;
+    let mut valid = true;
+    for _ in 0..2 {
+        let Some((name, number)) = leaf.rsplit_once(':') else {
+            break;
+        };
+        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+            break;
         }
-        "Path" => {
-            let mut leaf = value.rsplit(['/', '\\']).next().unwrap_or_default();
-            let start = value.len() - leaf.len();
-            let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-            if let Some((name, range)) = leaf.rsplit_once("#l") {
-                if source_range(range, "-l") {
-                    return start..start + name.len();
-                }
-            }
-            if let Some(name) = diagnostic_name(leaf) {
-                return start..start + name.len();
-            }
-            // Compiler locations end in :line or :line:column.
-            for _ in 0..2 {
-                let Some((name, _)) = leaf.rsplit_once(':').filter(|(_, n)| digits(n)) else {
-                    break;
-                };
-                leaf = name;
-            }
-            return start..start + leaf.len();
-        }
-        _ => return 0..0,
-    };
-    let start = path.rfind('/').map_or(0, |slash| slash + 1);
-    start..path.len()
+        line = position(number);
+        valid &= line.is_some();
+        leaf = name;
+    }
+    if !valid || leaf.is_empty() || leaf.contains([':', '#', '?']) {
+        line = None;
+    }
+    (leaf, line.map(LineRange::single))
 }
 
 // Anchor both ends before consuming the middle fragments from left to
@@ -190,6 +293,16 @@ impl QuickSelect {
         }
     }
 
+    /// A refresh that lost its displayed frame must not retain old copy
+    /// targets or claim that a valid filter failed to match anything.
+    pub fn unavailable() -> Self {
+        Self {
+            error: Some(FilterError::Unavailable),
+            remaining: 0,
+            ..Self::new()
+        }
+    }
+
     pub fn mark_limited(&mut self) {
         self.limited = true;
     }
@@ -231,7 +344,7 @@ impl QuickSelect {
     /// Sources are delivered most recent first. Never join separate commands,
     /// or offer a suffix of a value bisected by our snapshot budget.
     pub fn scan(&mut self, text: &str) {
-        self.scan_archive(text, std::iter::empty());
+        self.scan_source(text, std::iter::empty(), Origin::Grid);
     }
 
     /// The archive keeps styles in ascending UTF-8 byte order. Walk them
@@ -242,6 +355,17 @@ impl QuickSelect {
         &mut self,
         text: &str,
         hidden: impl DoubleEndedIterator<Item = std::ops::Range<usize>>,
+    ) {
+        self.scan_source(text, hidden, Origin::History);
+    }
+
+    // Visit the displayed grid first. When a value is repeated in older
+    // output, the first admitted occurrence keeps its origin and position.
+    fn scan_source(
+        &mut self,
+        text: &str,
+        hidden: impl DoubleEndedIterator<Item = std::ops::Range<usize>>,
+        origin: Origin,
     ) {
         let mut hidden = hidden.rev().peekable();
         let mut line_end = text.strip_suffix('\n').unwrap_or(text).len();
@@ -286,6 +410,10 @@ impl QuickSelect {
                 let Some(first) = rest.chars().next() else {
                     break;
                 };
+                if let Some(after) = skip_log_word(rest) {
+                    rest = after;
+                    continue;
+                }
                 // Preserve punctuation within visible artifacts. Generic word
                 // splitting would truncate a name at e.g. a full-width '('.
                 let prev = before[..before.len() - rest.len()].chars().next_back();
@@ -302,12 +430,7 @@ impl QuickSelect {
                 let Some(kind) = kind.or_else(|| classify(value)) else {
                     continue;
                 };
-                if value.chars().any(|ch| {
-                    ch.is_control()
-                        || ch == '\u{fffd}'
-                        || jterm_core::review_input::is_terminal_visual_spoofing_character(ch)
-                }) || self.seen.contains(value)
-                {
+                if self.seen.contains(value) || has_invisible_text(value) {
                     continue;
                 }
                 // Allocate the complete key once for ASCII paths and URLs.
@@ -326,8 +449,9 @@ impl QuickSelect {
                 self.visible.push(self.items.len());
                 self.items.push(Item {
                     kind,
+                    origin,
                     search,
-                    filename: None,
+                    file: None,
                     value,
                 });
             }
@@ -338,6 +462,9 @@ impl QuickSelect {
     /// stays attached to the original item through filtering and navigation.
     pub fn filter(&mut self, query: &str) {
         self.visible.clear();
+        if self.error == Some(FilterError::Unavailable) {
+            return;
+        }
         self.error = None;
         if query.trim().is_empty() {
             self.visible.extend(0..self.items.len());
@@ -353,10 +480,12 @@ impl QuickSelect {
         // Each term narrows the current set, including exclusions. Parse all
         // labels before complementing a group so a typo can never widen a copy.
         let mut allowed = ALL_KINDS;
+        let mut origins = Origin::Grid as u8 | Origin::History as u8;
         let mut words = Vec::new();
         let mut phrases = Vec::new();
         let mut extensions = Vec::new();
         let mut names = Vec::new();
+        let mut lines = Vec::new();
         let mut rest = query.trim_start();
         while let Some(first) = rest.chars().next() {
             if matches!(first, '"' | '“' | '「' | '『') {
@@ -401,6 +530,14 @@ impl QuickSelect {
                 names.push((pattern, exclude));
                 continue;
             }
+            if matches!(field, "line" | "行号") {
+                let Some(group) = LineGroup::parse(list, exclude) else {
+                    self.error = Some(FilterError::Line);
+                    return;
+                };
+                lines.push(group);
+                continue;
+            }
             if matches!(field, "ext" | "后缀" | "扩展名") {
                 let Some(group) = ExtensionGroup::parse(list, exclude) else {
                     self.error = Some(FilterError::Extension);
@@ -409,21 +546,25 @@ impl QuickSelect {
                 extensions.push(group);
                 continue;
             }
+            if matches!(field, "source" | "来源") {
+                let Some(mask) = label_mask(list, exclude, origin_bit) else {
+                    self.error = Some(FilterError::Source);
+                    return;
+                };
+                origins &= mask;
+                continue;
+            }
             if !matches!(field, "type" | "类型") {
                 words.push(token);
                 continue;
             }
-            let mut group = 0;
-            for label in list.split([',', '，', '、']) {
-                let Some(bit) = kind_bit(label) else {
-                    self.error = Some(FilterError::Type);
-                    return;
-                };
-                group |= bit;
-            }
-            allowed &= if exclude { !group } else { group };
+            let Some(mask) = label_mask(list, exclude, kind_bit) else {
+                self.error = Some(FilterError::Type);
+                return;
+            };
+            allowed &= mask;
         }
-        if allowed == 0 {
+        if allowed == 0 || origins == 0 {
             return;
         }
         words.sort_unstable();
@@ -432,20 +573,22 @@ impl QuickSelect {
         phrases.dedup();
         self.visible
             .extend(self.items.iter_mut().enumerate().filter_map(|(id, item)| {
-                if allowed != ALL_KINDS
-                    && !kind_bit(item.kind).is_some_and(|bit| allowed & bit != 0)
+                if origins & item.origin as u8 == 0
+                    || (allowed != ALL_KINDS
+                        && kind_bit(item.kind).is_none_or(|bit| allowed & bit == 0))
                 {
                     return None;
                 }
                 // The search key starts with the ASCII category and a space.
                 // Quoted terms match only text that would reach the clipboard.
                 let value = &item.search[item.kind.len() + 1..];
-                if !extensions.is_empty() || !names.is_empty() {
-                    let range = item
-                        .filename
-                        .get_or_insert_with(|| filename_range(item.kind, value));
-                    let leaf = &value[range.clone()];
-                    if !extensions.iter().all(|group| group.matches(leaf))
+                if !extensions.is_empty() || !names.is_empty() || !lines.is_empty() {
+                    let file = item
+                        .file
+                        .get_or_insert_with(|| file_parts(item.kind, value));
+                    let leaf = &value[file.name.clone()];
+                    if !lines.iter().all(|group| group.matches(file.lines))
+                        || !extensions.iter().all(|group| group.matches(leaf))
                         || names
                             .iter()
                             .any(|&(pattern, exclude)| filename_matches(leaf, pattern) == exclude)
@@ -469,8 +612,11 @@ impl QuickSelect {
 
     pub fn filter_error(&self) -> Option<&'static str> {
         match self.error? {
+            FilterError::Unavailable => Some("Snapshot unavailable"),
+            FilterError::Line => Some("Invalid line"),
             FilterError::Filename => Some("Invalid filename"),
             FilterError::Type => Some("Invalid type"),
+            FilterError::Source => Some("Invalid source"),
             FilterError::Phrase => Some("Invalid phrase"),
             FilterError::Extension => Some("Invalid extension"),
         }
@@ -478,10 +624,15 @@ impl QuickSelect {
 
     pub fn filter_hint(&self) -> Option<&'static str> {
         match self.error? {
+            FilterError::Unavailable => {
+                Some("Cannot read the displayed terminal. Press F5 to retry.")
+            }
+            FilterError::Line => Some("Try line:7,12-20 or -行号：8-10"),
             FilterError::Filename => {
                 Some("Try name:main.rs or -文件名：*.test.* · Only * is a wildcard")
             }
             FilterError::Type => Some("Try type:path,url or -类型：地址、哈希"),
+            FilterError::Source => Some("Try source:grid, source:history or -来源：历史"),
             FilterError::Extension => Some("Try ext:rs,md or -后缀：tar.gz"),
             FilterError::Phrase => Some("Use paired quotes around a phrase, e.g. “年度 报告”"),
         }
@@ -540,8 +691,24 @@ impl QuickSelect {
     }
 }
 
-// The snapshot has five fixed kinds. Keep their union and intersection
-// on the stack, even when the user pastes a long list of duplicate labels.
+// Validate the full list before applying an exclusion. A typo in the
+// last label must never expose other values to a bulk copy.
+fn label_mask(list: &str, exclude: bool, bit: impl Fn(&str) -> Option<u8>) -> Option<u8> {
+    let mut group = 0;
+    for label in list.split([',', '，', '、']) {
+        group |= bit(label)?;
+    }
+    Some(if exclude { !group } else { group })
+}
+
+fn origin_bit(label: &str) -> Option<u8> {
+    match label {
+        "grid" | "screen" | "屏幕" | "网格" => Some(Origin::Grid as u8),
+        "history" | "历史" => Some(Origin::History as u8),
+        _ => None,
+    }
+}
+
 const ALL_KINDS: u8 = 0b11111;
 
 fn kind_bit(label: &str) -> Option<u8> {
@@ -596,7 +763,8 @@ fn next_token(
     line_start: bool,
 ) -> Option<(&str, Option<&'static str>, &str)> {
     use crate::artifact_uri::{take, visible_uri, wrapped_body};
-    if line_start && prev.is_none_or(char::is_whitespace) {
+    let diagnostic = line_start && prev.is_none_or(char::is_whitespace);
+    if diagnostic {
         if let Some((path, after)) = windows_diagnostic(text) {
             return Some((path, Some("Path"), after));
         }
@@ -633,6 +801,11 @@ fn next_token(
         }
     }
     let (token, after) = text.split_at(word_end(text));
+    if diagnostic {
+        if let Some(location) = grep_location(token) {
+            return Some((location, Some("Path"), &text[location.len() + 1..]));
+        }
+    }
     let value = unquote(token);
     let kind = diagnostic_kind(value, token.ends_with("):") || followed_by_colon(after));
     Some((value, kind, after))
@@ -649,7 +822,7 @@ fn diagnostic_kind(value: &str, colon: bool) -> Option<&'static str> {
         && !value.starts_with(r"\\")
         && !value.contains(['/', ':', '='])
         && (colon || value.contains('\\'))
-        && diagnostic_name(value.rsplit('\\').next()?).is_some())
+        && diagnostic_location(value.rsplit('\\').next()?).is_some())
     .then_some("Path")
 }
 
@@ -685,7 +858,7 @@ fn windows_diagnostic(text: &str) -> Option<(&str, &str)> {
     {
         return None;
     }
-    diagnostic_name(path.rsplit(['/', '\\']).next()?)?;
+    diagnostic_location(path.rsplit(['/', '\\']).next()?)?;
     Some((path, after.strip_prefix([':', '：'])?))
 }
 
@@ -794,23 +967,80 @@ fn unquote(token: &str) -> &str {
     value
 }
 
-// MSVC, Roslyn and tsc print file.ext(line[,column]). Reject malformed
-// positions as a whole so filename filters never strip a partial suffix.
-fn diagnostic_name(leaf: &str) -> Option<&str> {
-    let (name, location) = leaf.strip_suffix(')')?.rsplit_once('(')?;
-    let (stem, extension) = name.rsplit_once('.')?;
-    if stem.is_empty()
-        || name.contains([':', '#', '?', '='])
-        || !extension.bytes().any(|b| b.is_ascii_alphabetic())
-        || !extension
+fn has_invisible_text(text: &str) -> bool {
+    text.chars().any(|ch| {
+        ch.is_control()
+            || ch == '\u{fffd}'
+            || jterm_core::review_input::is_terminal_visual_spoofing_character(ch)
+    })
+}
+
+fn diagnostic_file(name: &str) -> bool {
+    let Some((stem, extension)) = name.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && !name.contains([':', '#', '?', '='])
+        && extension.bytes().any(|b| b.is_ascii_alphabetic())
+        && extension
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
+}
+
+// rg -n and git grep can attach the match directly to the coordinates.
+// Only separate an unquoted, line-leading path with a directory component:
+// a dotted hostname and a port are otherwise indistinguishable from a file.
+fn grep_location(token: &str) -> Option<&str> {
+    let local = if token.as_bytes().get(1) == Some(&b':') && windows_path(token) {
+        &token[2..]
+    } else {
+        token
+    };
+    let (path, fields) = local.split_once(':')?;
+    let (line, body) = fields.split_once(':')?;
+    position(line)?;
+    let body = match body.split_once(':') {
+        Some((column, rest)) if column.bytes().all(|b| b.is_ascii_digit()) => {
+            // A bare IPv6 address may start with a plausible column. Never
+            // split it into two different, independently copyable values.
+            if body.parse::<std::net::Ipv6Addr>().is_ok() {
+                return None;
+            }
+            position(column)?;
+            rest
+        }
+        _ => body,
+    };
+    let first = *body.as_bytes().first()?;
+    // Only accept a digit-led match when the entire payload can stand on
+    // its own. Extra coordinates and invalid ports stay ambiguous.
+    if (first.is_ascii_digit()
+        && body.parse::<std::net::Ipv4Addr>().is_err()
+        && body.parse::<std::net::SocketAddrV4>().is_err()
+        && !(body.len() == 36 && uuid::Uuid::try_parse(body).is_ok()))
+        || matches!(first, b':' | b'+' | b'-')
+        || path.starts_with(['(', '[', '{'])
+        || (path.starts_with(r"\\") && !windows_path(path))
+        || path.contains(['=', '#', '?'])
+        || !diagnostic_file(path.rsplit_once(['/', '\\'])?.1)
+        // Do not turn either side of an inadmissible token into a match.
+        || has_invisible_text(token)
     {
         return None;
     }
-    let valid = |s: &str| !s.starts_with('+') && s.parse::<u32>().is_ok_and(|n| n != 0);
+    Some(&token[..token.len() - body.len() - 1])
+}
+
+// MSVC, Roslyn and tsc print file.ext(line[,column]). Reject malformed
+// positions as a whole so filename filters never strip a partial suffix.
+fn diagnostic_location(leaf: &str) -> Option<(&str, u32)> {
+    let (name, location) = leaf.strip_suffix(')')?.rsplit_once('(')?;
+    if !diagnostic_file(name) {
+        return None;
+    }
     let (line, column) = location.split_once(',').unwrap_or((location, "1"));
-    (valid(line) && valid(column)).then_some(name)
+    position(column)?;
+    Some((name, position(line)?))
 }
 
 fn windows_path(value: &str) -> bool {
@@ -837,14 +1067,43 @@ fn path_tail(value: &str) -> Option<&str> {
         .then_some(tail)
 }
 
-fn source_range(range: &str, separator: &str) -> bool {
-    let line = |s: &str| {
-        s.parse::<u32>()
-            .ok()
-            .filter(|&n| n > 0 && !s.starts_with('+'))
-    };
-    let (start, end) = range.split_once(separator).unwrap_or((range, range));
-    line(start).zip(line(end)).is_some_and(|(a, b)| a <= b)
+// These whitespace-delimited log words lack the punctuation needed
+// for paths, URLs or addresses. A hash or UUID can still be surrounded
+// by parentheses or prose punctuation. Check its normal spelling before
+// skipping it, and leave all oversized words to the regular limit check.
+fn skip_log_word(text: &str) -> Option<&str> {
+    let mut end = 0;
+    let mut decorated = false;
+    for byte in text.bytes().take(MAX_VALUE + 1) {
+        match byte {
+            b' ' | b'\t' => break,
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' => {}
+            b'+' | b'#' | b'!' | b';' | b',' | b'(' | b')' | b'{' | b'}' => decorated = true,
+            _ => return None,
+        }
+        end += 1;
+    }
+    if end == 0 || end > MAX_VALUE {
+        return None;
+    }
+    let word = &text[..end];
+    if end >= 7 && identifier(if decorated { unquote(word) } else { word }).is_some() {
+        return None;
+    }
+    Some(&text[end..])
+}
+
+fn identifier(value: &str) -> Option<&'static str> {
+    if matches!(value.len(), 7..=40 | 64)
+        && value.bytes().all(|b| b.is_ascii_hexdigit())
+        && (value.len() >= 40 || value.bytes().any(|b| b.is_ascii_alphabetic()))
+    {
+        return Some("Hash");
+    }
+    if value.len() == 36 && uuid::Uuid::try_parse(value).is_ok() {
+        return Some("UUID");
+    }
+    None
 }
 
 fn classify(value: &str) -> Option<&'static str> {
@@ -868,14 +1127,8 @@ fn classify(value: &str) -> Option<&'static str> {
             .any(|s| scheme.eq_ignore_ascii_case(s)))
         .then_some("URL");
     }
-    if matches!(value.len(), 7..=40 | 64)
-        && value.bytes().all(|b| b.is_ascii_hexdigit())
-        && (value.len() >= 40 || value.bytes().any(|b| b.is_ascii_alphabetic()))
-    {
-        return Some("Hash");
-    }
-    if value.len() == 36 && uuid::Uuid::try_parse(value).is_ok() {
-        return Some("UUID");
+    if let Some(kind) = identifier(value) {
+        return Some(kind);
     }
     if (value.contains('.') || value.contains(':'))
         && (value.parse::<IpAddr>().is_ok()
@@ -894,7 +1147,7 @@ fn classify(value: &str) -> Option<&'static str> {
             .is_some_and(|ext| !ext.is_empty())
             && !name.contains([':', '=', '#'])
             && name.parse::<IpAddr>().is_err()
-            && source_range(range, "-L")
+            && LineRange::parse(range, "-L").is_some()
         {
             return Some("Path");
         }
@@ -918,6 +1171,328 @@ fn classify(value: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_filters_distinguish_older_output_and_keep_the_displayed_duplicate() {
+        let mut picker = QuickSelect::new();
+        picker.scan("./now.rs:42 ./shared.rs:42");
+        picker.scan_archive(
+            "./shared.rs:42 ./old.rs:42 https://example.test/a",
+            std::iter::empty(),
+        );
+        picker.scan_archive("./old.rs:42 ./other.txt", std::iter::empty());
+        let visible = "./now.rs:42\n./shared.rs:42";
+        let older = "./old.rs:42\nhttps://example.test/a\n./other.txt";
+        let all = format!("{visible}\n{older}");
+        for query in [
+            "source:grid",
+            "SOURCE:SCREEN",
+            "来源：屏幕",
+            "来源:网格",
+            "-source:history",
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.copy_all().as_deref(), Some(visible), "{query}");
+            assert_eq!(picker.copy_row(2), None);
+        }
+        for query in [
+            "来源：历史",
+            "source:history",
+            "-来源:屏幕",
+            "source:grid、history -source:grid",
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.copy_all().as_deref(), Some(older), "{query}");
+            assert_eq!(picker.copy_row(1), None);
+            let (_, item) = picker.results().next().unwrap();
+            assert_eq!(item.hint(0), "Alt+1  ·  Path  ·  History");
+            assert_eq!(item.hint(9), "Path  ·  History");
+        }
+        picker.filter("来源：历史，屏幕");
+        assert_eq!(picker.copy_all().as_deref(), Some(all.as_str()));
+        picker.filter("source:history type:path line:42");
+        assert_eq!(picker.copy_json().as_deref(), Some(r#"["./old.rs:42"]"#));
+        picker.filter("source:grid source:history");
+        assert_eq!(picker.len(), 0);
+        assert!(picker.filter_error().is_none());
+    }
+
+    #[test]
+    fn source_filter_never_expands_a_snapshot_or_revives_concealed_output() {
+        let mut picker = QuickSelect::new();
+        picker.scan("./visible");
+        picker.scan_archive("./hidden ./other", std::iter::once(2..7));
+        picker.filter("source:history");
+        assert_eq!(picker.copy_at(0), None);
+        picker.filter("source:grid");
+        assert_eq!(picker.copy_at(0).as_deref(), Some("./visible"));
+        for query in [
+            "source:",
+            "-source:history,",
+            "来源：空",
+            "source:grid -来源：屏幕、未知",
+            "source:grid source:history -source:xx",
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.filter_error(), Some("Invalid source"), "{query}");
+            assert_eq!(picker.copy_all(), None);
+            assert_eq!(picker.copy_row(0), None);
+            assert_eq!(picker.copy_json(), None);
+        }
+        picker.filter("type:path -source:history");
+        assert_eq!(picker.copy_at(0).as_deref(), Some("./visible"));
+        picker.filter(r#""source:grid""#);
+        assert_eq!(picker.filter_error(), None);
+        assert_eq!(picker.len(), 0);
+    }
+
+    #[test]
+    fn unavailable_snapshot_never_enables_copy_after_a_query_edit() {
+        let mut picker = QuickSelect::unavailable();
+        for query in ["", "line:1", "line:", "/tmp"] {
+            picker.filter(query);
+            assert_eq!(picker.status(), "Snapshot unavailable");
+            assert!(picker.filter_hint().unwrap().contains("F5"));
+            assert_eq!(picker.copy_row(0), None);
+            assert_eq!(picker.copy_at(0), None);
+            assert_eq!(picker.copy_all(), None);
+            assert_eq!(picker.copy_json(), None);
+        }
+    }
+
+    #[test]
+    fn line_filters_overlap_real_source_spans_and_copy_exact_values() {
+        let values = [
+            "src/İtem.RS:12:4",
+            "README.md#L7-L12",
+            "Program.cs(8,3)",
+            r"C:\My Files\主程序.cs(21)",
+            "https://host:12/src/Main.rs?x=3#L20-L30",
+            "sandbox:/mnt/data/table.csv#L5",
+            "127.0.0.1:12",
+            "./test.rs",
+            "./src/main.rs:0007",
+            "./last.rs:4294967295:1",
+            "./line:word",
+        ];
+        let mut picker = QuickSelect::new();
+        picker.scan(r#"src/İtem.RS:12:4 README.md#L7-L12 Program.cs(8,3): error "C:\My Files\主程序.cs(21)" https://host:12/src/Main.rs?x=3#L20-L30 sandbox:/mnt/data/table.csv#L5 127.0.0.1:12 ./test.rs ./src/main.rs:0007 ./last.rs:4294967295:1 ./line:word"#);
+        assert_eq!(picker.copy_all(), Some(values.join("\n")));
+        for (query, indices) in [
+            ("LiNe:12", &[0, 1][..]),
+            ("行号：8", &[1, 2]),
+            ("line:4-7,21 -类型：网址", &[1, 3, 5, 8]),
+            ("行号：5、8-12，30 -line:10", &[0, 2, 4, 5]),
+            ("line:20-25 line:28-31 ext:rs", &[4]),
+            ("line:12 name:i\u{307}tem.rs", &[0]),
+            ("type:path name:*.rs -行号：7-12", &[7, 9]),
+            ("-line:1-4294967295", &[6, 7, 10]),
+            ("line:4294967295", &[9]),
+            ("line:007 ext:RS", &[8]),
+            ("「line:word」", &[10]),
+            ("line:3", &[]), // A column, port or query parameter is not a line.
+            ("line:4", &[]),
+            ("line:12 -line:12", &[]),
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.filter_error(), None, "{query}");
+            let hits: Vec<_> = indices.iter().map(|&i| values[i]).collect();
+            assert_eq!(
+                picker.copy_all(),
+                (!hits.is_empty()).then(|| hits.join("\n")),
+                "{query}"
+            );
+            assert_eq!(
+                picker.copy_json(),
+                (!hits.is_empty()).then(|| serde_json::to_string(&hits).unwrap()),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_line_filters_block_every_copy_route_and_recover() {
+        let mut picker = QuickSelect::new();
+        picker.scan("./main.rs:7 ./other.rs:8");
+        for bad in [
+            "line:",
+            "-行号：",
+            "line:-5",
+            "line:7-",
+            "line:8-7",
+            "line:0",
+            "line:1-0",
+            "line:+7",
+            "line:1-+7",
+            "-line:7,",
+            "行号：7、、8",
+            "-line:7-8-9",
+            "line:7:2",
+            "line:4294967296",
+            "line:1-4294967296",
+            "line:７",
+            "type:url type:path -line:bad",
+        ] {
+            picker.filter(bad);
+            assert_eq!(picker.filter_error(), Some("Invalid line"), "{bad}");
+            assert!(picker.filter_hint().unwrap().contains("line:"));
+            assert_eq!(picker.copy_row(0), None);
+            assert_eq!(picker.copy_at(0), None);
+            assert_eq!(picker.copy_json(), None);
+            assert_eq!(picker.copy_all(), None);
+        }
+        picker.filter("line:8");
+        assert_eq!(picker.filter_error(), None);
+        assert_eq!(picker.copy_row(0), None);
+        assert_eq!(picker.copy_at(0).as_deref(), Some("./other.rs:8"));
+    }
+
+    #[test]
+    fn malformed_locations_and_unrelated_url_numbers_do_not_supply_lines() {
+        let mut picker = QuickSelect::new();
+        picker.scan(concat!(
+            "./x.rs:0 ./x.rs:4:0 ./x.rs:0:5 ./x.rs:4:5:6 ./x.rs::5 ./x.rs:+4:5 ",
+            "./x.rs:4294967296:5 ./x.rs:4:4294967296 ./x.rs#L0 ./x.rs#L7-L5 ",
+            "./x.rs#L4294967296 ./x.rs#L8-L9-L10 ./x.rs#file:7 ./dir/:7 ",
+            "./x.cs(0,7) ./x.cs(7,0) ./x.cs(1,2,3) https://host:7 https://host#L7 ",
+            "https://host/?x=other.rs#L7 https://host/src.rs:7 https://host/a#page=7 ",
+            "https://host/a?line=7 https://host/a#L1-L5?x=7 https://host/a#ref#L7 ",
+            "sandbox:/mnt/data/table.csv#page=7 ./ok.rs:7:1",
+        ));
+        picker.filter("line:1-4294967295");
+        assert_eq!(picker.copy_all().as_deref(), Some("./ok.rs:7:1"));
+        picker.filter("name:x.rs ext:rs");
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("./x.rs:0\n./x.rs:4:0\n./x.rs:0:5\n./x.rs:4294967296:5\n./x.rs:4:4294967296")
+        );
+    }
+
+    #[test]
+    fn plain_log_words_preserve_identifiers_and_the_snapshot_limit() {
+        let hash = "1".repeat(40);
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let text = format!(
+            "build_tag warning -n 01234567 (abcdef0),\t{{{uuid}}} {hash}; abcdef0 ./ok {}",
+            "x".repeat(MAX_VALUE + 1)
+        );
+        let mut picker = QuickSelect::new();
+        picker.scan(&text);
+        assert_eq!(
+            picker.copy_all(),
+            Some(format!("abcdef0\n{uuid}\n{hash}\n./ok"))
+        );
+        assert!(picker.limited);
+    }
+
+    #[test]
+    fn ambiguous_coordinates_and_invalid_addresses_never_imply_a_column() {
+        for token in [
+            "src/log.ini:8:2001:db8::1",
+            "src/log.ini:8:1:2:3:4:5:6:7:8",
+            "src/log.ini:8:127.0.0.1:65536",
+            "src/log.ini:8:0:127.0.0.1",
+            "src/log.ini:8:3:127.0.0.256",
+            "src/log.ini:8:3:1:2",
+            "src/log.ini:8:1234567890123456789012345678901234567890",
+        ] {
+            assert_eq!(grep_location(token), None, "{token}");
+        }
+    }
+
+    #[test]
+    fn grep_lines_keep_the_location_and_scan_the_result_separately() {
+        let cases = [
+            (
+                "src/库/reader_test.rs:25:let path = \"./a\";",
+                "src/库/reader_test.rs:25\n./a",
+            ),
+            ("  ./src/lib.rs:32:9:fn helper() {}", "./src/lib.rs:32:9"),
+            (
+                "./src/lib.rs:41:https://example.test/x",
+                "./src/lib.rs:41\nhttps://example.test/x",
+            ),
+            ("src/读取.rs:6:提示：完成", "src/读取.rs:6"),
+            ("src/log.ini:8:127.0.0.1", "src/log.ini:8\n127.0.0.1"),
+            (
+                "src/log.ini:8:127.0.0.1:8000",
+                "src/log.ini:8\n127.0.0.1:8000",
+            ),
+            (
+                "src/log.ini:8:3:127.0.0.1:80",
+                "src/log.ini:8:3\n127.0.0.1:80",
+            ),
+            (
+                "src/list.txt:9:4:16fd2706-8baf-433b-82eb-8c7fada847da",
+                "src/list.txt:9:4\n16fd2706-8baf-433b-82eb-8c7fada847da",
+            ),
+            (r"C:\src\mod.cpp:18:4:error: failed", r"C:\src\mod.cpp:18:4"),
+            (
+                "src/test.ts:14:./docs/ref.md#L1",
+                "src/test.ts:14\n./docs/ref.md#L1",
+            ),
+        ];
+        for (row, expected) in cases {
+            let mut picker = QuickSelect::new();
+            picker.scan(row);
+            assert_eq!(picker.copy_all().as_deref(), Some(expected), "{row}");
+            picker.filter("line:5-41 type:path");
+            assert_eq!(
+                picker.copy_all().as_deref(),
+                expected.lines().next(),
+                "{row}"
+            );
+        }
+    }
+
+    #[test]
+    fn grep_never_salvages_part_of_a_token_with_invisible_bytes() {
+        for row in [
+            "src/x.rs:7:5:\u{fffd}",
+            "src/x.rs:7:5:./other\0.txt",
+            "src/\u{202e}x.rs:7:./other",
+            "\0src/x.rs:7:./other",
+            "src/x.rs:7:\u{200b}hidden",
+        ] {
+            let mut picker = QuickSelect::new();
+            picker.scan(row);
+            assert_eq!(picker.copy_all(), None, "{row:?}");
+        }
+    }
+
+    #[test]
+    fn grep_locations_never_repair_malformed_coordinates_or_split_literal_names() {
+        for row in [
+            "src/x.rs:0:fn",
+            "src/x.rs:1:0:fn",
+            "src/x.rs:1:2:3",
+            "src/x.rs:1:2:3:fn",
+            "src/x.rs:+7:fn",
+            "src/x.rs:7:-3:fn",
+            "src/x.rs:7:4294967296:fn",
+            "src/x.rs:4294967296:fn",
+            "src/x.rs::7:fn",
+            "src/x.rs:7::name",
+            "https://example.test/src/x.rs:7:fn",
+            "https://example.test:7:fn",
+            "127.0.0.1:8080:fn",
+            "[::1]:8080:fn",
+            "example.test:8080:fn",
+            r"\\.\pipe\bad.cs:7:alert",
+            r"\\?\UNC\srv\share\bad.cs:7:alert",
+            "2026-12-26T14:07:22",
+            "src/a.rs?x=5:7:fn",
+            "other ./one.rs:5:value",
+            "'./one.rs:5:value'",
+            "「./one.rs:5:value」",
+            "[x](./one.rs:5:value)",
+        ] {
+            let mut picker = QuickSelect::new();
+            picker.scan(row);
+            picker.filter("line:1-4294967295");
+            assert_eq!(picker.copy_all(), None, "{row}");
+        }
+    }
 
     #[test]
     fn windows_diagnostics_keep_spaces_without_swallowing_neighbours() {

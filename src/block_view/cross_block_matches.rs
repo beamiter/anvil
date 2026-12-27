@@ -1,13 +1,54 @@
 //! Cross-block results are line based. Preserve the same match order when
 //! mapping a palette row back into a completed GTK document.
 
-use super::prepared_search::LinePattern;
+use super::prepared_search::{LinePattern, RepeatedLiteral};
 use std::ops::Range;
 
 const PREVIEW_CHARS: usize = 240;
 
+/// Resume at a logical line without walking every preceding row individually.
+/// A few million short rows can otherwise spend an entire idle slice in skip().
+pub(super) fn lines_from(text: &str, start_line: usize) -> impl Iterator<Item = (usize, &str)> {
+    let mut offset = 0;
+    if start_line != 0 {
+        let mut remaining = start_line;
+        // Count delimiters in bulk. Chunks may split CRLF or UTF-8, but the
+        // final string slice starts only after an LF or at the end of text.
+        for bytes in text.as_bytes().chunks(4096) {
+            let mut breaks = memchr::memchr_iter(b'\n', bytes);
+            let count = breaks.clone().count();
+            if count >= remaining {
+                offset += breaks.nth(remaining - 1).expect("counted line break") + 1;
+                break;
+            }
+            remaining -= count;
+            offset += bytes.len();
+        }
+    }
+    text[offset..]
+        .lines()
+        .enumerate()
+        .map(move |(index, line)| (start_line + index, line))
+}
+
 fn is_word_character(character: char) -> bool {
-    character == '_' || character.is_alphanumeric()
+    if character.is_ascii() {
+        regex_syntax::is_word_byte(character as u8)
+    } else {
+        // Match the wrapped expression's \w plus non-decimal numbers.
+        regex_syntax::is_word_character(character) || character.is_numeric()
+    }
+}
+
+fn is_whole_word(line: &str, range: &Range<usize>) -> bool {
+    !line[..range.start]
+        .chars()
+        .next_back()
+        .is_some_and(is_word_character)
+        && !line[range.end..]
+            .chars()
+            .next()
+            .is_some_and(is_word_character)
 }
 
 pub(super) fn line_matches<'a>(
@@ -17,39 +58,44 @@ pub(super) fn line_matches<'a>(
 ) -> impl Iterator<Item = Range<usize>> + 'a {
     let mut fast = expression.fast().find_iter(line);
     let mut ascii: Option<AsciiMatches<'_>> = None;
+    let mut unicode: Option<UnicodeMatches<'_>> = None;
     let mut numeric: Option<NumericMatches<'_>> = None;
     let mut last_end = None;
     std::iter::from_fn(move || loop {
+        if !whole_word {
+            return fast.next().map(|found| found.range());
+        }
         if let Some(matches) = &mut ascii {
+            return matches.next();
+        }
+        if let Some(matches) = &mut unicode {
             return matches.next();
         }
         if let Some(matches) = &mut numeric {
             return matches.next();
         }
         let range = fast.next()?.range();
-        if !whole_word
-            || !(line[..range.start]
-                .chars()
-                .next_back()
-                .is_some_and(is_word_character)
-                || line[range.end..]
-                    .chars()
-                    .next()
-                    .is_some_and(is_word_character))
-        {
-            // Let the regex engine skip rows with no hit. Once it finds
-            // a whole word, repeated literals on ASCII rows need neither
-            // Unicode folding nor the numeric-neighbour fallback.
-            if whole_word && last_end.is_none() {
-                if let Some((word, sensitive)) =
-                    expression.ascii_literal().filter(|_| line.is_ascii())
-                {
-                    ascii = Some(AsciiMatches {
-                        line: line.as_bytes(),
-                        word: word.as_bytes(),
-                        sensitive,
-                        next: range.end,
-                    });
+        if is_whole_word(line, &range) {
+            // Let the wrapped regex skip rows without a whole word. Only
+            // switch to a literal matcher after a hit with text remaining.
+            if last_end.is_none() && range.end < line.len() {
+                match expression.repeated_literal(line) {
+                    Some(RepeatedLiteral::Ascii { word, sensitive }) => {
+                        ascii = Some(AsciiMatches {
+                            line: line.as_bytes(),
+                            word,
+                            sensitive,
+                            next: range.end,
+                        });
+                    }
+                    Some(RepeatedLiteral::Unicode(regex)) => {
+                        unicode = Some(UnicodeMatches {
+                            regex,
+                            line,
+                            next: range.end,
+                        });
+                    }
+                    None => {}
                 }
             }
             last_end = Some(range.end);
@@ -69,6 +115,29 @@ pub(super) fn line_matches<'a>(
             });
         }
     })
+}
+
+struct UnicodeMatches<'a> {
+    regex: &'a regex::Regex,
+    line: &'a str,
+    next: usize,
+}
+
+impl Iterator for UnicodeMatches<'_> {
+    type Item = Range<usize>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let found = self.regex.find_at(self.line, self.next)?;
+            if is_whole_word(self.line, &found.range()) {
+                self.next = found.end();
+                return Some(found.range());
+            }
+            // A rejected path can contain another valid start. Advance by
+            // one matched scalar, whose byte length may differ from the query.
+            self.next = found.start() + found.as_str().chars().next()?.len_utf8();
+        }
+    }
 }
 
 struct AsciiMatches<'a> {
@@ -174,9 +243,16 @@ pub(super) fn line_hit(
     line: &str,
     whole_word: bool,
 ) -> Option<(String, usize)> {
-    let mut matches = line_matches(expression, line, whole_word);
-    let first = matches.next()?;
-    Some((snippet(line, first), 1 + matches.count()))
+    let (first, count) = if whole_word {
+        let mut matches = line_matches(expression, line, true);
+        (matches.next()?, 1 + matches.count())
+    } else {
+        // Only the first hit needs a start offset. Let regex count the
+        // remainder directly without recovering every match's full span.
+        let mut matches = expression.fast().find_iter(line);
+        (matches.next()?.range(), 1 + matches.count())
+    };
+    Some((snippet(line, first), count))
 }
 
 /// Keep the first match near the front of a long subtitle. Look behind the

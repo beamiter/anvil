@@ -21,8 +21,12 @@ fn exercise(entry: &(impl IsA<gtk::Editable> + IsA<gtk::Widget>)) {
     let observer = gate.clone();
     let independent = FindInput::default();
     independent.bind(&other);
-    let window = gtk::Window::builder().child(entry).build();
+    let fields = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    fields.append(entry);
+    fields.append(&other);
+    let window = gtk::Window::builder().child(&fields).build();
     window.present();
+    assert!(entry.grab_focus());
     assert!(text.is_mapped());
     assert!(!gate.composing());
     for candidate in ["zhong", "中文"] {
@@ -35,9 +39,74 @@ fn exercise(entry: &(impl IsA<gtk::Editable> + IsA<gtk::Widget>)) {
     assert!(!observer.composing());
     text.emit_by_name::<()>("preedit-changed", &[&"字"]);
     assert!(observer.composing());
+    // A dormant candidate in an unfocused field must not intercept Escape
+    // or navigation arriving at another control in the same toolbar.
+    assert!(other.grab_focus());
+    assert!(!observer.composing());
+    assert!(observer.resume_preedit());
+    assert!(text.is_focus() && observer.composing());
     entry.set_visible(false);
+    assert!(!observer.resume_preedit());
     assert!(!observer.composing());
     entry.set_visible(true);
+    assert!(entry.grab_focus());
     assert!(!observer.composing());
+
+    // Exercise the real GtkText IM context without sending desktop input.
+    // A preedit-changed signal alone cannot detect a stale pending commit.
+    use gtk::gdk::{Key, ModifierType};
+    let controllers = text.observe_controllers();
+    let im = (0..controllers.n_items())
+        .find_map(|index| {
+            controllers
+                .item(index)
+                .and_downcast::<gtk::EventControllerKey>()?
+                .im_context()
+        })
+        .expect("GtkText input context");
+    if let Some(multi) = im.downcast_ref::<gtk::IMMulticontext>() {
+        multi.set_context_id(Some("gtk-im-context-simple"));
+    }
+    let surface = window.surface().unwrap();
+    let display = surface.display();
+    let keyboard = display.default_seat().unwrap().keyboard().unwrap();
+    let input = |key, state| {
+        let code = display.map_keyval(key).unwrap()[0];
+        for press in [true, false] {
+            im.filter_key(
+                press,
+                &surface,
+                &keyboard,
+                0,
+                code.keycode(),
+                state,
+                code.group(),
+            );
+        }
+    };
+    let modifiers = ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK;
+    let compose = || {
+        for key in [Key::u, Key::_4, Key::e, Key::_2, Key::d] {
+            input(key, modifiers);
+        }
+        assert!(observer.composing());
+    };
+    compose();
+    input(Key::Escape, ModifierType::empty());
+    assert!(!observer.composing());
+    assert!(entry.text().is_empty());
+    compose();
+    input(Key::space, modifiers);
+    assert_eq!(entry.text(), "中");
+    assert!(!observer.composing());
+    compose();
+    entry.set_visible(false);
+    assert!(!observer.composing());
+    assert!(im.preedit_string().0.is_empty());
+    entry.set_visible(true);
+    entry.grab_focus();
+    entry.set_position(-1);
+    input(Key::a, ModifierType::empty());
+    assert_eq!(entry.text(), "中a");
     window.close();
 }

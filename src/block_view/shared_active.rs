@@ -121,10 +121,21 @@ impl Pty for Transport {
     }
 }
 
-// The pinned GTK pane supplies plain paging for direct inline tasks. A shell
-// can start agy later, so check the actual foreground at the page gesture.
+// Chat can clip a partial line at each edge of the embedded grid. Leave
+// one full line in common even when both edges are clipped.
 #[cfg(target_os = "linux")]
-fn install_agy_paging(widget: &gtk::Widget, terminal: &Rc<EmbeddedTerminal<Transport>>) {
+fn chat_page_rows(rows: u16, history: f64) -> Option<u16> {
+    (history >= 1.0).then_some(rows.saturating_sub(3).max(1))
+}
+
+// Check the foreground at the gesture, since a shell can launch an agent
+// after the pane has been created.
+#[cfg(target_os = "linux")]
+fn install_agent_paging(
+    widget: &gtk::Widget,
+    terminal: &Rc<EmbeddedTerminal<Transport>>,
+    chat: bool,
+) {
     use gtk::{gdk::Key, glib::Propagation, EventControllerKey, PropagationPhase};
     use jterm_core::process::{foreground_pgid_via_stat, read_proc_cmdline};
 
@@ -147,10 +158,7 @@ fn install_agy_paging(widget: &gtk::Widget, terminal: &Rc<EmbeddedTerminal<Trans
         if modifiers.intersects(gtk::accelerator_get_default_mod_mask())
             || !pane.screen().has_focus()
             || !terminal.inspect(|t| {
-                !t.alternate_screen_active()
-                    && !t.publication_held()
-                    && t.mouse_report_profile().is_none()
-                    && t.history_rows() != 0
+                !t.alternate_screen_active() && !t.publication_held() && t.history_rows() != 0
             })
         {
             return Propagation::Proceed;
@@ -158,6 +166,25 @@ fn install_agy_paging(widget: &gtk::Widget, terminal: &Rc<EmbeddedTerminal<Trans
         let Some(transport) = pane.pty() else {
             return Propagation::Proceed;
         };
+        if chat && transport.pty.foreground_is_codex() {
+            // This controller runs before the pane's input method. Defer
+            // while composing or until the scrollback rail is published.
+            if super::ime_gate::blocked() {
+                return Propagation::Proceed;
+            }
+            let rail = terminal.scrollback_adjustment();
+            let history = rail.upper() - rail.lower() - rail.page_size();
+            let Some(rows) = chat_page_rows(pane.grid_size().1, history) else {
+                return Propagation::Proceed;
+            };
+            pane.scroll(direction * i64::from(rows));
+            return Propagation::Stop;
+        }
+        // The pane already owns page keys for inline Codex even when the
+        // child requests mouse reports. Keep agy's pointer guard separate.
+        if terminal.inspect(|t| t.mouse_report_profile().is_some()) {
+            return Propagation::Proceed;
+        }
         let child = transport.pty.pid_i32();
         let Some(pid) = foreground_pgid_via_stat(child).filter(|pid| *pid > 1) else {
             return Propagation::Proceed;
@@ -206,7 +233,11 @@ impl SharedActiveTerminal {
             .set_history_row_limit(config.terminal_scrollback_lines as usize);
         terminal.enable_transcript_sources();
         #[cfg(target_os = "linux")]
-        install_agy_paging(&widget, &terminal);
+        install_agent_paging(
+            &widget,
+            &terminal,
+            config.terminal_mode == crate::config::TerminalMode::Chat,
+        );
         terminal
             .pane()
             .screen()
@@ -558,4 +589,16 @@ impl SubmissionSurface for SharedActiveTerminal {
 pub(super) fn directory_uri(bytes: &[u8]) -> Option<&str> {
     let payload = bytes.strip_prefix(b"\x1b]7;")?.strip_suffix(b"\x1b\\")?;
     std::str::from_utf8(payload).ok()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_paging_keeps_a_readable_row_between_clipped_edges() {
+        assert_eq!(chat_page_rows(26, 0.0), None);
+        assert_eq!(chat_page_rows(26, 100_000.0), Some(23));
+        assert_eq!(chat_page_rows(3, 1.0), Some(1));
+    }
 }
