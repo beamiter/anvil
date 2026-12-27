@@ -8,7 +8,17 @@ pane navigation. Their GTK ownership and dispatch code remain frontend-specific.
 Open **Search Blocks** (`Ctrl+Shift+G`) with an empty query to browse the retained
 history immediately. Filters are optional. Each eligible block contributes one
 representative row, in terminal order, up to the existing 500-result cap.
-`Failed`, `Slow`, `Bookmarked`, and `Background` compose before that cap.
+In Anvil, `Failed`, `Exit`, `Slow`, `Duration`, `Folder`, `Bookmarked` and
+`Background` all apply before that cap.
+
+Use `Alt+P` when unassigned to focus **Folder**. Enter part of the
+recorded working directory, including any spaces, then press `Enter`.
+Matching is literal and case sensitive. For example, `Beam Project` with
+**Exit** set to `101` and **Duration** set to `2s` finds each attempt in
+that project that ran for at least two seconds and returned 101.
+**Folder** skips background output and records without a directory. The
+**Folder filter** label stays visible even if the entry scrolls out of
+view. Clear the field or reset all filters with `Ctrl+Shift+U`.
 
 `All` prefers the command's first meaningful line. `Cmd` lists command rows.
 Neither needs to inspect a command's retained output to build that browse row;

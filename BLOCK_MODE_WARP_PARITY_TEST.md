@@ -132,9 +132,10 @@
 
 ### BM-07d 会话导出与 Markdown 复制
 
-- [ ] 从命令面板执行 `Export session as Markdown file`,toast 显示 `Session exported to …/anvil/exports/session-<时间戳>.md`。
-- [ ] 文件包含所有块的命令、输出、退出码,权限为 `0600`。
-- [ ] `Export session as JSON file` 同理生成 `.json`,内容为块数组。
+- [ ] 从命令面板执行 `Export session as Markdown file`，核对范围并准备预览。此时没有新文件，取消后也不写入。
+- [ ] 重新打开并准备预览，点击 `Save reviewed export` 后出现保存路径。核对文件只包含所选范围，内容与隐私设置一致，权限为 `0600`。
+- [ ] 执行 `Export session as JSON file`，选择 `Working directory`。按 `Alt+P` 输入 `Beam Project`，按 `Alt+E` 输入 `1,101`，按 `Alt+D` 输入 `2s`。准备预览后核对 `records` 中每次执行都满足三个条件，包含符合条件的重试。
+- [ ] 在 JSON 的 `export_metadata.selection` 中检查 `kind` 为 `working_directory`，没有目录查询文本。另一次选择 `Command summary only`，确认筛选元数据只含 `kind`，记录中没有目录、耗时和输出字段。
 - [ ] 同一秒内连续导出两次,第二个文件带 `-1` 后缀,互不覆盖。
 - [ ] 多选块后右键选择 `Copy Blocks as Markdown`,剪贴板为按终端顺序拼接的 Markdown,含 `**Exit Code:**` 元数据;单块时菜单项为 `Copy Block as Markdown`。
 
@@ -276,6 +277,9 @@ sh -c "printf 'pre-alt line\n'; less /etc/hostname"   # 进入后按 q 退出
 - [ ] `Ctrl+Shift+G` 搜索一个常见词：每行右侧显示 `exit:N · 时长 · …/目录`,
       失败行为红色；点 `Failed` 只剩失败块的命中,点 `Slow` 只剩慢块；
       按住 `Down` 走过 30 行,选中行始终可见,`Enter` 跳到你正在看的那一条。
+- [ ] 在名为 `Beam Project` 和 `beam Project` 的两个目录执行相同命令，确认卡片记录的目录正确。
+      按 `Ctrl+Shift+G`，按 `Alt+P` 输入 `Beam Project` 并回车。只显示前者，焦点回到搜索框。
+      缩窄窗口后重新打开搜索，仍能看到 `Folder filter` 提示。按 `Ctrl+Shift+U` 后提示消失，两条记录都能找到。
 - [ ] 在某个块的输出里拖选一段文字，然后在该块上右键：菜单第一项是
       `Copy Selection`,复制的正是那段文字；菜单弹出后原来的文本高亮消失,
       只剩卡片选中描边,此时按 `Ctrl+Shift+C` 复制的是整块(与屏幕一致)。

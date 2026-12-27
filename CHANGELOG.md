@@ -5,6 +5,13 @@ versioning for tagged releases while it remains experimental.
 
 ## Unreleased
 
+- Filter each retained run by working directory with **Folder** (`Alt+P`)
+  in cross-block search. In session export, choose **Working directory**
+  and optionally add exit codes and a duration range. The folder query
+  stays out of the report metadata.
+- Skip repeated history scans for bookmark diagnostics while search is
+  running or already has matches. Matching lines from the same command
+  share their directory text within each scan slice.
 - Copy full matching lines from cross-block search with `Alt+M`. The copy
   includes up to 500 displayed results and 64 KiB in total.
 - Press `Alt+L` in Quick Select to collect unique source positions across

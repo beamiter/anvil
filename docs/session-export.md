@@ -83,6 +83,31 @@ With **Command summary only**, the selection is
 status. To apply just one condition, switch to **Exit codes** or
 **Command duration**. Hidden fields have no effect.
 
+Choose **Working directory** to collect attempts from one project. Press
+`Alt+P` and enter part of the recorded path, such as `Beam Project`. This
+matches `/work/Beam Project/src` and skips `/work/beam Project/src`. Enter up
+to 512 characters on one line, including any literal spaces. Blank, overlong
+or unsafe text stops preparation. Quotes, `~`, wildcards and `..` are literal.
+Anvil only reads the recorded directory string, so the folder can be offline.
+
+Each foreground run must have a matching directory. Optionally enter exit
+codes with `Alt+E` and a duration with `Alt+D`. For example, `101` and `2s`
+keep runs in this folder that returned 101 after at least two seconds.
+Retries remain separate. Switching away and back keeps the folder fields
+separate from the other ranges. A new export starts with empty folder fields.
+
+The selection metadata never includes the text entered in **Folder**.
+With both optional fields set, the full report for this example records
+`{"kind":"working_directory","codes":[101],"min_ms":2000,"max_ms":null}`.
+Leaving an optional field empty omits its values. A command summary only
+records `{"kind":"working_directory"}` for the selection. Full Original
+reports keep each actual directory. Even redacted reports may include
+paths in commands or output. Check the preview before sharing.
+
+A directory selection scans at most 16 MiB of foreground directory text.
+This counts unmatched records and applies to summaries too. Exceeding the
+limit stops the entire export.
+
 You can also choose all completed records, comma-separated block IDs, or an
 inclusive range of authoritative command-start timestamps in Unix milliseconds.
 The ID field accepts up to 25,000 characters. Each timestamp accepts up to 20

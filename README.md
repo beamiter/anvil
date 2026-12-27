@@ -110,6 +110,12 @@ jwm-remote terminal serve --apps anvil --allow-lan
 回到搜索框。要导出所有返回 101 的记录，在会话导出中选 **Exit codes** 并输入
 `101`。后台输出和状态未知的命令都不会匹配。
 
+要查看同一条命令在某个项目中的运行记录，按 `Ctrl+Shift+G` 打开跨块搜索。
+按 `Alt+P` 或点击 **Folder**，直接输入 `Beam Project`，按 `Enter` 回到搜索框。留空搜索框
+可浏览该目录下的命令，也可输入 `cargo test` 查找命令和输出。每次执行都按当时
+记录的完整工作目录匹配，区分大小写和空格。无需加引号，最多 512 个字符。
+后台输出和没有目录的记录会被跳过。清空 **Folder** 可移除目录条件。
+
 要找出耗时较长的命令，按 `Ctrl+Shift+G` 打开跨块搜索，再按 `Alt+D` 进入
 **Duration**。输入 `2s` 查找至少两秒的命令，`500ms..2s` 匹配半秒到两秒，
 `..1.5s` 匹配不超过一秒半的命令。按 `Enter` 回到搜索框。可同时设置退出码和
@@ -122,6 +128,10 @@ jwm-remote terminal serve --apps anvil --allow-lan
 要导出运行至少两秒、退出码为 1 或 101 的每次尝试，选择
 **Exit codes and duration**，按 `Alt+E` 输入 `1,101`，再按 `Alt+D` 输入
 `2s`。两项都要填。摘要会保留每条命令的实际退出码，省略筛选条件的具体值。
+
+要按项目导出，选择 **Working directory**，按 `Alt+P` 填写目录片段。
+退出码和耗时均可选，所有条件必须在同一次执行中满足。目录查询文本不会写入导出
+元数据。完整原文报告会保留实际工作目录，命令或输出中也可能出现路径。
 
 按 `Ctrl+Shift+Space` 打开快速提取，输入 `目录：src 行号：8 列号：2-4`，
 可筛出 `src/lib.rs:8:2` 等带明确行列号的位置。按 `Enter` 复制原文，
@@ -690,7 +700,7 @@ after activation share the exact same options. `All / Cmd / Out` restricts the
 scan to all text, commands, or output, with `Ctrl+O` cycling the scope before
 the 500-hit cap is applied.
 
-**Failed**, **Exit**, **Slow**, **Duration**, **Bookmarked** and **Background** apply
+**Failed**, **Exit**, **Slow**, **Duration**, **Folder**, **Bookmarked** and **Background** apply
 before that cap. Type a code or a list such as `1,101,126-127` in **Exit**
 and press `Enter` to return to the query. This matches any listed status
 and excludes background output and unknown outcomes. Clear the field to
@@ -704,6 +714,14 @@ Press `Alt+D` to focus **Duration**. Use `2s` for at least two seconds,
 adds a one-second minimum even when a custom range is set. Duration
 filters skip background output and runs without reliable timing. Clear
 the field and turn off **Slow** to remove both constraints.
+
+Use **Folder** (`Alt+P` if unassigned) to find runs from one project.
+Enter `Beam Project` without quotes and press `Enter` to return to the
+query. Anvil checks the full working directory recorded for each run,
+even when a result shows a shorter path. Matching is literal and case
+sensitive, including spaces, regardless of the query toggles. No files
+are opened. A folder filter skips background output and runs without a
+directory. Clear the field to search all folders again.
 
 An empty text query immediately opens a metadata browser, with optional
 filters and one representative row for each eligible retained block that has
@@ -726,13 +744,13 @@ diagnostic instead of fake-stepping.
 
 Reopening restores the query as entered (up to 8 KiB), matching controls,
 scope and metadata filters. Anvil keeps them in memory for the lifetime of
-this pane. It clears an oversized query on close. Invalid **Exit** and **Duration**
-values stay visible until corrected or cleared.
+this pane. It clears an oversized query on close. Invalid **Exit**, **Duration**
+and **Folder** values stay visible until corrected or cleared.
 
 `Ctrl+U` clears only the query. **Reset** or `Ctrl+Shift+U` restores the
 query, matching controls, scope and all filters to defaults. Changing a
-toggle or scope returns focus to the query. You can edit **Exit** or
-**Duration** without losing focus as results update.
+toggle or scope returns focus to the query. You can edit **Exit**, **Duration**
+or **Folder** without losing focus as results update.
 While open, a 500 ms identity-and-bookmark-revision probe detects completed-block
 additions, same-length retention rotation, and bookmark changes, then refreshes
 through the existing debounce.
@@ -770,7 +788,7 @@ and result rows.
 Block Search 4.1 adds `Background` as a composable metadata condition backed by
 the completed record's real commandless-output identity in both Block and
 Unified modes. Background records have no command lifecycle, so they never
-match Failed, exact-exit, Slow, or duration-bound predicates even if defensive
+match Failed, Exit, Slow, Duration or Folder filters even if defensive
 legacy input carries contradictory fields; result rows likewise suppress those
 raw exit and duration values. Empty-query browsing lists retained commands
 without requiring a filter: `All` prefers the first meaningful command line,
@@ -871,9 +889,12 @@ listed status, even after a later retry. **Command duration** accepts the
 same runtime bounds as cross-block search. To require both, choose
 **Exit codes and duration**. Enter `1,101` with `Alt+E` and `2s` with
 `Alt+D` to collect runs that returned 1 or 101 after at least two seconds.
-Choose **Bookmarked blocks**
-to include the records starred in this pane when the dialog opened. They
-appear in session order. The menu also offers
+Choose **Working directory** to filter each attempt by its recorded
+folder. Add exit codes or a duration range as needed. The report omits
+the folder query from its metadata. A full Original report retains the
+actual directories.
+Choose **Bookmarked blocks** to include the records starred in this pane
+when the dialog opened. They appear in session order. The menu also offers
 all completed records, explicit IDs and time ranges. Choose **Command summary
 only** to keep commands and exit statuses without output, prompts, directory
 fields or timing. Command text itself can contain secrets. Review the preview
