@@ -59,6 +59,7 @@ mod font;
 mod font_groups;
 mod git_meta_ui;
 mod history_notice;
+mod immediate_button;
 mod task_announcements;
 use jterm_core::{child_env, command_history, notify, parser, pty_input, review_input};
 

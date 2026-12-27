@@ -90,17 +90,37 @@ fn scroll_to_change(output: &gtk::TextView, pending: &Rc<Cell<Option<i32>>>, sta
     });
 }
 
-fn copy_text(button: &gtk::Button, text: &str, announcement: &str) {
-    button.clipboard().set_text(text);
-    button.announce(announcement, gtk::AccessibleAnnouncementPriority::Medium);
-    if !button.has_css_class("dialog-copied-feedback") {
+#[derive(Default)]
+struct CopyFeedback {
+    active: gtk::glib::WeakRef<gtk::Button>,
+    timeout: Cell<Option<gtk::glib::SourceId>>,
+}
+
+impl CopyFeedback {
+    fn clear(&self) {
+        if let Some(timeout) = self.timeout.take() {
+            timeout.remove();
+        }
+        if let Some(button) = self.active.upgrade() {
+            button.remove_css_class("dialog-copied-feedback");
+            self.active.set(None);
+        }
+    }
+
+    fn copy(self: &Rc<Self>, button: &gtk::Button, text: &str, announcement: &str) {
+        self.clear();
+        button.clipboard().set_text(text);
+        button.announce(announcement, gtk::AccessibleAnnouncementPriority::Medium);
         button.add_css_class("dialog-copied-feedback");
-        let weak = button.downgrade();
-        gtk::glib::timeout_add_local_once(Duration::from_millis(1200), move || {
-            if let Some(button) = weak.upgrade() {
-                button.remove_css_class("dialog-copied-feedback");
+        self.active.set(Some(button));
+        let weak = Rc::downgrade(self);
+        let timeout = gtk::glib::timeout_add_local_once(Duration::from_millis(1200), move || {
+            if let Some(feedback) = weak.upgrade() {
+                feedback.timeout.take();
+                feedback.clear();
             }
         });
+        self.timeout.set(Some(timeout));
     }
 }
 
@@ -109,6 +129,7 @@ struct ChangeNavigation {
     previous: gtk::Button,
     next: gtk::Button,
     copy_change: gtk::Button,
+    feedback: Rc<CopyFeedback>,
 }
 
 impl ChangeNavigation {
@@ -119,8 +140,8 @@ impl ChangeNavigation {
         let header = adw::HeaderBar::new();
         let title = adw::WindowTitle::new(&dialog.title(), "");
         header.set_title_widget(Some(&title));
-        let previous = gtk::Button::from_icon_name("go-up-symbolic");
-        let next = gtk::Button::from_icon_name("go-down-symbolic");
+        let previous = crate::immediate_button::from_icon_name("go-up-symbolic");
+        let next = crate::immediate_button::from_icon_name("go-down-symbolic");
         for (button, hint) in [
             (&previous, "Previous change (Shift+F3)"),
             (&next, "Next change (F3)"),
@@ -132,7 +153,7 @@ impl ChangeNavigation {
         }
         toolbar.add_top_bar(&header);
 
-        let copy_change = gtk::Button::with_label("Copy change");
+        let copy_change = crate::immediate_button::with_label("Copy change");
         copy_change.set_sensitive(false);
         copy_change.set_tooltip_text(Some(
             "Copy the highlighted edits and any limit notices, without command or folder details (Alt+C)",
@@ -167,6 +188,7 @@ impl ChangeNavigation {
             previous,
             next,
             copy_change,
+            feedback: Rc::default(),
         }
     }
 
@@ -190,6 +212,7 @@ impl ChangeNavigation {
             let changes = changes.clone();
             let current = current.clone();
             let buffer = buffer.clone();
+            let feedback = self.feedback.clone();
             move |button| {
                 if !button.is_sensitive() || !button.is_mapped() {
                     return;
@@ -200,14 +223,18 @@ impl ChangeNavigation {
                     &buffer.iter_at_offset(range.end),
                     false,
                 );
-                copy_text(button, &format!("{notice}{text}"), "Change copied");
+                feedback.copy(button, &format!("{notice}{text}"), "Change copied");
             }
         });
         self.copy_change.set_sensitive(true);
         let pending = Rc::new(Cell::new(None));
+        let feedback = self.feedback.clone();
         let reveal = Rc::new(move |step: i32| {
             let index = (current.get() + step).rem_euclid(changes.len() as i32);
             let old = current.replace(index);
+            if old != index {
+                feedback.clear();
+            }
             let change = &changes[index as usize];
             for span in &changes[old as usize].highlights {
                 buffer.remove_tag(
@@ -450,7 +477,7 @@ pub(super) fn show<'a>(
     for property in ["spacing", "margin-top", "margin-bottom"] {
         compact.add_setter(&body, property, Some(&4i32.to_value()));
     }
-    let copy = gtk::Button::with_label("Copy displayed comparison");
+    let copy = crate::immediate_button::with_label("Copy displayed comparison");
     copy.set_sensitive(false);
     copy.set_tooltip_text(Some(
         "Copy the displayed report with both commands and folders",
@@ -504,8 +531,10 @@ pub(super) fn show<'a>(
     dialog.connect_closed({
         let copy = copy.clone();
         let change = navigation.copy_change.clone();
+        let feedback = navigation.feedback.clone();
         move |_| {
             closed.store(true, std::sync::atomic::Ordering::Release);
+            feedback.clear();
             copy.set_sensitive(false);
             change.set_sensitive(false);
         }
@@ -547,6 +576,7 @@ pub(super) fn show<'a>(
     let copy_output = output.downgrade();
     let copy_context = context.downgrade();
     let copy_status = status.downgrade();
+    let feedback = navigation.feedback.clone();
     copy.connect_clicked(move |button| {
         if !button.is_sensitive() || !button.is_mapped() {
             return;
@@ -563,7 +593,7 @@ pub(super) fn show<'a>(
                 status.text(),
                 buffer.text(&buffer.start_iter(), &buffer.end_iter(), false),
             );
-            copy_text(button, &report, "Comparison copied");
+            feedback.copy(button, &report, "Comparison copied");
         }
     });
     let weak_dialog = dialog.downgrade();
@@ -883,18 +913,31 @@ mod tests {
         assert!(copy_key(Mods::ALT_MASK));
         assert!(press(Mods::SHIFT_MASK));
         assert_eq!(clipboard(), "-old\n+new\n");
+        // Native keyboard and accessibility activation must also refer to
+        // the current change, even when F3 arrives before the next frame.
+        owner.clipboard().set_text("untouched");
+        assert!(gtk::prelude::WidgetExt::activate(&change));
+        assert!(press(Mods::empty()));
+        wait_for("native change activation finished", || {
+            !change.has_css_class("keyboard-activating")
+        });
+        let marker = "\\ No newline at end of compared text\n";
+        assert_eq!(clipboard(), format!("-gone\n{marker}+added\n{marker}"));
+        assert!(!change.has_css_class("dialog-copied-feedback"));
+        assert!(press(Mods::SHIFT_MASK));
         // A burst of keys can arrive before the new position is laid out.
         assert!(press(Mods::empty()));
         assert!(press(Mods::SHIFT_MASK));
         // The active stop changes synchronously even before scrolling settles.
         change.emit_clicked();
-        let marker = "\\ No newline at end of compared text\n";
         assert_eq!(clipboard(), format!("-gone\n{marker}+added\n{marker}"));
         visible(2, "-gone");
         visible(2, "+added");
         assert!(press(Mods::empty()));
         visible(1, "-old");
-        next.emit_clicked();
+        assert!(gtk::prelude::WidgetExt::activate(next));
+        assert!(copy_key(Mods::ALT_MASK));
+        assert_eq!(clipboard(), format!("-gone\n{marker}+added\n{marker}"));
         visible(2, "-gone");
         previous.emit_clicked();
         visible(1, "-old");
@@ -906,6 +949,20 @@ mod tests {
         let copied = clipboard();
         assert!(copied.starts_with("Before · Block #1") && copied.ends_with(&expected.text));
         assert!(!copied.contains("Change 1 of 2"));
+        // A delayed report copy must never overwrite a newer excerpt
+        // with the private command and folder headings.
+        change.emit_clicked();
+        assert!(!copy.has_css_class("dialog-copied-feedback"));
+        assert!(gtk::prelude::WidgetExt::activate(copy));
+        assert!(copy.has_css_class("dialog-copied-feedback"));
+        assert!(!change.has_css_class("dialog-copied-feedback"));
+        assert!(copy_key(Mods::ALT_MASK));
+        assert!(!copy.has_css_class("dialog-copied-feedback"));
+        assert!(change.has_css_class("dialog-copied-feedback"));
+        wait_for("copy feedback retired", || {
+            !change.has_css_class("dialog-copied-feedback")
+        });
+        assert_eq!(clipboard(), "-old\n+new\n");
         assert!(owner.text().is_empty());
         dialog.force_close();
         wait_for("comparison closed", || dialog.parent().is_none());
