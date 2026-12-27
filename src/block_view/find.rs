@@ -1010,11 +1010,11 @@ impl MatchedLine {
         self.fingerprint.is_some() || self.bytes.len() > MATCH_COPY_LIMIT
     }
 
-    fn resolve(
+    fn resolve<'a>(
         &self,
-        record: BackendRecordRef<'_>,
+        record: BackendRecordRef<'a>,
         hit: &CrossBlockHit,
-    ) -> Result<String, &'static str> {
+    ) -> Result<&'a str, &'static str> {
         if record.id() != hit.block_id {
             return Err(MATCH_CHANGED);
         }
@@ -1067,8 +1067,46 @@ impl MatchedLine {
         }) {
             return Err("Cannot copy a line containing unsafe control characters.");
         }
-        Ok(line.to_owned())
+        Ok(line)
     }
+}
+
+/// The rows contain previews. Budget the original UTF-8 bytes and separators
+/// before fetching any text, then resolve every row against one retained view.
+/// A failure in even the last row must leave the previous clipboard intact.
+fn matching_lines_text(
+    records: &super::BackendRecords<'_>,
+    hits: &[CrossBlockHit],
+) -> Result<String, &'static str> {
+    if hits.is_empty() {
+        return Err("No matching lines to copy.");
+    }
+    let mut bytes = hits.len() - 1;
+    for hit in hits {
+        let location = hit
+            .matched_line
+            .as_ref()
+            .ok_or("Type a query to copy a matching line.")?;
+        bytes = bytes.saturating_add(location.bytes.len());
+        if bytes > MATCH_COPY_LIMIT {
+            return Err(if hits.len() == 1 {
+                "Line is too long to copy (maximum 64 KiB)."
+            } else {
+                "Matching lines exceed 64 KiB. Narrow the search before copying."
+            });
+        }
+    }
+    let mut text = String::with_capacity(bytes);
+    for hit in hits {
+        let location = hit.matched_line.as_ref().ok_or(MATCH_CHANGED)?;
+        let record = records.get(location.record_index).ok_or(MATCH_CHANGED)?;
+        let line = location.resolve(record, hit)?;
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(line);
+    }
+    Ok(text)
 }
 
 /// One result row from the built-in cross-block substring/regex scan. Carries enough
@@ -3353,26 +3391,14 @@ impl TermView {
         &self,
         hit: &CrossBlockHit,
     ) -> Result<String, &'static str> {
-        let line = hit
-            .matched_line
-            .as_ref()
-            .ok_or("Type a query to copy a matching line.")?;
-        let records = self.render_backend.records();
-        let record = match &records {
-            super::BackendRecords::Blocks(records) => {
-                records.get(line.record_index).map(BackendRecordRef::Block)
-            }
-            super::BackendRecords::Metadata(store) => {
-                store
-                    .records
-                    .get(line.record_index)
-                    .map(|record| BackendRecordRef::Metadata {
-                        record,
-                        snapshot: store.snapshot(record.id),
-                    })
-            }
-        };
-        line.resolve(record.ok_or(MATCH_CHANGED)?, hit)
+        self.cross_block_match_lines(std::slice::from_ref(hit))
+    }
+
+    pub(crate) fn cross_block_match_lines(
+        &self,
+        hits: &[CrossBlockHit],
+    ) -> Result<String, &'static str> {
+        matching_lines_text(&self.render_backend.records(), hits)
     }
 
     /// Snapshot-view payload for one metadata record, `None` when the record
@@ -7164,9 +7190,15 @@ mod tests {
     }
 
     fn copy_hits(record: BackendRecordRef<'_>) -> Vec<super::CrossBlockHit> {
+        copy_hits_from([record])
+    }
+
+    fn copy_hits_from<'a>(
+        records: impl IntoIterator<Item = BackendRecordRef<'a>>,
+    ) -> Vec<super::CrossBlockHit> {
         let re = regex::Regex::new("needle").unwrap();
         let (hits, resume) = pattern_search_hits_with_budget(
-            [record],
+            records,
             PatternSearchQuery {
                 re: &re,
                 options: CrossBlockSearchOptions::default(),
@@ -7183,6 +7215,91 @@ mod tests {
         );
         assert!(resume.is_none());
         hits
+    }
+
+    #[test]
+    fn matching_lines_copy_each_row_once_and_keep_repeated_rows_in_result_order() {
+        use super::matching_lines_text;
+        use crate::block_view::{BackendRecords, UnifiedZoneStore};
+        let mut store = UnifiedZoneStore::new();
+        let full_line = format!("\t{}needle needle  ", "界".repeat(300));
+        store
+            .records
+            .push_back(metadata_record(8, "needle".into(), Some(0)));
+        store
+            .records
+            .push_back(metadata_record(2, "other".into(), Some(1)));
+        for (id, plain) in [
+            (8, format!("ignored\r\n{full_line}\r\nneedle\r\n")),
+            (2, "needle last".into()),
+        ] {
+            store.insert_snapshot(
+                id,
+                ZoneOutputSnapshot {
+                    plain,
+                    truncated: false,
+                },
+            );
+        }
+        let store = std::cell::RefCell::new(store);
+        let hits = {
+            let records = BackendRecords::Metadata(store.borrow());
+            let hits = copy_hits_from(records.iter());
+            assert_eq!(hits.len(), 4);
+            assert_ne!(hits[1].line_text, full_line);
+            assert_eq!(
+                matching_lines_text(&records, &hits).unwrap(),
+                format!("needle\n{full_line}\nneedle\nneedle last")
+            );
+            assert!(matching_lines_text(&records, &[]).is_err());
+            let mut browse = hits.clone();
+            browse[3].matched_line = None;
+            assert!(matching_lines_text(&records, &browse).is_err());
+            hits
+        };
+        // The first three matches are still available, but the full copy
+        // cannot quietly omit the evicted snapshot or reuse its preview.
+        store.borrow_mut().remove_snapshot(2);
+        let copy = |rows: &[super::CrossBlockHit]| {
+            matching_lines_text(&BackendRecords::Metadata(store.borrow()), rows)
+        };
+        assert!(copy(&hits[..3]).is_ok());
+        assert_eq!(copy(&hits), Err(super::MATCH_CHANGED));
+        store.borrow_mut().records.rotate_left(1);
+        assert_eq!(copy(&hits[..1]), Err(super::MATCH_CHANGED));
+    }
+
+    #[test]
+    fn matching_lines_count_utf8_and_separators_before_copying_and_never_cut_a_line() {
+        use super::{matching_lines_text, MATCH_COPY_LIMIT};
+        use crate::block_view::BackendRecords;
+        let prefix = "needle界\nneedle";
+        let at_limit = format!("{prefix}{}", "x".repeat(MATCH_COPY_LIMIT - prefix.len()));
+        for (output, valid) in [
+            (at_limit.clone(), true),
+            (at_limit + "x", false),
+            ("needle\nneedle\u{202e}unsafe".to_owned(), false),
+            ("needle\nneedle\0tail".to_owned(), false),
+        ] {
+            let block: BlockData = serde_json::from_value(serde_json::json!({
+                "id": 12, "cmd": "test", "prompt": "", "output": output,
+                "estimated_height": 20, "line_count": 2
+            }))
+            .unwrap();
+            let blocks = std::cell::RefCell::new(std::collections::VecDeque::from([block]));
+            let records = BackendRecords::Blocks(blocks.borrow());
+            let hits = copy_hits_from(records.iter());
+            assert_eq!(hits.len(), 2);
+            assert!(matching_lines_text(&records, &hits[..1]).is_ok());
+            let result = matching_lines_text(&records, &hits);
+            assert_eq!(result.is_ok(), valid);
+            if valid {
+                assert_eq!(result.unwrap(), output);
+            } else if output.len() > MATCH_COPY_LIMIT {
+                assert!(matching_lines_text(&records, &hits[1..]).is_ok());
+                assert!(result.unwrap_err().contains("64 KiB"));
+            }
+        }
     }
 
     #[test]

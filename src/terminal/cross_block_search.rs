@@ -155,6 +155,27 @@ fn is_match_copy_key(
         && ctrl_shift_only(state)
 }
 
+fn is_copy_matches_key(
+    key: gtk::gdk::Key,
+    state: gtk::gdk::ModifierType,
+    action: Option<crate::keybindings::Action>,
+) -> bool {
+    use gtk::gdk::{Key, ModifierType};
+    matches!(key, Key::m | Key::M)
+        && action.is_none()
+        && state - ModifierType::LOCK_MASK == ModifierType::ALT_MASK
+}
+
+fn copied_matches_status(count: usize) -> String {
+    match count {
+        1 => "Copied 1 displayed match.".to_string(),
+        CROSS_BLOCK_SEARCH_LIMIT => {
+            format!("Copied {count} displayed matches (display limit reached).")
+        }
+        _ => format!("Copied {count} displayed matches."),
+    }
+}
+
 fn is_selected_bookmark_key(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
     use gtk::gdk::Key;
     matches!(key, Key::b | Key::B) && ctrl_shift_only(state)
@@ -1001,7 +1022,6 @@ pub(super) fn toggle(
     matching_controls.append(&regex_toggle);
     matching_controls.append(&whole_word_toggle);
     matching_controls.append(&bookmarked_toggle);
-    matching_controls.append(&background_toggle);
     let copy_button = crate::immediate_button::with_label("Copy match");
     copy_button.set_sensitive(false);
     copy_button.set_focus_on_click(false);
@@ -1009,6 +1029,18 @@ pub(super) fn toggle(
         "Copy the full matching line, including text outside the preview (up to 64 KiB). Ctrl+Shift+C when assigned to Copy and no query text is selected.",
     ));
     matching_controls.append(&copy_button);
+    let copy_matches_button = crate::immediate_button::with_label("Copy matches");
+    copy_matches_button.set_sensitive(false);
+    copy_matches_button.set_focus_on_click(false);
+    let copy_matches_hint = format!(
+        "Copy full lines in displayed order, including repeats and text outside previews (Alt+M if unassigned). Up to {CROSS_BLOCK_SEARCH_LIMIT} matches, 64 KiB total. Text is not redacted."
+    );
+    copy_matches_button.set_tooltip_text(Some(&copy_matches_hint));
+    copy_matches_button.update_property(&[
+        gtk::accessible::Property::Description(&copy_matches_hint),
+        gtk::accessible::Property::KeyShortcuts("Alt+M"),
+    ]);
+    matching_controls.append(&copy_matches_button);
     let matching_controls_scroll = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Automatic)
         .vscrollbar_policy(gtk::PolicyType::Never)
@@ -1026,6 +1058,7 @@ pub(super) fn toggle(
     metadata_controls.append(&slow_toggle);
     metadata_controls.append(&duration_label);
     metadata_controls.append(&duration_entry);
+    metadata_controls.append(&background_toggle);
     let metadata_controls_scroll = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Automatic)
         .vscrollbar_policy(gtk::PolicyType::Never)
@@ -1083,13 +1116,12 @@ pub(super) fn toggle(
         let scan_incomplete = scan_incomplete.clone();
         let filter_entry = filter_entry.clone();
         let copy_button = copy_button.clone();
+        let copy_matches_button = copy_matches_button.clone();
         move |list: &gtk::ListBox| {
-            copy_button.set_sensitive(
-                list.selected_row().is_some()
-                    && !filter_entry.text().is_empty()
-                    && !scan_incomplete.get()
-                    && results_current(),
-            );
+            let ready =
+                !filter_entry.text().is_empty() && !scan_incomplete.get() && results_current();
+            copy_button.set_sensitive(ready && list.selected_row().is_some());
+            copy_matches_button.set_sensitive(ready && list.row_at_index(0).is_some());
         }
     };
     let bookmark_changed: BookmarkChangedCallback = Rc::new(RefCell::new(None));
@@ -1156,7 +1188,9 @@ pub(super) fn toggle(
             let current = view.cross_block_search_version();
             observed_version.set(current);
             let version = current.for_results(bookmarked_toggle.is_active());
-            result_lease.set(Some((generation, version)));
+            // Removing a selected row can synchronously update both copy
+            // actions while other rows still belong to the previous scan.
+            result_lease.set(None);
             let query = filter_entry.text().to_string();
             // The stale rows remain navigable during the refresh debounce.
             // Capture again when the rebuild actually executes so a key move
@@ -1231,9 +1265,11 @@ pub(super) fn toggle(
                         report.scan_incomplete,
                     );
                     *hits.borrow_mut() = results;
+                    result_lease.set(Some((generation, version)));
                     if let Some(index) = selected {
                         select_result(&list_box, &scrolled, index);
                     }
+                    update_copy(&list_box);
 
                     if let Some(initial_resume) = resume {
                         let scrolled = scrolled.clone();
@@ -1652,11 +1688,12 @@ pub(super) fn toggle(
     // current result lease again at activation, including while F5 leaves
     // the old rows visible. Never use the row's shortened display string.
     let closing = Rc::new(Cell::new(false));
-    copy_button.connect_clicked({
+    let copy_lines = {
         let dialog = dialog.downgrade();
         let closing = closing.clone();
         let view = Rc::downgrade(&view);
         let list_box = list_box.downgrade();
+        let filter_entry = filter_entry.downgrade();
         let find_input = find_input.clone();
         let exit_input = exit_input.clone();
         let duration_input = duration_input.clone();
@@ -1664,7 +1701,7 @@ pub(super) fn toggle(
         let scan_incomplete = scan_incomplete.clone();
         let hits = hits.clone();
         let status = status_label.clone();
-        move |button| {
+        move |button: &gtk::Button, all: bool| {
             if closing.get()
                 || !button.is_mapped()
                 || !button.is_sensitive()
@@ -1677,9 +1714,12 @@ pub(super) fn toggle(
             {
                 return;
             }
-            let Some(row) = list_box.upgrade().and_then(|list| list.selected_row()) else {
+            if filter_entry
+                .upgrade()
+                .is_none_or(|entry| entry.text().is_empty())
+            {
                 return;
-            };
+            }
             if scan_incomplete.get() || !results_current() {
                 set_announced_status(&status, "Wait for the search to finish before copying.");
                 return;
@@ -1687,22 +1727,44 @@ pub(super) fn toggle(
             let Some(view) = view.upgrade() else {
                 return;
             };
-            let result = {
+            // Drop the result borrow before touching the system clipboard.
+            // Its observers can edit the query and invalidate the list.
+            let (result, count) = {
                 let hits = hits.borrow();
-                let Some(hit) = hits.get(row.index() as usize) else {
+                if hits.is_empty() {
                     return;
+                }
+                let result = if all {
+                    view.cross_block_match_lines(&hits)
+                } else {
+                    let Some(row) = list_box.upgrade().and_then(|list| list.selected_row()) else {
+                        return;
+                    };
+                    let Some(hit) = hits.get(row.index() as usize) else {
+                        return;
+                    };
+                    view.cross_block_match_line(hit)
                 };
-                view.cross_block_match_line(hit)
+                (result, hits.len())
             };
             match result {
-                Ok(line) => {
-                    button.clipboard().set_text(&line);
-                    set_announced_status(&status, "Copied the full matching line.");
+                Ok(text) => {
+                    button.clipboard().set_text(&text);
+                    if all {
+                        set_announced_status(&status, &copied_matches_status(count));
+                    } else {
+                        set_announced_status(&status, "Copied the full matching line.");
+                    }
                 }
                 Err(message) => set_announced_status(&status, message),
             }
         }
+    };
+    copy_button.connect_clicked({
+        let copy_lines = copy_lines.clone();
+        move |button| copy_lines(button, false)
     });
+    copy_matches_button.connect_clicked(move |button| copy_lines(button, true));
 
     let jump = {
         let view = view.clone();
@@ -1844,6 +1906,12 @@ pub(super) fn toggle(
                 && state & gtk::accelerator_get_default_mod_mask() == ModifierType::ALT_MASK
             {
                 duration_entry.grab_focus();
+                return gtk::glib::Propagation::Stop;
+            }
+            if is_copy_matches_key(key, state, action) {
+                if copy_matches_button.is_sensitive() {
+                    copy_matches_button.emit_clicked();
+                }
                 return gtk::glib::Propagation::Stop;
             }
             let focus = filter_entry.root().and_then(|root| root.focus());
@@ -2385,17 +2453,22 @@ mod tests {
             .unwrap();
         wait("the full opening query", || query.text() == "xyz");
         query.set_text("echo");
-        let copy = find(dialog.upcast_ref(), &|widget| {
-            widget
-                .downcast_ref::<gtk::Button>()
-                .is_some_and(|button| button.label().as_deref() == Some("Copy match"))
-        })
-        .unwrap()
-        .downcast::<gtk::Button>()
-        .unwrap();
+        let action = |label: &str| {
+            find(dialog.upcast_ref(), &|widget| {
+                widget
+                    .downcast_ref::<gtk::Button>()
+                    .is_some_and(|button| button.label().as_deref() == Some(label))
+            })
+            .and_downcast::<gtk::Button>()
+            .unwrap()
+        };
+        let copy = action("Copy match");
+        let copy_matches = action("Copy matches");
         wait("a selected result after the scan completes", || {
             copy.is_mapped()
                 && copy.is_sensitive()
+                && copy_matches.is_mapped()
+                && copy_matches.is_sensitive()
                 && selected_result(dialog.upcast_ref()).is_some()
         });
         let clipboard = window.clipboard();
@@ -2430,6 +2503,7 @@ mod tests {
         clipboard.set_text("keep");
         query.emit_by_name::<()>("preedit-changed", &[&"zhong"]);
         assert!(WidgetExt::activate(&copy));
+        assert!(WidgetExt::activate(&copy_matches));
         assert_eq!(copied(), "keep");
         query.emit_by_name::<()>("preedit-changed", &[&""]);
         let refresh = find(dialog.upcast_ref(), &|widget| {
@@ -2442,17 +2516,67 @@ mod tests {
         .unwrap();
         assert!(WidgetExt::activate(&refresh));
         drop(refresh);
-        assert!(!copy.is_sensitive());
+        assert!(!copy.is_sensitive() && !copy_matches.is_sensitive());
         copy.emit_clicked(); // stale rows remain visible during this refresh
+        copy_matches.emit_clicked();
         assert_eq!(copied(), "keep");
         query.set_text("");
         wait("metadata browser", || {
             selected_result(dialog.upcast_ref()).is_some()
         });
-        assert!(!copy.is_sensitive());
+        assert!(!copy.is_sensitive() && !copy_matches.is_sensitive());
         copy.emit_clicked();
+        copy_matches.emit_clicked();
         assert_eq!(copied(), "keep");
+
+        // Both output lines are copied in result order. Alt+M leaves the
+        // query selection intact for native copy and subsequent editing.
+        query.set_text("MARKER");
+        wait("two matching outputs", || copy_matches.is_sensitive());
+        query.select_region(0, 3);
+        send("alt+m");
+        let both = "SAFE_NATIVE_EXPORT_MARKER\nSECOND_RECORD_MARKER";
+        wait("full displayed match list", || copied() == both);
+        assert!(query.is_focus());
+        assert_eq!(query.selection_bounds(), Some((0, 3)));
+        send("ctrl+shift+c");
+        wait("selected query after copying the list", || {
+            copied() == "MAR"
+        });
+
+        // A narrow sheet scrolls the toolbar to the focused action. It
+        // remains possible to copy the list with no single row selected.
+        window.set_default_size(400, 520);
+        let toolbar = copy_matches
+            .ancestor(gtk::ScrolledWindow::static_type())
+            .and_downcast::<gtk::ScrolledWindow>()
+            .unwrap();
+        wait("narrow match toolbar", || {
+            toolbar.width() > 0 && toolbar.width() <= 420
+        });
+        assert!(copy_matches.grab_focus());
+        wait("batch action visible", || {
+            copy_matches.compute_bounds(&toolbar).is_some_and(|bounds| {
+                bounds.x() >= -0.5 && bounds.x() + bounds.width() <= toolbar.width() as f32 + 0.5
+            })
+        });
+        drop(toolbar);
+        selected_result(dialog.upcast_ref())
+            .unwrap()
+            .parent()
+            .and_downcast::<gtk::ListBox>()
+            .unwrap()
+            .unselect_all();
+        assert!(!copy.is_sensitive() && copy_matches.is_sensitive());
+        assert!(WidgetExt::activate(&copy_matches));
+        assert_eq!(copied(), both);
+        assert!(query.grab_focus_without_selecting());
+        window.set_default_size(720, 520);
+
         query.set_text("SECOND_RECORD");
+        assert!(!copy_matches.is_sensitive());
+        copy_matches.emit_clicked();
+        assert_eq!(copied(), both);
         wait("output match", || copy.is_sensitive());
         assert!(WidgetExt::activate(&copy));
         query.set_text("echo"); // do not retarget a previous keyboard activation
@@ -2493,6 +2617,7 @@ mod tests {
         assert!(editor.is_focus());
         editor.emit_by_name::<()>("preedit-changed", &[&"zhong"]);
         copy.emit_clicked();
+        copy_matches.emit_clicked();
         assert_eq!(copied(), "SECOND_RECORD_MARKER");
         editor.emit_by_name::<()>("preedit-changed", &[&""]);
         exit.set_position(2);
@@ -2550,6 +2675,7 @@ mod tests {
         assert!(duration_text.is_focus());
         duration_text.emit_by_name::<()>("preedit-changed", &[&"zhong"]);
         copy.emit_clicked();
+        copy_matches.emit_clicked();
         assert_eq!(copied(), overlong);
         duration_text.emit_by_name::<()>("preedit-changed", &[&""]);
         duration.set_position(2);
@@ -2572,6 +2698,8 @@ mod tests {
         wait("invalid Duration after refresh", || {
             query.is_focus() && has_status(super::DURATION_FILTER_ERROR)
         });
+        assert!(!copy_matches.is_sensitive());
+        copy_matches.emit_clicked();
         copy.emit_clicked();
         assert_eq!(copied(), pasted);
         send("ctrl+shift+u");
@@ -2607,8 +2735,10 @@ mod tests {
         assert_eq!(memory.borrow().metadata.exit, "0,126-127");
         assert_eq!(memory.borrow().metadata.duration, "500ms..2s");
         copy.emit_clicked();
+        copy_matches.emit_clicked();
         assert_eq!(copied(), pasted);
         drop(copy);
+        drop(copy_matches);
         let early = open().downgrade();
         assert!(std::process::Command::new("xdotool")
             .args(["key", "--clearmodifiers", "Escape"])
@@ -2853,6 +2983,51 @@ mod tests {
             Mods::CONTROL_MASK,
             copy
         ));
+    }
+
+    #[test]
+    fn copy_matches_shortcut_leaves_other_bindings_and_modifiers_alone() {
+        use crate::keybindings::Action;
+        use relm4::gtk::gdk::{Key, ModifierType as Mods};
+        let alt = Mods::ALT_MASK;
+        assert!(super::is_copy_matches_key(Key::m, alt, None));
+        assert!(super::is_copy_matches_key(
+            Key::M,
+            alt | Mods::LOCK_MASK,
+            None
+        ));
+        for action in [
+            Action::Copy,
+            Action::CrossBlockSearch,
+            Action::ToggleCommandPalette,
+        ] {
+            assert!(!super::is_copy_matches_key(Key::m, alt, Some(action)));
+        }
+        for state in [
+            Mods::empty(),
+            Mods::CONTROL_MASK,
+            alt | Mods::SHIFT_MASK,
+            alt | Mods::CONTROL_MASK,
+            alt | Mods::SUPER_MASK,
+            alt | Mods::META_MASK,
+            alt | Mods::HYPER_MASK,
+        ] {
+            assert!(!super::is_copy_matches_key(Key::m, state, None));
+        }
+        assert!(!super::is_copy_matches_key(Key::d, alt, None));
+    }
+
+    #[test]
+    fn copy_matches_reports_the_display_limit() {
+        assert_eq!(super::copied_matches_status(1), "Copied 1 displayed match.");
+        assert_eq!(
+            super::copied_matches_status(2),
+            "Copied 2 displayed matches."
+        );
+        assert_eq!(
+            super::copied_matches_status(CROSS_BLOCK_SEARCH_LIMIT),
+            "Copied 500 displayed matches (display limit reached)."
+        );
     }
 
     #[test]

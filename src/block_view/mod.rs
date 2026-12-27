@@ -5207,6 +5207,19 @@ impl BackendRecords<'_> {
         }
     }
 
+    fn get(&self, index: usize) -> Option<BackendRecordRef<'_>> {
+        match self {
+            Self::Blocks(records) => records.get(index).map(BackendRecordRef::Block),
+            Self::Metadata(store) => {
+                let record = store.records.get(index)?;
+                Some(BackendRecordRef::Metadata {
+                    record,
+                    snapshot: store.snapshot(record.id),
+                })
+            }
+        }
+    }
+
     fn iter(&self) -> BackendRecordIter<'_> {
         match self {
             Self::Blocks(records) => BackendRecordIter::Blocks(records.iter()),
