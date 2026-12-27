@@ -727,6 +727,10 @@ pub struct BlockFilters {
     pub slow_only: bool,
     pub bookmarked_only: bool,
     pub background_only: bool,
+    /// Take the first matching line of each block before applying the result limit.
+    pub one_per_block: bool,
+    /// Visit the most recent block first, preserving line order within each block.
+    pub newest_first: bool,
     pub slow_threshold_ms: u64,
     pub use_regex: bool,
 }

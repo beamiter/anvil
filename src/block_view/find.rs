@@ -1355,9 +1355,43 @@ fn metadata_filter_hit(
     })
 }
 
+/// A cursor counts records in scan order. Copying a line needs its original
+/// index in the retained deque. Keep these two positions separate when
+/// reversing the walk, and seek once instead of replaying earlier slices.
+trait SearchRecords<'a> {
+    fn scan_from(
+        self,
+        newest_first: bool,
+        start: usize,
+    ) -> impl Iterator<Item = (usize, usize, BackendRecordRef<'a>)>;
+}
+
+impl<'a, R> SearchRecords<'a> for R
+where
+    R: IntoIterator<Item = BackendRecordRef<'a>, IntoIter: DoubleEndedIterator + ExactSizeIterator>,
+{
+    fn scan_from(
+        self,
+        newest_first: bool,
+        start: usize,
+    ) -> impl Iterator<Item = (usize, usize, BackendRecordRef<'a>)> {
+        let mut records = self.into_iter().enumerate();
+        let mut skip = start;
+        (start..records.len()).map_while(move |offset| {
+            let n = std::mem::take(&mut skip);
+            let (index, record) = if newest_first {
+                records.nth_back(n)
+            } else {
+                records.nth(n)
+            }?;
+            Some((offset, index, record))
+        })
+    }
+}
+
 #[cfg(test)]
 fn metadata_filter_hits<'a>(
-    records: impl IntoIterator<Item = BackendRecordRef<'a>>,
+    records: impl SearchRecords<'a>,
     scope: CrossBlockSearchScope,
     max_hits: usize,
     filters: &BlockFilters,
@@ -1367,7 +1401,7 @@ fn metadata_filter_hits<'a>(
 
 #[cfg(test)]
 fn metadata_filter_hits_with_bookmarks<'a>(
-    records: impl IntoIterator<Item = BackendRecordRef<'a>>,
+    records: impl SearchRecords<'a>,
     scope: CrossBlockSearchScope,
     max_hits: usize,
     filters: &BlockFilters,
@@ -1397,7 +1431,7 @@ fn metadata_filter_hits_with_bookmarks<'a>(
 }
 
 fn metadata_filter_hits_with_budget<'a>(
-    records: impl IntoIterator<Item = BackendRecordRef<'a>>,
+    records: impl SearchRecords<'a>,
     scope: CrossBlockSearchScope,
     max_hits: usize,
     filters: &BlockFilters,
@@ -1407,7 +1441,7 @@ fn metadata_filter_hits_with_budget<'a>(
 ) -> (Vec<CrossBlockHit>, Option<CrossBlockSearchCursor>) {
     let start_index = resume.map_or(0, |cursor| cursor.record_index);
     let mut hits = Vec::new();
-    for (index, record) in records.into_iter().enumerate().skip(start_index) {
+    for (index, _, record) in records.scan_from(filters.newest_first, start_index) {
         if hits.len() >= max_hits {
             break;
         }
@@ -1488,7 +1522,7 @@ struct PatternSearchQuery<'a> {
 /// Returns new hits for this slice plus an optional cursor when the shared
 /// byte/time budget stopped the walk early.
 fn pattern_search_hits_with_budget<'a>(
-    records: impl IntoIterator<Item = BackendRecordRef<'a>>,
+    records: impl SearchRecords<'a>,
     query: PatternSearchQuery<'_>,
     scan_budget: &mut FindScanBudget,
     resume: Option<&CrossBlockSearchCursor>,
@@ -1505,7 +1539,9 @@ fn pattern_search_hits_with_budget<'a>(
     let mut mid = resume.and_then(|cursor| cursor.mid.clone());
     let mut hits: Vec<CrossBlockHit> = Vec::new();
 
-    for (index, record) in records.into_iter().enumerate().skip(start_index) {
+    'records: for (index, physical_index, record) in
+        records.scan_from(filters.newest_first, start_index)
+    {
         if hits.len() >= max_hits {
             break;
         }
@@ -1552,41 +1588,34 @@ fn pattern_search_hits_with_budget<'a>(
         }
 
         let command = record.command();
-        let cmd_preview = command_preview(command);
+        let first_hit = hits.len();
         let exit_code = record.exit_code();
         let duration_ms = record.duration_ms();
         // Share the full path between matches on both surfaces. Records
         // without a matching line never need to allocate a path.
         let cwd = std::cell::LazyCell::new(|| record.cwd().map(std::sync::Arc::<str>::from));
-        let (skip_command, start_line, mut occurrence) = match resume_mid {
-            Some(CrossBlockSearchMidRecord {
-                on_output: true,
-                next_line,
-                occurrence,
-            }) => (true, next_line, occurrence),
-            Some(CrossBlockSearchMidRecord {
-                on_output: false,
-                next_line,
-                occurrence,
-            }) => (false, next_line, occurrence),
-            None => (false, 0, 0usize),
-        };
-
-        // Cmd surface — usually 1 line, but multiline commands exist.
-        // `occurrence` counts matches, not matching lines, because that is
-        // the unit VTE's search cursor advances by.
-        if !skip_command && scope.includes_command() {
-            for (ln_idx, line) in super::cross_block_matches::lines_from(command, start_line) {
-                if hits.len() >= max_hits {
-                    return (hits, None);
-                }
+        // Search the command before the output, even when visiting records
+        // newest first. A resume within the output must skip the command.
+        let resume_output = resume_mid.as_ref().is_some_and(|m| m.on_output);
+        for is_output in [false, true] {
+            let surface = match is_output {
+                false if scope.includes_command() && !resume_output => command,
+                true if scope.includes_output() => record.output().unwrap_or(""),
+                _ => continue,
+            };
+            // The jump cursor counts matches separately on each surface.
+            let (start_line, mut occurrence) = resume_mid
+                .as_ref()
+                .filter(|m| m.on_output == is_output)
+                .map_or((0, 0), |m| (m.next_line, m.occurrence));
+            for (ln_idx, line) in super::cross_block_matches::lines_from(surface, start_line) {
                 if !must_advance && scan_budget.exhausted() {
                     return (
                         hits,
                         Some(CrossBlockSearchCursor {
                             record_index: index,
                             mid: Some(CrossBlockSearchMidRecord {
-                                on_output: false,
+                                on_output: is_output,
                                 next_line: ln_idx,
                                 occurrence,
                             }),
@@ -1595,68 +1624,45 @@ fn pattern_search_hits_with_budget<'a>(
                 }
                 must_advance = false;
                 scan_budget.consume_bytes(line.len());
-                if let Some((line_text, matches)) =
+                let hit = if filters.one_per_block {
+                    // No later row in this record needs a match count. Avoid
+                    // enumerating thousands of matches on a single long line.
+                    super::cross_block_matches::line_matches(re, line, options.whole_word)
+                        .next()
+                        .map(|first| (super::cross_block_matches::snippet(line, first), 1))
+                } else {
                     super::cross_block_matches::line_hit(re, line, options.whole_word)
-                {
-                    hits.push(CrossBlockHit {
-                        block_id: record.id(),
-                        is_output: false,
-                        line_no: ln_idx + 1,
-                        matched_line: Some(MatchedLine::new(index, command, line, &line_text)),
-                        line_text,
-                        cmd_preview: cmd_preview.clone(),
-                        exit_code,
-                        duration_ms,
-                        cwd: (*cwd).clone(),
-                        occurrence,
-                    });
-                    occurrence = occurrence.saturating_add(matches);
-                }
-            }
-        }
-
-        if hits.len() >= max_hits {
-            break;
-        }
-
-        if scope.includes_output() {
-            let output_start = if skip_command { start_line } else { 0 };
-            let mut occurrence = if skip_command { occurrence } else { 0usize };
-            let output = record.output().unwrap_or("");
-            for (ln_idx, line) in super::cross_block_matches::lines_from(output, output_start) {
-                if hits.len() >= max_hits {
-                    return (hits, None);
-                }
-                if !must_advance && scan_budget.exhausted() {
-                    return (
-                        hits,
-                        Some(CrossBlockSearchCursor {
-                            record_index: index,
-                            mid: Some(CrossBlockSearchMidRecord {
-                                on_output: true,
-                                next_line: ln_idx,
-                                occurrence,
-                            }),
-                        }),
+                };
+                if let Some((line_text, matches)) = hit {
+                    // Only matching records need a title. Reuse the first
+                    // row's preview instead of keeping a second copy here.
+                    let cmd_preview = hits.get(first_hit).map_or_else(
+                        || command_preview(command),
+                        |first| first.cmd_preview.clone(),
                     );
-                }
-                must_advance = false;
-                scan_budget.consume_bytes(line.len());
-                if let Some((line_text, matches)) =
-                    super::cross_block_matches::line_hit(re, line, options.whole_word)
-                {
                     hits.push(CrossBlockHit {
                         block_id: record.id(),
-                        is_output: true,
+                        is_output,
                         line_no: ln_idx + 1,
-                        matched_line: Some(MatchedLine::new(index, output, line, &line_text)),
+                        matched_line: Some(MatchedLine::new(
+                            physical_index,
+                            surface,
+                            line,
+                            &line_text,
+                        )),
                         line_text,
-                        cmd_preview: cmd_preview.clone(),
+                        cmd_preview,
                         exit_code,
                         duration_ms,
                         cwd: (*cwd).clone(),
                         occurrence,
                     });
+                    if hits.len() == max_hits {
+                        return (hits, None);
+                    }
+                    if filters.one_per_block {
+                        continue 'records;
+                    }
                     occurrence = occurrence.saturating_add(matches);
                 }
             }
@@ -1667,7 +1673,7 @@ fn pattern_search_hits_with_budget<'a>(
 
 #[cfg(test)]
 fn matching_record_ids<'a>(
-    records: impl IntoIterator<Item = super::BackendRecordRef<'a>>,
+    records: impl SearchRecords<'a>,
     query: &str,
     filters: &BlockFilters,
 ) -> Vec<u64> {
@@ -1675,7 +1681,7 @@ fn matching_record_ids<'a>(
 }
 
 fn matching_record_ids_with_bookmarks<'a>(
-    records: impl IntoIterator<Item = super::BackendRecordRef<'a>>,
+    records: impl SearchRecords<'a>,
     query: &str,
     filters: &BlockFilters,
     bookmarks: &HashSet<u64>,
@@ -1692,8 +1698,8 @@ fn matching_record_ids_with_bookmarks<'a>(
     };
 
     records
-        .into_iter()
-        .filter_map(|record| {
+        .scan_from(filters.newest_first, 0)
+        .filter_map(|(_, _, record)| {
             if !record_matches_filters_with_bookmarks(record, filters, bookmarks) {
                 return None;
             }
@@ -3147,9 +3153,9 @@ impl TermView {
     /// and command text. Caller passes a literal substring (case-insensitive)
     /// when `is_regex == false`, else a regex.
     ///
-    /// Returns at most `max_hits` hits in block-list order; each hit carries
-    /// enough context (line number + the raw line + cmd preview) to drive a
-    /// palette UI that lets the user pick one and jump to it.
+    /// Return up to `max_hits` matching lines in the requested block order.
+    /// Within a block, command lines precede output lines. With
+    /// `one_per_block`, only the first match counts toward the limit.
     ///
     /// An empty pattern browses one representative row per eligible retained
     /// record, with optional metadata filters. Queries above 8 KiB and regexes
@@ -3636,6 +3642,178 @@ pub(super) fn invalidate_find_state(
         active_vte,
     );
     find_state.borrow_mut().invalidated = active;
+}
+
+#[cfg(test)]
+mod scan_order_tests {
+    use super::*;
+    use crate::block_view::{BackendRecords, BlockData};
+    use std::{cell::RefCell, collections::VecDeque, time::Duration};
+
+    fn block(id: u64, cmd: &str, output: &str) -> BlockData {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "cmd": cmd, "prompt": "", "output": output,
+            "estimated_height": 20, "line_count": 1, "exit_code": 1
+        }))
+        .unwrap()
+    }
+
+    fn budget(remaining_bytes: usize) -> FindScanBudget {
+        FindScanBudget {
+            remaining_bytes,
+            time_limit: Duration::MAX,
+            ..FindScanBudget::for_cross_block()
+        }
+    }
+
+    fn scan(
+        records: &BackendRecords<'_>,
+        scope: CrossBlockSearchScope,
+        filters: &BlockFilters,
+        bytes: usize,
+        resume: Option<&CrossBlockSearchCursor>,
+    ) -> (Vec<CrossBlockHit>, Option<CrossBlockSearchCursor>) {
+        pattern_search_hits_with_budget(
+            records.iter(),
+            PatternSearchQuery {
+                re: &regex::Regex::new("needle").unwrap(),
+                options: CrossBlockSearchOptions::default(),
+                scope,
+                max_hits: 500,
+                filters,
+                bookmarks: &HashSet::new(),
+            },
+            &mut budget(bytes),
+            resume,
+        )
+    }
+
+    #[test]
+    fn first_hit_per_block_skips_noise_before_the_row_and_byte_limits() {
+        use CrossBlockSearchScope::{All, Command, Output};
+        let noise = "needle noise\n".repeat(600);
+        let blocks = RefCell::new(VecDeque::from([
+            block(30, "needle cmd\nneedle again", &noise),
+            block(2, "build", "ignored\nneedle tail"),
+        ]));
+        let records = BackendRecords::Blocks(blocks.borrow());
+        let (all, end) = scan(
+            &records,
+            All,
+            &BlockFilters::default(),
+            noise.len() + 64,
+            None,
+        );
+        assert!(end.is_none());
+        assert_eq!(all.len(), 500);
+        assert!(all.iter().all(|hit| hit.block_id == 30));
+
+        let filters = BlockFilters {
+            one_per_block: true,
+            ..Default::default()
+        };
+        for (scope, expected) in [
+            (All, "needle cmd\nneedle tail"),
+            (Command, "needle cmd"),
+            (Output, "needle noise\nneedle tail"),
+        ] {
+            let (hits, end) = scan(&records, scope, &filters, 64, None);
+            assert!(end.is_none());
+            assert_eq!(matching_lines_text(&records, &hits).unwrap(), expected);
+            assert!(hits.iter().all(|hit| hit.occurrence == 0));
+        }
+    }
+
+    #[test]
+    fn reverse_resume_tracks_scan_offsets_and_copies_from_physical_indices() {
+        let blocks = RefCell::new(VecDeque::from([
+            block(41, "needle old", ""),
+            block(7, "build", "ignored\nneedle 界 needle\r\nneedle again"),
+        ]));
+        let records = BackendRecords::Blocks(blocks.borrow());
+        for one_per_block in [false, true] {
+            let filters = BlockFilters {
+                newest_first: true,
+                one_per_block,
+                ..Default::default()
+            };
+            let run = |bytes, cursor| {
+                scan(
+                    &records,
+                    CrossBlockSearchScope::All,
+                    &filters,
+                    bytes,
+                    cursor,
+                )
+            };
+            let (none, cursor) = run("buildignored".len(), None);
+            assert!(none.is_empty());
+            let cursor = cursor.unwrap();
+            assert_eq!(cursor.record_index, 0);
+            assert!(cursor.mid.as_ref().unwrap().on_output);
+            let (mut hits, next) = run("needle 界 needle".len(), Some(&cursor));
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].line_no, 2);
+            assert_eq!(hits[0].matched_line.as_ref().unwrap().record_index, 1);
+            let next = next.unwrap();
+            assert_eq!(next.record_index, usize::from(one_per_block));
+            assert_eq!(next.mid.is_none(), one_per_block);
+            let (tail, end) = run(128, Some(&next));
+            assert!(end.is_none());
+            hits.extend(tail);
+            let expected = if one_per_block {
+                "needle 界 needle\nneedle old"
+            } else {
+                assert_eq!(hits[1].occurrence, 2);
+                "needle 界 needle\nneedle again\nneedle old"
+            };
+            assert_eq!(matching_lines_text(&records, &hits).unwrap(), expected);
+            assert_eq!(hits, run(512, None).0);
+        }
+    }
+
+    #[test]
+    fn reverse_browse_and_id_search_agree_after_filtering_and_resume() {
+        let blocks = RefCell::new(VecDeque::from([
+            block(41, "needle old", ""),
+            block(13, "needle excluded", ""),
+            block(7, "needle new", ""),
+        ]));
+        let records = BackendRecords::Blocks(blocks.borrow());
+        let filters = BlockFilters {
+            newest_first: true,
+            one_per_block: true,
+            bookmarked_only: true,
+            ..Default::default()
+        };
+        let bookmarks = HashSet::from([41, 7]);
+        for text in ["", "needle"] {
+            assert_eq!(
+                matching_record_ids_with_bookmarks(records.iter(), text, &filters, &bookmarks),
+                [7, 41]
+            );
+        }
+        let browse = |bytes, cursor| {
+            metadata_filter_hits_with_budget(
+                records.iter(),
+                CrossBlockSearchScope::All,
+                500,
+                &filters,
+                &bookmarks,
+                &mut budget(bytes),
+                cursor,
+            )
+        };
+        let (first, cursor) = browse("needle new".len(), None);
+        assert_eq!(first[0].block_id, 7);
+        let cursor = cursor.unwrap();
+        assert_eq!(cursor.record_index, 1);
+        let (tail, end) = browse(128, Some(&cursor));
+        assert!(end.is_none());
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].block_id, 41);
+        assert!(tail[0].matched_line.is_none());
+    }
 }
 
 #[cfg(test)]
@@ -7295,9 +7473,7 @@ mod tests {
         copy_hits_from([record])
     }
 
-    fn copy_hits_from<'a>(
-        records: impl IntoIterator<Item = BackendRecordRef<'a>>,
-    ) -> Vec<super::CrossBlockHit> {
+    fn copy_hits_from<'a>(records: impl super::SearchRecords<'a>) -> Vec<super::CrossBlockHit> {
         let re = regex::Regex::new("needle").unwrap();
         let (hits, resume) = pattern_search_hits_with_budget(
             records,
@@ -7918,41 +8094,46 @@ mod tests {
         assert!(records.iter().nth(usize::MAX).is_none());
 
         let regex = regex::Regex::new("needle").unwrap();
-        let filters = BlockFilters {
-            bookmarked_only: true,
-            ..Default::default()
-        };
-        let bookmarks = HashSet::from([12]);
-        let run = |resume, remaining_bytes| {
-            pattern_search_hits_with_budget(
-                records.iter(),
-                PatternSearchQuery {
-                    re: &regex,
-                    options: CrossBlockSearchOptions::default(),
-                    scope: CrossBlockSearchScope::Output,
-                    max_hits: 1,
-                    filters: &filters,
-                    bookmarks: &bookmarks,
-                },
-                &mut FindScanBudget {
-                    remaining_bytes,
-                    time_limit: Duration::MAX,
-                    ..FindScanBudget::for_cross_block()
-                },
-                resume,
-            )
-        };
-        let (first, cursor) = run(None, 6 * "build".len());
-        assert!(first.is_empty());
-        assert_eq!(cursor.as_ref().unwrap().record_index, 6);
-        let (hits, end) = run(cursor.as_ref(), 64);
-        assert!(end.is_none());
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].block_id, 12);
-        assert_eq!(
-            super::matching_lines_text(&records, &hits).unwrap(),
-            "needle"
-        );
+        assert!(records.iter().nth_back(usize::MAX).is_none());
+        for (newest_first, skip) in [(false, 6), (true, 1)] {
+            let filters = BlockFilters {
+                newest_first,
+                bookmarked_only: true,
+                ..Default::default()
+            };
+            let bookmarks = HashSet::from([12]);
+            let run = |resume, remaining_bytes| {
+                pattern_search_hits_with_budget(
+                    records.iter(),
+                    PatternSearchQuery {
+                        re: &regex,
+                        options: CrossBlockSearchOptions::default(),
+                        scope: CrossBlockSearchScope::Output,
+                        max_hits: 1,
+                        filters: &filters,
+                        bookmarks: &bookmarks,
+                    },
+                    &mut FindScanBudget {
+                        remaining_bytes,
+                        time_limit: Duration::MAX,
+                        ..FindScanBudget::for_cross_block()
+                    },
+                    resume,
+                )
+            };
+            let (first, cursor) = run(None, skip * "build".len());
+            assert!(first.is_empty());
+            assert_eq!(cursor.as_ref().unwrap().record_index, skip);
+            let (hits, end) = run(cursor.as_ref(), 64);
+            assert!(end.is_none());
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].block_id, 12);
+            assert_eq!(hits[0].matched_line.as_ref().unwrap().record_index, 6);
+            assert_eq!(
+                super::matching_lines_text(&records, &hits).unwrap(),
+                "needle"
+            );
+        }
     }
 
     #[test]
