@@ -178,6 +178,73 @@ class LiveReload:
         return False
 
 
+class PageFind:
+    """Keep the search inside WebKit. Never send the query to a page script."""
+
+    LIMIT = 1000
+
+    def __init__(self, controller, options, report):
+        self.controller = controller
+        self.options = options
+        self.report = report
+        self.query = None
+        self.counting = False
+        controller.connect("found-text", self.found)
+        controller.connect("failed-to-find-text", self.found)
+        controller.connect("counted-matches", self.counted)
+
+    def clear(self):
+        if self.query is not None:
+            self.query = None
+            self.controller.search_finish()
+            self.report("")
+
+    def search(self, text, match_case, step=0, count_only=False):
+        if not text:
+            self.clear()
+            return
+        if self.query == (text, match_case):
+            if not step:
+                return  # A delayed SearchEntry update after an explicit Enter.
+            if not self.counting:
+                if step < 0:
+                    self.controller.search_previous()
+                else:
+                    self.controller.search_next()
+                return
+        self.clear()
+        self.query = text, match_case
+        self.counting = count_only
+        flags = self.options.WRAP_AROUND
+        if not match_case:
+            flags |= self.options.CASE_INSENSITIVE
+        self.report("Searching…")
+        if count_only:
+            # Starting a new search would scroll to the first match, overriding
+            # the reading position restored after a save.
+            self.controller.count_matches(text, flags, self.LIMIT)
+        else:
+            if step < 0:
+                flags |= self.options.BACKWARDS
+            self.controller.search(text, flags, self.LIMIT)
+
+    def found(self, _controller, count=0):
+        if self.query is not None and not self.counting:
+            self.show_count(count)
+
+    def counted(self, _controller, count):
+        if self.query is not None and self.counting:
+            self.show_count(count)
+
+    def show_count(self, count):
+        if count > self.LIMIT:  # WebKit returns G_MAXUINT on overflow.
+            self.report(f"{self.LIMIT}+ matches")
+        elif count == 0:
+            self.report("No matches")
+        else:
+            self.report("1 match" if count == 1 else f"{count} matches")
+
+
 def browser(path):
     # Some desktops associate text/html with an editor. Ask for the default
     # web browser explicitly and pass the original file as one encoded URI.
@@ -223,7 +290,11 @@ def preview(path):
         settings.set_enable_webrtc(False)
     settings.set_allow_file_access_from_file_urls(False)
     settings.set_allow_universal_access_from_file_urls(False)
-    window.add(view)
+    content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+    window.add(content)
+    search_bar = Gtk.SearchBar(show_close_button=True)
+    content.pack_start(search_bar, False, False, 0)
+    content.pack_start(view, True, True, 0)
     revision = 0
     saved = None
 
@@ -318,6 +389,65 @@ def preview(path):
     toggle.connect("toggled", toggle_live)
     toggle.set_active(True)
     header.pack_start(toggle)
+
+    search_tools = Gtk.Box(spacing=6)
+    search_bar.add(search_tools)
+    query = Gtk.SearchEntry(placeholder_text="Find in page…", max_length=256)
+    search_bar.connect_entry(query)
+    search_tools.pack_start(query, True, True, 0)
+    match_case = Gtk.ToggleButton(label="Aa")
+    match_case.set_tooltip_text("Match case")
+    match_case.get_accessible().set_name("Match case")
+    search_tools.pack_start(match_case, False, False, 0)
+    result = Gtk.Label(width_chars=16)
+    search_tools.pack_end(result, False, False, 0)
+    find = PageFind(view.get_find_controller(), WebKit2.FindOptions, result.set_text)
+
+    def open_find(*_):
+        search_bar.set_search_mode(True)
+        query.grab_focus()
+        query.select_region(0, -1)
+
+    def close_find(*_):
+        search_bar.set_search_mode(False)
+
+    def search_mode(*_):
+        if not search_bar.get_search_mode():
+            find.clear()
+            view.grab_focus()
+
+    def search(step=0, count_only=False):
+        if search_bar.get_search_mode() and not view.is_loading():
+            find.search(query.get_text(), match_case.get_active(), step, count_only)
+
+    def entry_key(_entry, event):
+        # GTK 3 emits activate for Return but not Shift+Return. Give the input
+        # method the first opportunity to consume both keys.
+        if (event.keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter)
+                and event.state & Gdk.ModifierType.SHIFT_MASK):
+            search(-1)
+            return True
+        return False
+
+    search_bar.connect("notify::search-mode-enabled", search_mode)
+    query.connect("search-changed", lambda _: search())
+    query.connect("activate", lambda _: search(1))
+    query.connect_after("key-press-event", entry_key)
+    query.connect("stop-search", close_find)
+    query.connect("next-match", lambda _: search(1))
+    query.connect("previous-match", lambda _: search(-1))
+    match_case.connect("toggled", lambda _: search())
+    for step, icon, label in [
+        (-1, "go-up-symbolic", "Previous match (Shift+Enter or Shift+F3)"),
+        (1, "go-down-symbolic", "Next match (Enter or F3)"),
+    ]:
+        button = Gtk.Button.new_from_icon_name(icon, Gtk.IconSize.BUTTON)
+        button.set_tooltip_text(label)
+        button.get_accessible().set_name(label)
+        button.connect("clicked", lambda _, direction=step: search(direction))
+        search_tools.pack_start(button, False, False, 0)
+
+    add_button("edit-find-symbolic", "Find in page (Ctrl+F)", open_find)
     external = add_button("web-browser-symbolic", "Open original file in browser (Ctrl+O)", open_browser, True)
     external.set_label("Open in browser")
     external.set_always_show_image(True)
@@ -330,6 +460,7 @@ def preview(path):
         nonlocal revision, saved
         if event == WebKit2.LoadEvent.STARTED:
             revision += 1
+            find.clear()
             if saved and saved[0] != view.get_uri():
                 saved = None
             live.reset()
@@ -340,7 +471,10 @@ def preview(path):
                 header.set_title(str(current))
             except (ValueError, KeyError):
                 header.set_title(path.name)
-        elif event == WebKit2.LoadEvent.FINISHED and saved:
+        elif event == WebKit2.LoadEvent.FINISHED:
+            search(count_only=True)
+            if not saved:
+                return
             page, position = saved
             saved = None
             if live.enabled and view.get_uri() == page:
@@ -350,7 +484,14 @@ def preview(path):
 
     def key(_window, event):
         if event.keyval == Gdk.KEY_Escape:
-            window.destroy()
+            if search_bar.get_search_mode():
+                if query.has_focus():
+                    return False  # Let the input method or SearchEntry handle Escape.
+                close_find()
+            else:
+                window.destroy()
+        elif event.keyval == Gdk.KEY_F3 and search_bar.get_search_mode():
+            search(-1 if event.state & Gdk.ModifierType.SHIFT_MASK else 1)
         elif event.keyval == Gdk.KEY_F5:
             view.reload_bypass_cache()
         elif event.state & Gdk.ModifierType.MOD1_MASK and event.keyval == Gdk.KEY_Left:
@@ -363,6 +504,8 @@ def preview(path):
             k = Gdk.keyval_to_lower(event.keyval)
             if k == Gdk.KEY_w:
                 window.destroy()
+            elif k == Gdk.KEY_f:
+                open_find()
             elif k == Gdk.KEY_r and event.state & Gdk.ModifierType.SHIFT_MASK:
                 toggle.set_active(not toggle.get_active())
             elif k == Gdk.KEY_r:

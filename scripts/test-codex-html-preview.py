@@ -22,6 +22,24 @@ sys.dont_write_bytecode = True
 spec.loader.exec_module(viewer)
 
 
+def descendants(container):
+    from gi.repository import Gtk
+    for child in container.get_children():
+        yield child
+        if isinstance(child, Gtk.Container):
+            yield from descendants(child)
+
+
+def page_windows():
+    from gi.repository import Gtk, WebKit2
+    for window in Gtk.Window.list_toplevels():
+        content = window.get_child()
+        if isinstance(content, Gtk.Box):
+            for view in content.get_children():
+                if isinstance(view, WebKit2.WebView):
+                    yield window, view
+
+
 class HtmlPreview(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -131,6 +149,118 @@ class HtmlPreview(unittest.TestCase):
         self.assertFalse(live.files)
         self.assertFalse(live.monitors)
 
+    def test_page_find_debounces_steps_and_reports_bounded_counts(self):
+        controller, status = Mock(), Mock()
+        options = Mock(WRAP_AROUND=1, CASE_INSENSITIVE=2, BACKWARDS=4)
+        find = viewer.PageFind(controller, options, status)
+        find.search("中文", False, -1)
+        find.search("中文", False)
+        controller.search.assert_called_once_with("中文", 7, find.LIMIT)
+        find.found(controller, 1)
+        status.assert_called_with("1 match")
+        find.search("中文", False, 1)
+        controller.search_next.assert_called_once_with()
+        find.search("中文", False, -1)
+        controller.search_previous.assert_called_once_with()
+        find.search("new", True, 1)
+        controller.search.assert_called_with("new", 1, find.LIMIT)
+        find.found(controller, 2**32 - 1)
+        status.assert_called_with(f"{find.LIMIT}+ matches")
+        find.found(controller)
+        status.assert_called_with("No matches")
+        find.search("", True)
+        find.found(controller, 42)
+        status.assert_called_with("")
+
+    def test_page_find_reload_counts_only_until_navigation(self):
+        controller, status = Mock(), Mock()
+        options = Mock(WRAP_AROUND=1, CASE_INSENSITIVE=2, BACKWARDS=4)
+        find = viewer.PageFind(controller, options, status)
+        find.search("text", False, count_only=True)
+        controller.count_matches.assert_called_once_with("text", 3, find.LIMIT)
+        controller.search.assert_not_called()
+        find.counted(controller, 3)
+        find.found(controller, 9)
+        status.assert_called_with("3 matches")
+        find.search("text", False, 1)
+        controller.search.assert_called_once_with("text", 3, find.LIMIT)
+        find.found(controller, 2)
+        find.counted(controller, 7)
+        status.assert_called_with("2 matches")
+        find.clear()
+        find.counted(controller, 12)
+        status.assert_called_with("")
+
+    @unittest.skipUnless(os.environ.get("CODEX_TEST_WEBKIT") == "1", "needs WebKitGTK and a display")
+    def test_find_navigates_rendered_text_and_preserves_scroll_on_save(self):
+        from gi.repository import GLib
+
+        def write_page(extra):
+            self.page.write_text(
+                '<!doctype html><body style="height:4600px">测试 Alpha'
+                '<div style="margin-top:2100px">测试 ALPHA</div>'
+                f'<p>{extra}</p>'
+                '<script>history.scrollRestoration = "manual";'
+                'setInterval(() => document.title = String(scrollY), 50)</script>'
+            )
+
+        write_page("")
+        steps = []
+        deadline = time.monotonic() + 15
+
+        def key(window, keyval, modifiers=0):
+            from gi.repository import Gdk, Gtk
+            event = Gdk.Event.new(Gdk.EventType.KEY_PRESS)
+            event.window = window.get_window()
+            event.set_device(window.get_display().get_default_seat().get_keyboard())
+            event.keyval = keyval
+            event.state = Gdk.ModifierType(modifiers)
+            keymap = Gdk.Keymap.get_for_display(window.get_display())
+            event.hardware_keycode = keymap.get_entries_for_keyval(keyval).keys[0].keycode
+            Gtk.main_do_event(event)
+
+        def check_page():
+            from gi.repository import Gdk, Gtk
+            for window, view in page_windows():
+                bar = window.get_child().get_children()[0]
+                query = next(child for child in descendants(bar) if isinstance(child, Gtk.SearchEntry))
+                _, case, _, _, result = query.get_parent().get_children()
+                count = result.get_text()
+                top = view.get_title() or ""
+                if not steps and top == "0":
+                    key(window, Gdk.KEY_f, Gdk.ModifierType.CONTROL_MASK)
+                    query.set_text("测试 Alpha")
+                    steps.append("open")
+                elif steps == ["open"] and count == "2 matches":
+                    case.set_active(True)
+                    steps.append("case")
+                elif len(steps) == 2 and count == "1 match":
+                    query.set_text("测试")
+                    steps.append("edit")
+                elif len(steps) == 3 and count == "2 matches":
+                    key(window, Gdk.KEY_Return)
+                    steps.append("next")
+                elif len(steps) == 4 and top.isdigit() and int(top) > 1000:
+                    key(window, Gdk.KEY_Return, Gdk.ModifierType.SHIFT_MASK)
+                    steps.append("previous")
+                elif len(steps) == 5 and top == "0":
+                    key(window, Gdk.KEY_F3)
+                    steps.append("F3")
+                elif len(steps) == 6 and top.isdigit() and int(top) > 1000:
+                    write_page("测试")
+                    steps.append("save")
+                elif len(steps) == 7 and count == "3 matches" and top.isdigit() and int(top) > 1000:
+                    key(window, Gdk.KEY_Escape)
+                    steps.append((bar.get_search_mode(), result.get_text()))
+                if len(steps) == 8 or time.monotonic() >= deadline:
+                    window.destroy()
+                    return False
+            return True
+
+        GLib.timeout_add(100, check_page)
+        self.assertTrue(viewer.preview(self.page))
+        self.assertEqual(steps, ["open", "case", "edit", "next", "previous", "F3", "save", (False, "")])
+
     @unittest.skipUnless(os.environ.get("CODEX_TEST_WEBKIT") == "1", "needs WebKitGTK and a display")
     def test_live_updates_keep_scroll_and_follow_atomic_saves(self):
         from gi.repository import GLib
@@ -151,12 +281,9 @@ class HtmlPreview(unittest.TestCase):
 
         def check_page():
             nonlocal saved
-            from gi.repository import Gtk, WebKit2
+            from gi.repository import Gtk
 
-            for window in Gtk.Window.list_toplevels():
-                view = window.get_child()
-                if not isinstance(view, WebKit2.WebView):
-                    continue
+            for window, view in page_windows():
                 title = view.get_title()
                 if title and title.startswith("rgb(") and title not in titles:
                     titles.append(title)
@@ -208,12 +335,9 @@ class HtmlPreview(unittest.TestCase):
 
         def check_page():
             nonlocal paused
-            from gi.repository import Gtk, WebKit2
+            from gi.repository import Gtk
 
-            for window in Gtk.Window.list_toplevels():
-                view = window.get_child()
-                if not isinstance(view, WebKit2.WebView):
-                    continue
+            for window, view in page_windows():
                 title = view.get_title()
                 if title and title[:1].isdigit() and title not in titles:
                     titles.append(title)
@@ -254,15 +378,13 @@ class HtmlPreview(unittest.TestCase):
         titles = []
 
         def check_page():
-            from gi.repository import Gtk, WebKit2
+            from gi.repository import Gtk
 
-            for window in Gtk.Window.list_toplevels():
-                view = window.get_child()
-                if isinstance(view, WebKit2.WebView):
-                    titles.append(view.get_title())
-                    if titles[-1] == expected or time.monotonic() >= deadline:
-                        window.destroy()
-                        return False
+            for window, view in page_windows():
+                titles.append(view.get_title())
+                if titles[-1] == expected or time.monotonic() >= deadline:
+                    window.destroy()
+                    return False
             if time.monotonic() >= deadline:
                 Gtk.main_quit()
                 return False
