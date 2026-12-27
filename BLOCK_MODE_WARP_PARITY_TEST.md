@@ -359,31 +359,34 @@ RUST_LOG=anvil=debug target/debug/anvil --mode block --no-restore
 
 - [ ] In Block mode, hide the sidebar and resize the window from 320 to
       800 pixels wide and back. Verify that the completed command, status,
-      elapsed time and More button stay visible. The time should move
+      elapsed time and **Block actions** (⋯) button stay visible. The time should move
       below the status on the narrow card. Hover over the workspace
       subtitle to read it in full.
 
-1. Open a 40-column split and run a command from a long working-directory path.
-   - Command and output retain their existing VTE rendering and selection
-   - Folder, branch, timestamp and duration wrap on a secondary context row
-   - Status, Copy command, Copy output, Insert and the fold button remain separate
-2. Hover a card, Tab into its actions, then move the pointer outside the card.
-   - Focused actions remain visible and keyboard-operable
-   - Open **More output actions**; moving into its popover does not disable it
-   - Enter/Space activates the focused control, never recalls a selected command
-   - Escape closes the popover; filter, jump and expand actions remain available
+1. With shell integration enabled, open a 40-column Block split. Run a
+   command that prints several lines from a long working-directory path.
+   - Select and copy text from the command and its output separately.
+   - Hover over the command and check the full working directory.
+   - Widen the split. The command should rewrap and the elapsed time should
+     return to the same row as the status.
+2. Focus **Block actions** on the completed card and move the pointer away.
+   - Press Enter or Space to open the menu. The prompt should remain unchanged.
+   - Move into the menu and check that **Copy Output**, **Toggle Output Filter**
+     and **Fold Output** remain accessible.
+   - Press Escape to close the menu. Reopen it using the keyboard.
 3. Run `true`, then a command with output and (if supported) `kitten icat image.png`.
    - Empty text output cannot be copied or filtered; empty cards cannot fold
    - Image-only folds report images, not a fictitious line of output
    - Mixed text/image folds report both; reopening restores the same content
-   - Clicking fold or its summary does not strand subsequent typing on a button
+   - Choose **Fold Output** from the menu, then click the summary to expand.
+     Check that subsequent typing reaches the prompt.
 4. Filter output, fold/unfold repeatedly, resize narrow/wide, and scroll away/back.
    - Summary counts track filtered text and retain image counts
    - Overflow expansion labels switch with their actual state
    - No double output, lost native selection, or unexpected command execution
-5. Select a block by keyboard and press Escape with a toolbar button focused.
-   - Selection clears normally; action ownership follows actual focus/hover
-   - Returning to the live prompt hides actions after the pointer leaves
+5. Select several blocks by keyboard. Open **Block actions** on the active card.
+   - The selection stays intact. Check for **Copy Commands** and **Copy Outputs**.
+   - Close the menu and return to the prompt. Typing should leave the cards unchanged.
 
 Automated regressions are registered in `scripts/test-gtk-display.sh` and run
 individually under Xvfb. Pure summary tests run in the normal Cargo test suite.
