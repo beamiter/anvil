@@ -10,7 +10,6 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use super::scroll_row_into_view;
-use crate::command_history::CommandHistoryRecord;
 use crate::keybindings::{Action, KeybindingMap};
 use crate::palette::{self as palette_data, Accept, Entry, PaletteMode, Query};
 use crate::workflows::Workflow;
@@ -212,7 +211,7 @@ pub(crate) enum PaletteMsg {
     /// opening after Close/reopen.
     HistorySnapshotReady {
         generation: u64,
-        result: Result<Vec<CommandHistoryRecord>, String>,
+        result: Result<Vec<palette_data::HistoryItem>, String>,
     },
     Activate(u64, Accept),
     Move(u64, i32),
@@ -338,7 +337,7 @@ pub(crate) struct PaletteModel {
     keybindings: Rc<RefCell<KeybindingMap>>,
     workflows: Rc<RefCell<Vec<Workflow>>>,
     mode: PaletteMode,
-    history_snapshot: Vec<CommandHistoryRecord>,
+    history_snapshot: Vec<palette_data::HistoryItem>,
     opening: PaletteOpeningGeneration,
     filter_input: crate::find_input::FindInput,
     workflow_target: Option<u64>,
@@ -877,7 +876,9 @@ impl PaletteModel {
                 PaletteOutput::SetVteCompanionExpanded(workflow_target, false)
             }
             Accept::Action(action) => PaletteOutput::Action(action),
-            Accept::TypeCommand(command) => PaletteOutput::TypeCommand(command, workflow_target),
+            Accept::TypeCommand(command) => {
+                PaletteOutput::TypeCommand(command.to_string(), workflow_target)
+            }
             Accept::AskAi(query) => PaletteOutput::AskAi(query),
             Accept::RunWorkflow(path) => PaletteOutput::RunWorkflow(path, workflow_target),
         };

@@ -13,6 +13,7 @@ use std::io::{Read, Seek, SeekFrom};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::command_history;
 use crate::keybindings::{Action, KeybindingMap};
@@ -98,7 +99,7 @@ pub(crate) enum Accept {
     Action(Action),
     /// Type the command into the active pane without submitting (user can edit
     /// then press Enter). Safest default for history.
-    TypeCommand(String),
+    TypeCommand(Arc<str>),
     /// Forward the natural-language query to the AI bridge. The main loop
     /// fires the request, then types the returned command into the active
     /// pane (no autosubmit — same safety stance as TypeCommand).
@@ -139,7 +140,6 @@ pub(crate) struct Entry {
 const HISTORY_SNAPSHOT_LIMIT: usize = 2_000;
 const HISTORY_TAIL_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_HISTORY_RECORD_BYTES: usize = 1024 * 1024;
-const MAX_PALETTE_COMMAND_BYTES: usize = 256 * 1024;
 const MAX_PALETTE_METADATA_DISPLAY_BYTES: usize = 4 * 1024;
 
 /// Read up to `max` newest-first records from a JSONL history file.
@@ -234,7 +234,9 @@ fn read_history_checked(
         else {
             continue;
         };
-        if !palette_command_is_safe(&record.command) || !seen.insert(record.command.clone()) {
+        if crate::review_input::validate(&record.command).is_err()
+            || !seen.insert(record.command.clone())
+        {
             continue;
         }
         records.push(record);
@@ -245,11 +247,28 @@ fn read_history_checked(
     Ok(records)
 }
 
-fn palette_command_is_safe(command: &str) -> bool {
-    !command.trim().is_empty()
-        && command.len() <= MAX_PALETTE_COMMAND_BYTES
-        && !command.chars().any(char::is_control)
-        && !crate::review_input::contains_visual_spoofing(command)
+/// One immutable row prepared on the history worker. Only validated, single-line
+/// commands enter the snapshot. GTK callbacks and filtered rows share the same
+/// bytes until the user chooses a command to insert.
+#[derive(Debug)]
+pub(crate) struct HistoryItem {
+    command: Arc<str>,
+    sublabel: String,
+}
+
+impl HistoryItem {
+    fn new(command: &str) -> Option<Self> {
+        Some(Self {
+            command: crate::review_input::validate(command).ok()?.into(),
+            sublabel: String::new(),
+        })
+    }
+
+    fn from_record(record: command_history::CommandHistoryRecord) -> Option<Self> {
+        let mut item = Self::new(&record.command)?;
+        item.sublabel = history_sublabel(&record);
+        Some(item)
+    }
 }
 
 /// Load one newest-first history snapshot for a palette opening, preferring
@@ -263,37 +282,18 @@ fn palette_command_is_safe(command: &str) -> bool {
 pub(crate) fn load_history_snapshot(
     path: Option<&Path>,
     live_commands: &[String],
-) -> Vec<command_history::CommandHistoryRecord> {
+) -> Vec<HistoryItem> {
     let mut seen = HashSet::with_capacity(HISTORY_SNAPSHOT_LIMIT.min(256));
-    let mut snapshot = Vec::with_capacity(HISTORY_SNAPSHOT_LIMIT.min(256));
-
-    for command in live_commands {
-        if !palette_command_is_safe(command) || !seen.insert(command.clone()) {
-            continue;
-        }
-        snapshot.push(command_history::CommandHistoryRecord {
-            command: command.clone(),
-            cwd: None,
-            exit_code: 0,
-            end_time_ms: None,
-        });
-        if snapshot.len() == HISTORY_SNAPSHOT_LIMIT {
-            return snapshot;
-        }
-    }
-
-    if let Some(path) = path {
-        for record in read_history(path, HISTORY_SNAPSHOT_LIMIT) {
-            if !palette_command_is_safe(&record.command) || !seen.insert(record.command.clone()) {
-                continue;
-            }
-            snapshot.push(record);
-            if snapshot.len() == HISTORY_SNAPSHOT_LIMIT {
-                break;
-            }
-        }
-    }
-    snapshot
+    let live = live_commands.iter().filter_map(|s| HistoryItem::new(s));
+    // Keep the file read lazy when the live pane already fills the snapshot.
+    let persisted = path
+        .into_iter()
+        .flat_map(|path| read_history(path, HISTORY_SNAPSHOT_LIMIT))
+        .filter_map(HistoryItem::from_record);
+    live.chain(persisted)
+        .filter(|item| seen.insert(Arc::clone(&item.command)))
+        .take(HISTORY_SNAPSHOT_LIMIT)
+        .collect()
 }
 
 // Only complete phrases promote an existing command. Name the visible
@@ -388,7 +388,7 @@ fn preferred_agent_action(query: &str) -> Option<Action> {
 pub(crate) fn gather(
     query: &Query,
     kbmap: &KeybindingMap,
-    history: &[command_history::CommandHistoryRecord],
+    history: &[HistoryItem],
     workflows: &[Workflow],
     limit: usize,
 ) -> Vec<Entry> {
@@ -396,20 +396,18 @@ pub(crate) fn gather(
         if query.text.is_empty() {
             return Vec::new();
         }
-        // The snapshot is already newest first. Search the full command before
-        // formatting any metadata, then stop as soon as the visible list fills.
+        // Stop as soon as the visible list fills, preserving snapshot order.
         let finder = memchr::memmem::Finder::new(query.text.as_bytes());
         return history
             .iter()
             .enumerate()
-            .filter(|(_, item)| {
-                item.command.len() <= MAX_PALETTE_COMMAND_BYTES
-                    && finder.find(item.command.as_bytes()).is_some()
-                    && palette_command_is_safe(&item.command)
+            .filter_map(|(index, item)| {
+                let offset = finder.find(item.command.as_bytes())?;
+                Some((index, item, offset))
             })
             .take(limit)
-            .map(|(index, item)| {
-                history_entry(item, (history.len() - index) as i64, history_sublabel(item))
+            .map(|(index, item, offset)| {
+                history_entry(item, (history.len() - index) as i64, offset)
             })
             .collect();
     }
@@ -521,7 +519,7 @@ pub(crate) fn gather(
             (
                 "Type a natural-language request after ?".to_string(),
                 Some("e.g. ? find files modified today".to_string()),
-                Accept::TypeCommand(String::new()),
+                Accept::TypeCommand("".into()),
             )
         } else {
             let display_query = crate::review_input::safe_inline_display(
@@ -554,19 +552,18 @@ pub(crate) fn gather(
         let remaining = limit - out.len();
         let mut hits = Vec::new();
         for (index, item) in history.iter().enumerate() {
-            if !palette_command_is_safe(&item.command) {
-                continue;
-            }
             // A full command can be 256 KiB. Score by reference, keeping the
             // full string available even when the displayed label is clipped.
-            let sublabel = history_sublabel(item);
-            let Some(score) =
-                fuzzy_score(&matcher, &query.text, &item.command, [sublabel.as_str()])
-            else {
+            let Some(score) = fuzzy_score(
+                &matcher,
+                &query.text,
+                &item.command,
+                [item.sublabel.as_str()],
+            ) else {
                 continue;
             };
             let recency = (history.len() - index) as i64;
-            hits.push((score + recency, item, sublabel));
+            hits.push((score + recency, item));
             if query.text.is_empty() && hits.len() == remaining {
                 break; // The snapshot is already newest first.
             }
@@ -577,28 +574,39 @@ pub(crate) fn gather(
         out.extend(
             hits.into_iter()
                 .take(remaining)
-                .map(|(score, item, sublabel)| history_entry(item, score, sublabel)),
+                .map(|(score, item)| history_entry(item, score, 0)),
         );
     }
     out
 }
 
-fn history_entry(
-    item: &command_history::CommandHistoryRecord,
-    score: i64,
-    sublabel: String,
-) -> Entry {
+fn history_entry(item: &HistoryItem, score: i64, match_start: usize) -> Entry {
+    // HistoryItem has already rejected controls and invisible formatting.
+    // Keep the executable visible when a literal hit is far down the line.
+    let command = &item.command;
+    let mut label = String::with_capacity(command.len().min(MAX_PALETTE_METADATA_DISPLAY_BYTES));
+    let tail = if command.len() > MAX_PALETTE_METADATA_DISPLAY_BYTES && match_start > 96 {
+        label.push_str(&command[..command.floor_char_boundary(24)]);
+        label.push_str(" … ");
+        &command[command.ceil_char_boundary(match_start - 24)..]
+    } else {
+        command.as_ref()
+    };
+    let remaining = MAX_PALETTE_METADATA_DISPLAY_BYTES - label.len();
+    if tail.len() <= remaining {
+        label.push_str(tail);
+    } else {
+        label.push_str(&tail[..tail.floor_char_boundary(remaining - '…'.len_utf8())]);
+        label.push('…');
+    }
     Entry {
         tier: 2,
         score,
-        label: crate::review_input::safe_inline_display(
-            &item.command,
-            MAX_PALETTE_METADATA_DISPLAY_BYTES,
-        ),
-        sublabel: Some(sublabel),
+        label,
+        sublabel: Some(item.sublabel.clone()),
         right: None,
         search_extra: None,
-        accept: Accept::TypeCommand(item.command.clone()),
+        accept: Accept::TypeCommand(Arc::clone(&item.command)),
     }
 }
 
@@ -1156,7 +1164,7 @@ mod tests {
                 sublabel: None,
                 right: Some("Ctrl+O".into()),
                 search_extra: None,
-                accept: Accept::TypeCommand(String::new()),
+                accept: Accept::TypeCommand("".into()),
             },
             &mut matches,
         );
@@ -1227,7 +1235,7 @@ mod tests {
         let snapshot = load_history_snapshot(Some(&path), &live);
         let commands: Vec<_> = snapshot
             .iter()
-            .map(|record| record.command.as_str())
+            .map(|record| record.command.as_ref())
             .collect();
         assert_eq!(
             commands,
@@ -1258,6 +1266,10 @@ mod tests {
                 end_time_ms: None,
             },
         ];
+        let history = history
+            .into_iter()
+            .filter_map(HistoryItem::from_record)
+            .collect::<Vec<_>>();
         let entries = gather(
             &Query {
                 mode: PaletteMode::History,
@@ -1306,12 +1318,7 @@ mod tests {
     fn history_search_reaches_past_clipped_labels_without_changing_inserted_text() {
         for prefix in ["x".repeat(8192), "界".repeat(4096), "x".repeat(40_000)] {
             let command = format!("echo {prefix} --needle-after-preview");
-            let history = vec![command_history::CommandHistoryRecord {
-                command: command.clone(),
-                cwd: None,
-                exit_code: 0,
-                end_time_ms: None,
-            }];
+            let history = load_history_snapshot(None, std::slice::from_ref(&command));
             let entries = gather(
                 &Query::parse("@needle-after-preview", PaletteMode::All),
                 &KeybindingMap::from_defaults(),
@@ -1321,7 +1328,9 @@ mod tests {
             );
             assert_eq!(entries.len(), 1);
             assert!(!entries[0].label.contains("needle-after-preview"));
-            assert!(matches!(&entries[0].accept, Accept::TypeCommand(value) if value == &command));
+            assert!(
+                matches!(&entries[0].accept, Accept::TypeCommand(value) if value.as_ref() == command)
+            );
             // A pasted full command must also avoid a quadratic score pass.
             let exact = gather(
                 &Query {
@@ -1359,7 +1368,7 @@ mod tests {
             record("git status\u{ad}"),
             record(&format!(
                 "git status{}",
-                "x".repeat(MAX_PALETTE_COMMAND_BYTES)
+                "x".repeat(crate::review_input::MAX_REVIEW_INPUT_BYTES)
             )),
             record("pwd"),
             record("Git status"),
@@ -1368,6 +1377,10 @@ mod tests {
             record("git status"),
             record("echo '?部署[.*]'"),
         ];
+        let history = history
+            .into_iter()
+            .filter_map(HistoryItem::from_record)
+            .collect::<Vec<_>>();
         let result = |text, limit| {
             gather(
                 &Query::parse(text, PaletteMode::All),
@@ -1401,14 +1414,9 @@ mod tests {
     }
 
     #[test]
-    fn literal_history_finds_past_the_label_and_keeps_the_whole_command() {
+    fn literal_history_shows_distant_hits_and_shares_the_whole_command() {
         let command = format!("echo {}--指定=42", "界".repeat(4096));
-        let history = [command_history::CommandHistoryRecord {
-            command: command.clone(),
-            cwd: None,
-            exit_code: 0,
-            end_time_ms: None,
-        }];
+        let history = load_history_snapshot(None, std::slice::from_ref(&command));
         let hits = gather(
             &Query::parse("@=--指定=42", PaletteMode::Ai),
             &KeybindingMap::from_defaults(),
@@ -1417,8 +1425,50 @@ mod tests {
             1,
         );
         assert_eq!(hits.len(), 1);
-        assert!(!hits[0].label.contains("指定"));
-        assert_eq!(hits[0].accept, Accept::TypeCommand(command));
+        assert!(hits[0].label.starts_with("echo 界"));
+        assert!(hits[0].label.contains(" … "));
+        assert!(hits[0].label.ends_with("--指定=42"));
+        let Accept::TypeCommand(value) = &hits[0].accept else {
+            panic!("expected a history insertion");
+        };
+        assert_eq!(value.as_ref(), command);
+        assert!(Arc::ptr_eq(value, &history[0].command));
+    }
+
+    #[test]
+    fn literal_history_keeps_distinct_options_visible_when_commands_fit() {
+        let commands = ["prod", "test"].map(|target| {
+            format!(
+                "deploy {} --target={target} {} --check",
+                "a".repeat(40),
+                "b".repeat(60)
+            )
+        });
+        let history = load_history_snapshot(None, &commands);
+        let hits = gather(
+            &Query::parse("@=--check", PaletteMode::History),
+            &KeybindingMap::from_defaults(),
+            &history,
+            &[],
+            2,
+        );
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].label, commands[0]);
+        assert_eq!(hits[1].label, commands[1]);
+    }
+
+    #[test]
+    fn history_label_bounds_both_sides_of_a_unicode_literal_match() {
+        let cmd = format!("echo {}标记{}", "😀".repeat(128), "文".repeat(4096));
+        let item = HistoryItem::new(&cmd).unwrap();
+        let label = history_entry(&item, 1, cmd.find("标记").unwrap()).label;
+        assert!(label.contains("标记"));
+        assert_eq!(label.matches('…').count(), 2);
+        assert!(label.len() <= MAX_PALETTE_METADATA_DISPLAY_BYTES);
+        assert_eq!(
+            history_entry(&item, 1, 0).label,
+            crate::review_input::safe_inline_display(&cmd, MAX_PALETTE_METADATA_DISPLAY_BYTES)
+        );
     }
 
     #[test]
@@ -1437,6 +1487,10 @@ mod tests {
             record("run cargo doc", ""),
             record("cargo", ""),
         ];
+        let history = history
+            .into_iter()
+            .filter_map(HistoryItem::from_record)
+            .collect::<Vec<_>>();
         for text in ["@", "@cargo", "cargo", ""] {
             let query = Query::parse(text, PaletteMode::All);
             let result = |limit| {
