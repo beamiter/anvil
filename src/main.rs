@@ -1242,6 +1242,9 @@ impl SimpleComponent for AppModel {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
+        root.connect_visible_dialog_notify(jterm_gtk_view::guard_dialog_teardown(
+            adw::ApplicationWindow::visible_dialog,
+        ));
         let config_warning = if init.safe_mode {
             None
         } else {
