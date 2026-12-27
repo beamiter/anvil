@@ -984,6 +984,17 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
         }
         true.into()
     });
+    // The dialog receives input before Adwaita maps the filter. Forward
+    // unhandled keys to its native editor and IM context during that gap.
+    let forward = crate::dialogs::forward_opening_key;
+    let opening = crate::find_input::OpeningQuery::new(&query);
+    let release = forward;
+    keys.connect_key_pressed(move |controller, _, _, _| {
+        opening.opening_query_key(|| forward(controller)).into()
+    });
+    keys.connect_key_released(move |controller, _, _, _| {
+        release(controller);
+    });
     dialog.add_controller(keys);
     let on_hide = owner.connect_unmap({
         let closing = closing.clone();

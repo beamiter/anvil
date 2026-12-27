@@ -62,6 +62,81 @@ impl FindInput {
     }
 }
 
+// A delayed X11 PRIMARY event can collapse a selection made by an early
+// Ctrl+A or Shift+Left back to its anchor before the editor maps. Keep the
+// user's range until the next forwarded edit or the first map, whichever
+// comes first. Mapped editors handle their own selections.
+pub(crate) struct OpeningQuery {
+    editor: Option<gtk::Text>,
+    selection: Rc<Cell<Option<(i32, i32)>>>,
+}
+
+impl OpeningQuery {
+    pub(crate) fn new(entry: &impl IsA<gtk::Editable>) -> Self {
+        let editor = entry.delegate().and_downcast::<gtk::Text>();
+        let selection = Rc::new(Cell::new(None));
+        if let Some(text) = &editor {
+            let changed = selection.clone();
+            text.connect_changed(move |_| changed.set(None));
+            let focus = selection.clone();
+            text.connect_has_focus_notify(move |text| {
+                if !text.is_focus() {
+                    focus.set(None);
+                }
+            });
+            let mapped = selection.clone();
+            text.connect_map(move |text| {
+                Self::restore(text, mapped.get());
+                // The native sheet can grab focus again after mapping. Keep
+                // the last opening caret through that grab only. A real edit,
+                // focus move or mapped key invalidates the pending restore.
+                let mapped = mapped.clone();
+                let weak = text.downgrade();
+                gtk::glib::idle_add_local_once(move || {
+                    if let Some(text) = weak.upgrade() {
+                        Self::restore(&text, mapped.take());
+                    }
+                });
+            });
+        }
+        Self { editor, selection }
+    }
+
+    fn restore(text: &gtk::Text, selection: Option<(i32, i32)>) {
+        if let Some((anchor, caret)) = selection {
+            if !text.is_focus() {
+                return;
+            }
+            // The late grab can still be selecting all or it may already
+            // have lost PRIMARY, collapsing that selection to byte zero.
+            if anchor == caret
+                && text.selection_bound() == 0
+                && (text.position() == 0 || text.position() == i32::from(text.text_length()))
+            {
+                text.set_position(caret);
+            } else if text.position() == anchor && text.selection_bound() == anchor {
+                text.select_region(anchor, caret);
+            }
+        }
+    }
+
+    pub(crate) fn opening_query_key(&self, forward: impl FnOnce() -> bool) -> bool {
+        let Some(text) = self.editor.as_ref().filter(|t| t.is_focus()) else {
+            return forward();
+        };
+        Self::restore(text, self.selection.take());
+        if text.is_mapped() {
+            return forward();
+        }
+        let handled = forward();
+        if handled {
+            self.selection
+                .set(Some((text.selection_bound(), text.position())));
+        }
+        handled
+    }
+}
+
 /// A cross-block query can receive forwarded input before its first map.
 /// Choose the initial sheet before installing the regular selection guard.
 pub(crate) fn prepare_search_query(
