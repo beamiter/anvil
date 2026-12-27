@@ -5,6 +5,9 @@ versioning for tagged releases while it remains experimental.
 
 ## Unreleased
 
+- Keep edits made while cross-block search switches between a dialog and
+  a bottom sheet. Pressing `Ctrl+A` and typing during a resize now replaces
+  the full query without moving the caret back.
 - Keep selected text and its direction when folding or expanding an output
   comparison. Selections that cross hidden lines or a fold marker clear.
 - Give commands more room in narrow Block panes by stacking the status

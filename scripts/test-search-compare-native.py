@@ -46,7 +46,7 @@ def comparison_app(binary, config):
                 host.wait()
 
 
-def resize(window, find_control, width, height):
+def resize(window, find_control, width, height, *, replace_query=None):
     # A sheet can replace its controls after the X window has already resized.
     # Wait for the new GTK allocation and refetch the live control together.
     def allocated():
@@ -61,6 +61,10 @@ def resize(window, find_control, width, height):
                 return control
 
     xdotool('windowsize', '--sync', window, str(width), str(height))
+    if replace_query is not None:
+        # Send the edit before waiting for GTK to remap the query entry.
+        xdotool('key', '--clearmodifiers', 'ctrl+a')
+        xdotool('type', '--clearmodifiers', '--delay', '2', replace_query)
     return wait_for(f'{find_control.__name__} at {width}x{height}', allocated)
 
 
@@ -156,6 +160,20 @@ input()
             return text_cursor(entry)
 
         sizes = ((400, 640), (1200, 720))
+
+        if mode == 'block':
+            # A sheet swap must not undo Ctrl+A or rewind the new caret.
+            def edited_query(expected):
+                node = focused_query()
+                if node and accessible_text(node) == expected and text_cursor(node) == (len(expected), []):
+                    return node
+
+            for width, height in sizes * 2:
+                query, hits = ('lt-manual', '1 of 1 match') if width == 400 else ('result-', '1 of 5 matches')
+                resize(window, focused_query, width, height, replace_query=query)
+                status = wait_for(f'{hits} for {query}', lambda: shown(Atspi.Role.STATUS_BAR, hits))
+                entry = wait_for(f'query replaced with {query} and caret at end', lambda: edited_query(query))
+                assert not receipt.exists()
 
         def resize_query(primary):
             nonlocal entry
