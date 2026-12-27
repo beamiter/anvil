@@ -73,6 +73,7 @@ fn shortcut_menu(query: &gtk::Entry, bindings: &[(&str, &str)]) -> gtk::MenuButt
         content.attach(&description, 1, index as i32 + 1, 1, 1);
     }
     let scroll = gtk::ScrolledWindow::builder()
+        .overlay_scrolling(false)
         .hscrollbar_policy(gtk::PolicyType::Never)
         .max_content_width(310)
         .max_content_height(260)
