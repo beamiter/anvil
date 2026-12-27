@@ -347,6 +347,7 @@ struct Results {
     all: gtk::Button,
     json: gtk::Button,
     paths: gtk::Button,
+    hosts: gtk::Button,
 }
 
 impl Results {
@@ -364,6 +365,7 @@ impl Results {
         self.all.set_sensitive(false);
         self.json.set_sensitive(false);
         self.paths.set_sensitive(false);
+        self.hosts.set_sensitive(false);
         self.status.set_text("");
         let Some(source) = source else {
             self.populate(QuickSelect::unavailable());
@@ -516,6 +518,7 @@ impl Results {
         self.all.set_sensitive(snapshot.len() != 0);
         self.json.set_sensitive(snapshot.len() != 0);
         self.paths.set_sensitive(snapshot.has_paths());
+        self.hosts.set_sensitive(snapshot.has_hosts());
         self.scroll.vadjustment().set_value(0.0);
         self.reveal_after_layout();
     }
@@ -588,17 +591,23 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
         .hexpand(true)
         .xalign(0.0)
         .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
         .build();
     status.add_css_class("dim-label");
     let paths = gtk::Button::with_label("Copy paths");
     paths.set_tooltip_text(Some(
         "Copy unique file paths without line or column numbers, one per line (Ctrl+Shift+Enter)",
     ));
-    // In compact mode keep this button beside the status, above the other
-    // three actions. Four buttons on one row would clip the primary action.
+    let hosts = gtk::Button::with_label("Copy hosts");
+    hosts.set_tooltip_text(Some(
+        "Copy unique lowercase hostnames and IPs, one per line, without credentials or ports (Ctrl+Alt+Enter)",
+    ));
+    // In a narrow picker the status and these two buttons share the first
+    // row, leaving the other three actions together on the second.
     let summary = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     summary.append(&status);
     summary.append(&paths);
+    summary.append(&hosts);
     let json = gtk::Button::with_label("Copy JSON");
     json.set_tooltip_text(Some("Copy filtered values as a JSON array (Shift+Enter)"));
     let all = gtk::Button::with_label("Copy matches");
@@ -614,7 +623,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     footer.append(&actions);
     let compact = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
         adw::BreakpointConditionLengthType::MaxWidth,
-        550.0,
+        610.0,
         adw::LengthUnit::Sp,
     ));
     compact.add_setter(
@@ -631,7 +640,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     body.append(&footer);
     // Keep each shortcut and its description on the same line.
     let help = gtk::Label::builder()
-        .label("F5 Refresh   ↑ ↓ Navigate   Enter Copy   Alt+1–9 Copy   Ctrl+Enter Copy matches   Shift+Enter JSON   Ctrl+Shift+Enter Paths   Esc Cancel")
+        .label("F5 Refresh   ↑ ↓ Navigate   Enter Copy   Alt+1–9 Copy   Ctrl+Enter All   Shift+Enter JSON   Ctrl+Shift+Enter Paths   Ctrl+Alt+Enter Hosts   Esc Cancel")
         .wrap(true)
         .build();
     help.add_css_class("caption");
@@ -655,6 +664,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
         all: all.clone(),
         json: json.clone(),
         paths: paths.clone(),
+        hosts: hosts.clone(),
     });
     scroll.vadjustment().connect_changed({
         let results = Rc::downgrade(&results);
@@ -749,30 +759,28 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
         }
     });
     copy.connect_clicked(move |_| selected());
-    paths.connect_clicked({
+    // Buttons and modified Enter share one extraction and dismissal path.
+    let ctrl = ModifierType::CONTROL_MASK;
+    let shift = ModifierType::SHIFT_MASK;
+    let copy_paths: fn(&QuickSelect) -> Option<String> = QuickSelect::copy_paths;
+    let bulk = [
+        (ctrl | shift, paths, copy_paths),
+        (
+            ctrl | ModifierType::ALT_MASK,
+            hosts,
+            QuickSelect::copy_hosts,
+        ),
+        (shift, json, QuickSelect::copy_json),
+        (ctrl, all, QuickSelect::copy_all),
+    ];
+    for &(_, ref button, extract) in &bulk {
         let finish = finish.clone();
         let snapshot = snapshot.clone();
-        move |_| {
-            let text = snapshot.borrow().copy_paths();
+        button.connect_clicked(move |_| {
+            let text = extract(&snapshot.borrow());
             finish(text);
-        }
-    });
-    json.connect_clicked({
-        let finish = finish.clone();
-        let snapshot = snapshot.clone();
-        move |_| {
-            let text = snapshot.borrow().copy_json();
-            finish(text);
-        }
-    });
-    all.connect_clicked({
-        let finish = finish.clone();
-        let snapshot = snapshot.clone();
-        move |_| {
-            let text = snapshot.borrow().copy_all();
-            finish(text);
-        }
-    });
+        });
+    }
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let weak_dialog = dialog.downgrade();
@@ -817,17 +825,11 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
             };
             let text = snapshot.borrow().copy_at(number as usize - 1);
             finish(text);
-        } else if mods == (ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK)
-            && matches!(key, Key::Return | Key::KP_Enter)
-        {
-            let text = snapshot.borrow().copy_paths();
-            finish(text);
-        } else if mods == ModifierType::SHIFT_MASK && matches!(key, Key::Return | Key::KP_Enter) {
-            let text = snapshot.borrow().copy_json();
-            finish(text);
-        } else if mods == ModifierType::CONTROL_MASK && matches!(key, Key::Return | Key::KP_Enter) {
-            let text = snapshot.borrow().copy_all();
-            finish(text);
+        } else if matches!(key, Key::Return | Key::KP_Enter) {
+            let Some((_, button, _)) = bulk.iter().find(|(mask, _, _)| *mask == mods) else {
+                return false.into();
+            };
+            button.emit_clicked();
         } else {
             let delta = match key {
                 Key::Down => 1,

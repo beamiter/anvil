@@ -38,6 +38,16 @@ impl Item {
             .get_or_init(|| file_parts(self.kind, self.search_value()))
     }
 
+    fn endpoint(&self) -> &Endpoint {
+        self.endpoint
+            .get_or_init(|| endpoint(self.kind, self.search_value()).unwrap_or_default())
+    }
+
+    fn host(&self) -> Option<&str> {
+        let host = &self.search_value()[self.endpoint().host.clone()];
+        (!host.is_empty()).then_some(host)
+    }
+
     fn local_path(&self) -> Option<&str> {
         // The picker also labels sandbox: links as paths. Skip URIs and
         // host:path references, but preserve drive roots and UNC paths.
@@ -631,6 +641,11 @@ impl QuickSelect {
                 else {
                     break;
                 };
+                if let Some(tail) = interrupted_authority(value, after) {
+                    self.limited |= rest.len() - tail.len() > MAX_VALUE;
+                    rest = tail;
+                    continue;
+                }
                 rest = after;
                 if value.is_empty() || value.len() > MAX_VALUE {
                     self.limited |= value.len() > MAX_VALUE;
@@ -819,9 +834,7 @@ impl QuickSelect {
                 }
                 let value = item.search_value();
                 if !ports.is_empty() || !hosts.is_empty() {
-                    let server = item
-                        .endpoint
-                        .get_or_init(|| endpoint(item.kind, value).unwrap_or_default());
+                    let server = item.endpoint();
                     let host = &value[server.host.clone()];
                     let port = server
                         .port
@@ -937,16 +950,30 @@ impl QuickSelect {
         self.results().any(|(_, item)| item.local_path().is_some())
     }
 
+    pub fn has_hosts(&self) -> bool {
+        self.results().any(|(_, item)| item.host().is_some())
+    }
+
+    /// Copy only the same lowercased host that host: matches. Never apply
+    /// these offsets to the original URL: folding its userinfo may add bytes.
+    pub fn copy_hosts(&self) -> Option<String> {
+        self.copy_distinct(Item::host)
+    }
+
     /// Deduplicate only after filtering and stripping recognized coordinates.
     /// No filesystem lookup, URI decoding or shell escaping is involved.
     pub fn copy_paths(&self) -> Option<String> {
+        self.copy_distinct(Item::local_path)
+    }
+
+    fn copy_distinct(&self, extract: fn(&Item) -> Option<&str>) -> Option<String> {
         let mut seen = HashSet::new();
-        let paths: Vec<_> = self
+        let values: Vec<_> = self
             .results()
-            .filter_map(|(_, item)| item.local_path())
-            .filter(|path| seen.insert(*path))
+            .filter_map(|(_, item)| extract(item))
+            .filter(|value| seen.insert(*value))
             .collect();
-        (!paths.is_empty()).then(|| paths.join("\n"))
+        (!values.is_empty()).then(|| values.join("\n"))
     }
 
     /// Only original, visible values belong in the JSON array. Do not
@@ -1039,6 +1066,45 @@ fn separator(ch: char) -> bool {
 
 fn quote(ch: char) -> bool {
     matches!(ch, '"' | '\'' | '\x60')
+}
+
+fn network_scheme(scheme: &str) -> bool {
+    [
+        "https", "http", "ws", "wss", "ssh", "git", "git+ssh", "ftp", "sftp",
+    ]
+    .iter()
+    .any(|s| scheme.eq_ignore_ascii_case(s))
+}
+
+// Prose or shell punctuation can split userinfo, e.g. https://name:'pw'@host.
+// Never offer the username as a host, the password as a separate address, or
+// a newly joined URL containing both. Inspect the suffix before applying the
+// per-value limit, even if the @ is beyond it. A slash ends the lookahead so
+// adjacent URLs cannot repeatedly scan the same line.
+fn interrupted_authority<'a>(value: &str, after: &'a str) -> Option<&'a str> {
+    let first = after.chars().next()?;
+    if matches!(first, ' ' | '\t') {
+        return None;
+    }
+    let (scheme, authority) = value.split_once("://")?;
+    if !network_scheme(scheme) || authority.contains(['/', '?', '#']) {
+        return None;
+    }
+    // A separately quoted password can itself contain spaces. The next
+    // token would consume through this same closing quote in any case.
+    let after = if quote(first) {
+        after[1..]
+            .split_once(first)
+            .filter(|(_, tail)| tail.starts_with('@'))
+            .map_or(after, |(_, tail)| tail)
+    } else {
+        after
+    };
+    let continuation = after
+        .split([' ', '\t', '/', '?', '#', '|', '<', '>'])
+        .next()?;
+    let suffix = &after[continuation.rfind('@')?..];
+    Some(&suffix[suffix.find(separator).unwrap_or(suffix.len())..])
 }
 
 // A token that failed artifact validation must still consume its whole
@@ -1407,14 +1473,10 @@ fn classify(value: &str) -> Option<&'static str> {
         return None;
     }
     if let Some((scheme, rest)) = value.split_once("://") {
+        let file = scheme.eq_ignore_ascii_case("file");
         return (!rest.is_empty()
             && !value.contains(' ')
-            && (!rest.starts_with('/') || scheme.eq_ignore_ascii_case("file"))
-            && [
-                "https", "http", "ws", "wss", "ssh", "git", "git+ssh", "ftp", "sftp", "file",
-            ]
-            .iter()
-            .any(|s| scheme.eq_ignore_ascii_case(s)))
+            && (file || (!rest.starts_with('/') && network_scheme(scheme))))
         .then_some("URL");
     }
     if let Some(kind) = identifier(value) {
@@ -1748,6 +1810,131 @@ mod tests {
     }
 
     #[test]
+    fn split_userinfo_never_becomes_a_host_or_a_separate_copy_target() {
+        for input in [
+            "https://privateToken:'pass'@example.org/x",
+            "https://privateToken，x@example.org/",
+            "https://privateToken:'192.0.2.3'@example.org/x",
+            "SSH://privateToken:\"two words\"@example.org/x",
+            "'https://privateToken'@example.org/x",
+            "“https://privateToken，pass@example.org/x”",
+            "URL=https://privateToken：192.0.2.3，pass@example.org/x",
+            "git+ssh://privateToken:22，pass@[::1]:443/repo",
+        ] {
+            let mut picker = QuickSelect::new();
+            picker.scan(&format!("{input}，https://safe.test/ ./ok"));
+            assert_eq!(
+                picker.copy_all().as_deref(),
+                Some("https://safe.test/\n./ok"),
+                "{input}"
+            );
+            assert_eq!(picker.copy_hosts().as_deref(), Some("safe.test"), "{input}");
+            for query in [
+                "host:privatetoken",
+                "host:192.0.2.3",
+                "port:22",
+                "-host:safe.test type:url",
+            ] {
+                picker.filter(query);
+                assert_eq!(picker.copy_all(), None, "{input} {query}");
+                assert_eq!(picker.copy_hosts(), None, "{input} {query}");
+            }
+        }
+    }
+
+    #[test]
+    fn complete_urls_and_independent_neighbors_keep_their_own_hosts() {
+        let mut picker = QuickSelect::new();
+        picker.scan(
+            "\"https://user:'pass'@One.test/x\" [site](ssh://user，name@Two.test:22/repo) \
+             https://three.test，https://user:p@four.test/ \
+             https://five.test/path，me@host https://six.test?q=a，me@host \
+             https://seven.test#x，me@host https://eight.test|me@host",
+        );
+        assert_eq!(picker.copy_hosts().as_deref(), Some(
+            "one.test\ntwo.test\nthree.test\nfour.test\nfive.test\nsix.test\nseven.test\neight.test"
+        ));
+        picker.filter("host:one.test");
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("https://user:'pass'@One.test/x")
+        );
+        picker.filter("host:two.test port:22");
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("ssh://user，name@Two.test:22/repo")
+        );
+    }
+
+    #[test]
+    fn interrupted_authority_is_discarded_across_value_and_snapshot_limits() {
+        for size in [MAX_VALUE, MAX_BYTES] {
+            let mut picker = QuickSelect::new();
+            picker.scan(&format!(
+                "https://privateToken，{}@example.org/path\n./ok",
+                "，".repeat(size)
+            ));
+            assert!(picker.limited);
+            assert_eq!(picker.copy_all().as_deref(), Some("./ok"));
+            assert_eq!(picker.copy_hosts(), None);
+        }
+    }
+
+    #[test]
+    fn copy_hosts_strips_credentials_and_deduplicates_after_filtering() {
+        let grid = [
+            "https://İ:secret@Api.Example.ORG:443/a?target=hidden.example#private",
+            "./src/app.rs:443",
+            "[2001:DB8::1]:22",
+            "wss://[2001:db8::1]:443/",
+            "192.0.2.1:3000",
+            "ssh://git@api.example.org:22/repo",
+            "https://user:p%40ss@主机.例子:443",
+            "localhost:8080",
+        ];
+        let history = [
+            "https://例子.测试?password=secret",
+            "http://API.EXAMPLE.ORG/",
+            "192.0.2.1",
+            "2001:db8::1",
+        ];
+        let mut picker = QuickSelect::new();
+        picker.scan(&grid.join(" "));
+        picker.scan_archive(&history.join(" "), std::iter::empty());
+        let all = "api.example.org\n2001:db8::1\n192.0.2.1\n主机.例子\nlocalhost\n例子.测试";
+        for (query, expected) in [
+            ("", Some(all)),
+            ("host:*", Some(all)),
+            (
+                "source:history",
+                Some("例子.测试\napi.example.org\n192.0.2.1\n2001:db8::1"),
+            ),
+            (
+                "type:url port:443 -host:*.例子",
+                Some("api.example.org\n2001:db8::1"),
+            ),
+            ("port:22", Some("2001:db8::1\napi.example.org")),
+            ("主机：[2001:DB8::1]", Some("2001:db8::1")),
+            ("type:path", None),
+            ("host:missing.example", None),
+            ("-host:*", None),
+            ("-host:bad:443", None),
+            ("port:443,", None),
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.has_hosts(), expected.is_some(), "{query}");
+            assert_eq!(picker.copy_hosts().as_deref(), expected, "{query}");
+        }
+        picker.filter("");
+        assert_eq!(picker.copy_at(0).as_deref(), Some(grid[0]));
+        assert_eq!(picker.copy_paths().as_deref(), Some("./src/app.rs"));
+        let mut unavailable = QuickSelect::unavailable();
+        unavailable.filter("host:*");
+        assert!(!unavailable.has_hosts());
+        assert_eq!(unavailable.copy_hosts(), None);
+    }
+
+    #[test]
     fn hosts_ignore_local_files_and_malformed_authorities() {
         let mut picker = QuickSelect::new();
         let values = [
@@ -1767,6 +1954,8 @@ mod tests {
         ];
         picker.scan(&values.join(" "));
         assert_eq!(picker.copy_all(), Some(values.join("\n")));
+        assert!(!picker.has_hosts());
+        assert_eq!(picker.copy_hosts(), None);
         picker.filter("host:*");
         assert_eq!(picker.copy_all(), None);
         picker.filter("-主机：*");

@@ -110,7 +110,9 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
         .unwrap();
     let copy = button(&widgets, "Copy");
     let paths = button(&widgets, "Copy paths");
+    let hosts = button(&widgets, "Copy hosts");
     let path_mods = ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK;
+    let host_mods = ModifierType::CONTROL_MASK | ModifierType::ALT_MASK;
     let press = |key: Key, mods: ModifierType| {
         let controllers = window.visible_dialog().unwrap().observe_controllers();
         for i in 0..controllers.n_items() {
@@ -150,6 +152,7 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     // These two filters keep exactly the same number of rows.
     query.set_text("source:grid");
     assert!(!paths.is_sensitive());
+    assert!(hosts.is_sensitive());
     press(Key::Return, path_mods);
     assert!(owns_keyboard(&window));
     let last = list.row_at_index(39).unwrap();
@@ -162,6 +165,9 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     });
     query.set_text("source:history");
     assert!(paths.is_sensitive());
+    assert!(!hosts.is_sensitive());
+    press(Key::Return, host_mods);
+    assert!(owns_keyboard(&window));
     press(Key::Page_Down, ModifierType::empty());
     assert_visible(48);
     window.set_default_size(320, 410);
@@ -173,6 +179,7 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
         query.upcast_ref::<gtk::Widget>(),
         copy.upcast_ref(),
         paths.upcast_ref(),
+        hosts.upcast_ref(),
         button(&widgets, "JSON").upcast_ref(),
         button(&widgets, "Copy all").upcast_ref(),
     ] {
@@ -206,11 +213,25 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     assert_visible(1);
     assert!(copy.is_sensitive());
     assert!(!paths.is_sensitive());
+    assert!(hosts.is_sensitive());
+    text.emit_by_name::<()>("preedit-changed", &[&"zhu"]);
+    assert!(hosts.grab_focus());
+    press(Key::KP_Enter, host_mods);
+    assert!(text.is_focus());
+    assert!(hosts.grab_focus());
+    hosts.emit_clicked();
+    assert!(text.is_focus());
+    assert!(owns_keyboard(&window));
+    text.emit_by_name::<()>("preedit-changed", &[&""]);
     query.set_text("-host:node-38.example.test:3038");
     assert!(!copy.is_sensitive());
     assert!(!button(&widgets, "JSON").is_sensitive());
     assert!(!button(&widgets, "Copy all").is_sensitive());
     assert!(!paths.is_sensitive());
+    assert!(!hosts.is_sensitive());
+    press(Key::Return, host_mods);
+    hosts.emit_clicked();
+    assert!(owns_keyboard(&window));
     query.set_text("host:node-38.example.test");
     assert_visible(1);
     assert!(copy.is_sensitive());
@@ -263,7 +284,11 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     let reopen = || {
         owner.clipboard().set_text("untouched");
         let mut picker = QuickSelect::new();
-        picker.scan("src/a.rs:7 https://site/src/a.rs src/a.rs:9:1 ./b.rs#L2");
+        picker.scan(
+            "src/a.rs:7 https://site/src/a.rs src/a.rs:9:1 ./b.rs#L2 \
+             ssh://User:secret@SITE:22/repo https://ignored:3000/ \
+             https://[::1]:443/?next=secret 192.0.2.7:443 https://site:443/",
+        );
         let calls = reloads.clone();
         present(
             &window,
@@ -298,33 +323,59 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     };
     // Main Enter intentionally arrives as soon as the dialog maps, before
     // its sheet opens on libadwaita 1.5. Also exercise a fully mapped sheet.
-    for key in [Some(Key::Return), Some(Key::KP_Enter), None] {
+    for (label, mods, filter, expected) in [
+        ("Copy paths", path_mods, "", "src/a.rs\n./b.rs"),
+        (
+            "Copy hosts",
+            host_mods,
+            "port:22,443",
+            "site\n::1\n192.0.2.7",
+        ),
+    ] {
+        for key in [Some(Key::Return), Some(Key::KP_Enter), None] {
+            let (picker, controls) = reopen();
+            let entry = controls
+                .iter()
+                .find_map(|w| w.downcast_ref::<gtk::Entry>())
+                .unwrap();
+            entry.set_text(filter);
+            let action = button(&controls, label);
+            if key != Some(Key::Return) {
+                wait_for(&format!("compact {label} button"), || {
+                    picker.current_breakpoint().is_some()
+                        && action.is_mapped()
+                        && action.is_sensitive()
+                        && action.width() > 0
+                });
+            }
+            if let Some(key) = key {
+                press(key, mods);
+            } else {
+                action.emit_clicked();
+            }
+            // A second queued action must not overwrite the first copy.
+            button(&controls, "Copy").emit_clicked();
+            assert_closed(&picker, &format!("{label} {key:?} closes picker"), expected);
+        }
+    }
+    // The other bulk shortcuts still copy complete URL values.
+    for (mods, expected) in [
+        (ModifierType::CONTROL_MASK, "https://ignored:3000/"),
+        (ModifierType::SHIFT_MASK, r#"["https://ignored:3000/"]"#),
+    ] {
         let (picker, controls) = reopen();
-        let paths = button(&controls, "Copy paths");
-        if key != Some(Key::Return) {
-            wait_for("compact paths button", || {
-                picker.current_breakpoint().is_some()
-                    && paths.is_mapped()
-                    && paths.is_sensitive()
-                    && paths.width() > 0
-            });
-        }
-        if let Some(key) = key {
-            press(key, path_mods);
-        } else {
-            paths.emit_clicked();
-        }
-        // A second queued action must not overwrite the first copy.
-        button(&controls, "Copy").emit_clicked();
-        assert_closed(
-            &picker,
-            &format!("path copy {key:?} closes picker"),
-            "src/a.rs\n./b.rs",
-        );
+        let entry = controls
+            .iter()
+            .find_map(|w| w.downcast_ref::<gtk::Entry>())
+            .unwrap();
+        entry.set_text("host:ignored");
+        press(Key::Return, mods);
+        assert_closed(&picker, "copy original URL closes picker", expected);
     }
     let (picker, controls) = reopen();
     press(Key::Escape, ModifierType::empty());
     button(&controls, "Copy paths").emit_clicked();
+    button(&controls, "Copy hosts").emit_clicked();
     let entry = controls
         .iter()
         .find_map(|w| w.downcast_ref::<gtk::Entry>())
@@ -335,6 +386,7 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     let (picker, controls) = reopen();
     owner.set_visible(false);
     button(&controls, "Copy paths").emit_clicked();
+    button(&controls, "Copy hosts").emit_clicked();
     assert_closed(&picker, "hidden owner closes picker", "untouched");
     window.close();
 }
