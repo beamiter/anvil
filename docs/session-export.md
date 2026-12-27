@@ -34,9 +34,24 @@ are omitted from time ranges. Press **Prepare** to take the snapshot and lock
 the range and privacy controls. Later terminal activity stays out of this
 preview. Cancel and reopen to change the settings.
 
+## Choose what to share
+
+Select **Command summary only** to share a list of commands and exit statuses
+without copying terminal output, prompts, command markup, directory fields
+or timing into the snapshot. You can combine it with any range. For example,
+choose **Failed commands** and **Command summary only** for a list of failed
+attempts without their logs. A command can itself contain a path or a secret.
+
+Each summary retains the record ID, command, exit status, background flag
+and flags for exact and truncated command text. Unknown status remains
+unknown. Background records keep their IDs with an empty command and no
+exit status. A command changed by redaction is never marked exact.
+
 Redacted is the default. **Export ORIGINAL text, including secrets and private
 paths** explicitly opts into unfiltered text. Both choices show the same bounded
-preview before Save. No data is uploaded. Saved files stay under Anvil's local
+preview before Save. Original keeps only the chosen fields, so selecting it
+with **Command summary only** still leaves out all output. No data is uploaded.
+Saved files stay under Anvil's local
 exports directory with the existing atomic, owner-only (0600) publication flow.
 
 ## Redaction limitations
@@ -63,15 +78,24 @@ truncated command/output counts and unavailable output count. Markdown includes
 the same metadata in a fenced JSON preamble. Legacy internal export serializers
 retain their existing formats.
 
+Summary exports set `export_metadata.content` to `"command_summary"`. Each JSON
+record has only `id`, `cmd`, `exit_code`, `is_background`, `command_exact` and
+`command_truncated`. Output truncation and availability counts are zero because
+the summary excludes output by design. For a current selection or an explicit
+list of IDs, summary metadata records `{"kind":"ids","count":3}` for three
+records. Each record carries its own ID, leaving room for commands in the
+preview. Time ranges filter the records without exporting the start and end
+bounds in the summary. Full exports keep their existing schema.
+
 A snapshot copies at most 4096 selected records and 16 MiB of retained text and
-record overhead; oversized selections fail rather than silently truncate. Range
+record overhead. Only included fields count toward the text budget, so a large
+log can still fit as a summary. Oversized selections fail without truncation. Range
 selection scans at most 65536 retained records and uses hashed ID membership.
 The preview shows at most 64 KiB of serialized bytes plus a truncation notice.
 It can end inside a JSON token or UTF-8 character (displayed with a replacement
-character); this is a display-only prefix, not a parsed or complete JSON file.
-The saved file contains the complete selected snapshot. Already-truncated or
-unavailable retained output cannot be reconstructed by export and is explicitly
-marked. No original text is added back after preview.
+character). A truncated JSON preview may be incomplete. The saved file contains
+the entire selected snapshot. Full exports mark truncated or unavailable output
+explicitly. No original text is added back after preview.
 
 Formatting, filtering and file I/O run off the GTK main thread. A process-wide
 single-worker admission guard is acquired before copying a preview snapshot and

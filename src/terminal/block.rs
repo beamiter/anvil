@@ -83,7 +83,7 @@ fn preview_session_export(
     sender: &relm4::Sender<VteOutput>,
     format: crate::block_view::SessionExportFormat,
 ) {
-    use crate::block_view::export::{ExportPrivacy, ExportSelection};
+    use crate::block_view::export::{ExportContent, ExportPrivacy, ExportSelection};
     if slot.borrow().is_some() {
         return;
     }
@@ -116,9 +116,9 @@ fn preview_session_export(
     content.set_margin_bottom(16);
     content.set_margin_start(16);
     content.set_margin_end(16);
-    let explanation = gtk::Label::new(Some(
-        "Review up to 64 KiB before saving. Retained output may already be truncated or unavailable.",
-    ));
+    const FULL_HELP: &str =
+        "Review up to 64 KiB before saving. Retained output may already be truncated or unavailable.";
+    let explanation = gtk::Label::new(Some(FULL_HELP));
     explanation.set_wrap(true);
     content.append(&explanation);
     let mode = gtk::DropDown::from_strings(&[
@@ -156,6 +156,16 @@ fn preview_session_export(
     content.append(&ids);
     content.append(&start);
     content.append(&end);
+    let summary = gtk::CheckButton::with_label("Command summary only");
+    summary.set_tooltip_text(Some("Keep IDs, commands, capture flags and exit status. Leave out output, prompts and directory fields."));
+    summary.connect_toggled(move |summary| {
+        explanation.set_text(if summary.is_active() {
+            "Review up to 64 KiB of command summaries. Output, prompts and directory fields are excluded. Commands can still contain secrets and paths."
+        } else {
+            FULL_HELP
+        });
+    });
+    content.append(&summary);
     let original =
         gtk::CheckButton::with_label("Export ORIGINAL text, including secrets and private paths");
     content.append(&original);
@@ -197,10 +207,12 @@ fn preview_session_export(
         .child(&text)
         .build();
     content.append(&scroll);
-    let preview = gtk::Button::with_label("Prepare redacted/original preview");
-    let save = gtk::Button::with_label("Save reviewed export");
+    // Freeze the options or retire the snapshot at activation. A delayed
+    // keyboard click could otherwise allow another action to overtake Cancel.
+    let preview = crate::immediate_button::with_label("Prepare redacted/original preview");
+    let save = crate::immediate_button::with_label("Save reviewed export");
     save.set_sensitive(false);
-    let cancel = gtk::Button::with_label("Cancel (write nothing)");
+    let cancel = crate::immediate_button::with_label("Cancel (write nothing)");
     content.append(&preview);
     content.append(&save);
     content.append(&cancel);
@@ -297,7 +309,12 @@ fn preview_session_export(
             status.set_text("Another preview is still preparing or finishing cancellation. No new snapshot was copied. Retry Prepare when it finishes.");
             return;
         };
-        let snapshot = match view.selected_export_snapshot(&selection) {
+        let fields = if summary.is_active() {
+            ExportContent::CommandSummary
+        } else {
+            ExportContent::Full
+        };
+        let snapshot = match view.selected_export_snapshot(&selection, fields) {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 status.set_text(&error.to_string());
@@ -315,6 +332,7 @@ fn preview_session_export(
         ids.set_sensitive(false);
         start.set_sensitive(false);
         end.set_sensitive(false);
+        summary.set_sensitive(false);
         original.set_sensitive(false);
         button.set_sensitive(false);
         status.set_text("Preparing preview… no file has been written.");
@@ -1507,11 +1525,15 @@ mod tests {
                 .find(|b| b.label().as_deref() == Some(label))
                 .unwrap()
         }
-        fn original(window: &gtk::Window) -> gtk::CheckButton {
+        fn option(window: &gtk::Window, label: &str) -> gtk::CheckButton {
             children(window)
                 .into_iter()
-                .find_map(|w| w.downcast::<gtk::CheckButton>().ok())
+                .filter_map(|w| w.downcast::<gtk::CheckButton>().ok())
+                .find(|b| b.label().is_some_and(|text| text.starts_with(label)))
                 .unwrap()
+        }
+        fn original(window: &gtk::Window) -> gtk::CheckButton {
+            option(window, "Export ORIGINAL")
         }
         fn visible_preview(window: &gtk::Window) -> String {
             let scroll = children(window)
@@ -1631,9 +1653,11 @@ mod tests {
         let stale_save = button(&window, "Save reviewed export");
         wait(|| stale_save.is_sensitive());
         assert_content(&visible_preview(&window), false);
-        window.close();
-        wait(|| dialogs.borrow().is_none());
+        let cancel = button(&window, "Cancel (write nothing)");
+        assert!(gtk::prelude::WidgetExt::activate(&cancel));
         stale_save.emit_clicked();
+        assert!(slot.borrow().is_none());
+        wait(|| dialogs.borrow().is_none());
         assert_eq!(files(), before);
         assert_eq!(view.export_session_json(), source_before);
 
@@ -1748,6 +1772,46 @@ mod tests {
                 std::fs::metadata(created[0]).unwrap().permissions().mode() & 0o777,
                 0o600
             );
+            assert_eq!(view.export_session_json(), source_before);
+        }
+        // Summary scope is independent of redaction. Neither policy can
+        // restore excluded fields between Prepare and Save.
+        for unfiltered in [false, true] {
+            wait(|| !PreviewPermit::is_running());
+            let before_save = files();
+            let window = open();
+            let summary = option(&window, "Command summary only");
+            assert!(!summary.is_active());
+            summary.set_active(true);
+            original(&window).set_active(unfiltered);
+            let prepare = button(&window, "Prepare redacted/original preview");
+            wait(|| prepare.is_mapped());
+            assert!(gtk::prelude::WidgetExt::activate(&prepare));
+            assert!(!summary.is_sensitive() && !original(&window).is_sensitive());
+            let save = button(&window, "Save reviewed export");
+            wait(|| save.is_sensitive());
+            let preview = visible_preview(&window);
+            let json: serde_json::Value = serde_json::from_str(&preview).unwrap();
+            assert_eq!(json["export_metadata"]["content"], "command_summary");
+            assert_eq!(json["records"][0]["exit_code"], 1);
+            assert_eq!(json["records"][1]["cmd"], "echo second safe record");
+            assert_eq!(preview.contains("fixture-native-command"), unfiltered);
+            for excluded in [
+                "fixture-native-directory",
+                "fixture-native-prompt",
+                "fixture-native-markup",
+                "SAFE_NATIVE_EXPORT_MARKER",
+                "SECOND_RECORD_MARKER",
+            ] {
+                assert!(!preview.contains(excluded));
+            }
+            assert_eq!(files(), before_save);
+            save.emit_clicked();
+            wait(|| slot.borrow().is_none());
+            let after = files();
+            let created: Vec<_> = after.difference(&before_save).collect();
+            assert_eq!(created.len(), 1);
+            assert_eq!(std::fs::read_to_string(created[0]).unwrap(), preview);
             assert_eq!(view.export_session_json(), source_before);
         }
         for captured_id in [9001, 9999] {

@@ -217,18 +217,85 @@ pub(crate) fn set_test_sync(hook: impl FnOnce(&std::fs::File) -> io::Result<()> 
 const MAX_EXPORT_SCAN_RECORDS: usize = 65_536;
 const MAX_EXPORT_BYTES: usize = 16 * 1024 * 1024;
 
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ExportContent {
+    Full,
+    CommandSummary,
+}
+
+impl ExportContent {
+    fn is_full(&self) -> bool {
+        *self == Self::Full
+    }
+}
+
+// A separate allowlist keeps prompts, output buffers, markup and working
+// directories out of the snapshot, even when Original is selected.
+#[derive(serde::Serialize)]
+struct CommandSummary {
+    id: u64,
+    cmd: String,
+    exit_code: Option<i32>,
+    is_background: bool,
+    command_exact: bool,
+    command_truncated: bool,
+}
+
+impl CommandSummary {
+    fn capture(record: BackendRecordRef<'_>) -> Self {
+        use super::CommandTextSource;
+        let (exact, truncated) = match record {
+            BackendRecordRef::Block(r) => (r.command_exact, r.command_truncated),
+            BackendRecordRef::Metadata { record, .. } => (
+                record.command_source == CommandTextSource::ShellReported,
+                record.command_source == CommandTextSource::ScreenAfterTruncation,
+            ),
+        };
+        let is_background = record.is_background();
+        Self {
+            id: record.id(),
+            cmd: record.command().to_owned(),
+            exit_code: record.exit_code(),
+            is_background,
+            command_exact: !is_background && exact && !truncated,
+            command_truncated: !is_background && truncated,
+        }
+    }
+
+    fn markdown(&self) -> String {
+        if self.is_background {
+            return format!("Record #{} · Background activity (no command)\n", self.id);
+        }
+        let provenance = if self.command_truncated {
+            "Command text truncated"
+        } else if self.command_exact {
+            "Shell-reported command"
+        } else {
+            "Command text may be approximate or redacted"
+        };
+        let status = self
+            .exit_code
+            .map_or_else(|| "unknown".to_owned(), |code| code.to_string());
+        let fence = markdown_fence(&self.cmd);
+        format!(
+            "Record #{} · {provenance}\n\n{fence}\n{}\n{fence}\n\n**Exit Code:** {status}\n",
+            self.id, self.cmd
+        )
+    }
+}
+
 enum OwnedRecord {
     Block(super::BlockData),
     Metadata(CompletedCommandRecord, Option<ZoneOutputSnapshot>),
+    Summary(CommandSummary),
 }
 impl OwnedRecord {
-    fn borrowed(&self) -> BackendRecordRef<'_> {
+    fn markdown(&self) -> String {
         match self {
-            Self::Block(record) => BackendRecordRef::Block(record),
-            Self::Metadata(record, snapshot) => BackendRecordRef::Metadata {
-                record,
-                snapshot: snapshot.as_ref(),
-            },
+            Self::Block(record) => record.to_markdown(),
+            Self::Metadata(record, snapshot) => metadata_record_markdown(record, snapshot.as_ref()),
+            Self::Summary(record) => record.markdown(),
         }
     }
 }
@@ -236,6 +303,7 @@ impl serde::Serialize for OwnedRecord {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::Block(record) => record.serialize(serializer),
+            Self::Summary(record) => record.serialize(serializer),
             Self::Metadata(record, snapshot) => {
                 metadata_record_export(record, snapshot.as_ref()).serialize(serializer)
             }
@@ -243,12 +311,26 @@ impl serde::Serialize for OwnedRecord {
     }
 }
 
-/// Future range/preview selection can consume this boundary without GTK in the worker.
+// Summary records already carry every selected ID. Repeating a few thousand
+// IDs in the preamble can exhaust the preview before the first command.
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum SelectionMetadata {
+    Ids {
+        count: usize,
+    },
+    TimeRange,
+    #[serde(untagged)]
+    Range(ExportSelection),
+}
+
 #[derive(serde::Serialize)]
 struct ExportMetadata {
     schema_version: u32,
+    #[serde(skip_serializing_if = "ExportContent::is_full")]
+    content: ExportContent,
     included_fields: &'static str,
-    selection: ExportSelection,
+    selection: SelectionMetadata,
     privacy: ExportPrivacy,
     omitted_records: usize,
     redacted_lines: usize,
@@ -258,6 +340,19 @@ struct ExportMetadata {
     unavailable_output_records: usize,
     warning: &'static str,
 }
+impl ExportMetadata {
+    fn redact_directory(&mut self, cwd: &mut Option<String>) {
+        if let Some(cwd) = cwd {
+            *cwd = if cwd.len() < "[REDACTED DIRECTORY]".len() {
+                "*".repeat(cwd.len())
+            } else {
+                "[REDACTED DIRECTORY]".into()
+            };
+            self.redacted_directory_fields += 1;
+        }
+    }
+}
+
 pub(crate) struct SessionExportSnapshot(Vec<OwnedRecord>, Option<ExportMetadata>);
 pub(crate) struct PreparedExport {
     pub(crate) snapshot: SessionExportSnapshot,
@@ -286,13 +381,14 @@ impl SessionExportSnapshot {
     }
 
     fn capture(records: &BackendRecords<'_>) -> io::Result<Self> {
-        Self::capture_selected(records, &ExportSelection::All, false)
+        Self::capture_selected(records, &ExportSelection::All, None)
     }
     fn capture_selected(
         records: &BackendRecords<'_>,
         selection: &ExportSelection,
-        metadata: bool,
+        reviewed: Option<ExportContent>,
     ) -> io::Result<Self> {
+        let summary = reviewed == Some(ExportContent::CommandSummary);
         let selected_ids = selection.validated_ids().map_err(io::Error::other)?;
         if !matches!(selection, ExportSelection::All) && records.len() > MAX_EXPORT_SCAN_RECORDS {
             return Err(io::Error::other("history exceeds the 65536-record selection scan budget; export an individual block instead"));
@@ -352,6 +448,7 @@ impl SessionExportSnapshot {
         // not O(output bytes), and bounds both GTK copy work and worker memory.
         for record in &selected {
             let sizes = match record {
+                _ if summary => [record.command().len(), 0, 0, 0, 0],
                 BackendRecordRef::Block(r) => [
                     r.prompt.len(),
                     r.cmd.len(),
@@ -381,16 +478,26 @@ impl SessionExportSnapshot {
             selected
                 .into_iter()
                 .map(|record| match record {
+                    _ if summary => OwnedRecord::Summary(CommandSummary::capture(record)),
                     BackendRecordRef::Block(r) => OwnedRecord::Block(r.clone()),
                     BackendRecordRef::Metadata { record, snapshot } => {
                         OwnedRecord::Metadata(record.clone(), snapshot.cloned())
                     }
                 })
                 .collect(),
-            metadata.then(|| ExportMetadata {
+            reviewed.map(|content| ExportMetadata {
                 schema_version: 1,
-                included_fields: "record ID, command, output when retained, exit/lifecycle, timing, directory; Block records also include prompt and display metadata",
-                selection: selection.clone(),
+                content,
+                included_fields: if summary {
+                    "record ID, command, exit status, background and command capture flags"
+                } else {
+                    "record ID, command, output when retained, exit/lifecycle, timing, directory; Block records also include prompt and display metadata"
+                },
+                selection: match selection {
+                    ExportSelection::Ids { ids } if summary => SelectionMetadata::Ids { count: ids.len() },
+                    ExportSelection::TimeRange { .. } if summary => SelectionMetadata::TimeRange,
+                    _ => SelectionMetadata::Range(selection.clone()),
+                },
                 privacy: ExportPrivacy::Redacted,
                 omitted_records,
                 redacted_lines: 0,
@@ -415,39 +522,49 @@ impl SessionExportSnapshot {
             .as_mut()
             .ok_or_else(|| io::Error::other("preview requires selection metadata"))?;
         metadata.privacy = privacy;
+        let redacted = privacy == ExportPrivacy::Redacted;
         for record in &mut self.0 {
-            let (texts, cwd): (Vec<&mut String>, &mut Option<String>) = match record {
+            let (command, exact, truncated) = match record {
+                OwnedRecord::Summary(r) => {
+                    (&mut r.cmd, Some(&mut r.command_exact), r.command_truncated)
+                }
                 OwnedRecord::Block(r) => {
                     metadata.truncated_output_records += usize::from(r.output_head_dropped);
-                    metadata.truncated_command_records += usize::from(r.command_truncated);
-                    let mut texts = vec![&mut r.prompt, &mut r.cmd, &mut r.output];
-                    if let Some(markup) = r.cmd_markup.as_mut() {
-                        texts.push(markup);
+                    if redacted {
+                        metadata.redacted_lines += redact(&mut r.prompt);
+                        metadata.redacted_lines += redact(&mut r.output);
+                        if let Some(markup) = r.cmd_markup.as_mut() {
+                            metadata.redacted_lines += redact(markup);
+                        }
+                        metadata.redact_directory(&mut r.cwd);
                     }
-                    (texts, &mut r.cwd)
+                    (&mut r.cmd, Some(&mut r.command_exact), r.command_truncated)
                 }
                 OwnedRecord::Metadata(r, snapshot) => {
-                    let mut texts = vec![&mut r.cmd];
                     if let Some(snapshot) = snapshot {
                         metadata.truncated_output_records += usize::from(snapshot.truncated);
-                        texts.push(&mut snapshot.plain);
+                        if redacted {
+                            metadata.redacted_lines += redact(&mut snapshot.plain);
+                        }
                     } else {
                         metadata.unavailable_output_records += 1;
                     }
-                    (texts, &mut r.cwd)
+                    if redacted {
+                        metadata.redact_directory(&mut r.cwd);
+                    }
+                    (
+                        &mut r.cmd,
+                        None,
+                        r.command_source == super::CommandTextSource::ScreenAfterTruncation,
+                    )
                 }
             };
-            if privacy == ExportPrivacy::Redacted {
-                for text in texts {
-                    metadata.redacted_lines += redact(text);
-                }
-                if let Some(cwd) = cwd {
-                    *cwd = if cwd.len() < "[REDACTED DIRECTORY]".len() {
-                        "*".repeat(cwd.len())
-                    } else {
-                        "[REDACTED DIRECTORY]".into()
-                    };
-                    metadata.redacted_directory_fields += 1;
+            metadata.truncated_command_records += usize::from(truncated);
+            if redacted {
+                let removed = redact(command);
+                metadata.redacted_lines += removed;
+                if let Some(exact) = exact {
+                    *exact &= removed == 0;
                 }
             }
         }
@@ -509,7 +626,7 @@ impl SessionExportSnapshot {
                 writeln!(writer, "---\n")?;
                 for (index, record) in self.0.iter().enumerate() {
                     writeln!(writer, "## Block #{}\n", index + 1)?;
-                    writer.write_all(record_markdown(record.borrowed()).as_bytes())?;
+                    writer.write_all(record.markdown().as_bytes())?;
                     writeln!(writer, "\n---\n")?;
                     completed.fetch_add(1, Ordering::Relaxed);
                 }
@@ -639,8 +756,13 @@ impl TermView {
     pub(crate) fn selected_export_snapshot(
         &self,
         selection: &ExportSelection,
+        content: ExportContent,
     ) -> io::Result<SessionExportSnapshot> {
-        SessionExportSnapshot::capture_selected(&self.render_backend.records(), selection, true)
+        SessionExportSnapshot::capture_selected(
+            &self.render_backend.records(),
+            selection,
+            Some(content),
+        )
     }
 
     /// Freeze only pane-local IDs. Retention and uniqueness are checked
@@ -733,7 +855,7 @@ mod tests {
             let snapshot = SessionExportSnapshot::capture_selected(
                 &BackendRecords::Metadata(store.borrow()),
                 &ExportSelection::Ids { ids: vec![1] },
-                true,
+                Some(super::ExportContent::Full),
             )
             .unwrap();
             let prepared = snapshot.prepare(ExportPrivacy::Redacted, format).unwrap();
@@ -763,7 +885,7 @@ mod tests {
         let snapshot = SessionExportSnapshot::capture_selected(
             &BackendRecords::Metadata(store.borrow()),
             &ExportSelection::All,
-            true,
+            Some(super::ExportContent::Full),
         )
         .unwrap();
         let original = snapshot
@@ -799,7 +921,7 @@ mod tests {
             SessionExportSnapshot::capture_selected(
                 &BackendRecords::Metadata(store.borrow()),
                 &ExportSelection::Failed,
-                true,
+                Some(super::ExportContent::Full),
             )
         };
         assert!(capture().is_err(), "must not fall back to all commands");
@@ -855,7 +977,7 @@ mod tests {
         let selected = SessionExportSnapshot::capture_selected(
             &records,
             &ExportSelection::Ids { ids: vec![1] },
-            true,
+            Some(super::ExportContent::Full),
         )
         .unwrap();
         assert_eq!(selected.0.len(), 1);
@@ -867,7 +989,7 @@ mod tests {
                 start_ms: 10,
                 end_ms: 10,
             },
-            true,
+            Some(super::ExportContent::Full),
         )
         .unwrap();
         assert_eq!(selected.0.len(), 1);
@@ -894,7 +1016,7 @@ mod tests {
             SessionExportSnapshot::capture_selected(
                 &BackendRecords::Metadata(store.borrow()),
                 &ExportSelection::Bookmarked { ids },
-                true,
+                Some(super::ExportContent::Full),
             )
         };
         for format in [SessionExportFormat::Json, SessionExportFormat::Markdown] {
@@ -934,14 +1056,14 @@ mod tests {
             assert!(SessionExportSnapshot::capture_selected(
                 &records,
                 &ExportSelection::Ids { ids },
-                true,
+                Some(super::ExportContent::Full),
             )
             .is_err());
         }
         let prepared = SessionExportSnapshot::capture_selected(
             &records,
             &ExportSelection::Ids { ids: vec![2, 30] },
-            true,
+            Some(super::ExportContent::Full),
         )
         .unwrap()
         .prepare(ExportPrivacy::Original, SessionExportFormat::Json)
@@ -966,7 +1088,7 @@ mod tests {
             let prepared = SessionExportSnapshot::capture_selected(
                 &BackendRecords::Blocks(blocks.borrow()),
                 &ExportSelection::All,
-                true,
+                Some(super::ExportContent::Full),
             )
             .unwrap()
             .prepare(ExportPrivacy::Redacted, format)
@@ -990,6 +1112,242 @@ mod tests {
     }
 
     #[test]
+    fn unified_command_summary_preserves_identity_without_snapshot_or_directory_data() {
+        use super::{ExportContent, ExportPrivacy, ExportSelection, SessionExportSnapshot};
+        let mut store = UnifiedZoneStore::new();
+        let mut first = metadata_record(93);
+        first.cmd = "echo safe\nTOKEN=do-not-share".into();
+        first.exit_code = None;
+        let mut second = metadata_record(6);
+        second.command_source = crate::block_view::CommandTextSource::ScreenAfterTruncation;
+        second.cmd = "cat <<'EOF'\n```\nEOF".into();
+        let mut background = metadata_record(4);
+        background.is_background = true;
+        background.cmd = "background-placeholder".into();
+        store
+            .records
+            .extend([first, second, background, metadata_record(5)]);
+        store.insert_snapshot(
+            93,
+            ZoneOutputSnapshot {
+                plain: "output-marker".into(),
+                truncated: true,
+            },
+        );
+        let store = RefCell::new(store);
+        let records = BackendRecords::Metadata(store.borrow());
+        let before = records_json(&records);
+        let capture = |ids| {
+            SessionExportSnapshot::capture_selected(
+                &records,
+                &ExportSelection::Bookmarked { ids },
+                Some(ExportContent::CommandSummary),
+            )
+        };
+        assert!(capture(vec![6, 404]).is_err());
+        for privacy in [ExportPrivacy::Original, ExportPrivacy::Redacted] {
+            for format in [SessionExportFormat::Json, SessionExportFormat::Markdown] {
+                let prepared = capture(vec![4, 6, 93])
+                    .unwrap()
+                    .prepare(privacy, format)
+                    .unwrap();
+                let mut saved = Vec::new();
+                prepared
+                    .snapshot
+                    .write(&mut saved, format, &super::AtomicUsize::new(0))
+                    .unwrap();
+                let text = prepared.preview;
+                assert_eq!(text.as_bytes(), saved);
+                assert!(text.contains("echo safe"));
+                let original = privacy == ExportPrivacy::Original;
+                assert_eq!(text.contains("do-not-share"), original);
+                for excluded in [
+                    "/work",
+                    "output-marker",
+                    "background-placeholder",
+                    "cargo test",
+                ] {
+                    assert!(!text.contains(excluded));
+                }
+                if format == SessionExportFormat::Markdown {
+                    assert!(text.contains("````\ncat <<'EOF'\n```\nEOF\n````"));
+                    assert!(text.contains("Record #4 · Background"));
+                    assert!(text.contains("**Exit Code:** unknown"));
+                    assert!(!text.contains("**Output:**"));
+                    continue;
+                }
+                let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+                let meta = &json["export_metadata"];
+                assert_eq!(meta["content"], "command_summary");
+                assert_eq!(meta["redacted_lines"], usize::from(!original));
+                assert_eq!(meta["redacted_directory_fields"], 0);
+                assert_eq!(meta["truncated_command_records"], 1);
+                assert_eq!(meta["truncated_output_records"], 0);
+                assert_eq!(meta["unavailable_output_records"], 0);
+                assert_eq!(meta["omitted_records"], 1);
+                let rows = json["records"].as_array().unwrap();
+                assert_eq!(rows.len(), 3);
+                assert_eq!(rows[0]["id"], 93);
+                assert_eq!(rows[0]["command_exact"], original);
+                assert!(rows[0]["exit_code"].is_null());
+                assert_eq!(rows[1]["id"], 6);
+                assert_eq!(rows[1]["command_truncated"], true);
+                assert_eq!(
+                    rows[2],
+                    serde_json::json!({
+                        "id": 4, "is_background":true, "cmd":"", "exit_code":null,
+                        "command_exact":false, "command_truncated":false
+                    })
+                );
+                for row in rows {
+                    assert_eq!(row.as_object().unwrap().len(), 6);
+                }
+            }
+        }
+        let full = SessionExportSnapshot::capture_selected(
+            &records,
+            &ExportSelection::Ids { ids: vec![6] },
+            Some(ExportContent::Full),
+        )
+        .unwrap()
+        .prepare(ExportPrivacy::Original, SessionExportFormat::Json)
+        .unwrap();
+        let json: serde_json::Value = serde_json::from_str(&full.preview).unwrap();
+        assert_eq!(json["export_metadata"]["truncated_command_records"], 1);
+        assert!(json["export_metadata"].get("content").is_none());
+        assert_eq!(
+            json["export_metadata"]["selection"],
+            serde_json::json!({"kind":"ids","ids":[6]})
+        );
+        assert_eq!(records_json(&records), before);
+    }
+
+    #[test]
+    fn time_bounds_filter_summaries_without_becoming_exported_timestamps() {
+        use super::{ExportContent, ExportPrivacy, ExportSelection, SessionExportSnapshot};
+        let mut store = UnifiedZoneStore::new();
+        let mut later = metadata_record(2);
+        later.start_time_ms = Some(20);
+        store.records.extend([metadata_record(1), later]);
+        let store = RefCell::new(store);
+        let records = BackendRecords::Metadata(store.borrow());
+        let range = ExportSelection::TimeRange {
+            start_ms: 10,
+            end_ms: 19,
+        };
+        for content in [ExportContent::Full, ExportContent::CommandSummary] {
+            let prepared = SessionExportSnapshot::capture_selected(&records, &range, Some(content))
+                .unwrap()
+                .prepare(ExportPrivacy::Original, SessionExportFormat::Json)
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_str(&prepared.preview).unwrap();
+            assert_eq!(json["records"].as_array().unwrap().len(), 1);
+            assert_eq!(json["records"][0]["id"], 1);
+            let selection = &json["export_metadata"]["selection"];
+            if content.is_full() {
+                assert_eq!(selection, &serde_json::to_value(&range).unwrap());
+            } else {
+                assert_eq!(selection, &serde_json::json!({"kind":"time_range"}));
+                assert!(json["records"][0].get("start_time_ms").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn command_summary_budget_counts_commands_without_copying_large_block_output() {
+        use super::{ExportContent, ExportPrivacy, ExportSelection, SessionExportSnapshot};
+        let mut block: crate::block_view::BlockData = serde_json::from_value(serde_json::json!({
+            "id": 23, "prompt": "private-prompt", "cmd": "cargo test", "cmd_markup": "private-markup",
+            "output": "", "exit_code": 1, "estimated_height": 20, "line_count": 1,
+            "cwd": "/private-directory", "command_exact":true, "output_head_dropped":true
+        })).unwrap();
+        block.output = "x".repeat(super::MAX_EXPORT_BYTES);
+        let blocks = RefCell::new(std::collections::VecDeque::from([block]));
+        let capture = |content| {
+            SessionExportSnapshot::capture_selected(
+                &BackendRecords::Blocks(blocks.borrow()),
+                &ExportSelection::Failed,
+                Some(content),
+            )
+        };
+        assert!(capture(ExportContent::Full).is_err());
+        let snapshot = capture(ExportContent::CommandSummary).unwrap();
+        assert!(matches!(
+            snapshot.0.as_slice(),
+            [super::OwnedRecord::Summary(_)]
+        ));
+        let prepared = snapshot
+            .prepare(ExportPrivacy::Original, SessionExportFormat::Json)
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_str(&prepared.preview).unwrap();
+        assert_eq!(
+            json["records"][0],
+            serde_json::json!({
+                "id": 23, "cmd":"cargo test", "exit_code":1, "is_background":false,
+                "command_exact":true, "command_truncated":false
+            })
+        );
+        assert_eq!(json["export_metadata"]["truncated_output_records"], 0);
+        let output = std::mem::take(&mut blocks.borrow_mut()[0].output);
+        blocks.borrow_mut()[0].cmd = "TOKEN=fixture-command".into();
+        let full = capture(ExportContent::Full)
+            .unwrap()
+            .prepare(ExportPrivacy::Redacted, SessionExportFormat::Json)
+            .unwrap();
+        let redacted: serde_json::Value = serde_json::from_str(&full.preview).unwrap();
+        assert_eq!(redacted["records"][0]["command_exact"], false);
+        assert!(blocks.borrow()[0].command_exact);
+        blocks.borrow_mut()[0].cmd = output;
+        assert!(capture(ExportContent::CommandSummary).is_err());
+    }
+
+    #[test]
+    fn large_summary_selection_leaves_room_to_review_commands() {
+        use super::{ExportContent, ExportPrivacy, ExportSelection, SessionExportSnapshot};
+        let ids: Vec<_> = (0..super::MAX_EXPORT_RECORDS as u64)
+            .map(|i| u64::MAX - i)
+            .collect();
+        let mut store = UnifiedZoneStore::new();
+        store
+            .records
+            .extend(ids.iter().copied().map(metadata_record));
+        let store = RefCell::new(store);
+        let selection = ExportSelection::Ids { ids };
+        let records = BackendRecords::Metadata(store.borrow());
+        for format in [SessionExportFormat::Json, SessionExportFormat::Markdown] {
+            let prepared = SessionExportSnapshot::capture_selected(
+                &records,
+                &selection,
+                Some(ExportContent::CommandSummary),
+            )
+            .unwrap()
+            .prepare(ExportPrivacy::Redacted, format)
+            .unwrap();
+            assert!(prepared.preview.contains("cargo test"));
+            assert!(prepared.preview.contains("PREVIEW TRUNCATED"));
+            let mut saved = Vec::new();
+            prepared
+                .snapshot
+                .write(&mut saved, format, &super::AtomicUsize::new(0))
+                .unwrap();
+            if format == SessionExportFormat::Json {
+                let json: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+                assert_eq!(
+                    json["export_metadata"]["selection"],
+                    serde_json::json!({
+                        "kind":"ids", "count":super::MAX_EXPORT_RECORDS
+                    })
+                );
+                assert_eq!(
+                    json["records"].as_array().unwrap().len(),
+                    super::MAX_EXPORT_RECORDS
+                );
+                assert_eq!(json["records"][0]["id"], u64::MAX);
+            }
+        }
+    }
+
+    #[test]
     fn preview_cap_is_explicit_and_saved_output_stays_complete() {
         use super::{ExportPrivacy, ExportSelection, SessionExportSnapshot};
         let mut store = UnifiedZoneStore::new();
@@ -1000,7 +1358,7 @@ mod tests {
         let snapshot = SessionExportSnapshot::capture_selected(
             &BackendRecords::Metadata(store.borrow()),
             &ExportSelection::All,
-            true,
+            Some(super::ExportContent::Full),
         )
         .unwrap();
         let prepared = snapshot
