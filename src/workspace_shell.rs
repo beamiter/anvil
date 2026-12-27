@@ -3060,6 +3060,23 @@ struct SidebarLayoutControls<'a> {
 
 type NativeGeometryNodes = Vec<(&'static str, gtk::glib::WeakRef<gtk::Widget>)>;
 
+fn observe_before_panes(host: &gtk::Overlay) -> gtk::DrawingArea {
+    // Allocate the observer first so collapsing sidebars cannot squeeze
+    // the terminal out of GtkPaned before the new layout takes effect.
+    let observer = gtk::DrawingArea::new();
+    observer.set_can_target(false);
+    observer.set_focusable(false);
+    observer.set_hexpand(true);
+    observer.set_vexpand(true);
+    let body = host.child().expect("workspace body");
+    host.set_child(Some(&observer));
+    host.add_overlay(&body);
+    host.set_measure_overlay(&body, true);
+    // Keep an already installed companion above the workspace body.
+    body.insert_after(host, Some(&observer));
+    observer
+}
+
 /// Production widget mounting, also exercised without a Relm4 application or provider.
 fn install_responsive_sidebars(
     host: &gtk::Overlay,
@@ -3070,13 +3087,7 @@ fn install_responsive_sidebars(
     controls: SidebarLayoutControls<'_>,
     geometry: Option<NativeGeometryNodes>,
 ) -> (std::rc::Rc<dyn Fn()>, gtk::ScrolledWindow, gtk::Box) {
-    let observer = gtk::DrawingArea::new();
-    observer.set_can_target(false);
-    observer.set_focusable(false);
-    observer.set_halign(gtk::Align::Fill);
-    observer.set_valign(gtk::Align::Fill);
-    host.add_overlay(&observer);
-    host.set_measure_overlay(&observer, false);
+    let observer = observe_before_panes(host);
     let scrim = gtk::Button::new();
     scrim.add_css_class("workspace-sidebar-scrim");
     scrim.set_focusable(false);
@@ -4058,12 +4069,7 @@ mod tests {
         body.append(&left);
         let host = gtk::Overlay::new();
         host.set_child(Some(&body));
-        let observer = gtk::DrawingArea::new();
-        observer.set_can_target(false);
-        observer.set_halign(gtk::Align::Fill);
-        observer.set_valign(gtk::Align::Fill);
-        host.add_overlay(&observer);
-        host.set_measure_overlay(&observer, false);
+        let observer = observe_before_panes(&host);
         window.set_child(Some(&host));
         let preferred = std::rc::Rc::new(SidebarWidths::new(237, 306, true));
         let right_visible = std::rc::Rc::new(std::cell::Cell::new(true));
@@ -4244,6 +4250,14 @@ mod tests {
             preferred.inspector.get(),
             saved.1,
             "hide/show keeps requested right width"
+        );
+        // Going straight from both sidebars to neither used to transfer
+        // focus to a splitter and discard the next typed character.
+        window.set_default_size(320, 460);
+        settle();
+        assert!(
+            view.vte().has_focus(),
+            "collapsed sidebars retain the terminal"
         );
         window.set_default_size(760, 650);
         settle();
