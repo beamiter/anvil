@@ -32,20 +32,54 @@ pub(super) struct Memory {
     query: String,
     options: crate::block_view::CrossBlockSearchOptions,
     scope: crate::block_view::CrossBlockSearchScope,
+    metadata: Metadata,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Metadata {
+    // Keep the bounded text, including a fourth character from a clipped
+    // paste. Reopening a rejected filter must not silently widen the search.
+    exit: String,
     failed_only: bool,
     slow_only: bool,
     bookmarked_only: bool,
     background_only: bool,
 }
 
+const EXIT_ERROR: &str =
+    "Enter an exit code from 0 to 255 using up to three digits, or clear Exit.";
+
+fn exit_filter(text: &str) -> Result<Option<i32>, &'static str> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    crate::exit_code::parse_exit_code(text)
+        .map(Some)
+        .ok_or(EXIT_ERROR)
+}
+
+impl Metadata {
+    fn filters(&self, query: &str) -> Result<crate::block_view::BlockFilters, &'static str> {
+        if let Some(error) = query_error(query) {
+            return Err(error);
+        }
+        Ok(crate::block_view::BlockFilters {
+            exit_code: exit_filter(&self.exit)?,
+            failed_only: self.failed_only,
+            slow_only: self.slow_only,
+            bookmarked_only: self.bookmarked_only,
+            background_only: self.background_only,
+            slow_threshold_ms: crate::block_view::SLOW_BLOCK_THRESHOLD_MS,
+            ..Default::default()
+        })
+    }
+}
+
 fn memory(
     query: &str,
     options: crate::block_view::CrossBlockSearchOptions,
     scope: crate::block_view::CrossBlockSearchScope,
-    failed_only: bool,
-    slow_only: bool,
-    bookmarked_only: bool,
-    background_only: bool,
+    metadata: Metadata,
 ) -> Memory {
     Memory {
         // Keep the pane-lifetime state bounded even if the user closes while
@@ -57,10 +91,7 @@ fn memory(
         },
         options,
         scope,
-        failed_only,
-        slow_only,
-        bookmarked_only,
-        background_only,
+        metadata,
     }
 }
 
@@ -881,14 +912,36 @@ pub(super) fn toggle(
         filter_toggle("Background", "Only commandless background-output blocks");
 
     let filter_entry = search_entry();
+    let exit_label = gtk::Label::new(Some("Exit"));
+    let exit_entry = gtk::Entry::builder()
+        .width_chars(4)
+        .max_width_chars(4)
+        // The fourth character lets us detect overlong pastes, even if
+        // their first three digits would be a valid exit code.
+        .max_length(4)
+        .truncate_multiline(false)
+        .placeholder_text("Any")
+        .input_purpose(gtk::InputPurpose::Digits)
+        .tooltip_text(
+            "Exact command exit code (0–255). Leave blank for any. Enter returns to search.",
+        )
+        .build();
+    exit_label.set_mnemonic_widget(Some(&exit_entry));
+    exit_entry.update_property(&[
+        gtk::accessible::Property::Label("Exit code"),
+        gtk::accessible::Property::Description(
+            "Exact command status from 0 to 255. Leave blank for any.",
+        ),
+    ]);
+    exit_entry.set_text(&remembered.metadata.exit);
     case_toggle.set_active(remembered.options.case_sensitive);
     regex_toggle.set_active(remembered.options.regex);
     whole_word_toggle.set_active(remembered.options.whole_word);
     scope_dropdown.set_selected(remembered.scope.index());
-    failed_toggle.set_active(remembered.failed_only);
-    slow_toggle.set_active(remembered.slow_only);
-    bookmarked_toggle.set_active(remembered.bookmarked_only);
-    background_toggle.set_active(remembered.background_only);
+    failed_toggle.set_active(remembered.metadata.failed_only);
+    slow_toggle.set_active(remembered.metadata.slow_only);
+    bookmarked_toggle.set_active(remembered.metadata.bookmarked_only);
+    background_toggle.set_active(remembered.metadata.background_only);
     filter_entry.set_text(&remembered.query);
 
     let list_box = gtk::ListBox::new();
@@ -942,6 +995,8 @@ pub(super) fn toggle(
     metadata_controls.set_margin_top(6);
     metadata_controls.set_margin_bottom(6);
     metadata_controls.append(&failed_toggle);
+    metadata_controls.append(&exit_label);
+    metadata_controls.append(&exit_entry);
     metadata_controls.append(&slow_toggle);
     metadata_controls.append(&bookmarked_toggle);
     metadata_controls.append(&background_toggle);
@@ -1028,16 +1083,28 @@ pub(super) fn toggle(
             ));
         });
     }
+    let read_metadata = {
+        let exit_entry = exit_entry.clone();
+        let failed_toggle = failed_toggle.clone();
+        let slow_toggle = slow_toggle.clone();
+        let bookmarked_toggle = bookmarked_toggle.clone();
+        let background_toggle = background_toggle.clone();
+        move || Metadata {
+            exit: exit_entry.text().to_string(),
+            failed_only: failed_toggle.is_active(),
+            slow_only: slow_toggle.is_active(),
+            bookmarked_only: bookmarked_toggle.is_active(),
+            background_only: background_toggle.is_active(),
+        }
+    };
     let rebuild = {
+        let read_metadata = read_metadata.clone();
         let update_copy = update_copy.clone();
         let view = view.clone();
         let observed_version = observed_version.clone();
         let result_lease = result_lease.clone();
         let scrolled = scrolled.clone();
-        let failed_toggle = failed_toggle.clone();
-        let slow_toggle = slow_toggle.clone();
         let bookmarked_toggle = bookmarked_toggle.clone();
-        let background_toggle = background_toggle.clone();
         let list_box = list_box.clone();
         let hits = hits.clone();
         let scan_incomplete = scan_incomplete.clone();
@@ -1074,24 +1141,19 @@ pub(super) fn toggle(
                 regex: regex_toggle.is_active(),
                 whole_word: whole_word_toggle.is_active(),
             };
-            let filters = crate::block_view::BlockFilters {
-                failed_only: failed_toggle.is_active(),
-                slow_only: slow_toggle.is_active(),
-                bookmarked_only: bookmarked_toggle.is_active(),
-                background_only: background_toggle.is_active(),
-                slow_threshold_ms: crate::block_view::SLOW_BLOCK_THRESHOLD_MS,
-                ..Default::default()
-            };
             while let Some(child) = list_box.first_child() {
                 list_box.remove(&child);
             }
             row_bookmark_buttons.borrow_mut().clear();
-            if let Some(message) = query_error(&query) {
-                hits.borrow_mut().clear();
-                scan_incomplete.set(false);
-                status_label.set_text(message);
-                return;
-            }
+            let filters = match read_metadata().filters(&query) {
+                Ok(filters) => filters,
+                Err(message) => {
+                    hits.borrow_mut().clear();
+                    scan_incomplete.set(false);
+                    status_label.set_text(message);
+                    return;
+                }
+            };
 
             let scope =
                 crate::block_view::CrossBlockSearchScope::from_index(scope_dropdown.selected());
@@ -1282,6 +1344,7 @@ pub(super) fn toggle(
     };
 
     let schedule_rebuild = {
+        let read_metadata = read_metadata.clone();
         let update_copy = update_copy.clone();
         let pending_rebuild = pending_rebuild.clone();
         let pending_scan_continue = pending_scan_continue.clone();
@@ -1312,7 +1375,7 @@ pub(super) fn toggle(
             } else {
                 None
             };
-            if let Some(message) = query_error(filter_entry.text().as_str()) {
+            if let Err(message) = read_metadata().filters(filter_entry.text().as_str()) {
                 while let Some(child) = list_box.first_child() {
                     list_box.remove(&child);
                 }
@@ -1386,6 +1449,8 @@ pub(super) fn toggle(
         // Drop the old rows immediately. The rebuild already has its own debounce.
         let edited = invalidate.clone();
         filter_entry.connect_changed(move |_| edited());
+        let edited = invalidate.clone();
+        exit_entry.connect_changed(move |_| edited());
         let filter_entry = filter_entry.clone();
         let option_changed = move || {
             invalidate();
@@ -1415,8 +1480,10 @@ pub(super) fn toggle(
         let slow_toggle = slow_toggle.clone();
         let bookmarked_toggle = bookmarked_toggle.clone();
         let background_toggle = background_toggle.clone();
+        let exit_entry = exit_entry.clone();
         reset_button.connect_clicked(move |_| {
             filter_entry.set_text("");
+            exit_entry.set_text("");
             case_toggle.set_active(false);
             regex_toggle.set_active(false);
             whole_word_toggle.set_active(false);
@@ -1520,6 +1587,17 @@ pub(super) fn toggle(
 
     let find_input = crate::find_input::FindInput::default();
     find_input.bind(&filter_entry);
+    let exit_input = crate::find_input::FindInput::default();
+    exit_input.bind(&exit_entry);
+    exit_entry.connect_activate({
+        let filter_entry = filter_entry.clone();
+        let exit_input = exit_input.clone();
+        move |entry| {
+            if !exit_input.composing() && exit_filter(entry.text().as_str()).is_ok() {
+                filter_entry.grab_focus();
+            }
+        }
+    });
     bind_query_navigation(&filter_entry, &list_box, &scrolled, find_input.clone(), {
         let results_current = results_current.clone();
         let hits = hits.clone();
@@ -1537,6 +1615,7 @@ pub(super) fn toggle(
         let view = Rc::downgrade(&view);
         let list_box = list_box.downgrade();
         let find_input = find_input.clone();
+        let exit_input = exit_input.clone();
         let results_current = results_current.clone();
         let scan_incomplete = scan_incomplete.clone();
         let hits = hits.clone();
@@ -1549,6 +1628,7 @@ pub(super) fn toggle(
                     .upgrade()
                     .is_some_and(|dialog| dialog.is_mapped() && dialog.is_sensitive())
                 || find_input.resume_preedit()
+                || exit_input.resume_preedit()
             {
                 return;
             }
@@ -1696,7 +1776,7 @@ pub(super) fn toggle(
             if closing.get() {
                 return gtk::glib::Propagation::Stop;
             }
-            if find_input.composing() {
+            if find_input.composing() || exit_input.composing() {
                 return forward_opening_key(controller).into();
             }
             // A modal owns its shortcuts. Only the pane search binding
@@ -1715,8 +1795,17 @@ pub(super) fn toggle(
                 }
                 crate::WindowToggleKeyPress::Proceed => {}
             }
+            let focus = filter_entry.root().and_then(|root| root.focus());
+            let editing_exit = focus
+                .as_ref()
+                .is_some_and(|widget| widget.is_ancestor(&exit_entry));
             if is_match_copy_key(key, state, action) {
-                let focus = filter_entry.root().and_then(|root| root.focus());
+                if editing_exit {
+                    if let Some(text) = exit_entry.delegate().and_downcast::<gtk::Text>() {
+                        text.emit_copy_clipboard();
+                    }
+                    return gtk::glib::Propagation::Stop;
+                }
                 if focus
                     .as_ref()
                     .is_some_and(|w| query_has_focus(w, &filter_entry))
@@ -1819,9 +1908,13 @@ pub(super) fn toggle(
                     return gtk::glib::Propagation::Stop;
                 }
             }
-            let focused = filter_entry.root().and_then(|root| root.focus());
+            // The status field owns its caret and activation. Enter returns
+            // to the query without jumping to a selected result.
+            if editing_exit {
+                return gtk::glib::Propagation::Proceed;
+            }
             let confirmation_focused =
-                focus_confirms_result(focused.as_ref(), &filter_entry, &list_box);
+                focus_confirms_result(focus.as_ref(), &filter_entry, &list_box);
             match enter_key_route(key, confirmation_focused) {
                 EnterKeyRoute::Propagate => return gtk::glib::Propagation::Proceed,
                 EnterKeyRoute::ConfirmResult => {
@@ -1853,7 +1946,7 @@ pub(super) fn toggle(
                 // A mapped entry distinguishes editing from result navigation
                 // in its own controller. During presentation GTK can skip the
                 // focused editor for the first few events, so forward them.
-                _ if focused
+                _ if focus
                     .as_ref()
                     .is_some_and(|w| query_has_focus(w, &filter_entry)) =>
                 {
@@ -1908,10 +2001,6 @@ pub(super) fn toggle(
         let regex_toggle = regex_toggle.clone();
         let whole_word_toggle = whole_word_toggle.clone();
         let scope_dropdown = scope_dropdown.clone();
-        let failed_toggle = failed_toggle.clone();
-        let slow_toggle = slow_toggle.clone();
-        let bookmarked_toggle = bookmarked_toggle.clone();
-        let background_toggle = background_toggle.clone();
         let retire = move |dialog: &adw::Dialog| {
             closing.set(true);
             // A host can disappear without AdwDialog::closed, or both
@@ -1952,10 +2041,7 @@ pub(super) fn toggle(
                     whole_word: whole_word_toggle.is_active(),
                 },
                 crate::block_view::CrossBlockSearchScope::from_index(scope_dropdown.selected()),
-                failed_toggle.is_active(),
-                slow_toggle.is_active(),
-                bookmarked_toggle.is_active(),
-                background_toggle.is_active(),
+                read_metadata(),
             );
             *dialog_slot.borrow_mut() = None;
         };
@@ -2323,6 +2409,74 @@ mod tests {
         wait("latest command result", || copy.is_sensitive());
         assert!(query.is_focus());
         assert!(crate::block_view::organism_settings_test_pty_bytes(&view).is_empty());
+        let exit_field = |dialog: &adw::Dialog| {
+            find(dialog.upcast_ref(), &|widget| widget.is::<gtk::Entry>())
+                .and_downcast::<gtk::Entry>()
+                .unwrap()
+        };
+        let has_status = |expected: &str| {
+            find(dialog.upcast_ref(), &|widget| {
+                widget
+                    .downcast_ref::<gtk::Label>()
+                    .is_some_and(|label| label.text() == expected)
+            })
+            .is_some()
+        };
+        let exit = exit_field(&dialog);
+        let editor = exit.delegate().and_downcast::<gtk::Text>().unwrap();
+        assert!(exit.grab_focus());
+        exit.set_text("1");
+        assert!(!copy.is_sensitive());
+        assert!(selected_result(dialog.upcast_ref()).is_none());
+        wait("no successful command for exit 1", || {
+            has_status("No matches.")
+        });
+        exit.set_text("000");
+        wait("exact success", || copy.is_sensitive());
+        assert!(editor.is_focus());
+        editor.emit_by_name::<()>("preedit-changed", &[&"zhong"]);
+        copy.emit_clicked();
+        assert_eq!(copied(), "SECOND_RECORD_MARKER");
+        editor.emit_by_name::<()>("preedit-changed", &[&""]);
+        exit.set_position(2);
+        send("Home");
+        wait("native Exit caret", || exit.position() == 0);
+        exit.select_region(0, 2);
+        send("ctrl+shift+c");
+        wait("Exit selection copy", || copied() == "00");
+
+        // An overlong paste beginning with valid zeroes cannot expose
+        // the matching command, even through a manual refresh.
+        clipboard.set_text("000012345");
+        exit.select_region(0, -1);
+        editor.emit_paste_clipboard();
+        wait("invalid pasted exit", || {
+            exit.text() == "0000" && has_status(super::EXIT_ERROR)
+        });
+        assert!(selected_result(dialog.upcast_ref()).is_none());
+        assert!(!copy.is_sensitive());
+        send("F5");
+        wait("invalid Exit after refresh", || {
+            query.is_focus() && has_status(super::EXIT_ERROR)
+        });
+        assert!(!copy.is_sensitive());
+        copy.emit_clicked();
+        assert_eq!(copied(), "000012345");
+        send("ctrl+shift+u");
+        wait("reset clears query and Exit", || {
+            exit.text().is_empty() && query.text().is_empty()
+        });
+        query.set_text("echo");
+        assert!(exit.grab_focus());
+        exit.set_text("0");
+        send("Return");
+        wait("Exit returns to query without a jump", || {
+            query.is_focus() && copy.is_sensitive()
+        });
+        assert_eq!(exit.text(), "0");
+        assert!(crate::block_view::organism_settings_test_pty_bytes(&view).is_empty());
+        drop(editor);
+        drop(exit);
         let row = selected_result(dialog.upcast_ref()).unwrap().downgrade();
         drop(query);
         let first = dialog.downgrade();
@@ -2335,8 +2489,9 @@ mod tests {
                 && Rc::strong_count(&view) == baseline
         });
         assert_eq!(memory.borrow().query, "echo");
+        assert_eq!(memory.borrow().metadata.exit, "0");
         copy.emit_clicked();
-        assert_eq!(copied(), "SECOND_RECORD_MARKER");
+        assert_eq!(copied(), "000012345");
         drop(copy);
         let early = open().downgrade();
         assert!(std::process::Command::new("xdotool")
@@ -2352,6 +2507,7 @@ mod tests {
         });
         assert_eq!(memory.borrow().query, "echo");
         let dialog = open();
+        assert_eq!(exit_field(&dialog).text(), "0");
         let second = dialog.downgrade();
         // Host destruction can skip the closed signal. Retire the poll and
         // the debounced initial scan even if the new sheet never draws.
@@ -2825,6 +2981,29 @@ mod tests {
     }
 
     #[test]
+    fn exact_exit_composes_without_turning_invalid_input_into_a_broader_search() {
+        let mut metadata = super::Metadata::default();
+        assert_eq!(metadata.filters("").unwrap().exit_code, None);
+        for text in ["000", "1", "130", "255"] {
+            metadata.exit = text.to_owned();
+            assert_eq!(
+                metadata.filters("echo").unwrap().exit_code,
+                text.parse().ok()
+            );
+        }
+        metadata.failed_only = true;
+        metadata.bookmarked_only = true;
+        let filters = metadata.filters("").unwrap();
+        assert_eq!(filters.exit_code, Some(255));
+        assert!(filters.failed_only && filters.bookmarked_only);
+        for text in [" ", "+1", "0 ", "０", "256", "0000", "1\n2"] {
+            metadata.exit = text.to_owned();
+            assert_eq!(metadata.filters("").err(), Some(super::EXIT_ERROR));
+            assert_eq!(metadata.filters("echo").err(), Some(super::EXIT_ERROR));
+        }
+    }
+
+    #[test]
     fn cross_block_search_memory_is_bounded_and_keeps_all_filters() {
         let options = CrossBlockSearchOptions {
             case_sensitive: true,
@@ -2835,37 +3014,45 @@ mod tests {
             "needle",
             options,
             CrossBlockSearchScope::Output,
-            true,
-            true,
-            true,
-            true,
+            super::Metadata {
+                exit: "130".to_owned(),
+                failed_only: true,
+                slow_only: true,
+                bookmarked_only: true,
+                background_only: true,
+            },
         );
         assert_eq!(remembered.query, "needle");
         assert_eq!(remembered.options, options);
         assert_eq!(remembered.scope, CrossBlockSearchScope::Output);
-        assert!(remembered.failed_only);
-        assert!(remembered.slow_only);
-        assert!(remembered.bookmarked_only);
-        assert!(remembered.background_only);
+        assert_eq!(remembered.metadata.exit, "130");
+        assert!(remembered.metadata.failed_only);
+        assert!(remembered.metadata.slow_only);
+        assert!(remembered.metadata.bookmarked_only);
+        assert!(remembered.metadata.background_only);
 
         let oversized = memory(
             &"x".repeat(CROSS_BLOCK_SEARCH_QUERY_LIMIT_BYTES + 1),
             options,
             CrossBlockSearchScope::Command,
-            true,
-            false,
-            true,
-            true,
+            super::Metadata {
+                exit: "0001".to_owned(),
+                failed_only: true,
+                slow_only: false,
+                bookmarked_only: true,
+                background_only: true,
+            },
         );
         assert!(oversized.query.is_empty());
         assert_eq!(oversized.options, options);
         assert_eq!(oversized.scope, CrossBlockSearchScope::Command);
-        assert!(oversized.failed_only);
-        assert!(!oversized.slow_only);
-        assert!(oversized.bookmarked_only);
-        assert!(oversized.background_only);
-        assert!(!super::Memory::default().bookmarked_only);
-        assert!(!super::Memory::default().background_only);
+        assert!(oversized.metadata.filters("").is_err());
+        assert!(oversized.metadata.failed_only);
+        assert!(!oversized.metadata.slow_only);
+        assert!(oversized.metadata.bookmarked_only);
+        assert!(oversized.metadata.background_only);
+        assert!(!super::Memory::default().metadata.bookmarked_only);
+        assert!(!super::Memory::default().metadata.background_only);
     }
 
     #[test]
