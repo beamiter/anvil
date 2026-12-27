@@ -30964,10 +30964,7 @@ started_at_ms=1700000000000;cmdline_url=echo%20stamped\x07",
         assert!(sink.pty_synced.get());
         assert!(sink.idle_input_dirty.get());
         assert_eq!(observed.get(), 1);
-        assert_eq!(
-            sink.pty.drain_test_slave(Duration::from_millis(20)),
-            b"status"
-        );
+        assert_eq!(sink.pty.drain_test_slave_exact(b"status".len()), b"status");
     }
 
     #[test]
