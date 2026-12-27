@@ -19,6 +19,16 @@ The project is currently at version `0.2.0`. Treat it as an early-stage daily
 driver: keep backups of important configuration and do not rely on session
 restoration as the only copy of work in progress.
 
+## 用手机操作终端
+
+Linux 下使用带有 `terminal` 子命令的 `jwm-remote`。在可信 Wi-Fi 内用同一用户启动共享，手机扫码并输入 8 位配对码，即可查看已打开的 Anvil 标签。
+
+```bash
+jwm-remote terminal serve --apps anvil --allow-lan
+```
+
+需要操作时加 `--allow-input`，再在手机上核对目标并启用输入。输入直接送到选中的终端，可能以当前用户身份执行命令。电脑按 Ctrl+C 停止共享。敏感会话可用 `JTERM_REMOTE=off anvil` 单独启动。跨网络或跨机器使用请看[五终端公网中继与手机配对](https://github.com/beamiter/jwm/blob/HEAD/docs/terminal-remote.zh-CN.md)。
+
 ## 启动与输入
 
 打开空白 Block 终端就可以直接输入，第一条命令仍由底部的 Shell 处理。

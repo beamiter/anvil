@@ -167,6 +167,8 @@ impl SharedTerminal {
         #[cfg(target_os = "linux")]
         let (widget, view_controls) = if pane.runtime().is_some() {
             let settings = config.borrow();
+            #[cfg(target_os = "linux")]
+            crate::terminal_remote_gtk::runtime(crate::terminal_remote::App::Anvil, &pane);
             pane.set_history_row_limit(settings.terminal_scrollback_lines as usize);
             Self::refresh_clipboard_policy(&pane, settings.allow_remote_clipboard_write)
                 .unwrap_or_else(|error| {
@@ -391,6 +393,8 @@ impl SharedTerminal {
                 Self::links(),
             )?;
             let settings = config.borrow();
+            #[cfg(target_os = "linux")]
+            crate::terminal_remote_gtk::runtime(crate::terminal_remote::App::Anvil, &pane);
             pane.set_history_row_limit(settings.terminal_scrollback_lines as usize);
             Self::refresh_clipboard_policy(&pane, settings.allow_remote_clipboard_write)
                 .unwrap_or_else(|error| {

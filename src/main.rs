@@ -5,6 +5,15 @@
 #![allow(dead_code)]
 
 mod child_pipe;
+#[cfg(target_os = "linux")]
+use relm4::gtk as remote_gtk;
+#[cfg(target_os = "linux")]
+#[path = "../vendor/terminal_remote/mod.rs"]
+mod terminal_remote;
+#[cfg(target_os = "linux")]
+#[path = "../vendor/terminal_remote/gtk.rs"]
+mod terminal_remote_gtk;
+
 mod composer_geometry;
 mod pane_restore;
 #[path = "../vendor/welcome_scene.rs"]

@@ -8851,6 +8851,10 @@ impl BlockBackend {
 
 impl RenderBackend for BlockBackend {
     fn hard_reset(&self) {
+        #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+        if let Some(terminal) = self.shared_surface() {
+            terminal.phone.clear();
+        }
         // Reset may be followed by PromptStart in the same PTY batch, before
         // any layout observes Idle. Retire Chat continuity at the barrier.
         if let Some(chat) = &self.chat_running {
@@ -10626,6 +10630,21 @@ impl RenderBackend for BlockBackend {
         );
 
         let preserve = self.config_for_cb.borrow().preserve_live_scrollback;
+        #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+        if let Some(terminal) = self.shared_surface().filter(|_| !preserve) {
+            let cards = Rc::downgrade(&self.finished_blocks_for_cb);
+            terminal.phone.capture(terminal.embedded(), move || {
+                cards.upgrade().is_some_and(|cards| {
+                    cards.try_borrow().is_ok_and(|cards| {
+                        cards
+                            .iter()
+                            .rev()
+                            .find(|card| card.id == block_id)
+                            .is_some_and(|card| !card.is_output_collapsed())
+                    })
+                })
+            });
+        }
         self.active_rc.borrow().reset_active(preserve);
         // Drop any half-uploaded kitty chunks so they
         // can't leak into the next command (the drain
