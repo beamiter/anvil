@@ -2547,16 +2547,25 @@ mod tests {
         assert!(output.windows(ready.len()).any(|part| part == ready));
         let shell = pty.foreground_group().expect("shell foreground");
         assert_eq!(pty.shell_is_foreground(), Some(true));
-        // A foreground-group change precedes exec and signal setup. Wait
-        // for the child itself before exercising Ctrl+C. Its prompt cannot
-        // be satisfied by the echoed command and it never exits on a timer.
-        pty.try_write_bytes(
-            b"sh -c 'trap \"exit 130\" INT; printf \"guarded-%s\\n\" child; read -r value'\r",
-        )
-        .unwrap();
-        let marker = b"guarded-child";
+        // A foreground-group change precedes exec. Require the new process
+        // to consume a complete line and transform it before sending Ctrl+C.
+        // Echo cannot produce the numbered line, and cat will keep reading
+        // without relying on the timing of a shell trap around a builtin.
+        pty.try_write_bytes(b"cat -n\r").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pty.foreground_group().is_none_or(|group| group == shell) {
+            assert!(Instant::now() < deadline, "cat never became foreground");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Submit a separate input event. Unframed multiline paste is
+        // deliberately truncated by the production input guard.
+        pty.try_write_bytes(b"guarded-child\r").unwrap();
+        let marker = b"1\tguarded-child";
         let output = read_until(pty.master_fd_raw(), marker, Duration::from_secs(5));
-        assert!(output.windows(marker.len()).any(|part| part == marker));
+        assert!(
+            output.windows(marker.len()).any(|part| part == marker),
+            "child did not acknowledge the input: {output:?}"
+        );
         let child = pty.foreground_group().expect("child foreground");
         assert_ne!(child, shell);
         assert_eq!(pty.shell_is_foreground(), Some(false));
@@ -2583,8 +2592,12 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(1));
         }
-        let output = read_until(pty.master_fd_raw(), ready, Duration::from_secs(1));
-        assert!(output.windows(ready.len()).any(|part| part == ready));
+        let output = read_until(pty.master_fd_raw(), ready, Duration::from_secs(5));
+        assert!(
+            output.windows(ready.len()).any(|part| part == ready),
+            "prompt missing after Ctrl+C, foreground {:?}, output {output:?}",
+            pty.foreground_group()
+        );
         assert_eq!(pty.foreground_group(), Some(shell));
         assert!(pty
             .try_dispatch_chat_byte(3, child, false, || true)
