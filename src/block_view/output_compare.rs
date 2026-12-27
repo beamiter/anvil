@@ -3,7 +3,7 @@
 
 use super::{BackendRecordRef, BlockState, TermView};
 use gtk::prelude::*;
-use jterm_core::output_compare::{compare, OutputSnapshot};
+use jterm_core::output_compare::{compare, OutputSnapshot, MAX_RENDER_BYTES};
 use relm4::{adw, gtk};
 use std::{cell::Cell, collections::HashSet, ops::Range, rc::Rc, time::Duration};
 
@@ -59,6 +59,46 @@ fn displayed_changes(report: &str) -> Vec<Change> {
         changes.push(current);
     }
     changes
+}
+
+// Only a space-prefixed line in the escaped report is unchanged output.
+// Keep both ends of each run, including the line a trailing annotation
+// belongs to. Capture, alignment and clipping notices always stay visible.
+fn fold_context(report: &str) -> Option<String> {
+    const EDGE: usize = 3;
+    let mut folded = String::new();
+    let mut starts = Vec::new();
+    let mut offset = 0;
+    let mut copied = 0;
+    // A final sentinel flushes trailing context. No second report is
+    // allocated for short output or a long uninterrupted replacement.
+    for line in report.split_inclusive('\n').chain([""]) {
+        if line.starts_with(' ') {
+            starts.push(offset);
+            offset += line.len();
+            continue;
+        }
+        if starts.len() >= 2 * EDGE + 2 {
+            let hidden = starts.len() - 2 * EDGE;
+            let start = starts[EDGE];
+            let end = starts[EDGE + hidden];
+            let marker = format!("[{hidden} unchanged lines folded]\n");
+            // Short blank lines can take fewer bytes than the marker.
+            let prefix_len = folded.len() + (start - copied);
+            if prefix_len + marker.len() + (report.len() - end) <= MAX_RENDER_BYTES {
+                folded.push_str(&report[copied..start]);
+                folded.push_str(&marker);
+                copied = end;
+            }
+        }
+        starts.clear();
+        offset += line.len();
+    }
+    if copied == 0 {
+        return None;
+    }
+    folded.push_str(&report[copied..]);
+    Some(folded)
 }
 
 // GtkTextView initially estimates heights, especially for mixed scripts.
@@ -126,10 +166,28 @@ impl CopyFeedback {
     }
 }
 
+// GTK offsets differ between the two views. Switch the text and its index
+// together, retaining one navigation position across both.
+struct ComparisonPages {
+    full: (gtk::TextBuffer, Vec<Change>),
+    folded: Option<(gtk::TextBuffer, Vec<Change>)>,
+    folding: Cell<bool>,
+}
+
+impl ComparisonPages {
+    fn visible(&self) -> &(gtk::TextBuffer, Vec<Change>) {
+        self.folded
+            .as_ref()
+            .filter(|_| self.folding.get())
+            .unwrap_or(&self.full)
+    }
+}
+
 struct ChangeNavigation {
     title: adw::WindowTitle,
     previous: gtk::Button,
     next: gtk::Button,
+    fold: gtk::ToggleButton,
     copy_change: gtk::Button,
     feedback: Rc<CopyFeedback>,
 }
@@ -153,6 +211,17 @@ impl ChangeNavigation {
             button.update_property(&[gtk::accessible::Property::Label(hint)]);
             header.pack_start(button);
         }
+        let fold = crate::immediate_button::toggle();
+        fold.set_icon_name("view-conceal-symbolic");
+        fold.set_visible(false);
+        fold.set_tooltip_text(Some(
+            "Fold unchanged lines (Alt+F). Keep three lines at each end. Copied reports omit folded text.",
+        ));
+        fold.update_property(&[
+            gtk::accessible::Property::Label("Fold unchanged lines"),
+            gtk::accessible::Property::KeyShortcuts("Alt+F"),
+        ]);
+        header.pack_end(&fold);
         toolbar.add_top_bar(&header);
 
         let copy_change = crate::immediate_button::with_label("Copy change");
@@ -167,6 +236,7 @@ impl ChangeNavigation {
         keys.connect_key_pressed({
             let previous = previous.clone();
             let next = next.clone();
+            let fold = fold.clone();
             let copy_change = copy_change.clone();
             move |_, key, _, state| {
                 let mods = state & gtk::accelerator_get_default_mod_mask();
@@ -175,6 +245,9 @@ impl ChangeNavigation {
                 let button = match key {
                     Key::F3 if mods.is_empty() => &next,
                     Key::F3 if mods == ModifierType::SHIFT_MASK => &previous,
+                    Key::f | Key::F if mods == ModifierType::ALT_MASK && fold.is_visible() => {
+                        fold.upcast_ref()
+                    }
                     Key::c | Key::C if mods == ModifierType::ALT_MASK => &copy_change,
                     _ => return false.into(),
                 };
@@ -189,12 +262,19 @@ impl ChangeNavigation {
             title,
             previous,
             next,
+            fold,
             copy_change,
             feedback: Rc::default(),
         }
     }
 
-    fn bind(&self, output: &gtk::TextView, changes: Vec<Change>, notice: String) {
+    fn bind(
+        &self,
+        output: &gtk::TextView,
+        changes: Vec<Change>,
+        folded: Option<(String, Vec<Change>)>,
+        notice: String,
+    ) {
         if changes.is_empty() {
             self.title.set_subtitle("No changes shown");
             return;
@@ -207,18 +287,30 @@ impl ChangeNavigation {
             .build();
         buffer.tag_table().add(&highlight);
         let current = Rc::new(Cell::new(0));
-        let changes = Rc::new(changes);
-        // Share the navigation cursor, not the GTK selection or a second
-        // copy of the report. F3 can advance before the scroll tick runs.
+        // Defer importing a second, potentially large report into GTK
+        // until the user first switches views. Reuse the buffer thereafter.
+        let pending_fold = Cell::new(None);
+        let folded = folded.map(|(text, index)| {
+            let page = gtk::TextBuffer::new(Some(&buffer.tag_table()));
+            pending_fold.set(Some((page.clone(), text)));
+            (page, index)
+        });
+        self.fold.set_visible(folded.is_some());
+        let pages = Rc::new(ComparisonPages {
+            full: (buffer, changes),
+            folded,
+            folding: Cell::new(false),
+        });
+        // F3 and folding can both arrive before the next scroll tick.
         self.copy_change.connect_clicked({
-            let changes = changes.clone();
+            let pages = pages.clone();
             let current = current.clone();
-            let buffer = buffer.clone();
             let feedback = self.feedback.clone();
             move |button| {
                 if !button.is_sensitive() || !button.is_mapped() {
                     return;
                 }
+                let (buffer, changes) = pages.visible();
                 let range = changes[current.get() as usize].excerpt();
                 let text = buffer.text(
                     &buffer.iter_at_offset(range.start),
@@ -231,13 +323,13 @@ impl ChangeNavigation {
         self.copy_change.set_sensitive(true);
         let pending = Rc::new(Cell::new(None));
         let feedback = self.feedback.clone();
-        let reveal = Rc::new(move |step: i32| {
+        let reveal = Rc::new(move |step: i32, fold: Option<bool>| {
+            let (buffer, changes) = pages.visible();
             let index = (current.get() + step).rem_euclid(changes.len() as i32);
             let old = current.replace(index);
-            if old != index {
+            if old != index || fold.is_some() {
                 feedback.clear();
             }
-            let change = &changes[index as usize];
             for span in &changes[old as usize].highlights {
                 buffer.remove_tag(
                     &highlight,
@@ -245,6 +337,12 @@ impl ChangeNavigation {
                     &buffer.iter_at_offset(span.end),
                 );
             }
+            if let Some(fold) = fold {
+                pages.folding.set(fold);
+                output.set_buffer(Some(&pages.visible().0));
+            }
+            let (buffer, changes) = pages.visible();
+            let change = &changes[index as usize];
             for span in &change.highlights {
                 buffer.apply_tag(
                     &highlight,
@@ -257,12 +355,18 @@ impl ChangeNavigation {
             title.set_subtitle(&count);
             output.announce(&count, gtk::AccessibleAnnouncementPriority::Medium);
         });
-        reveal(0);
+        reveal(0, None);
         for (button, step) in [(&self.previous, -1), (&self.next, 1)] {
             let reveal = reveal.clone();
-            button.connect_clicked(move |_| reveal(step));
+            button.connect_clicked(move |_| reveal(step, None));
             button.set_sensitive(true);
         }
+        self.fold.connect_toggled(move |button| {
+            if let Some((page, text)) = pending_fold.take() {
+                page.set_text(&text);
+            }
+            reveal(0, Some(button.is_active()));
+        });
     }
 }
 
@@ -599,12 +703,14 @@ pub(super) fn show<'a>(
     dialog.connect_closed({
         let copy = copy.clone();
         let change = navigation.copy_change.clone();
+        let fold = navigation.fold.clone();
         let feedback = navigation.feedback.clone();
         move |_| {
             closed.store(true, std::sync::atomic::Ordering::Release);
             feedback.clear();
             copy.set_sensitive(false);
             change.set_sensitive(false);
+            fold.set_sensitive(false);
         }
     });
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -637,7 +743,15 @@ pub(super) fn show<'a>(
             );
             if !cancelled.load(std::sync::atomic::Ordering::Acquire) {
                 let changes = displayed_changes(&result.text);
-                let _ = tx.send((result, changes));
+                let folded = if changes.is_empty() {
+                    None
+                } else {
+                    fold_context(&result.text).map(|text| {
+                        let index = displayed_changes(&text);
+                        (text, index)
+                    })
+                };
+                let _ = tx.send((result, changes, folded));
             }
         })
         .map_err(|_| "The output comparison worker could not start. Try again.")?;
@@ -673,7 +787,7 @@ pub(super) fn show<'a>(
             return gtk::glib::ControlFlow::Break;
         }
         match rx.try_recv() {
-            Ok((result, changes)) => {
+            Ok((result, changes, folded)) => {
                 let summary = result.summary();
                 status.set_text(&format!(
                     "{summary} · Retained text only; images and terminal layout are not compared."
@@ -684,7 +798,7 @@ pub(super) fn show<'a>(
                     format!("[Full comparison · {summary}]\n")
                 };
                 output.buffer().set_text(&result.text);
-                navigation.bind(&output, changes, notice);
+                navigation.bind(&output, changes, folded, notice);
                 copy.set_sensitive(true);
                 gtk::glib::ControlFlow::Break
             }
@@ -874,6 +988,72 @@ mod tests {
     }
 
     #[test]
+    fn folded_context_keeps_change_boundaries_and_both_edges_of_each_run() {
+        let short = "x\n".repeat(7);
+        let report = compare(snapshot(&short), snapshot(&format!("{short}new\n")));
+        assert!(fold_context(&report.text).is_none());
+
+        let context = "甲\n乙\n丙\nmiddle\n+context\n末\n尾\n🦀\n";
+        let before = format!("{context}old\n{context}gone");
+        let after = format!("{context}new\n{context}added");
+        let mut partial = snapshot(&before);
+        partial.truncated = true;
+        let report = compare(partial, snapshot(&after));
+        let folded = fold_context(&report.text).unwrap();
+        let edge = " 甲\n 乙\n 丙\n[2 unchanged lines folded]\n 末\n 尾\n 🦀\n";
+        let marker = "\\ No newline at end of compared text\n";
+        assert!(folded.contains("[Earlier output is partial"));
+        assert!(folded.ends_with(&format!(
+            "{edge}-old\n+new\n{edge}-gone\n{marker}+added\n{marker}"
+        )));
+        let excerpts = |text: &str| {
+            displayed_changes(text)
+                .iter()
+                .map(|change| {
+                    let span = change.excerpt();
+                    text.chars()
+                        .skip(span.start as usize)
+                        .take(span.len())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(excerpts(&folded), excerpts(&report.text));
+        assert_eq!(excerpts(&folded).len(), 2);
+
+        let trailing = compare(snapshot(context), snapshot(&format!("start\n{context}")));
+        assert!(fold_context(&trailing.text).unwrap().ends_with(edge));
+        let trailing = context.trim_end();
+        let report = compare(snapshot(trailing), snapshot(&format!("start\n{trailing}")));
+        assert!(fold_context(&report.text)
+            .unwrap()
+            .ends_with(&format!("{edge}{marker}")));
+    }
+
+    #[test]
+    fn folding_preserves_clipping_notices_and_the_render_bound() {
+        let blank = "\n".repeat(8);
+        let huge = "\u{1b}".repeat(MAX_SOURCE_BYTES / 2);
+        let before = format!("old\n{blank}{huge}\n");
+        let after = format!("new\n{blank}{huge}\n");
+        let clipped = compare(snapshot(&before), snapshot(&after));
+        assert!(clipped.rendering_limited && clipped.text.len() == MAX_RENDER_BYTES);
+        // A fold marker would cost more than the hidden blank lines.
+        assert!(fold_context(&clipped.text).is_none());
+
+        let prefix = "long unchanged line\n".repeat(100);
+        let before = format!("{prefix}{before}");
+        let after = format!("{prefix}{after}");
+        let report = compare(snapshot(&before), snapshot(&after));
+        let folded = fold_context(&report.text).unwrap();
+        assert!(report.rendering_limited && folded.len() <= MAX_RENDER_BYTES);
+        assert!(folded.contains("[94 unchanged lines folded]"));
+        assert!(folded.contains("[Comparison display clipped"));
+        assert!(folded.contains("-old\n+new\n"));
+        assert_eq!(displayed_changes(&folded).len(), 1);
+    }
+
+    #[test]
     #[ignore = "requires an isolated GTK display"]
     fn change_navigation_tracks_visible_edits_and_copies_the_full_report() {
         use adw::prelude::*;
@@ -966,6 +1146,9 @@ mod tests {
             .unwrap();
         let press =
             |mods: Mods| keys.emit_by_name::<bool>("key-pressed", &[&Key::F3, &0u32, &mods]);
+        let fold_key =
+            |mods: Mods| keys.emit_by_name::<bool>("key-pressed", &[&Key::f, &0u32, &mods]);
+        assert!(!fold_key(Mods::ALT_MASK));
         assert!(!previous.is_sensitive() && !next.is_sensitive() && !copy.is_sensitive());
         assert!(!change.is_sensitive());
         assert!(press(Mods::empty()));
@@ -977,7 +1160,8 @@ mod tests {
         let buffer = view.buffer();
         let expected = compare(snapshot(&before), snapshot(&after));
         let visible = |index: usize, needle: &str| {
-            let (iter, _) = buffer
+            let (iter, _) = view
+                .buffer()
                 .start_iter()
                 .forward_search(needle, gtk::TextSearchFlags::empty(), None)
                 .unwrap();
@@ -1076,8 +1260,34 @@ mod tests {
         });
         assert_eq!(clipboard(), "-old\n+new\n");
         assert!(owner.text().is_empty());
+
+        let fold = descendants::<gtk::ToggleButton>(dialog.upcast_ref())
+            .into_iter()
+            .find(|button| button.icon_name().as_deref() == Some("view-conceal-symbolic"))
+            .unwrap();
+        assert!(fold.is_mapped() && !fold.is_active());
+        assert!(!fold_key(Mods::CONTROL_MASK));
+        assert!(press(Mods::empty()));
+        assert!(fold_key(Mods::ALT_MASK));
+        assert!(fold.is_active());
+        assert!(copy_key(Mods::ALT_MASK));
+        assert_eq!(clipboard(), format!("-gone\n{marker}+added\n{marker}"));
+        visible(2, "-gone");
+        copy.emit_clicked();
+        let folded = clipboard();
+        assert!(folded.ends_with(&fold_context(&expected.text).unwrap()));
+        assert_eq!(folded.matches("[74 unchanged lines folded]").count(), 2);
+        assert!(press(Mods::empty()));
+        visible(1, "-old");
+        assert!(gtk::prelude::WidgetExt::activate(&fold));
+        assert!(!fold.is_active());
+        assert_eq!(view.buffer(), buffer);
+        visible(1, "-old");
+        copy.emit_clicked();
+        assert_eq!(clipboard(), copied);
         dialog.force_close();
         wait_for("comparison closed", || dialog.parent().is_none());
+        assert!(!fold.is_sensitive());
         owner.clipboard().set_text("keep");
         change.emit_clicked();
         copy.emit_clicked();

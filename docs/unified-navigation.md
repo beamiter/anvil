@@ -122,8 +122,14 @@ omits command and folder headings and unchanged lines. The output itself
 can still include sensitive text. If no edits are visible, **Copy change**
 is unavailable.
 
+For long output, use **Fold unchanged lines** or `Alt+F` to keep the first
+and last three lines of each long unchanged section. A marker shows the
+number of lines hidden. The full view is the default. Switching views
+retains the current change and clears manual text selection. Press `Alt+F`
+again to include all displayed context before copying.
+
 **Copy displayed comparison** (**Copy report** in compact windows) includes
-the entire displayed report with its metadata and limit notes. Neither
+the visible report with metadata, limit notes and any fold markers. Neither
 action changes a manual text selection, inserts text or runs a command.
 
 The same palette action compares exactly two explicitly selected finished
