@@ -3127,10 +3127,9 @@ mod tests {
                         .is_some_and(|focus| focus.is_ancestor(&review))
             })
         });
-        window.set_default_size(400, 520);
-        wait("narrow search under comparison", || window.width() <= 420);
-        window.set_default_size(720, 520);
-        wait("wide search under comparison", || window.width() >= 700);
+        // The native search comparison test resizes both mapped sheets
+        // through the window manager. Keep this opening test on the
+        // first frame where the comparison owns the keyboard.
         send("Escape");
         wait("return to search", || {
             window.visible_dialog().as_ref() == Some(&dialog) && query.is_focus()
@@ -3601,23 +3600,6 @@ mod tests {
             assert_eq!(editor.selection_bounds(), None);
             send("o");
             wait("typing continues after mapping", || editor.text() == "echo");
-            // Reparenting an already visible sheet must also keep the
-            // direction of a selection, and an insertion point mid-query.
-            editor.select_region(3, 1);
-            window.set_default_size(720, 520);
-            wait("wider query editor keeps the reversed selection", || {
-                editor.is_mapped()
-                    && editor.width() > 450
-                    && (editor.selection_bound(), editor.position()) == (3, 1)
-            });
-            editor.set_position(2);
-            window.set_default_size(400, 520);
-            wait("narrow query editor keeps the insertion point", || {
-                editor.is_mapped()
-                    && editor.width() > 0
-                    && editor.width() < 400
-                    && (editor.selection_bound(), editor.position()) == (2, 2)
-            });
             fast.force_close();
             wait("fast opening closed", || slot.borrow().is_none());
         }

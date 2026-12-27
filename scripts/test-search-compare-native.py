@@ -14,6 +14,24 @@ workspace_test = Path(__file__).with_name('test-workspace-focus-native.py')
 native_environment = runpy.run_path(str(workspace_test))['native_environment']
 
 
+def resize(window, find_control, width, height):
+    # A sheet can replace its controls after the X window has already resized.
+    # Wait for the new GTK allocation and refetch the live control together.
+    def allocated():
+        control = find_control()
+        frame = control
+        while frame and frame.get_role() != Atspi.Role.FRAME:
+            frame = frame.get_parent()
+        if frame:
+            size = frame.get_component_iface().get_extents(Atspi.CoordType.WINDOW)
+            bounds = control.get_component_iface().get_extents(Atspi.CoordType.WINDOW)
+            if (size.width, size.height) == (width, height) and bounds.width > 0 and bounds.height > 0:
+                return control
+
+    xdotool('windowsize', '--sync', window, str(width), str(height))
+    return wait_for(f'{find_control.__name__} at {width}x{height}', allocated)
+
+
 def run(binary, root, mode):
     # The canonical PTY reader never executes input. Keep the changed line
     # between identical lines so copied edits have unambiguous delimiters.
@@ -43,7 +61,8 @@ input()
     config.chmod(0o600)
     with application(binary, config, native_environment(root), root / 'anvil.log', restore=False) as process:
         pid = process.pid
-        xdotool('windowsize', '--sync', window_for(pid), '1200', '720')
+        window = window_for(pid)
+        xdotool('windowsize', '--sync', window, '1200', '720')
         wait_for(f'active {mode} prompt', lambda: 'compare> ' in accessible_text(shared_screen(pid)))
         completed = root / 'completed'
         receipt = root / 'receipt'
@@ -63,33 +82,46 @@ input()
             return subprocess.run(['xclip', '-selection', 'clipboard', '-o'],
                                   capture_output=True, timeout=5).stdout
 
+        def focused_query():
+            return next((node for node in application_nodes(pid) if node.get_role() == Atspi.Role.ENTRY
+                         and node.get_state_set().contains(Atspi.StateType.SHOWING)
+                         and node.get_state_set().contains(Atspi.StateType.FOCUSED)
+                         and node.get_attributes().get('placeholder-text', '').startswith('Browse blocks')), None)
+
+        def copy_change():
+            button = shown(Atspi.Role.PUSH_BUTTON, 'Copy change')
+            if button and button.get_state_set().contains(Atspi.StateType.SENSITIVE):
+                return button
+
         # Start typing during presentation. A second native focus grab
         # must not select and replace the beginning of the query.
         key('ctrl+shift+g')
         xdotool('type', '--clearmodifiers', 'result-')
-        entry = wait_for('search query focused', lambda: next((
-            node for node in application_nodes(pid) if node.get_role() == Atspi.Role.ENTRY
-            and node.get_state_set().contains(Atspi.StateType.FOCUSED)
-            and node.get_attributes().get('placeholder-text', '').startswith('Browse blocks')), None))
+        entry = wait_for('search query focused', focused_query)
         status = wait_for('all five search hits', lambda: accessible_text(entry) == 'result-'
                           and shown(Atspi.Role.STATUS_BAR, '1 of 5 matches'))
 
         def query_cursor():
             text = entry.get_text_iface()
-            return Atspi.Text.get_caret_offset(text), Atspi.Text.get_n_selections(text)
+            selections = [Atspi.Text.get_selection(text, i) for i in range(Atspi.Text.get_n_selections(text))]
+            return Atspi.Text.get_caret_offset(text), [(s.start_offset, s.end_offset) for s in selections]
 
-        def compare(previous, current):
+        sizes = ((400, 640), (1200, 720))
+
+        def compare(previous, current, resize_dialog=False):
+            nonlocal entry
             cursor = query_cursor()
             key('alt+r')
-            wait_for('comparison ready', lambda: (button := shown(Atspi.Role.PUSH_BUTTON, 'Copy change'))
-                     and button.get_state_set().contains(Atspi.StateType.SENSITIVE))
+            wait_for('comparison ready', copy_change)
+            if resize_dialog:
+                for width, height in sizes:
+                    resize(window, copy_change, width, height)
             key('alt+c')
             expected = f'-result-{previous}\n+result-{current}\n'.encode()
             wait_for(f'copied {previous} to {current} in session order', lambda: clipboard() == expected)
             key('Escape')
-            wait_for('comparison returned to the same query', lambda:
-                     entry.get_state_set().contains(Atspi.StateType.FOCUSED)
-                     and accessible_text(entry) == 'result-')
+            entry = wait_for('comparison returned to the query', focused_query)
+            assert accessible_text(entry) == 'result-'
             assert query_cursor() == cursor, (cursor, query_cursor())
             assert not receipt.exists()
 
@@ -102,7 +134,7 @@ input()
         # Skip the intervening run in a different case-sensitive folder.
         key('ctrl+End')
         wait_for('latest hit', lambda: status.get_name() == '5 of 5 matches')
-        assert query_cursor() == (len('result-'), 0), query_cursor()
+        assert query_cursor() == (len('result-'), []), query_cursor()
         compare('nearest', 'current')
         key('alt+b')
         baseline = wait_for('pinned current run', lambda: shown(Atspi.Role.PUSH_BUTTON, 'Clear baseline'))
@@ -122,6 +154,22 @@ input()
         wait_for('pinned older run', lambda: baseline.get_name() == 'Clear baseline')
         select_folder('beam Project')
         compare('manual', 'wrong-folder')
+        if mode == 'block':
+            # Cross the sheet breakpoint with the query active and then
+            # behind a comparison. The diff copy replaces the first "res".
+            key('Home', 'shift+Right', 'shift+Right', 'shift+Right')
+            partial = (3, [(0, 3)])
+            wait_for('selected query prefix', lambda: query_cursor() == partial)
+            for width, height in sizes:
+                entry = resize(window, focused_query, width, height)
+                assert accessible_text(entry) == 'result-'
+                assert query_cursor() == partial, query_cursor()
+            key('ctrl+c')
+            wait_for('query selection after resize', lambda: clipboard() == b'res')
+            compare('manual', 'wrong-folder', resize_dialog=True)
+            key('ctrl+c')
+            wait_for('query selection after comparison resize', lambda: clipboard() == b'res')
+            print('Anvil kept the query selection while resizing search and comparison dialogs.')
         key('Escape')
         wait_for('terminal focus restored', lambda: shared_screen(pid))
         assert not receipt.exists()
