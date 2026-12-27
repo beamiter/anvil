@@ -340,6 +340,7 @@ pub(crate) struct PaletteModel {
     mode: PaletteMode,
     history_snapshot: Vec<CommandHistoryRecord>,
     opening: PaletteOpeningGeneration,
+    filter_input: crate::find_input::FindInput,
     workflow_target: Option<u64>,
     history_load: HistoryLoadState,
     query: String,
@@ -451,10 +452,15 @@ impl Component for PaletteModel {
             add_controller = gtk::EventControllerKey {
                 set_name: Some("anvil-palette-keyboard"),
                 set_propagation_phase: gtk::PropagationPhase::Capture,
-                connect_key_pressed[sender, generation = model.opening.active.clone(), keybindings = model.keybindings.clone()] => move |controller, key, _, state| {
+                connect_key_pressed[sender, generation = model.opening.active.clone(), keybindings = model.keybindings.clone(), filter_input = model.filter_input.clone()] => move |controller, key, _, state| {
                     let Some(generation) = generation.get() else {
                         return gtk::glib::Propagation::Proceed;
                     };
+                    // Return, Escape and navigation belong to the input method
+                    // while choosing a candidate, even during the opening ticks.
+                    if filter_input.composing() {
+                        return forward_opening_key(controller).into();
+                    }
                     use gtk::gdk::{Key, ModifierType};
                     let close_shortcut = crate::keybindings::chord_from_gdk(key, state)
                         .is_some_and(|chord| {
@@ -517,6 +523,7 @@ impl Component for PaletteModel {
             mode: PaletteMode::All,
             history_snapshot: Vec::new(),
             opening: PaletteOpeningGeneration::default(),
+            filter_input: crate::find_input::FindInput::default(),
             workflow_target: None,
             history_load: HistoryLoadState::default(),
             query: String::new(),
@@ -525,6 +532,7 @@ impl Component for PaletteModel {
         let list_box = model.rows.widget();
         crate::enter_ownership::install_widget(&root);
         let widgets = view_output!();
+        model.filter_input.bind(&widgets.filter_entry);
         ComponentParts { model, widgets }
     }
 
@@ -651,7 +659,17 @@ impl Component for PaletteModel {
                     self.spawn_admitted_history_load(request, &sender, widgets);
                 }
             }
-            PaletteMsg::Activate(_, accept) => self.accept(accept, &sender, root, widgets),
+            PaletteMsg::Activate(_, accept) => {
+                // A click can move focus off a composing editor. Also discard
+                // activations queued by a row removed during a delayed search.
+                if self.filter_input.resume_preedit() {
+                    return;
+                }
+                self.refresh_filter(widgets);
+                if self.rows.iter().any(|row| row.accept == accept) {
+                    self.accept(accept, &sender, root, widgets);
+                }
+            }
             PaletteMsg::Move(_, delta) => {
                 self.refresh_filter(widgets);
                 let len = self.rows.len() as i32;
@@ -1100,6 +1118,97 @@ pub(crate) fn exercise_companion_presentation_palette(
 #[cfg(test)]
 mod tests {
     use super::{HistoryLoadRequest, HistoryLoadState, PaletteOpeningGeneration};
+
+    #[test]
+    #[ignore = "requires a private GTK display"]
+    fn composition_and_pending_filters_cannot_activate_stale_results() {
+        use super::*;
+        use std::time::{Duration, Instant};
+
+        let wait = |ready: &dyn Fn() -> bool| {
+            let stop = Instant::now() + Duration::from_secs(5);
+            while !ready() {
+                assert!(Instant::now() < stop, "palette did not settle");
+                if !gtk::glib::MainContext::default().iteration(false) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        };
+        adw::init().unwrap();
+        let parent = adw::Window::builder()
+            .default_width(800)
+            .default_height(600)
+            .build();
+        parent.present();
+        let outputs = Rc::new(RefCell::new(Vec::new()));
+        let palette = PaletteModel::builder()
+            .launch(PaletteInit {
+                safe_mode: false,
+                parent: parent.clone().upcast(),
+                keybindings: Rc::new(RefCell::new(KeybindingMap::from_defaults())),
+                workflows: Rc::new(RefCell::new(Vec::new())),
+            })
+            .connect_receiver({
+                let outputs = outputs.clone();
+                move |_, output| outputs.borrow_mut().push(output)
+            });
+        palette.emit(PaletteMsg::Toggle {
+            workflow_target: Some(42),
+            mode: PaletteMode::Commands,
+            history_path: None,
+            live_history: Vec::new(),
+        });
+        let filter = palette.widgets().filter_entry.clone();
+        let list = palette.widgets().list_box.clone();
+        let text = filter.delegate().and_downcast::<gtk::Text>().unwrap();
+        wait(&|| text.is_mapped() && text.is_focus() && list.selected_row().is_some());
+        let controllers = palette.widget().observe_controllers();
+        let controller = (0..controllers.n_items())
+            .find_map(|i| {
+                controllers
+                    .item(i)
+                    .and_downcast::<gtk::EventControllerKey>()
+                    .filter(|c| c.name().as_deref() == Some("anvil-palette-keyboard"))
+            })
+            .unwrap();
+        text.emit_by_name::<()>("preedit-changed", &[&"zhong"]);
+        for key in [
+            gtk::gdk::Key::Return,
+            gtk::gdk::Key::KP_Enter,
+            gtk::gdk::Key::Escape,
+            gtk::gdk::Key::Up,
+            gtk::gdk::Key::Down,
+        ] {
+            assert!(!controller.emit_by_name::<bool>(
+                "key-pressed",
+                &[&key, &0u32, &gtk::gdk::ModifierType::empty()],
+            ));
+        }
+        let row = list
+            .selected_row()
+            .unwrap()
+            .downcast::<adw::ActionRow>()
+            .unwrap();
+        row.grab_focus();
+        row.emit_by_name::<()>("activated", &[]);
+        wait(&|| text.is_focus());
+        text.emit_by_name::<()>("preedit-changed", &[&""]);
+        // Click before the delayed search signal. The old action must not
+        // execute, and the newly rendered row must still accept activation.
+        filter.set_text("快速提取");
+        row.emit_by_name::<()>("activated", &[]);
+        wait(&|| list.selected_row().is_some_and(|new| new != row));
+        assert!(outputs.borrow().is_empty());
+        list.selected_row()
+            .unwrap()
+            .emit_by_name::<()>("activated", &[]);
+        wait(&|| !outputs.borrow().is_empty());
+        assert!(matches!(
+            outputs.borrow().as_slice(),
+            [PaletteOutput::QuickSelect(Some(42))]
+        ));
+        parent.close();
+    }
 
     #[test]
     #[ignore = "requires DISPLAY; run on its own GTK main thread"]

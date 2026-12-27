@@ -517,72 +517,84 @@ pub(crate) fn gather(
         return out;
     }
 
-    if matches!(query.mode, PaletteMode::All | PaletteMode::History) {
-        // Recency boost: more-recent entries (lower index in the snapshot) get
-        // a small score nudge so that with an empty query, history sorts
-        // newest-first, and with a query the tie-breaker still favors recent
-        // matches.
-        let len = history.len();
-        for (idx, item) in history.iter().enumerate() {
+    // History is always the last tier. Only build rows that can still fit.
+    out.sort_by(|a, b| a.tier.cmp(&b.tier).then(b.score.cmp(&a.score)));
+    out.truncate(limit);
+    if out.len() < limit && matches!(query.mode, PaletteMode::All | PaletteMode::History) {
+        let remaining = limit - out.len();
+        let mut hits = Vec::new();
+        for (index, item) in history.iter().enumerate() {
             if !palette_command_is_safe(&item.command) {
                 continue;
             }
-            let recency = (len - idx) as i64; // 1..=len
-            let entry = Entry {
-                tier: 2,
-                score: recency,
-                label: crate::review_input::safe_inline_display(
-                    &item.command,
-                    MAX_PALETTE_METADATA_DISPLAY_BYTES,
-                ),
-                sublabel: Some(history_sublabel(item)),
-                right: None,
-                search_extra: None,
-                accept: Accept::TypeCommand(item.command.clone()),
+            // A full command can be 256 KiB. Score by reference, keeping the
+            // full string available even when the displayed label is clipped.
+            let sublabel = history_sublabel(item);
+            let Some(score) =
+                fuzzy_score(&matcher, &query.text, &item.command, [sublabel.as_str()])
+            else {
+                continue;
             };
-            push_if_match(&matcher, &query.text, entry, &mut out);
+            let recency = (history.len() - index) as i64;
+            hits.push((score + recency, item, sublabel));
+            if query.text.is_empty() && hits.len() == remaining {
+                break; // The snapshot is already newest first.
+            }
         }
+        if !query.text.is_empty() {
+            hits.sort_by_key(|(score, ..)| std::cmp::Reverse(*score));
+        }
+        out.extend(
+            hits.into_iter()
+                .take(remaining)
+                .map(|(score, item, sublabel)| Entry {
+                    tier: 2,
+                    score,
+                    label: crate::review_input::safe_inline_display(
+                        &item.command,
+                        MAX_PALETTE_METADATA_DISPLAY_BYTES,
+                    ),
+                    sublabel: Some(sublabel),
+                    right: None,
+                    search_extra: None,
+                    accept: Accept::TypeCommand(item.command.clone()),
+                }),
+        );
     }
-
-    out.sort_by(|a, b| a.tier.cmp(&b.tier).then(b.score.cmp(&a.score)));
-    out.truncate(limit);
     out
 }
 
 fn push_if_match(matcher: &SkimMatcherV2, needle: &str, mut e: Entry, out: &mut Vec<Entry>) {
-    if needle.is_empty() {
-        out.push(e);
-        return;
-    }
-    // Match against label first; fall back to sublabel for history entries
-    // whose command is short but whose cwd narrows intent ("ls" in ~/proj/foo),
-    // and to `search_extra` for a workflow's tags. Both fallbacks score at half
-    // weight, so an entry named for the query still outranks one merely tagged
-    // with it.
-    // Labels are deliberately clipped for display. Search the validated
-    // original history command so a flag/path past the label limit is findable.
-    let primary_text = match &e.accept {
-        Accept::TypeCommand(command) => command.as_str(),
-        _ => e.label.as_str(),
-    };
-    let primary = matcher.fuzzy_match(primary_text, needle);
-    let secondary = [e.sublabel.as_deref(), e.search_extra.as_deref()]
+    let extra = [e.sublabel.as_deref(), e.search_extra.as_deref()]
         .into_iter()
-        .flatten()
+        .flatten();
+    if let Some(score) = fuzzy_score(matcher, needle, &e.label, extra) {
+        e.score += score;
+        out.push(e);
+    }
+}
+
+/// A match in the working directory, description or tags has half weight.
+/// Keybinding hints are deliberately excluded.
+fn fuzzy_score<'a>(
+    matcher: &SkimMatcherV2,
+    needle: &str,
+    primary: &str,
+    extra: impl IntoIterator<Item = &'a str>,
+) -> Option<i64> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let secondary = extra
+        .into_iter()
         .filter_map(|text| matcher.fuzzy_match(text, needle))
         .max();
-    let score = match (primary, secondary) {
-        (Some(p), Some(s)) => Some(p.max(s / 2)),
-        (Some(p), None) => Some(p),
-        (None, Some(s)) => Some(s / 2),
-        (None, None) => None,
-    };
-    if let Some(s) = score {
-        // Preserve the recency baseline as a tiny tie-breaker beneath the
-        // fuzzy score so equally-good matches keep their recency order.
-        e.score += s.saturating_mul(FUZZY_SCORE_WEIGHT);
-        out.push(e);
-    }
+    matcher
+        .fuzzy_match(primary, needle)
+        .into_iter()
+        .chain(secondary.map(|score| score / 2))
+        .max()
+        .map(|score| score.saturating_mul(FUZZY_SCORE_WEIGHT))
 }
 
 fn history_sublabel(item: &command_history::CommandHistoryRecord) -> String {
@@ -1294,6 +1306,47 @@ mod tests {
             assert!(missing.is_empty());
         }
     }
+    #[test]
+    fn limited_history_preserves_ranking_safety_and_metadata_matches() {
+        let kb = KeybindingMap::from_defaults();
+        let record = |command: &str, cwd: &str| command_history::CommandHistoryRecord {
+            command: command.into(),
+            cwd: Some(cwd.into()),
+            exit_code: 0,
+            end_time_ms: None,
+        };
+        let history = [
+            record("bad\ncommand", "cargo"),
+            record("pwd", "/projects/cargo"),
+            record("run cargo fmt", ""),
+            record("run cargo doc", ""),
+            record("cargo", ""),
+        ];
+        for text in ["@", "@cargo", "cargo", ""] {
+            let query = Query::parse(text, PaletteMode::All);
+            let result = |limit| {
+                gather(&query, &kb, &history, &[], limit)
+                    .into_iter()
+                    .map(|e| e.accept)
+                    .collect::<Vec<_>>()
+            };
+            let full = result(usize::MAX);
+            if text == "@" {
+                assert_eq!(full[0], Accept::TypeCommand("pwd".into()));
+                assert_eq!(full.len(), 4);
+            } else if text == "@cargo" {
+                assert_eq!(full.len(), 4);
+                assert_eq!(full.last(), Some(&Accept::TypeCommand("pwd".into())));
+                assert_eq!(full[0], Accept::TypeCommand("cargo".into()));
+                assert_eq!(full[1], Accept::TypeCommand("run cargo fmt".into()));
+                assert_eq!(full[2], Accept::TypeCommand("run cargo doc".into()));
+            }
+            for limit in [0, 1, 2, full.len() - 1] {
+                assert_eq!(result(limit), full[..limit], "{text:?} limit {limit}");
+            }
+        }
+    }
+
     #[test]
     fn bounded_matcher_preserves_short_query_scores() {
         let original = SkimMatcherV2::default().smart_case();
