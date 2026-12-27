@@ -23,6 +23,15 @@ fn descendants(root: &gtk::Widget, widgets: &mut Vec<gtk::Widget>) {
     }
 }
 
+fn button_text(button: &gtk::Button) -> Option<gtk::glib::GString> {
+    button.label().or_else(|| {
+        button
+            .child()
+            .and_downcast::<gtk::Label>()
+            .map(|label| label.text())
+    })
+}
+
 fn button<'a>(widgets: &'a [gtk::Widget], label: &str) -> &'a gtk::Button {
     widgets
         .iter()
@@ -37,8 +46,9 @@ fn button<'a>(widgets: &'a [gtk::Widget], label: &str) -> &'a gtk::Button {
                         .is_some_and(|image| {
                             image.icon_name().as_deref() == Some("mark-location-symbolic")
                         }))
-                    || button.label().is_some_and(|text| {
-                        text == label
+                    || button_text(button).is_some_and(|text| {
+                        (label == "Copy file names" && text == "Names")
+                            || text == label
                             || label
                                 .strip_prefix("Copy ")
                                 .is_some_and(|short| text.eq_ignore_ascii_case(short))
@@ -125,6 +135,7 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
         .unwrap();
     let copy = button(&widgets, "Copy");
     let paths = button(&widgets, "Copy paths");
+    let names = button(&widgets, "Copy file names");
     let locations = button(&widgets, "Copy locations");
     let dirs = button(&widgets, "Copy dirs");
     let hosts = button(&widgets, "Copy hosts");
@@ -171,7 +182,9 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     query.set_text("source:grid");
     assert!(!paths.is_sensitive());
     assert!(!locations.is_sensitive());
+    assert!(!names.is_sensitive());
     press(Key::l, ModifierType::ALT_MASK);
+    press(Key::n, ModifierType::ALT_MASK);
     assert!(!dirs.is_sensitive());
     assert!(hosts.is_sensitive());
     press(Key::Return, path_mods);
@@ -187,6 +200,7 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     });
     query.set_text("source:history");
     assert!(paths.is_sensitive());
+    assert!(names.is_sensitive());
     assert!(locations.is_sensitive());
     assert!(dirs.is_sensitive());
     assert!(!hosts.is_sensitive());
@@ -262,9 +276,10 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     text.set_position(-1);
     check_layout();
     assert_visible(48);
-    assert_eq!(paths.label().as_deref(), Some("Paths"));
-    assert_eq!(dirs.label().as_deref(), Some("Dirs"));
-    assert_eq!(hosts.label().as_deref(), Some("Hosts"));
+    assert_eq!(button_text(paths).as_deref(), Some("Paths"));
+    assert_eq!(button_text(names).as_deref(), Some("Names"));
+    assert_eq!(button_text(dirs).as_deref(), Some("Dirs"));
+    assert_eq!(button_text(hosts).as_deref(), Some("Hosts"));
     assert!(locations
         .child()
         .is_some_and(|child| child.is::<gtk::Image>()));
@@ -285,6 +300,7 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
         query.upcast_ref::<gtk::Widget>(),
         copy.upcast_ref(),
         paths.upcast_ref(),
+        names.upcast_ref(),
         locations.upcast_ref(),
         dirs.upcast_ref(),
         hosts.upcast_ref(),
@@ -326,6 +342,7 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     for action in [
         copy,
         paths,
+        names,
         locations,
         dirs,
         hosts,
@@ -339,6 +356,7 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     press(Key::Return, host_mods);
     press(Key::Return, dir_mods);
     press(Key::l, ModifierType::ALT_MASK);
+    press(Key::n, ModifierType::ALT_MASK);
     press(Key::Return, ModifierType::CONTROL_MASK);
     assert!(owns_keyboard(&window));
     let clipboard = gtk::glib::MainContext::default()
@@ -413,7 +431,9 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     query.set_text("path:* -路径：「未完成");
     assert!(!copy.is_sensitive() && !paths.is_sensitive() && !dirs.is_sensitive());
     assert!(!locations.is_sensitive());
+    assert!(!names.is_sensitive());
     press(Key::l, ModifierType::ALT_MASK);
+    press(Key::n, ModifierType::ALT_MASK);
     press(Key::Return, path_mods);
     assert!(owns_keyboard(&window));
     query.set_text("中");
@@ -425,6 +445,7 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
         (Key::F5, ModifierType::empty()),
         (Key::_1, ModifierType::ALT_MASK),
         (Key::l, ModifierType::ALT_MASK),
+        (Key::n, ModifierType::ALT_MASK),
         (Key::Return, ModifierType::CONTROL_MASK),
         (Key::Return, path_mods),
         (Key::Return, dir_mods),
@@ -437,6 +458,9 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     copy.emit_clicked();
     assert!(paths.grab_focus());
     paths.emit_clicked();
+    assert!(text.is_focus());
+    assert!(names.grab_focus());
+    names.emit_clicked();
     assert!(text.is_focus());
     assert!(dirs.grab_focus());
     dirs.emit_clicked();
@@ -463,7 +487,9 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     assert_eq!(reloads.get(), 2);
     assert!(!copy.is_sensitive() && !paths.is_sensitive() && !dirs.is_sensitive());
     assert!(!locations.is_sensitive());
+    assert!(!names.is_sensitive());
     press(Key::l, ModifierType::ALT_MASK);
+    press(Key::n, ModifierType::ALT_MASK);
     locations.emit_clicked();
     press(Key::Return, dir_mods);
     dirs.emit_clicked();
@@ -519,6 +545,30 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
         assert!(owner.text().is_empty());
         assert_eq!(reloads.get(), 2);
     };
+    for key in [Some(Key::n), Some(Key::N), None] {
+        let (picker, controls) = reopen();
+        let entry = controls
+            .iter()
+            .find_map(|widget| widget.downcast_ref::<gtk::Entry>())
+            .unwrap();
+        entry.set_text("type:url");
+        let action = button(&controls, "Copy file names");
+        assert!(!action.is_sensitive());
+        press(Key::n, ModifierType::ALT_MASK);
+        assert!(owns_keyboard(&window));
+        entry.set_text("ext:rs");
+        assert!(action.is_sensitive());
+        if let Some(key) = key {
+            press(key, ModifierType::ALT_MASK);
+        } else {
+            wait_for("compact file names", || {
+                action.is_mapped() && action.width() > 0
+            });
+            action.emit_clicked();
+        }
+        assert_closed(&picker, "copy file names", "a.rs\nb.rs\nc.rs");
+    }
+
     // Main Enter intentionally arrives as soon as the dialog maps, before
     // its sheet opens on libadwaita 1.5. Also exercise a fully mapped sheet.
     for (label, mods, filter, expected) in [

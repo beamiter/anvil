@@ -354,6 +354,7 @@ struct Results {
     all: gtk::Button,
     json: gtk::Button,
     paths: gtk::Button,
+    names: gtk::Button,
     locations: gtk::Button,
     dirs: gtk::Button,
     hosts: gtk::Button,
@@ -374,6 +375,7 @@ impl Results {
         self.all.set_sensitive(false);
         self.json.set_sensitive(false);
         self.paths.set_sensitive(false);
+        self.names.set_sensitive(false);
         self.locations.set_sensitive(false);
         self.dirs.set_sensitive(false);
         self.hosts.set_sensitive(false);
@@ -529,6 +531,7 @@ impl Results {
         self.all.set_sensitive(snapshot.len() != 0);
         self.json.set_sensitive(snapshot.len() != 0);
         self.paths.set_sensitive(snapshot.has_paths());
+        self.names.set_sensitive(snapshot.has_file_names());
         self.locations.set_sensitive(snapshot.has_locations());
         self.dirs.set_sensitive(snapshot.has_dirs());
         self.hosts.set_sensitive(snapshot.has_hosts());
@@ -545,7 +548,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
         .title("Quick Select")
         .width_request(250)
         .height_request(300)
-        .content_width(860)
+        .content_width(1024)
         .content_height(480)
         .build();
     dialog.add_css_class("workspace-dialog");
@@ -619,6 +622,10 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     paths.set_tooltip_text(Some(
         "Copy unique file paths without line numbers, ranges or columns, one per line (Ctrl+Shift+Enter)",
     ));
+    let names = crate::immediate_button::with_label("Copy file names");
+    names.set_tooltip_text(Some(
+        "Copy unique file names without directories or line numbers, one per line (Alt+N)",
+    ));
     let locations = crate::immediate_button::with_label("Copy locations");
     locations.set_tooltip_text(Some(
         "Copy unique local file positions, one per line (Alt+L)\npath:line, path:line:column or path:first-last\nUse ./file.rs:7 to distinguish a file from a host and port.",
@@ -636,6 +643,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     let summary = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     summary.set_hexpand(true);
     summary.append(&paths);
+    summary.append(&names);
     summary.append(&dirs);
     summary.append(&hosts);
     let json = crate::immediate_button::with_label("Copy JSON");
@@ -652,6 +660,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     actions.append(&copy);
     for (button, shortcut) in [
         (&paths, "Control+Shift+Enter"),
+        (&names, "Alt+N"),
         (&dirs, "Alt+Enter"),
         (&hosts, "Control+Alt+Enter"),
         (&locations, "Alt+L"),
@@ -667,7 +676,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     footer.append(&actions);
     let compact = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
         adw::BreakpointConditionLengthType::MaxWidth,
-        830.0,
+        995.0,
         adw::LengthUnit::Sp,
     ));
     compact.add_setter(
@@ -687,13 +696,18 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     compact.add_setter(&locations, "child", Some(&location_icon.to_value()));
     for (button, short, description) in [
         (&paths, "Paths", "Copy file paths"),
+        (&names, "Names", "Copy file names"),
         (&dirs, "Dirs", "Copy parent directories"),
         (&hosts, "Hosts", "Copy hostnames and IP addresses"),
         (&json, "JSON", "Copy filtered matches as JSON"),
         (&all, "All", "Copy all filtered matches"),
     ] {
+        // A label child keeps all four names on one compact row without
+        // GtkButton's extra text-button padding at the 250px minimum.
+        let label = gtk::Label::new(button.label().as_deref());
+        button.set_child(Some(&label));
         button.update_property(&[gtk::accessible::Property::Label(description)]);
-        compact.add_setter(button, "label", Some(&short.to_value()));
+        compact.add_setter(&label, "label", Some(&short.to_value()));
     }
     compact.add_setter(&body, "spacing", Some(&5i32.to_value()));
     compact.add_setter(&body, "margin-bottom", Some(&6i32.to_value()));
@@ -709,6 +723,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
             ("Ctrl+Enter", "Copy matches"),
             ("Shift+Enter", "Copy as JSON"),
             ("Ctrl+Shift+Enter", "Copy paths"),
+            ("Alt+N", "Copy file names"),
             ("Alt+L", "Copy locations"),
             ("Alt+Enter", "Copy directories"),
             ("Ctrl+Alt+Enter", "Copy hosts"),
@@ -741,6 +756,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
         all: all.clone(),
         json: json.clone(),
         paths: paths.clone(),
+        names: names.clone(),
         locations: locations.clone(),
         dirs: dirs.clone(),
         hosts: hosts.clone(),
@@ -848,6 +864,12 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     let bulk = [
         (Key::Return, ctrl | shift, paths, copy_paths),
         (
+            Key::n,
+            ModifierType::ALT_MASK,
+            names,
+            QuickSelect::copy_file_names,
+        ),
+        (
             Key::l,
             ModifierType::ALT_MASK,
             locations,
@@ -929,11 +951,15 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
             }
         } else if key == Key::Escape {
             close_picker(&dialog, &key_closing);
-        } else if matches!(key, Key::Return | Key::KP_Enter | Key::l | Key::L) {
-            let key = if matches!(key, Key::l | Key::L) {
-                Key::l
-            } else {
-                Key::Return
+        } else if matches!(
+            key,
+            Key::Return | Key::KP_Enter | Key::l | Key::L | Key::n | Key::N
+        ) {
+            let key = match key {
+                Key::KP_Enter => Key::Return,
+                Key::L => Key::l,
+                Key::N => Key::n,
+                key => key,
             };
             let Some((_, _, button, _)) = bulk
                 .iter()
