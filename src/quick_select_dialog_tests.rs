@@ -316,6 +316,14 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     query.set_text("目录：中文* -dir:row 列号：9876");
     assert!(copy.is_sensitive());
     assert_visible(40);
+    query.set_text("路径：./历史/* -path:*/diagnostics-39.rs");
+    assert!(copy.is_sensitive() && paths.is_sensitive() && dirs.is_sensitive());
+    assert!(!hosts.is_sensitive());
+    assert_visible(41);
+    query.set_text("path:* -路径：「未完成");
+    assert!(!copy.is_sensitive() && !paths.is_sensitive() && !dirs.is_sensitive());
+    press(Key::Return, path_mods);
+    assert!(owns_keyboard(&window));
     query.set_text("中");
     press(Key::Down, ModifierType::empty());
     assert_visible(41);

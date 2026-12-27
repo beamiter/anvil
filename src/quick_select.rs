@@ -25,7 +25,15 @@ pub(crate) struct Item {
     origin: Origin,
     // Path filtering and copying share one parse per frozen item.
     file: OnceCell<FileParts>,
+    local: OnceCell<Option<LocalPath>>,
     endpoint: OnceCell<Endpoint>,
+}
+
+// Only the ASCII coordinate suffix has the same length in both spellings.
+// The parent offset belongs to the original value, never the folded key.
+struct LocalPath {
+    suffix: usize,
+    parent_end: Option<usize>,
 }
 
 impl Item {
@@ -45,8 +53,8 @@ impl Item {
     }
 
     fn host(&self) -> Option<&str> {
-        let host = &self.search_value()[self.endpoint().host.clone()];
-        (!host.is_empty()).then_some(host)
+        let range = self.endpoint().host.clone();
+        (!range.is_empty()).then(|| &self.search_value()[range])
     }
 
     fn scheme_bit(&self) -> u16 {
@@ -59,7 +67,24 @@ impl Item {
             .unwrap_or(0)
     }
 
+    fn local(&self) -> Option<&LocalPath> {
+        self.local.get_or_init(|| self.parse_local()).as_ref()
+    }
+
     fn local_path(&self) -> Option<&str> {
+        Some(&self.value[..self.value.len() - self.local()?.suffix])
+    }
+
+    fn local_path_key(&self) -> Option<&str> {
+        let value = self.search_value();
+        Some(&value[..value.len() - self.local()?.suffix])
+    }
+
+    fn local_dir(&self) -> Option<&str> {
+        Some(&self.value[..self.local()?.parent_end?])
+    }
+
+    fn parse_local(&self) -> Option<LocalPath> {
         // The picker also labels sandbox: links as paths. Skip URIs and
         // host:path references, but preserve drive roots and UNC paths.
         if self.kind != "Path"
@@ -80,25 +105,30 @@ impl Item {
             }
         }
         let file = self.file_parts();
-        let path = if file.lines.is_some() {
+        let suffix = if file.lines.is_some() {
             // All recognized coordinates are ASCII. Only their byte count
             // transfers to the original spelling: lowercasing İ adds a byte.
-            let suffix = self.search_value().len() - file.name.end;
-            self.value.get(..self.value.len().checked_sub(suffix)?)?
+            self.search_value().len() - file.name.end
         } else {
             // A bare filename is admitted via a valid location. Don't
             // export a malformed address such as 127.0.0.1:7:3 as a file.
             if !self.value.contains(['/', '\\']) {
                 return None;
             }
-            &self.value
+            0
         };
+        let path = self.value.get(..self.value.len().checked_sub(suffix)?)?;
         let leaf = path.rsplit(['/', '\\']).next()?;
-        (!matches!(leaf, "" | "." | "..")).then_some(path)
+        if matches!(leaf, "" | "." | "..") {
+            return None;
+        }
+        Some(LocalPath {
+            suffix,
+            parent_end: Self::local_parent_end(path),
+        })
     }
 
-    fn local_dir(&self) -> Option<&str> {
-        let path = self.local_path()?;
+    fn local_parent_end(path: &str) -> Option<usize> {
         // Work on the original spelling, including Windows paths on Unix.
         // A backslash can also escape a space in a Unix filename.
         let windows = windows_path(path);
@@ -117,9 +147,9 @@ impl Item {
         // Preserve the slash in / and C:\. A drive without its slash
         // would refer to the drive's current directory instead.
         if parent.is_empty() || (windows && parent.len() == 2) {
-            return Some(&path[..=parent.len()]);
+            return Some(parent.len() + 1);
         }
-        Some(parent)
+        Some(parent.len())
     }
 
     pub fn hint(&self, position: usize) -> String {
@@ -165,6 +195,7 @@ enum FilterError {
     Extension,
     Filename,
     Directory,
+    Path,
     Line,
     Column,
     Port,
@@ -361,7 +392,7 @@ struct FileParts {
 }
 
 impl FileParts {
-    fn directory_matches(&self, value: &str, kind: &str, pattern: &ComponentPattern<'_>) -> bool {
+    fn directory_matches(&self, value: &str, kind: &str, pattern: &WildcardPattern<'_>) -> bool {
         value[self.dir_start..self.name.start]
             .split(|c| c == '/' || (kind == "Path" && c == '\\'))
             .any(|part| !matches!(part, "." | "..") && pattern.matches(part))
@@ -475,14 +506,14 @@ fn local_file_parts(mut leaf: &str, bare: bool) -> (&str, Option<PositionRange>,
 // Split once per query term, never once per directory in a deep path.
 // A missing suffix means an exact match, an empty one means a trailing '*'.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct ComponentPattern<'a> {
+struct WildcardPattern<'a> {
     prefix: &'a str,
     suffix: Option<&'a str>,
     middle: Vec<&'a str>,
     exclude: bool,
 }
 
-impl<'a> ComponentPattern<'a> {
+impl<'a> WildcardPattern<'a> {
     fn new(pattern: &'a str, exclude: bool) -> Self {
         let mut parts = pattern.split('*');
         Self {
@@ -491,6 +522,12 @@ impl<'a> ComponentPattern<'a> {
             middle: parts.filter(|part| !part.is_empty()).collect(),
             exclude,
         }
+    }
+
+    fn accepts(patterns: &[Self], value: &str) -> bool {
+        patterns
+            .iter()
+            .all(|pattern| pattern.matches(value) != pattern.exclude)
     }
 
     // Anchor both ends before consuming the middle fragments from left to
@@ -508,13 +545,18 @@ impl<'a> ComponentPattern<'a> {
         else {
             return false;
         };
-        for &fragment in &self.middle {
+        // The last fragment needs no offset. In particular, */src/* is
+        // just a substring check, even across long, deeply nested paths.
+        let Some((&last, middle)) = self.middle.split_last() else {
+            return true;
+        };
+        for &fragment in middle {
             let Some((_, after)) = text.split_once(fragment) else {
                 return false;
             };
             text = after;
         }
-        true
+        text.contains(last)
     }
 }
 
@@ -712,6 +754,7 @@ impl QuickSelect {
                     origin,
                     search,
                     file: OnceCell::new(),
+                    local: OnceCell::new(),
                     endpoint: OnceCell::new(),
                     value,
                 });
@@ -754,6 +797,7 @@ impl QuickSelect {
         let mut extensions = Vec::new();
         let mut names = Vec::new();
         let mut directories = Vec::new();
+        let mut paths = Vec::new();
         let mut lines = Vec::new();
         let mut columns = Vec::new();
         let mut ports = Vec::new();
@@ -784,6 +828,7 @@ impl QuickSelect {
             let component = match field {
                 "name" | "文件名" => Some((&mut names, FilterError::Filename)),
                 "dir" | "目录" => Some((&mut directories, FilterError::Directory)),
+                "path" | "路径" => Some((&mut paths, FilterError::Path)),
                 "host" | "主机" => Some((&mut hosts, FilterError::Host)),
                 _ => None,
             };
@@ -802,16 +847,19 @@ impl QuickSelect {
                 let pattern = if error == FilterError::Host {
                     host_pattern(pattern)
                 } else {
+                    // The scanner rejects invisible text. An exclusion with
+                    // such text could silently leave every value eligible.
                     (!pattern.is_empty()
-                        && !pattern
-                            .contains(['/', '\\', '?', '"', '“', '”', '「', '」', '『', '』']))
+                        && !has_invisible_text(pattern)
+                        && !pattern.contains(['?', '"', '“', '”', '「', '」', '『', '』'])
+                        && (error == FilterError::Path || !pattern.contains(['/', '\\'])))
                     .then_some(pattern)
                 };
                 let Some(pattern) = pattern else {
                     self.error = Some(error);
                     return;
                 };
-                patterns.push(ComponentPattern::new(pattern, exclude));
+                patterns.push(WildcardPattern::new(pattern, exclude));
                 continue;
             }
             let numeric = match field {
@@ -874,6 +922,8 @@ impl QuickSelect {
         names.dedup();
         directories.sort_unstable();
         directories.dedup();
+        paths.sort_unstable();
+        paths.dedup();
         hosts.sort_unstable();
         hosts.dedup();
         self.visible
@@ -893,14 +943,19 @@ impl QuickSelect {
                         .port
                         .map(|number| PositionRange::single(number.into()));
                     if !ports.iter().all(|group| group.matches(port))
-                        || hosts
-                            .iter()
-                            .any(|pattern| pattern.matches(host) == pattern.exclude)
+                        || !WildcardPattern::accepts(&hosts, host)
                     {
                         return None;
                     }
                 }
-                // Quoted terms match only text that would reach the clipboard.
+                // Match exactly the spelling eligible for Copy paths, ignoring
+                // case. An exclusion alone keeps URLs and other non-files.
+                if !paths.is_empty() {
+                    let path = item.local_path_key().unwrap_or_default();
+                    if !WildcardPattern::accepts(&paths, path) {
+                        return None;
+                    }
+                }
                 if !extensions.is_empty()
                     || !names.is_empty()
                     || !lines.is_empty()
@@ -914,9 +969,7 @@ impl QuickSelect {
                             .iter()
                             .all(|group| group.matches(file.column.map(PositionRange::single)))
                         || !extensions.iter().all(|group| group.matches(leaf))
-                        || names
-                            .iter()
-                            .any(|pattern| pattern.matches(leaf) == pattern.exclude)
+                        || !WildcardPattern::accepts(&names, leaf)
                         || directories.iter().any(|pattern| {
                             file.directory_matches(value, item.kind, pattern) == pattern.exclude
                         })
@@ -924,6 +977,7 @@ impl QuickSelect {
                         return None;
                     }
                 }
+                // Quoted terms match only text that would reach the clipboard.
                 (words.iter().all(|word| item.search.contains(*word))
                     && phrases.iter().all(|phrase| value.contains(*phrase)))
                 .then_some(id)
@@ -948,6 +1002,7 @@ impl QuickSelect {
             FilterError::Host => Some("Invalid host"),
             FilterError::Filename => Some("Invalid filename"),
             FilterError::Directory => Some("Invalid directory"),
+            FilterError::Path => Some("Invalid path"),
             FilterError::Type => Some("Invalid type"),
             FilterError::Source => Some("Invalid source"),
             FilterError::Scheme => Some("Invalid scheme"),
@@ -973,6 +1028,9 @@ impl QuickSelect {
             }
             FilterError::Directory => {
                 Some("Try dir:src or -目录：test* · Match one directory name at any depth")
+            }
+            FilterError::Path => {
+                Some("Try path:src/* or -路径：*/tests/* · Match a whole local path with *")
             }
             FilterError::Type => Some("Try type:path,url or -类型：地址、哈希"),
             FilterError::Source => Some("Try source:grid, source:history or -来源：历史"),
@@ -1008,15 +1066,17 @@ impl QuickSelect {
     }
 
     pub fn has_paths(&self) -> bool {
-        self.results().any(|(_, item)| item.local_path().is_some())
+        self.results().any(|(_, item)| item.local().is_some())
     }
 
     pub fn has_dirs(&self) -> bool {
-        self.results().any(|(_, item)| item.local_dir().is_some())
+        self.results()
+            .any(|(_, item)| item.local().is_some_and(|path| path.parent_end.is_some()))
     }
 
     pub fn has_hosts(&self) -> bool {
-        self.results().any(|(_, item)| item.host().is_some())
+        self.results()
+            .any(|(_, item)| !item.endpoint().host.is_empty())
     }
 
     /// Copy only the same lowercased host that host: matches. Never apply
@@ -2892,6 +2952,106 @@ mod tests {
     }
 
     #[test]
+    fn path_filters_match_the_whole_copyable_path_and_keep_original_locations() {
+        let mut picker = QuickSelect::new();
+        let values = [
+            "src/İtem.RS:8:3",
+            "src/generated/code.rs:8",
+            "./src/İtem.rs#L7-L9",
+            r"C:\My Files\src\Main.cs(8,3)",
+            r"\\server\share\Main.cs(3)",
+            "项目 甲/src/lib.rs:7",
+            "README.md#L8",
+            "src/İtem.RS:9",
+        ];
+        for value in &values[..7] {
+            picker.scan(&format!("\"{value}\""));
+        }
+        picker.scan_archive(values[7], std::iter::empty());
+        assert_eq!(picker.copy_all(), Some(values.join("\n")));
+        for (query, ids) in [
+            ("PATH:src/İtem.rs", &[0, 7][..]),
+            ("path:src/* -路径：src/generated/* ext:rs", &[0, 7]),
+            ("路径：src/* 行号：8 列号：3", &[0]),
+            ("来源：历史 path:* 路径：*i\u{307}tem.rs", &[7]),
+            ("path:*/src/*.rs", &[2, 5]),
+            ("path:*src*generated*code*", &[1]),
+            ("path:*src*src*", &[]),
+            ("路径：「项目 甲/src/*」", &[5]),
+            (r#"path:"c:\my files\*.cs""#, &[3]),
+            (r"路径：\\server\*\main.cs", &[4]),
+            ("path:readme.md", &[6]),
+            ("path:*:8:3", &[]),
+            ("path:*#l8", &[]),
+            ("path:src/* -path:src/*", &[]),
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.filter_error(), None, "{query}");
+            let hits: Vec<_> = ids.iter().map(|&id| values[id]).collect();
+            assert_eq!(
+                picker.copy_json(),
+                (!hits.is_empty()).then(|| serde_json::to_string(&hits).unwrap()),
+                "{query}"
+            );
+        }
+        picker.filter("path:src/İtem.rs");
+        assert_eq!(picker.copy_paths().as_deref(), Some("src/İtem.RS"));
+        assert_eq!(picker.copy_dirs().as_deref(), Some("src"));
+    }
+
+    #[test]
+    fn path_wildcard_uses_the_same_eligibility_and_suffix_rules_as_copy_paths() {
+        let mut picker = QuickSelect::new();
+        picker.scan("src/a.rs:8 src/a.rs:0 ./dir/ ./dir/. ./dir/.. README.md#L2");
+        picker.scan("https://site/src/a.rs#L8 file:///src/a.rs host:/src/a.rs:8");
+        picker.scan("sandbox:/mnt/data/a.rs#L8 127.0.0.1:8 deadbeef");
+        picker.scan_archive("src/hidden.rs:8", std::iter::once(0..5));
+        let paths = picker.copy_paths();
+        picker.filter("path:*");
+        assert_eq!(picker.copy_paths(), paths);
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("src/a.rs:8\nsrc/a.rs:0\nREADME.md#L2")
+        );
+        picker.filter("path:src/a.rs");
+        assert_eq!(picker.copy_all().as_deref(), Some("src/a.rs:8"));
+        picker.filter("-路径：*");
+        assert!(picker.has_hosts());
+        assert_eq!(picker.copy_paths(), None);
+        assert_eq!(picker.copy_dirs(), None);
+        assert_eq!(picker.copy_row(0), None);
+    }
+
+    #[test]
+    fn invalid_path_exclusions_disable_every_copy_route_and_recover() {
+        let mut picker = QuickSelect::new();
+        picker.scan("src/main.rs:8 ./path:src/ https://site/src/main.rs");
+        for query in [
+            "path:",
+            "-路径：『  』",
+            "-path:src/\u{200b}*",
+            "path:src/* -path:src/?",
+            "type:url -路径：“项目 甲",
+            "path:「src/*」x",
+            "-path:src/*”",
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.filter_error(), Some("Invalid path"), "{query}");
+            assert!(picker.filter_hint().unwrap().contains("path:"));
+            assert_eq!(picker.copy_at(0), None);
+            assert_eq!(picker.copy_row(0), None);
+            assert_eq!(picker.copy_all(), None);
+            assert_eq!(picker.copy_json(), None);
+            assert_eq!(picker.copy_paths(), None);
+            assert_eq!(picker.copy_dirs(), None);
+            assert_eq!(picker.copy_hosts(), None);
+        }
+        picker.filter("「path:src/」");
+        assert_eq!(picker.filter_error(), None);
+        assert_eq!(picker.copy_all().as_deref(), Some("./path:src/"));
+    }
+
+    #[test]
     fn directory_patterns_match_whole_components_and_keep_original_locations() {
         let mut picker = QuickSelect::new();
         let values = [
@@ -2968,6 +3128,7 @@ mod tests {
             "dir:",
             "-目录：『  』",
             "dir:src/ui",
+            "-dir:src\u{200b}",
             r"-dir:src\ui",
             "dir:?",
             "dir:「src」x",
@@ -3043,6 +3204,7 @@ mod tests {
             "name:「」",
             "-name:『  』",
             "name:src/*.rs",
+            "-name:*.r\u{202e}s",
             r"-name:a\b",
             "type:url -name:?",
             "name:\"foo",

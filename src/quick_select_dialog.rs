@@ -561,6 +561,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
         Some(
             "Combine filters with spaces\n\
               dir:src ext:rs -dir:generated\n\
+              path:src/* -路径：src/generated/*\n\
               type:path name:main.* line:7-20 col:3\n\
               scheme:https,ssh -协议：http\n\
               host:*.example.org -主机：dev.*\n\
