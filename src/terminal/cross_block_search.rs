@@ -100,11 +100,27 @@ fn sync_bookmark_button(button: &gtk::ToggleButton, bookmarked: bool) {
     button.update_property(&[gtk::accessible::Property::Label(label)]);
 }
 
-fn is_selected_bookmark_key(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
-    use gtk::gdk::{Key, ModifierType};
+// Keep Ctrl+C and Ctrl+Insert native. A user may also have remapped
+// Ctrl+Shift+C to open this very dialog, or disabled Copy entirely.
+fn is_match_copy_key(
+    key: gtk::gdk::Key,
+    state: gtk::gdk::ModifierType,
+    action: Option<crate::keybindings::Action>,
+) -> bool {
+    use gtk::gdk::Key;
+    matches!(key, Key::c | Key::C)
+        && action == Some(crate::keybindings::Action::Copy)
+        && ctrl_shift_only(state)
+}
 
-    matches!(key, Key::b | Key::B)
-        && state.contains(ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK)
+fn is_selected_bookmark_key(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
+    use gtk::gdk::Key;
+    matches!(key, Key::b | Key::B) && ctrl_shift_only(state)
+}
+
+fn ctrl_shift_only(state: gtk::gdk::ModifierType) -> bool {
+    use gtk::gdk::ModifierType;
+    state.contains(ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK)
         && !state.intersects(
             ModifierType::ALT_MASK
                 | ModifierType::SUPER_MASK
@@ -442,23 +458,58 @@ fn selection_index(current: Option<usize>, total: usize, movement: SelectionMove
     })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+// Only the identity of the match survives a retention rotation. Its
+// position in the record store is valid for a single scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SelectionAnchor {
-    hit: CrossBlockHit,
+    block_id: u64,
+    is_output: bool,
+    line_no: usize,
+    occurrence: usize,
     index: usize,
 }
 
-/// Preserve exact row identity across a background refresh. When retention
-/// removed that hit, fall back to the closest surviving rank; only a changed
-/// search intent (no anchor) intentionally restarts at the first row.
-fn refresh_selection_index(results: &[CrossBlockHit], anchor: Option<&SelectionAnchor>) -> usize {
-    if results.is_empty() {
-        return 0;
+impl SelectionAnchor {
+    fn new(hit: &CrossBlockHit, index: usize) -> Self {
+        Self {
+            block_id: hit.block_id,
+            is_output: hit.is_output,
+            line_no: hit.line_no,
+            occurrence: hit.occurrence,
+            index,
+        }
     }
-    anchor
-        .and_then(|anchor| results.iter().position(|hit| hit == &anchor.hit))
-        .or_else(|| anchor.map(|anchor| anchor.index.min(results.len() - 1)))
-        .unwrap_or(0)
+
+    fn capture(list: &gtk::ListBox, hits: &[CrossBlockHit]) -> Option<Self> {
+        let index = list.selected_row()?.index() as usize;
+        hits.get(index).map(|hit| Self::new(hit, index))
+    }
+
+    fn matches(&self, hit: &CrossBlockHit) -> bool {
+        self.block_id == hit.block_id
+            && self.is_output == hit.is_output
+            && self.line_no == hit.line_no
+            && self.occurrence == hit.occurrence
+    }
+}
+
+/// A missing row can still turn up in the next slice. Only fall back to
+/// the nearest surviving rank after the final slice has been scanned.
+fn refresh_selection_index(
+    results: &[CrossBlockHit],
+    anchor: Option<&SelectionAnchor>,
+    scan_incomplete: bool,
+) -> Option<usize> {
+    if results.is_empty() {
+        return None;
+    }
+    let Some(anchor) = anchor else {
+        return Some(0);
+    };
+    results
+        .iter()
+        .position(|hit| anchor.matches(hit))
+        .or_else(|| (!scan_incomplete).then(|| anchor.index.min(results.len() - 1)))
 }
 
 /// What the palette does with one activated hit. Every arm of
@@ -661,8 +712,13 @@ fn append_hit_row(
     } else {
         " — location unavailable"
     };
+    let preview = if hit.matched_line.as_ref().is_some_and(|line| line.clipped()) {
+        " (preview)"
+    } else {
+        ""
+    };
     let subtitle = format!(
-        "{surface} L{}: {}{unreachable}",
+        "{surface} L{}{preview}: {}{unreachable}",
         hit.line_no,
         gtk::glib::markup_escape_text(&hit.line_text)
     );
@@ -846,6 +902,8 @@ pub(super) fn toggle(
     status_label.add_css_class("dim-label");
     status_label.set_accessible_role(gtk::AccessibleRole::Status);
     status_label.set_xalign(0.0);
+    status_label.set_wrap(true);
+    status_label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     status_label.set_margin_start(12);
     status_label.set_margin_end(12);
     status_label.set_margin_bottom(6);
@@ -865,6 +923,13 @@ pub(super) fn toggle(
     matching_controls.append(&case_toggle);
     matching_controls.append(&regex_toggle);
     matching_controls.append(&whole_word_toggle);
+    let copy_button = crate::immediate_button::with_label("Copy match");
+    copy_button.set_sensitive(false);
+    copy_button.set_focus_on_click(false);
+    copy_button.set_tooltip_text(Some(
+        "Copy the full matching line, including text outside the preview (up to 64 KiB). Ctrl+Shift+C when assigned to Copy and no query text is selected.",
+    ));
+    matching_controls.append(&copy_button);
     let matching_controls_scroll = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Automatic)
         .vscrollbar_policy(gtk::PolicyType::Never)
@@ -912,13 +977,49 @@ pub(super) fn toggle(
     let search_generation = Rc::new(Cell::new(0_u64));
     let observed_version = Rc::new(Cell::new(view.cross_block_search_version()));
     let result_lease = Rc::new(Cell::new(None));
+    let results_current = {
+        let view = Rc::downgrade(&view);
+        let result_lease = result_lease.clone();
+        let search_generation = search_generation.clone();
+        let bookmarked_toggle = bookmarked_toggle.downgrade();
+        Rc::new(move || {
+            let (Some(view), Some(bookmarked_toggle)) =
+                (view.upgrade(), bookmarked_toggle.upgrade())
+            else {
+                return false;
+            };
+            let version = view
+                .cross_block_search_version()
+                .for_results(bookmarked_toggle.is_active());
+            result_lease.get() == Some((search_generation.get(), version))
+        })
+    };
+    // A partial scan may already have a selected row. Keep the button in
+    // sync with the same readiness checks used at activation, including
+    // refreshes that deliberately leave the old rows on screen.
+    let update_copy = {
+        let results_current = results_current.clone();
+        let scan_incomplete = scan_incomplete.clone();
+        let filter_entry = filter_entry.clone();
+        let copy_button = copy_button.clone();
+        move |list: &gtk::ListBox| {
+            copy_button.set_sensitive(
+                list.selected_row().is_some()
+                    && !filter_entry.text().is_empty()
+                    && !scan_incomplete.get()
+                    && results_current(),
+            );
+        }
+    };
     let bookmark_changed: BookmarkChangedCallback = Rc::new(RefCell::new(None));
     {
         let hits = hits.clone();
         let scan_incomplete = scan_incomplete.clone();
         let status_label = status_label.clone();
         let filter_entry = filter_entry.clone();
-        list_box.connect_row_selected(move |_, row| {
+        let update_copy = update_copy.clone();
+        list_box.connect_row_selected(move |list, row| {
+            update_copy(list);
             status_label.set_text(&search_status_for_query(
                 hits.borrow().len(),
                 row.map(|row| row.index() as usize),
@@ -928,6 +1029,7 @@ pub(super) fn toggle(
         });
     }
     let rebuild = {
+        let update_copy = update_copy.clone();
         let view = view.clone();
         let observed_version = observed_version.clone();
         let result_lease = result_lease.clone();
@@ -965,16 +1067,7 @@ pub(super) fn toggle(
             // Capture again when the rebuild actually executes so a key move
             // in that interval becomes the selection we restore.
             let retained_hit = retained_hit.borrow_mut().take().map(|scheduled| {
-                list_box
-                    .selected_row()
-                    .and_then(|row| {
-                        let index = row.index() as usize;
-                        hits.borrow()
-                            .get(index)
-                            .cloned()
-                            .map(|hit| SelectionAnchor { hit, index })
-                    })
-                    .unwrap_or(scheduled)
+                SelectionAnchor::capture(&list_box, &hits.borrow()).unwrap_or(scheduled)
             });
             let options = crate::block_view::CrossBlockSearchOptions {
                 case_sensitive: case_toggle.is_active(),
@@ -1042,11 +1135,20 @@ pub(super) fn toggle(
                             &jumpable,
                         );
                     }
-                    let selected = refresh_selection_index(&results, retained_hit.as_ref());
+                    let selected = refresh_selection_index(
+                        &results,
+                        retained_hit.as_ref(),
+                        report.scan_incomplete,
+                    );
                     *hits.borrow_mut() = results;
-                    select_result(&list_box, &scrolled, selected);
+                    if let Some(index) = selected {
+                        select_result(&list_box, &scrolled, index);
+                    }
 
                     if let Some(initial_resume) = resume {
+                        let scrolled = scrolled.clone();
+                        let update_copy = update_copy.clone();
+                        let mut awaiting_selection = selected.is_none();
                         let cursor = Rc::new(RefCell::new(Some(initial_resume)));
                         let view = view.clone();
                         let list_box = list_box.clone();
@@ -1086,6 +1188,7 @@ pub(super) fn toggle(
                             let already = hits.borrow().len();
                             if already >= CROSS_BLOCK_SEARCH_LIMIT {
                                 scan_incomplete.set(false);
+                                update_copy(&list_box);
                                 status_label.set_text(&search_status_for_query(
                                     already,
                                     list_box.selected_row().map(|row| row.index() as usize),
@@ -1124,6 +1227,22 @@ pub(super) fn toggle(
                                     hits.borrow_mut().extend(more.hits.iter().cloned());
                                     let total = hits.borrow().len();
                                     scan_incomplete.set(more.scan_incomplete);
+                                    // A user choice made during the scan wins.
+                                    if awaiting_selection && list_box.selected_row().is_some() {
+                                        awaiting_selection = false;
+                                    }
+                                    if awaiting_selection {
+                                        let index = refresh_selection_index(
+                                            &hits.borrow(),
+                                            retained_hit.as_ref(),
+                                            more.scan_incomplete,
+                                        );
+                                        if let Some(index) = index {
+                                            awaiting_selection = false;
+                                            select_result(&list_box, &scrolled, index);
+                                        }
+                                    }
+                                    update_copy(&list_box);
                                     let bookmarked_empty = if filters.bookmarked_only {
                                         view.bookmarked_empty_search_status(&query, scope, &filters)
                                     } else {
@@ -1163,6 +1282,7 @@ pub(super) fn toggle(
     };
 
     let schedule_rebuild = {
+        let update_copy = update_copy.clone();
         let pending_rebuild = pending_rebuild.clone();
         let pending_scan_continue = pending_scan_continue.clone();
         let pending_refresh_tick = pending_refresh_tick.clone();
@@ -1179,6 +1299,7 @@ pub(super) fn toggle(
             cancel_refresh_tick(pending_refresh_tick.as_ref());
             let generation = search_generation.get().wrapping_add(1);
             search_generation.set(generation);
+            update_copy(&list_box);
             if let Some(source) = pending_rebuild.borrow_mut().take() {
                 source.remove();
             }
@@ -1187,13 +1308,7 @@ pub(super) fn toggle(
             }
 
             *retained_hit.borrow_mut() = if preserve_selection {
-                list_box.selected_row().and_then(|row| {
-                    let index = row.index() as usize;
-                    hits.borrow()
-                        .get(index)
-                        .cloned()
-                        .map(|hit| SelectionAnchor { hit, index })
-                })
+                SelectionAnchor::capture(&list_box, &hits.borrow())
             } else {
                 None
             };
@@ -1342,19 +1457,14 @@ pub(super) fn toggle(
             observed_version.set(view.cross_block_search_version());
             let generation = search_generation.get().wrapping_add(1);
             search_generation.set(generation);
+            update_copy(&list_box);
             if let Some(source) = pending_rebuild.borrow_mut().take() {
                 source.remove();
             }
             if let Some(source) = pending_scan_continue.borrow_mut().take() {
                 source.remove();
             }
-            *retained_hit.borrow_mut() = list_box.selected_row().and_then(|row| {
-                let index = row.index() as usize;
-                hits.borrow()
-                    .get(index)
-                    .cloned()
-                    .map(|hit| SelectionAnchor { hit, index })
-            });
+            *retained_hit.borrow_mut() = SelectionAnchor::capture(&list_box, &hits.borrow());
             status_label.set_text(refresh_status());
             status_label.announce(
                 refresh_status(),
@@ -1408,28 +1518,65 @@ pub(super) fn toggle(
     };
     let refresh_source = Rc::new(Cell::new(Some(refresh_source)));
 
-    let results_current = {
-        let view = Rc::downgrade(&view);
-        let search_generation = search_generation.clone();
-        let bookmarked_toggle = bookmarked_toggle.downgrade();
-        Rc::new(move || {
-            let (Some(view), Some(bookmarked_toggle)) =
-                (view.upgrade(), bookmarked_toggle.upgrade())
-            else {
-                return false;
-            };
-            let version = view
-                .cross_block_search_version()
-                .for_results(bookmarked_toggle.is_active());
-            result_lease.get() == Some((search_generation.get(), version))
-        })
-    };
     let find_input = crate::find_input::FindInput::default();
     find_input.bind(&filter_entry);
     bind_query_navigation(&filter_entry, &list_box, &scrolled, find_input.clone(), {
         let results_current = results_current.clone();
         let hits = hits.clone();
+        let scan_incomplete = scan_incomplete.clone();
         move || (!scan_incomplete.get() && results_current()).then(|| hits.borrow().len())
+    });
+
+    // The keyboard and pointer take the same synchronous path. Check the
+    // current result lease again at activation, including while F5 leaves
+    // the old rows visible. Never use the row's shortened display string.
+    let closing = Rc::new(Cell::new(false));
+    copy_button.connect_clicked({
+        let dialog = dialog.downgrade();
+        let closing = closing.clone();
+        let view = Rc::downgrade(&view);
+        let list_box = list_box.downgrade();
+        let find_input = find_input.clone();
+        let results_current = results_current.clone();
+        let scan_incomplete = scan_incomplete.clone();
+        let hits = hits.clone();
+        let status = status_label.clone();
+        move |button| {
+            if closing.get()
+                || !button.is_mapped()
+                || !button.is_sensitive()
+                || !dialog
+                    .upgrade()
+                    .is_some_and(|dialog| dialog.is_mapped() && dialog.is_sensitive())
+                || find_input.resume_preedit()
+            {
+                return;
+            }
+            let Some(row) = list_box.upgrade().and_then(|list| list.selected_row()) else {
+                return;
+            };
+            if scan_incomplete.get() || !results_current() {
+                set_announced_status(&status, "Wait for the search to finish before copying.");
+                return;
+            }
+            let Some(view) = view.upgrade() else {
+                return;
+            };
+            let result = {
+                let hits = hits.borrow();
+                let Some(hit) = hits.get(row.index() as usize) else {
+                    return;
+                };
+                view.cross_block_match_line(hit)
+            };
+            match result {
+                Ok(line) => {
+                    button.clipboard().set_text(&line);
+                    set_announced_status(&status, "Copied the full matching line.");
+                }
+                Err(message) => set_announced_status(&status, message),
+            }
+        }
     });
 
     let jump = {
@@ -1484,7 +1631,9 @@ pub(super) fn toggle(
     // Neither may keep its parent alive through a signal handler.
     let close = {
         let dialog = dialog.downgrade();
+        let closing = closing.clone();
         move || {
+            closing.set(true);
             if let Some(dialog) = dialog.upgrade() {
                 close_sheet(&dialog);
             }
@@ -1541,16 +1690,20 @@ pub(super) fn toggle(
         let bookmarked_toggle = bookmarked_toggle.clone();
         let bookmark_changed_callback = bookmark_changed_callback.clone();
         let shortcuts = shortcuts.clone();
+        let closing = closing.clone();
         key_controller.connect_key_pressed(move |controller, key, code, state| {
             use gtk::gdk::{Key, ModifierType};
+            if closing.get() {
+                return gtk::glib::Propagation::Stop;
+            }
             if find_input.composing() {
                 return forward_opening_key(controller).into();
             }
             // A modal owns its shortcuts. Only the pane search binding
             // may toggle this sheet. Never dispatch unrelated window actions.
-            let toggle = crate::keybindings::chord_from_gdk(key, state)
-                .and_then(|chord| shortcuts.map.borrow().lookup(&chord))
-                == Some(crate::keybindings::Action::CrossBlockSearch);
+            let action = crate::keybindings::chord_from_gdk(key, state)
+                .and_then(|chord| shortcuts.map.borrow().lookup(&chord));
+            let toggle = action == Some(crate::keybindings::Action::CrossBlockSearch);
             let press = shortcuts.toggles.borrow_mut().press(code, toggle);
             match press {
                 crate::WindowToggleKeyPress::DispatchToggle => {
@@ -1561,6 +1714,27 @@ pub(super) fn toggle(
                     return gtk::glib::Propagation::Stop;
                 }
                 crate::WindowToggleKeyPress::Proceed => {}
+            }
+            if is_match_copy_key(key, state, action) {
+                let focus = filter_entry.root().and_then(|root| root.focus());
+                if focus
+                    .as_ref()
+                    .is_some_and(|w| query_has_focus(w, &filter_entry))
+                    && filter_entry.selection_bounds().is_some()
+                {
+                    if let Some(text) = filter_entry.delegate().and_downcast::<gtk::Text>() {
+                        text.emit_copy_clipboard();
+                    }
+                } else if focus_confirms_result(focus.as_ref(), &filter_entry, &list_box)
+                    || copy_button.has_focus()
+                {
+                    if copy_button.is_sensitive() {
+                        copy_button.emit_clicked();
+                    }
+                } else {
+                    return gtk::glib::Propagation::Proceed;
+                }
+                return gtk::glib::Propagation::Stop;
             }
             if key == Key::Escape {
                 close();
@@ -1739,6 +1913,7 @@ pub(super) fn toggle(
         let bookmarked_toggle = bookmarked_toggle.clone();
         let background_toggle = background_toggle.clone();
         let retire = move |dialog: &adw::Dialog| {
+            closing.set(true);
             // A host can disappear without AdwDialog::closed, or both
             // notifications may arrive. The poll belongs to this dialog only.
             let Some(source) = refresh_source.take() else {
@@ -1821,6 +1996,7 @@ mod tests {
             is_output: true,
             line_no: 1,
             line_text: "error[E0308]".to_string(),
+            matched_line: None,
             cmd_preview: "cargo build".to_string(),
             exit_code,
             duration_ms,
@@ -2008,18 +2184,28 @@ mod tests {
                 }
             }
         }
-        fn selected_result(widget: &gtk::Widget) -> Option<gtk::ListBoxRow> {
-            if let Some(list) = widget.downcast_ref::<gtk::ListBox>() {
-                return list.selected_row();
+        fn find(
+            widget: &gtk::Widget,
+            matches: &impl Fn(&gtk::Widget) -> bool,
+        ) -> Option<gtk::Widget> {
+            if matches(widget) {
+                return Some(widget.clone());
             }
             let mut child = widget.first_child();
             while let Some(widget) = child {
-                if let Some(row) = selected_result(&widget) {
-                    return Some(row);
+                if let Some(found) = find(&widget, matches) {
+                    return Some(found);
                 }
                 child = widget.next_sibling();
             }
             None
+        }
+        fn selected_result(widget: &gtk::Widget) -> Option<gtk::ListBoxRow> {
+            find(widget, &|w| {
+                w.is::<gtk::ListBox>() && w.has_css_class("boxed-list")
+            })
+            .and_downcast::<gtk::ListBox>()?
+            .selected_row()
         }
 
         crate::child_env::capture_inherited_environment().unwrap();
@@ -2060,9 +2246,83 @@ mod tests {
             .unwrap();
         wait("the full opening query", || query.text() == "xyz");
         query.set_text("echo");
-        wait("a result with its bookmark button", || {
+        let copy = find(dialog.upcast_ref(), &|widget| {
+            widget
+                .downcast_ref::<gtk::Button>()
+                .is_some_and(|button| button.label().as_deref() == Some("Copy match"))
+        })
+        .unwrap()
+        .downcast::<gtk::Button>()
+        .unwrap();
+        wait("a selected result after the scan completes", || {
+            copy.is_mapped()
+                && copy.is_sensitive()
+                && selected_result(dialog.upcast_ref()).is_some()
+        });
+        let clipboard = window.clipboard();
+        let copied = || {
+            gtk::glib::MainContext::default()
+                .block_on(clipboard.read_text_future())
+                .unwrap()
+                .unwrap()
+        };
+        let send = |key: &str| {
+            assert!(std::process::Command::new("xdotool")
+                .args(["key", "--clearmodifiers", key])
+                .status()
+                .unwrap()
+                .success());
+        };
+        clipboard.set_text("before selection");
+        query.select_region(0, 2);
+        send("ctrl+c");
+        wait("native selection copy", || copied() == "ec");
+        query.select_region(2, 4);
+        send("ctrl+shift+c");
+        wait("selection takes precedence", || copied() == "ho");
+        query.set_position(2);
+        send("ctrl+shift+c");
+        wait("matching command line", || {
+            copied() == "echo second safe record"
+        });
+        assert!(query.is_focus());
+        assert_eq!(query.position(), 2);
+        assert_eq!(query.text(), "echo");
+        clipboard.set_text("keep");
+        query.emit_by_name::<()>("preedit-changed", &[&"zhong"]);
+        assert!(WidgetExt::activate(&copy));
+        assert_eq!(copied(), "keep");
+        query.emit_by_name::<()>("preedit-changed", &[&""]);
+        let refresh = find(dialog.upcast_ref(), &|widget| {
+            widget.downcast_ref::<gtk::Button>().is_some_and(|button| {
+                button.icon_name().as_deref() == Some("view-refresh-symbolic")
+            })
+        })
+        .unwrap()
+        .downcast::<gtk::Button>()
+        .unwrap();
+        assert!(WidgetExt::activate(&refresh));
+        drop(refresh);
+        assert!(!copy.is_sensitive());
+        copy.emit_clicked(); // stale rows remain visible during this refresh
+        assert_eq!(copied(), "keep");
+        query.set_text("");
+        wait("metadata browser", || {
             selected_result(dialog.upcast_ref()).is_some()
         });
+        assert!(!copy.is_sensitive());
+        copy.emit_clicked();
+        assert_eq!(copied(), "keep");
+        query.set_text("SECOND_RECORD");
+        wait("output match", || copy.is_sensitive());
+        assert!(WidgetExt::activate(&copy));
+        query.set_text("echo"); // do not retarget a previous keyboard activation
+        assert!(!copy.is_sensitive());
+        copy.emit_clicked();
+        assert_eq!(copied(), "SECOND_RECORD_MARKER");
+        wait("latest command result", || copy.is_sensitive());
+        assert!(query.is_focus());
+        assert!(crate::block_view::organism_settings_test_pty_bytes(&view).is_empty());
         let row = selected_result(dialog.upcast_ref()).unwrap().downgrade();
         drop(query);
         let first = dialog.downgrade();
@@ -2075,6 +2335,9 @@ mod tests {
                 && Rc::strong_count(&view) == baseline
         });
         assert_eq!(memory.borrow().query, "echo");
+        copy.emit_clicked();
+        assert_eq!(copied(), "SECOND_RECORD_MARKER");
+        drop(copy);
         let early = open().downgrade();
         assert!(std::process::Command::new("xdotool")
             .args(["key", "--clearmodifiers", "Escape"])
@@ -2281,6 +2544,42 @@ mod tests {
         assert_eq!(selected(), Some(0));
         assert!(!activated.get());
         window.close();
+    }
+
+    #[test]
+    fn match_copy_respects_the_current_binding_and_native_editing_keys() {
+        use crate::keybindings::Action;
+        use relm4::gtk::gdk::{Key, ModifierType as Mods};
+        let chord = Mods::CONTROL_MASK | Mods::SHIFT_MASK;
+        let copy = Some(Action::Copy);
+        assert!(super::is_match_copy_key(Key::C, chord, copy));
+        assert!(super::is_match_copy_key(
+            Key::c,
+            chord | Mods::LOCK_MASK,
+            copy
+        ));
+        for binding in [
+            None,
+            Some(Action::CrossBlockSearch),
+            Some(Action::ToggleCommandPalette),
+        ] {
+            assert!(!super::is_match_copy_key(Key::C, chord, binding));
+        }
+        for state in [
+            Mods::CONTROL_MASK,
+            Mods::SHIFT_MASK,
+            chord | Mods::ALT_MASK,
+            chord | Mods::SUPER_MASK,
+            chord | Mods::META_MASK,
+            chord | Mods::HYPER_MASK,
+        ] {
+            assert!(!super::is_match_copy_key(Key::C, state, copy));
+        }
+        assert!(!super::is_match_copy_key(
+            Key::Insert,
+            Mods::CONTROL_MASK,
+            copy
+        ));
     }
 
     #[test]
@@ -2630,26 +2929,34 @@ mod tests {
     fn refresh_preserves_identity_then_nearest_rank() {
         let mut selected = hit(None, None, None);
         selected.block_id = 2;
-        let anchor = SelectionAnchor {
-            hit: selected.clone(),
-            index: 1,
-        };
+        let anchor = SelectionAnchor::new(&selected, 1);
         let with_id = |block_id| {
             let mut value = hit(None, None, None);
             value.block_id = block_id;
             value
         };
+        let restore =
+            |hits: &[CrossBlockHit], partial| refresh_selection_index(hits, Some(&anchor), partial);
+        assert_eq!(restore(&[with_id(4), with_id(3)], true), None);
         assert_eq!(
-            refresh_selection_index(&[with_id(4), with_id(3), selected], Some(&anchor)),
-            2
+            restore(&[with_id(4), with_id(3), selected.clone()], false),
+            Some(2)
         );
-        assert_eq!(
-            refresh_selection_index(&[with_id(4), with_id(3)], Some(&anchor)),
-            1
-        );
-        assert_eq!(refresh_selection_index(&[with_id(4)], Some(&anchor)), 0);
-        assert_eq!(refresh_selection_index(&[with_id(4)], None), 0);
-        assert_eq!(refresh_selection_index(&[], Some(&anchor)), 0);
+        assert_eq!(restore(&[with_id(4), with_id(3)], false), Some(1));
+        assert_eq!(restore(&[with_id(4)], false), Some(0));
+        assert_eq!(refresh_selection_index(&[], None, true), None);
+        assert_eq!(refresh_selection_index(&[with_id(4)], None, true), Some(0));
+        assert_eq!(restore(&[], false), None);
+
+        // After rotation the selected record is first. Metadata changes
+        // cannot move the selection to a different record at its old rank.
+        selected.duration_ms = Some(12);
+        assert_eq!(restore(&[selected.clone(), with_id(3)], true), Some(0));
+        let mut command = selected.clone();
+        command.is_output = false;
+        let mut other_line = selected.clone();
+        other_line.line_no += 1;
+        assert_eq!(restore(&[command, other_line, selected], false), Some(2));
     }
 
     #[test]

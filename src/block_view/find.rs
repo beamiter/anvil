@@ -970,6 +970,105 @@ fn cross_block_match_count(regex: &regex::Regex, line: &str, whole_word: bool) -
     super::cross_block_matches::line_matches(regex, line, whole_word).count()
 }
 
+// Resolve one selected line without retaining a second copy of the transcript
+// or walking every line before a hit near the end of a large capture.
+const MATCH_COPY_LIMIT: usize = 64 * 1024;
+const MATCH_CHANGED: &str = "Match no longer available. Refresh and try again.";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MatchedLine {
+    record_index: usize,
+    bytes: std::ops::Range<usize>,
+    // Short lines already have an exact copy in line_text. Check the hidden
+    // part too when a clipped preview is all the row can retain.
+    fingerprint: Option<u64>,
+}
+
+impl MatchedLine {
+    fn fingerprint(line: &str) -> u64 {
+        use std::hash::{DefaultHasher, Hasher};
+        let mut state = DefaultHasher::new();
+        state.write(line.as_bytes());
+        state.finish()
+    }
+
+    fn new(record_index: usize, surface: &str, line: &str, preview: &str) -> Self {
+        // lines_from yields borrowed subslices of this exact surface. Keep
+        // only their relative byte positions, never an address or a borrow.
+        let start = line.as_ptr().addr() - surface.as_ptr().addr();
+        Self {
+            record_index,
+            bytes: start..start + line.len(),
+            fingerprint: (line.len() <= MATCH_COPY_LIMIT && line != preview)
+                .then(|| Self::fingerprint(line)),
+        }
+    }
+
+    pub(crate) fn clipped(&self) -> bool {
+        self.fingerprint.is_some() || self.bytes.len() > MATCH_COPY_LIMIT
+    }
+
+    fn resolve(
+        &self,
+        record: BackendRecordRef<'_>,
+        hit: &CrossBlockHit,
+    ) -> Result<String, &'static str> {
+        if record.id() != hit.block_id {
+            return Err(MATCH_CHANGED);
+        }
+        if self.bytes.len() > MATCH_COPY_LIMIT {
+            return Err("Line is too long to copy (maximum 64 KiB).");
+        }
+        let surface = if hit.is_output {
+            // Both backends discard the head. A cut can split the first
+            // retained line, but subsequent lines still have a known start.
+            let head_lost = match record {
+                BackendRecordRef::Block(block) => block.output_head_dropped,
+                BackendRecordRef::Metadata { snapshot, .. } => {
+                    snapshot.is_some_and(|s| s.truncated)
+                }
+            };
+            if head_lost && self.bytes.start == 0 {
+                return Err("The beginning of this output line may be missing.");
+            }
+            record.output().ok_or(MATCH_CHANGED)?
+        } else {
+            let truncated = match record {
+                BackendRecordRef::Block(block) => block.command_truncated,
+                BackendRecordRef::Metadata { record, .. } => {
+                    record.command_source == super::CommandTextSource::ScreenAfterTruncation
+                }
+            };
+            if truncated {
+                return Err("The command was truncated.");
+            }
+            record.command()
+        };
+        let line = surface.get(self.bytes.clone()).ok_or(MATCH_CHANGED)?;
+        let after = &surface[self.bytes.end..];
+        if (self.bytes.start > 0 && surface.as_bytes()[self.bytes.start - 1] != b'\n')
+            || !(after.is_empty() || after.starts_with('\n') || after.starts_with("\r\n"))
+            || match self.fingerprint {
+                Some(expected) => Self::fingerprint(line) != expected,
+                None => line != hit.line_text,
+            }
+        {
+            return Err(MATCH_CHANGED);
+        }
+        if line.is_empty() {
+            return Err("The matching line is empty.");
+        }
+        if line.chars().any(|ch| {
+            ch != '\t'
+                && (ch.is_control()
+                    || jterm_core::review_input::is_terminal_visual_spoofing_character(ch))
+        }) {
+            return Err("Cannot copy a line containing unsafe control characters.");
+        }
+        Ok(line.to_owned())
+    }
+}
+
 /// One result row from the built-in cross-block substring/regex scan. Carries enough
 /// context for a flat result list — block id (for jump), surface flag (so
 /// the per-block VTE search cursor goes to the right widget), the 1-based
@@ -981,6 +1080,8 @@ pub struct CrossBlockHit {
     pub is_output: bool,
     pub line_no: usize,
     pub line_text: String,
+    /// Metadata browser rows have no text match to copy.
+    pub(crate) matched_line: Option<MatchedLine>,
     pub cmd_preview: String,
     /// Outcome of the record the hit came from. Carried on the hit so the
     /// palette can show which `cargo build` failed without making the user
@@ -1227,6 +1328,7 @@ fn metadata_filter_hit(
         is_output,
         line_no,
         line_text: snippet(line),
+        matched_line: None,
         cmd_preview: command_preview(command),
         exit_code: record.exit_code(),
         duration_ms: record.duration_ms(),
@@ -1467,6 +1569,7 @@ fn pattern_search_hits_with_budget<'a>(
                         block_id: record.id(),
                         is_output: false,
                         line_no: ln_idx + 1,
+                        matched_line: Some(MatchedLine::new(index, command, line, &line_text)),
                         line_text,
                         cmd_preview: cmd_preview.clone(),
                         exit_code,
@@ -1513,6 +1616,7 @@ fn pattern_search_hits_with_budget<'a>(
                         block_id: record.id(),
                         is_output: true,
                         line_no: ln_idx + 1,
+                        matched_line: Some(MatchedLine::new(index, output, line, &line_text)),
                         line_text,
                         cmd_preview: cmd_preview.clone(),
                         exit_code,
@@ -3238,6 +3342,34 @@ impl TermView {
         target.widget.grab_focus();
         scroll_widget_to_block_scroller_top(&target.widget, &self.block_scroll);
         RecordNavigationResult::Navigated
+    }
+
+    /// Return just the selected retained line. A record index can be stale
+    /// after rotation, so verify the stable id and line before copying.
+    pub(crate) fn cross_block_match_line(
+        &self,
+        hit: &CrossBlockHit,
+    ) -> Result<String, &'static str> {
+        let line = hit
+            .matched_line
+            .as_ref()
+            .ok_or("Type a query to copy a matching line.")?;
+        let records = self.render_backend.records();
+        let record = match &records {
+            super::BackendRecords::Blocks(records) => {
+                records.get(line.record_index).map(BackendRecordRef::Block)
+            }
+            super::BackendRecords::Metadata(store) => {
+                store
+                    .records
+                    .get(line.record_index)
+                    .map(|record| BackendRecordRef::Metadata {
+                        record,
+                        snapshot: store.snapshot(record.id),
+                    })
+            }
+        };
+        line.resolve(record.ok_or(MATCH_CHANGED)?, hit)
     }
 
     /// Snapshot-view payload for one metadata record, `None` when the record
@@ -6948,6 +7080,127 @@ mod tests {
         }
     }
 
+    fn copy_hits(record: BackendRecordRef<'_>) -> Vec<super::CrossBlockHit> {
+        let re = regex::Regex::new("needle").unwrap();
+        let (hits, resume) = pattern_search_hits_with_budget(
+            [record],
+            PatternSearchQuery {
+                re: &re,
+                options: CrossBlockSearchOptions::default(),
+                scope: CrossBlockSearchScope::All,
+                max_hits: 500,
+                filters: &BlockFilters::default(),
+                bookmarks: &HashSet::new(),
+            },
+            &mut FindScanBudget {
+                time_limit: Duration::MAX,
+                ..FindScanBudget::for_cross_block()
+            },
+            None,
+        );
+        assert!(resume.is_none());
+        hits
+    }
+
+    #[test]
+    fn match_copy_reads_the_whole_retained_line_and_verifies_hidden_text() {
+        let line = format!("\t前缀 {} {}  ", "x".repeat(512), "needle".repeat(500));
+        let mut record = metadata_record(7, format!("first\r\n{line}\r\nlast"), Some(0));
+        fn command(record: &CompletedCommandRecord) -> BackendRecordRef<'_> {
+            BackendRecordRef::Metadata {
+                record,
+                snapshot: None,
+            }
+        }
+        let hits = copy_hits(command(&record));
+        assert_eq!(hits.len(), 1, "one row even for 500 occurrences");
+        let hit = &hits[0];
+        let location = hit.matched_line.as_ref().unwrap();
+        assert_eq!(hit.line_no, 2);
+        assert!(location.clipped());
+        assert_ne!(hit.line_text, line);
+        assert_eq!(location.resolve(command(&record), hit).unwrap(), line);
+        record.cmd = record.cmd.replacen('x', "y", 1);
+        assert_eq!(copy_hits(command(&record))[0].line_text, hit.line_text);
+        assert!(location.resolve(command(&record), hit).is_err());
+        record.cmd = format!("first\r\n{line}extra");
+        assert!(location.resolve(command(&record), hit).is_err());
+        record.cmd = format!("first\r\n{line}");
+        record.command_source = super::super::CommandTextSource::ScreenAfterTruncation;
+        assert!(location.resolve(command(&record), hit).is_err());
+    }
+
+    #[test]
+    fn match_copy_refuses_a_cut_first_line_but_keeps_complete_background_lines() {
+        let mut record = metadata_record(7, "needle".into(), None);
+        record.is_background = true;
+        let snapshot = ZoneOutputSnapshot {
+            plain: "needle from a cut\r\n  needle 界\t \r\nend".into(),
+            truncated: true,
+        };
+        let output = BackendRecordRef::Metadata {
+            record: &record,
+            snapshot: Some(&snapshot),
+        };
+        let hits = copy_hits(output);
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|hit| hit.is_output));
+        let first = &hits[0];
+        assert!(first
+            .matched_line
+            .as_ref()
+            .unwrap()
+            .resolve(output, first)
+            .is_err());
+        let second = &hits[1];
+        let location = second.matched_line.as_ref().unwrap();
+        assert_eq!(location.resolve(output, second).unwrap(), "  needle 界\t ");
+        let evicted = BackendRecordRef::Metadata {
+            record: &record,
+            snapshot: None,
+        };
+        assert!(location.resolve(evicted, second).is_err());
+        let other = metadata_record(8, "needle".into(), None);
+        let rotated = BackendRecordRef::Metadata {
+            record: &other,
+            snapshot: Some(&snapshot),
+        };
+        assert!(location.resolve(rotated, second).is_err());
+        assert!(
+            super::metadata_filter_hit(output, CrossBlockSearchScope::All)
+                .unwrap()
+                .matched_line
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn match_copy_rejects_unsafe_or_oversized_lines_without_shortening_them() {
+        let at_limit = format!("needle{}", "界".repeat((super::MATCH_COPY_LIMIT - 7) / 3)) + "x";
+        assert_eq!(at_limit.len(), super::MATCH_COPY_LIMIT);
+        for (line, expected) in [
+            (at_limit.clone(), true),
+            (at_limit + "x", false),
+            ("needle\u{202e}hidden".to_string(), false),
+            ("needle\u{fff9}hidden".to_string(), false),
+            ("needle\x00suffix".to_string(), false),
+            ("needle\rhidden".to_string(), false),
+        ] {
+            let record = metadata_record(7, line, Some(0));
+            let record = BackendRecordRef::Metadata {
+                record: &record,
+                snapshot: None,
+            };
+            let hits = copy_hits(record);
+            let hit = &hits[0];
+            let copied = hit.matched_line.as_ref().unwrap().resolve(record, hit);
+            assert_eq!(copied.is_ok(), expected);
+            if let Ok(text) = copied {
+                assert_eq!(text, record.command());
+            }
+        }
+    }
+
     #[test]
     fn metadata_filter_browse_reports_scan_incomplete_when_budget_stops() {
         let record = metadata_record(1, "x".repeat(9 * 1024 * 1024), Some(7));
@@ -7967,7 +8220,7 @@ mod tests {
     }
 
     /// After the core lift, the local alias must stay generic over anvil's
-    /// palette-chrome hit row (9 fields = 6 shared nav + 3 optional chrome).
+    /// palette hit row, including its local copy and navigation data.
     #[test]
     fn cross_block_search_report_alias_stays_hit_generic_after_lift() {
         use super::{CrossBlockHit, CrossBlockSearchReport};
@@ -7978,6 +8231,7 @@ mod tests {
             is_output: false,
             line_no: 1,
             line_text: "cargo test".into(),
+            matched_line: None,
             cmd_preview: "cargo test".into(),
             exit_code: Some(0),
             duration_ms: Some(12),
