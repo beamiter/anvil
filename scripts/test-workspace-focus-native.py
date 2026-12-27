@@ -419,6 +419,15 @@ def run(binary, root, mode):
         xdotool('type', '--clearmodifiers', '@!review')
         wait_for('only the failed command survives filtering',
                  lambda: showing(recalled) and not showing(successful) and not showing(interrupted))
+        xdotool('key', '--clearmodifiers', 'ctrl+a')
+        xdotool('type', '--clearmodifiers', '@!=Review-marker')
+        wait_for('literal failed history is case sensitive',
+                 lambda: not showing(recalled)
+                 and showing('No failed commands in saved history contain this exact text'))
+        xdotool('key', '--clearmodifiers', 'ctrl+a')
+        xdotool('type', '--clearmodifiers', '@!=review-marker')
+        wait_for('the exact text matches only a saved failure',
+                 lambda: showing(recalled) and not showing(successful) and not showing(interrupted))
         xdotool('key', '--clearmodifiers', 'Return')
         wait_for('history recall reveals and focuses the original terminal',
                  lambda: screen('first', Atspi.StateType.FOCUSED) and not showing(recalled))

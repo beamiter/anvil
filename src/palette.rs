@@ -1,6 +1,6 @@
 //! Command palette: fuzzy-ranked search over multiple sources (actions, shell
 //! history), with prefix-driven filters (`>` commands, `@` history, `@=` literal
-//! history, `@!` failed history).
+//! history, `@!` failed history, `@!=` literal failed history).
 //!
 //! The UI lives in the `dialogs::command_palette` Relm4 component — this
 //! module is the pure data + ranking layer so it can be tested independently
@@ -37,11 +37,23 @@ pub(crate) enum PaletteMode {
     LiteralHistory,
     /// Fuzzy history restricted to commands whose latest saved run failed.
     FailedHistory,
+    /// Case-sensitive command text restricted to those same saved failures.
+    LiteralFailedHistory,
     /// `?` prefix: AI natural-language → shell command. The remaining text
     /// becomes the user prompt; gather returns a single "Ask AI" entry.
     Ai,
     /// `:` prefix: parameterised command templates ("workflows").
     Workflows,
+}
+
+impl PaletteMode {
+    fn failed_only(self) -> bool {
+        matches!(self, Self::FailedHistory | Self::LiteralFailedHistory)
+    }
+
+    pub(crate) fn history_only(self) -> bool {
+        matches!(self, Self::History | Self::LiteralHistory) || self.failed_only()
+    }
 }
 
 /// Parsed query: a mode (possibly tightened by a prefix) and the remaining
@@ -55,7 +67,8 @@ pub(crate) struct Query {
 impl Query {
     /// `>foo` forces command-only, `@foo` searches history fuzzily,
     /// `@=foo` searches commands in history literally, `@!foo` filters
-    /// failed commands with the usual fuzzy matcher, `?foo` forces
+    /// failed commands with the usual fuzzy matcher, `@!=foo` searches
+    /// failed commands literally, `?foo` forces
     /// AI natural-language → command, `:foo` forces workflows-only. Otherwise
     /// the query inherits `default_mode`.
     pub fn parse(raw: &str, default_mode: PaletteMode) -> Self {
@@ -73,8 +86,14 @@ impl Query {
             };
         }
         if let Some(rest) = trimmed.strip_prefix("@!") {
+            // Only an adjacent '=' changes modes. '@! =foo' remains a fuzzy
+            // query for '=foo', while '@=!foo' stays ordinary literal history.
+            let (mode, rest) = match rest.strip_prefix('=') {
+                Some(text) => (PaletteMode::LiteralFailedHistory, text),
+                None => (PaletteMode::FailedHistory, rest),
+            };
             return Query {
-                mode: PaletteMode::FailedHistory,
+                mode,
                 text: rest.trim_start().to_string(),
             };
         }
@@ -267,7 +286,7 @@ pub(crate) struct HistoryItem {
     live: bool,
     saved_sublabel: String,
     // A live command has no exit status. A matching saved failure keeps
-    // its own recency and metadata exclusively for the @! view.
+    // its own recency and metadata exclusively for failed-history views.
     failure_rank: Option<usize>,
 }
 
@@ -310,7 +329,7 @@ impl HistoryItem {
     }
 
     fn sublabel(&self, mode: PaletteMode) -> &str {
-        if self.live && mode != PaletteMode::FailedHistory {
+        if self.live && !mode.failed_only() {
             ""
         } else {
             &self.saved_sublabel
@@ -473,23 +492,49 @@ pub(crate) fn gather(
     workflows: &[Workflow],
     limit: usize,
 ) -> Vec<Entry> {
-    if query.mode == PaletteMode::LiteralHistory {
-        if query.text.is_empty() {
+    if matches!(
+        query.mode,
+        PaletteMode::LiteralHistory | PaletteMode::LiteralFailedHistory
+    ) {
+        if query.text.is_empty() || limit == 0 {
             return Vec::new();
         }
-        // Stop as soon as the visible list fills, preserving snapshot order.
         let finder = memchr::memmem::Finder::new(query.text.as_bytes());
+        let failed_only = query.mode.failed_only();
+        let bound = if failed_only {
+            HISTORY_SNAPSHOT_LIMIT
+        } else {
+            history.len()
+        };
+        let literal_hit = |(rank, item): (usize, &HistoryItem)| {
+            let offset = finder.find(item.command.as_bytes())?;
+            Some(history_entry(
+                item,
+                (bound - rank) as i64,
+                offset,
+                query.mode,
+            ))
+        };
+        if failed_only {
+            // A live duplicate may be first in the merged snapshot but last
+            // in saved history. Restore saved order before applying the limit.
+            let mut failed = history
+                .iter()
+                .filter_map(|item| Some((item.failure_rank?, item)))
+                .collect::<Vec<_>>();
+            failed.sort_unstable_by_key(|&(rank, _)| rank);
+            return failed
+                .into_iter()
+                .filter_map(literal_hit)
+                .take(limit)
+                .collect();
+        }
+        // Ordinary literal history is already newest first in the snapshot.
         return history
             .iter()
             .enumerate()
-            .filter_map(|(index, item)| {
-                let offset = finder.find(item.command.as_bytes())?;
-                Some((index, item, offset))
-            })
+            .filter_map(literal_hit)
             .take(limit)
-            .map(|(index, item, offset)| {
-                history_entry(item, (history.len() - index) as i64, offset, query.mode)
-            })
             .collect();
     }
     // Skim's score-only matrix has two rows regardless of query length.
@@ -637,7 +682,7 @@ pub(crate) fn gather(
     {
         let remaining = limit - out.len();
         let mut hits = Vec::new();
-        let failed_only = query.mode == PaletteMode::FailedHistory;
+        let failed_only = query.mode.failed_only();
         for (index, item) in history.iter().enumerate() {
             let recency = if failed_only {
                 let Some(rank) = item.failure_rank else {
@@ -1039,11 +1084,19 @@ mod tests {
         let q = Query::parse("  @!  cargo", PaletteMode::Workflows);
         assert_eq!(q.mode, PaletteMode::FailedHistory);
         assert_eq!(q.text, "cargo");
+        let q = Query::parse("  @!=  git status ", PaletteMode::Ai);
+        assert_eq!(q.mode, PaletteMode::LiteralFailedHistory);
+        assert_eq!(q.text, "git status ");
+        let q = Query::parse("@! =git", PaletteMode::History);
+        assert_eq!(q.mode, PaletteMode::FailedHistory);
+        assert_eq!(q.text, "=git");
         assert_eq!(
             Query::parse("@ !git", PaletteMode::All).mode,
             PaletteMode::History
         );
-        assert_eq!(Query::parse("@=!git", PaletteMode::All).text, "!git");
+        let q = Query::parse("@=!git", PaletteMode::All);
+        assert_eq!(q.mode, PaletteMode::LiteralHistory);
+        assert_eq!(q.text, "!git");
 
         let q = Query::parse("foo", PaletteMode::All);
         assert_eq!(q.mode, PaletteMode::All);
@@ -1424,6 +1477,37 @@ mod tests {
             panic!("insert only")
         };
         assert!(Arc::ptr_eq(command, &snapshot[0].command));
+        // The live duplicate is first in ordinary history but older in the
+        // saved file. Limit only after restoring the saved failure order.
+        let literal = results("@!=cargo", &snapshot, 20);
+        assert_eq!(
+            literal.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(),
+            ["run cargo fmt", "cargo test"]
+        );
+        assert_eq!(literal[1].sublabel, matched[0].sublabel);
+        assert_eq!(literal[1].accept, matched[0].accept);
+        assert_eq!(results("@!=cargo", &snapshot, 1)[0].label, "run cargo fmt");
+        assert_eq!(results("@!=cargo t", &snapshot, 1)[0].label, "cargo test");
+        assert_eq!(results("@!=部署", &snapshot, 1)[0].label, "部署");
+        assert!(results("@!=cargo", &snapshot, 0).is_empty());
+        for raw in [
+            "@!=",
+            "@!=  ",
+            "@!=cgt",
+            "@!=Cargo",
+            "@!=rust",
+            "@!=exit 101",
+            "@!=fixed",
+            "@!=interrupted",
+            "@!=stopped",
+            "@!=missing",
+            "@!=unknown",
+            "@!=live",
+            "@!=partial",
+            "@!=hidden",
+        ] {
+            assert!(results(raw, &snapshot, 20).is_empty(), "{raw:?}");
+        }
         // Ordinary and literal history retain live order and hide the saved
         // metadata. The live command alone cannot provide an outcome.
         for raw in ["@", "@=cargo"] {
@@ -1437,6 +1521,7 @@ mod tests {
         let matches = results("@!", &full, 10);
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].label, "cargo test");
+        assert_eq!(results("@!=cargo", &full, 1)[0].label, "cargo test");
     }
 
     #[test]
@@ -1594,6 +1679,9 @@ mod tests {
         assert!(result("@=git status", 0).is_empty());
         assert!(result("@=  ", 10).is_empty());
         assert!(result("@=exit 1", 10).is_empty());
+        assert_eq!(result("@!=git status", 10), both);
+        assert_eq!(result("@!=git status ", 10), both[..1]);
+        assert_eq!(result("@!=?部署[.*]", 10), result("@=?部署[.*]", 10));
         assert_eq!(
             result("@=?部署[.*]", 10),
             [Accept::TypeCommand("echo '?部署[.*]'".into())]

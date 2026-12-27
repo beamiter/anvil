@@ -425,12 +425,11 @@ impl Component for PaletteModel {
             set_title: "Palette",
             set_content_width: 560,
             set_content_height: 520,
-            connect_closed[sender, generation = model.opening.active.clone(), sheet = model.sheet.clone(), revision = model.copy_revision.clone()] => move |_| {
-                // Native close can leave the sheet mapped and focused while
-                // a queued copy is already ahead of the Closed message.
-                revision.set(revision.get().wrapping_add(1));
+            connect_closed[sender, generation = model.opening.active.clone(), sheet = model.sheet.clone()] => move |_| {
+                // The native sheet can stay mapped and focused while a queued
+                // Return, activation or copy is already ahead of Closed.
                 sheet.set(Sheet::Ready);
-                if let Some(generation) = generation.get() {
+                if let Some(generation) = generation.take() {
                     sender.input(PaletteMsg::Closed(generation));
                 }
             },
@@ -447,7 +446,7 @@ impl Component for PaletteModel {
                     gtk::SearchEntry {
                         set_hexpand: true,
                         set_margin_all: 12,
-                        set_tooltip_text: Some("@ searches history. @! lists commands whose latest saved run failed. Try @!cargo to narrow the list or @=git status for case-sensitive command text."),
+                        set_tooltip_text: Some("@ searches history. @! lists commands whose latest saved run failed. For case-sensitive command text, try @=git status in all history or @!=git status in failures."),
                         connect_search_changed[sender, generation = model.opening.active.clone()] => move |_| {
                             if let Some(generation) = generation.get() {
                                 sender.input(PaletteMsg::Search(generation));
@@ -667,8 +666,7 @@ impl Component for PaletteModel {
             | PaletteMsg::Move(generation, _)
             | PaletteMsg::CopySelected { generation, .. }
             | PaletteMsg::AcceptSelected(generation)
-            | PaletteMsg::Close(generation)
-            | PaletteMsg::Closed(generation) => Some(*generation),
+            | PaletteMsg::Close(generation) => Some(*generation),
             _ => None,
         };
         if generation.is_some_and(|generation| !self.opening.accepts(generation)) {
@@ -689,6 +687,9 @@ impl Component for PaletteModel {
                     self.close_sheet(root, &sender, None);
                     return;
                 }
+                // Native close may have revoked the opening synchronously,
+                // with its cleanup message still behind this reopen.
+                self.history_load.close();
                 let generation = self.opening.open();
                 reset_copy_hint(&widgets.copy_command, &self.keybindings.borrow());
                 self.workflow_target = workflow_target;
@@ -888,8 +889,10 @@ impl Component for PaletteModel {
                 self.close_opening(widgets);
                 self.close_sheet(root, &sender, None);
             }
-            PaletteMsg::Closed(_) => {
-                self.close_opening(widgets);
+            PaletteMsg::Closed(generation) => {
+                if self.opening.sequence == generation {
+                    self.close_opening(widgets);
+                }
             }
         }
     }
@@ -1035,10 +1038,7 @@ impl PaletteModel {
         let mut show_empty = empty;
         if empty {
             let query = Query::parse(&self.query, self.mode);
-            if matches!(
-                query.mode,
-                PaletteMode::History | PaletteMode::LiteralHistory | PaletteMode::FailedHistory
-            ) {
+            if query.mode.history_only() {
                 show_empty = !widgets.history_status.is_visible();
             }
             widgets.empty_state.set_label(match query.mode {
@@ -1046,12 +1046,16 @@ impl PaletteModel {
                     "Enter case-sensitive command text after @="
                 }
                 PaletteMode::LiteralHistory => "No history commands contain this exact text",
+                PaletteMode::LiteralFailedHistory if query.text.is_empty() => {
+                    "Enter case-sensitive command text after @!= to search saved failures"
+                }
+                PaletteMode::LiteralFailedHistory => "No failed commands in saved history contain this exact text",
                 PaletteMode::FailedHistory if query.text.is_empty() => {
                     "No failed commands in saved history"
                 }
                 PaletteMode::FailedHistory => "No matching failed commands in saved history",
                 _ => {
-                    "No matches — try > commands, @ history, @! failures, @= literal text, : workflows, or ? AI"
+                    "No matches — try > commands, @ history, @! failures, @= exact text, @!= exact text in failures, : workflows, or ? AI"
                 }
             });
         }
@@ -1177,21 +1181,18 @@ fn title(mode: PaletteMode) -> &'static str {
         PaletteMode::All => "Palette",
         PaletteMode::Commands => "Command Palette",
         PaletteMode::History | PaletteMode::LiteralHistory => "History",
-        PaletteMode::FailedHistory => "Failed commands",
+        PaletteMode::FailedHistory | PaletteMode::LiteralFailedHistory => "Failed commands",
         PaletteMode::Ai => "Ask AI",
         PaletteMode::Workflows => "Workflows",
     }
 }
 
 fn history_affects_rows(query: &str, mode: PaletteMode, old: usize, new: usize) -> bool {
-    (old != 0 || new != 0)
-        && matches!(
-            Query::parse(query, mode).mode,
-            PaletteMode::All
-                | PaletteMode::History
-                | PaletteMode::LiteralHistory
-                | PaletteMode::FailedHistory
-        )
+    if old == 0 && new == 0 {
+        return false;
+    }
+    let mode = Query::parse(query, mode).mode;
+    mode == PaletteMode::All || mode.history_only()
 }
 
 fn query_uses_workflows(query: &str, default_mode: PaletteMode) -> bool {
@@ -1205,9 +1206,12 @@ fn placeholder(mode: PaletteMode) -> &'static str {
     match mode {
         PaletteMode::All => "Search everything…  (> commands, @ history, : workflows, ? AI)",
         PaletteMode::Commands => "Search commands…  (@ history, : workflows, ? AI)",
-        PaletteMode::History => "Search history…  (@! failures, @= literal command text)",
+        PaletteMode::History => {
+            "Search history…  (@! failures, @= exact text, @!= exact text in failures)"
+        }
         PaletteMode::LiteralHistory => "Find exact text in commands…",
         PaletteMode::FailedHistory => "Search failed commands in saved history…",
+        PaletteMode::LiteralFailedHistory => "Find exact text in failed commands…",
         PaletteMode::Ai => "Describe what you want…",
         PaletteMode::Workflows => "Search workflows…  (> commands, @ history)",
     }
@@ -1618,9 +1622,11 @@ mod tests {
         let path = std::env::temp_dir().join(format!("palette-{}.jsonl", uuid::Uuid::new_v4()));
         std::fs::write(
             &path,
-            concat!(
-                "{\"command\":\"cargo test --release\",\"exit_code\":101}\n",
-                "{\"command\":\"cargo check\",\"exit_code\":0}\n",
+            format!(
+                "{}\n{}\n{}\n",
+                serde_json::json!({"command": "cargo test --release", "exit_code": 101}),
+                serde_json::json!({"command": "cargo check", "exit_code": 0}),
+                serde_json::json!({"command": long, "exit_code": 3}),
             ),
         )
         .unwrap();
@@ -1629,7 +1635,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
-        let open_failures = |target| {
+        let open_failures = |target, query: &str| {
             palette.emit(PaletteMsg::Toggle {
                 workflow_target: Some(target),
                 mode: PaletteMode::Commands,
@@ -1637,7 +1643,7 @@ mod tests {
                 live_history: vec!["cargo test --release".into(), "cargo build".into()],
             });
             wait(&|| text.is_mapped() && text.is_focus());
-            filter.set_text("@!cargo");
+            filter.set_text(query);
             wait(&|| {
                 list.selected_row()
                     .and_downcast::<adw::ActionRow>()
@@ -1648,21 +1654,68 @@ mod tests {
                     && list.row_at_index(1).is_none()
             });
         };
+        open_failures(43, "@!cargo");
+        // Neither the old fuzzy match nor a successful command can be
+        // recalled while switching to a more restrictive literal search.
+        filter.set_text("@!=");
+        assert!(press(Key::C, copy_mods));
+        assert!(press(Key::Return, Mods::empty()));
+        wait(&|| {
+            let widgets = palette.widgets();
+            widgets.empty_state.is_visible()
+                && widgets.empty_state.label().contains("@!=")
+                && !copy.is_visible()
+                && list.selected_row().is_none()
+        });
+        filter.set_text("@!=cargo check");
+        wait(&|| {
+            let widgets = palette.widgets();
+            widgets.empty_state.is_visible()
+                && widgets.empty_state.label().contains("No failed commands")
+                && widgets.empty_state.label().contains("exact text")
+                && list.selected_row().is_none()
+        });
+        assert_eq!(clipboard(), long);
+        assert_eq!(outputs.borrow().len(), 2);
+        parent.clipboard().set_text("before literal failure");
+        filter.set_text("@!=--完整");
+        wait(&|| {
+            list.selected_row()
+                .and_downcast::<adw::ActionRow>()
+                .is_some_and(|row| {
+                    row.title().contains(" … ")
+                        && row.title().ends_with("--完整")
+                        && row.subtitle().is_some_and(|s| s.contains("exit 3"))
+                })
+        });
+        assert!(press(Key::C, copy_mods));
+        wait(&|| copy.label().as_deref() == Some("Copied"));
+        assert_eq!(clipboard(), long);
+        assert!(text.is_focus());
+        assert_eq!(outputs.borrow().len(), 2);
+
         // Close from the native header after opening ticks complete, but
-        // before a queued copy can run. Focus can linger in the old sheet.
-        open_failures(43);
+        // before queued keyboard input can run. Focus can linger in the
+        // old sheet even after the native dialog reports it has closed.
+        filter.set_text("@!=cargo test");
         wait(&|| {
             let model = palette.model();
             let state = model.sheet.take();
             let ready = matches!(state, Sheet::Ready);
             model.sheet.set(state);
             ready
+                && list
+                    .selected_row()
+                    .and_downcast::<adw::ActionRow>()
+                    .is_some_and(|row| row.title() == "cargo test --release")
         });
         assert!(press(Key::C, copy_mods));
+        assert!(press(Key::Return, Mods::empty()));
         palette.widget().force_close();
         wait(&|| palette.widget().parent().is_none());
         assert_eq!(clipboard(), long);
-        open_failures(44);
+        assert_eq!(outputs.borrow().len(), 2);
+        open_failures(44, "@!cargo");
         let stale = list.selected_row().unwrap();
         palette.emit(PaletteMsg::HistoryPathChanged);
         assert!(press(Key::c, copy_mods));
@@ -1671,7 +1724,7 @@ mod tests {
         assert_eq!(clipboard(), long);
         assert!(!press(Key::C, copy_mods));
         palette.emit(PaletteMsg::HistoryPathChanged);
-        open_failures(45);
+        open_failures(45, "@!=cargo test");
         std::fs::remove_file(path).unwrap();
         stale.emit_by_name::<()>("activated", &[]);
         // A repeated palette-opening key must not copy anything. A hot
@@ -1867,7 +1920,13 @@ mod tests {
                 "{signal}"
             );
             let body = body.split_once("},").unwrap().0;
-            assert!(body.contains("generation.get()"), "{signal}");
+            if signal == "connect_closed[" {
+                assert!(
+                    body.find("generation.take()").unwrap() < body.find("sender.input(").unwrap()
+                );
+            } else {
+                assert!(body.contains("generation.get()"), "{signal}");
+            }
             if signal == "connect_key_released[" {
                 assert!(
                     body.find("if generation.get().is_some()").unwrap()
@@ -1933,6 +1992,12 @@ mod tests {
         assert!(!history_affects_rows("agy", PaletteMode::Commands, 0, 3));
         assert!(history_affects_rows("@ agy", PaletteMode::Commands, 0, 3));
         assert!(history_affects_rows("@!cargo", PaletteMode::Commands, 0, 3));
+        assert!(history_affects_rows(
+            "@!=cargo test",
+            PaletteMode::Workflows,
+            0,
+            3
+        ));
         assert!(!history_affects_rows("@!", PaletteMode::History, 0, 0));
         assert!(history_affects_rows(
             "@=git status",
@@ -1954,6 +2019,7 @@ mod tests {
         assert!(!query_uses_workflows("@ history", PaletteMode::All));
         assert!(!query_uses_workflows("@=:deploy", PaletteMode::Workflows));
         assert!(!query_uses_workflows("@!:deploy", PaletteMode::Workflows));
+        assert!(!query_uses_workflows("@!=:deploy", PaletteMode::Workflows));
         assert!(!query_uses_workflows("> commands", PaletteMode::Workflows));
         assert!(!query_uses_workflows("? request", PaletteMode::All));
     }
