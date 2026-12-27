@@ -2151,10 +2151,14 @@ Node installations managed by NVM when a desktop launcher supplies a minimal
 在本地全屏 Codex 中，单击文件链接即可预览。按 `Ctrl+X` 再按 `s` 聚焦侧栏。当底栏同时显示 `c copy path` 和 `p show path` 时，可以使用下表中的快捷键。
 按 `Ctrl+X` 再按 `z` 放大预览。在 Codex CLI 0.179.0 中，即使窗口仅有 20–24 列，只要放大后底部两行分别显示 `esc close` 和 `c copy path …`，快捷键仍可用。窗口更窄时请先加宽。没有路径视图的旧版（如 0.172.0-alpha.2）保留原生按键。
 
+**HTML 网页预览**　在源码侧栏按 `o` 或双击标签上的文件名，用独立的 WebKitGTK 窗口渲染本地 `.html`、`.htm` 或 `.xhtml`。单击文件链接只看源码，不运行脚本。按 `Ctrl+R` 或 `F5` 刷新，用 `Esc` 或 `Ctrl+W` 关闭网页，原会话和源码仍保留。
+
+预览支持 JavaScript，可加载页面同目录及子目录中的常用资源（不跟随符号链接，单个文件上限 64 MiB）。页面依赖 CDN 或上级目录资源时，点 **Open in browser** 或按 `Ctrl+O` 用系统浏览器打开原文件。Linux 原生预览使用 `/usr/bin/python3`，Debian/Ubuntu 上的可选依赖为 `python3-gi`、`gir1.2-gtk-3.0` 和 `gir1.2-webkit2-4.1`。预览组件不可用时，优先使用系统浏览器，最后交给 `xdg-open`。
+
 | 操作 | 效果 |
 | --- | --- |
 | `h` | 按页查看文件、摘录、工具和导航快捷键。8 秒内再按一次翻页，停顿 8 秒后从第一页开始。 |
-| `o` 或双击标签上的文件名 | 源码、Markdown 和配置文件用 Vim9 打开。HTML、TSX、图片、音视频、PDF 和办公文档交给系统默认应用。 |
+| `o` 或双击标签上的文件名 | HTML 打开网页预览。源码、Markdown 和配置文件用 Vim9 打开。TSX、图片、音视频、PDF 和办公文档交给系统默认应用。 |
 | `e` | 用 Vim9 编辑源码，包括 HTML、TSX 和 SVG。其他媒体仍用系统应用打开。 |
 | 双击可见行号 | 用 Vim9 直接编辑该行。单击保留原本的预览操作。 |
 | `f` | 打开文件所在目录。 |

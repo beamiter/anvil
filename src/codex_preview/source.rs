@@ -1068,7 +1068,9 @@ mod tests {
         let mut items = Collection::default();
         let mut p = preview(Action::Help, &[], false);
         let first = items.local(&p);
-        assert!(matches!(first, Some(Feedback::Notice(s)) if s.contains("1/4")));
+        assert!(
+            matches!(first, Some(Feedback::Notice(s)) if s.contains("1/4") && s.contains("HTML preview"))
+        );
         for page in ["2/4", "3/4", "4/4"] {
             assert!(matches!(items.local(&p), Some(Feedback::Notice(s)) if s.contains(page)));
         }

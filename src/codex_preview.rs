@@ -1034,14 +1034,27 @@ fn target(path: PathBuf, action: Action, location: Option<&Location>) -> Option<
     ))
 }
 
+fn html_page(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ["html", "htm", "xhtml"]
+                .iter()
+                .any(|name| ext.eq_ignore_ascii_case(name))
+        })
+}
+
 fn desktop_file(path: &Path, edit_source: bool) -> bool {
+    if html_page(path) {
+        return !edit_source;
+    }
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
     // Keep TypeScript (.ts) and go.mod editable despite their media aliases.
-    const WEB: &[&str] = &["html", "htm", "xhtml", "mhtml", "mht", "tsx"];
+    const WEB: &[&str] = &["mhtml", "mht", "tsx"];
     const IMAGE: &[&str] = &[
         "png", "jpg", "jpeg", "jpe", "jfif", "gif", "webp", "svg", "svgz", "bmp", "ico", "icns",
         "tif", "tiff", "avif", "heic", "heif", "jp2", "jxl", "apng", "ppm", "pgm", "pbm", "pnm",
@@ -1068,18 +1081,43 @@ fn desktop_file(path: &Path, edit_source: bool) -> bool {
 }
 
 pub(crate) fn open_system(path: &Path) -> io::Result<()> {
-    if !path.is_absolute() || !(path.is_dir() || (desktop_file(path, false) && path.is_file())) {
+    if path.is_absolute() && path.is_dir() {
+        return launch_system(path);
+    }
+    if !path.is_absolute() || !desktop_file(path, false) || !path.is_file() {
         return Err(io::Error::other("Invalid local preview target"));
+    }
+    if html_page(path) {
+        // Keep WebKit and page scripts out of the terminal process. If there is
+        // no system Python, retain the existing desktop opener.
+        if let Ok(child) = html_command(path).spawn() {
+            return reap_viewer(child);
+        }
     }
     launch_system(path)
 }
 
+fn html_command(path: &Path) -> Command {
+    let mut command = Command::new("/usr/bin/python3");
+    command
+        .args(["-I", "-c", include_str!("codex_preview/html_preview.py")])
+        .arg(path)
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    command
+}
+
 fn launch_system(path: &Path) -> io::Result<()> {
-    let mut child = Command::new("xdg-open")
+    let child = Command::new("xdg-open")
         .arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .spawn()?;
+    reap_viewer(child)
+}
+
+fn reap_viewer(mut child: std::process::Child) -> io::Result<()> {
     std::thread::Builder::new()
         .name("codex-file-viewer".into())
         .spawn(move || {
@@ -1309,6 +1347,32 @@ mod tests {
         assert_eq!(queue.pop_after_capture(true), Some(Undo));
         assert_eq!(queue.pop(), Some(Add));
         assert_eq!(queue.pop_after_capture(true), None);
+    }
+
+    #[test]
+    fn only_html_pages_use_an_isolated_viewer_with_a_literal_path() {
+        for name in ["index.HTML", "test.HtM", "page.xhtml"] {
+            assert!(html_page(Path::new(name)));
+            assert!(!desktop_file(Path::new(name), true));
+        }
+        for name in [
+            "archive.mhtml",
+            "ui.tsx",
+            "image.svg",
+            "page.html.bak",
+            ".html",
+        ] {
+            assert!(!html_page(Path::new(name)));
+        }
+        let path = Path::new("/tmp/网页 & '100%' #1.html");
+        let command = html_command(path);
+        assert_eq!(command.get_program(), "/usr/bin/python3");
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args.len(), 4);
+        assert_eq!(args[0], "-I");
+        assert_eq!(args[1], "-c");
+        assert_eq!(args[3], path.as_os_str());
+        assert!(open_system(Path::new("relative.html")).is_err());
     }
 
     #[test]

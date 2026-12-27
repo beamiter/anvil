@@ -11,7 +11,7 @@ use std::{
 // Keep each page short enough for a status bar. No modal keyboard mode:
 // only another explicit h advances the guide on this terminal.
 const GUIDE: [&str; 4] = [
-    "1/4  h More · x Quote · r Code · y Link · e Edit · o Open · f Folder",
+    "1/4  h More · o Open / HTML preview · e Edit · f Folder · x Quote · r Code · y Link",
     "2/4  h More · a Add · i Check · w Copy all · l Links · n Relocate · g Drop stale",
     "3/4  h More · 0 Copy merged · 1–8 Copy one · 9 Merge slots · u Drop last · z Clear",
     "4/4  v Actions · t Tree · s Files · b Blame · d Diff · Ctrl+X c Chat → /agents",
