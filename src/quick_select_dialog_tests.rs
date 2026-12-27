@@ -177,7 +177,7 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     assert!(!copy.is_sensitive());
     press(Key::Return, ModifierType::SHIFT_MASK);
     assert!(owns_keyboard(&window));
-    query.set_text("目录：中文* -dir:row");
+    query.set_text("目录：中文* -dir:row 列号：9876");
     assert!(copy.is_sensitive());
     assert_visible(40);
     query.set_text("中");
