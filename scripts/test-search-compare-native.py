@@ -240,18 +240,19 @@ input()
                 node for node in application_nodes(pid) if node.get_role() == Atspi.Role.TEXT
                 and node.get_state_set().contains(Atspi.StateType.FOCUSED)
                 and '@@ -' in accessible_text(node)), None))
-            # GTK offsets count characters. Preserve whichever end AT-SPI
-            # gives the caret when selecting the last shared line.
+            # GTK 4.14 lacks AT-SPI selection setters for GtkTextView.
+            # Enable caret navigation and select the last shared line
+            # from just after its one-character diff prefix.
             sample = '检查 9 · 成功 🦀'
             original = accessible_text(report)
             start = original.index(sample)
-            if not Atspi.Text.add_selection(report.get_text_iface(), start, start + len(sample)):
-                raise AssertionError('Could not select report text')
-            relative_caret = text_cursor(report)[0] - start
-            assert relative_caret in (0, len(sample)), relative_caret
+            down = ['Down'] * original.count('\n', 0, start)
+            key('F7', 'ctrl+Home', *down, 'Right', 'shift+End')
+            wait_for('selected shared line', lambda: text_cursor(report) == (
+                start + len(sample), [(start, start + len(sample))]))
 
             def check_range(offset):
-                expected = (offset + relative_caret, [(offset, offset + len(sample))])
+                expected = (offset + len(sample), [(offset, offset + len(sample))])
                 assert text_cursor(report) == expected, (expected, text_cursor(report))
                 check_primary(sample.encode())
                 seed_clipboard(b'not the selection')
