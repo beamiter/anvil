@@ -5,6 +5,11 @@ versioning for tagged releases while it remains experimental.
 
 ## Unreleased
 
+- Quick Select and the command palette block actions on overlong filters
+  so a clipped paste cannot silently change which results are selected.
+- Keyboard activation copies the current output change, preview line or
+  Quick Select result even if you immediately move to the next one.
+- Image previews keep the visible region centered when you zoom after panning.
 - In **Compare command output**, press `Alt+C` to copy just the current
   change, including missing-newline and comparison limit notices.
 - Use `Ctrl+Alt+Enter` in Quick Select to copy unique hostnames and IPs

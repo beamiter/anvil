@@ -40,6 +40,9 @@ restoration as the only copy of work in progress.
 按 `Ctrl+G` 输入 `42:7` 或 `42：7`，定位到第 42 行第 7 个 Unicode 字符。
 行和列从 1 开始，制表符和宽字符各算一列。
 
+预览图片时可以拖动平移。按 `+`、`-`，或按住 `Ctrl` 滚动鼠标滚轮，即可以当前视野
+中心为基准缩放。按 `0` 让图片适应窗口。
+
 按 `Ctrl+Shift+P` 打开命令面板，输入 `@git` 模糊查找历史。记得原文时可输入
 `@=git status`，这会按时间从新到旧列出包含这段文字的命令，例如
 `git status --short`。查找区分大小写，只匹配命令正文。按 `Enter` 将整条命令
@@ -47,6 +50,7 @@ restoration as the only copy of work in progress.
 同时显示命令开头和匹配片段，省略处用 `…` 标出。选中历史结果后，按
 `Ctrl+Shift+C` 可将完整命令复制到系统剪贴板，面板保持打开，终端输入不变。
 复制前请留意命令中的敏感信息。如果已改绑或停用默认复制键，可点击 **Copy command**。
+粘贴的搜索内容超过 65,530 个 UTF-8 字节时，面板会清空结果并提示缩短搜索内容。
 
 输入 `@!` 查看最近一次已保存结果为失败的命令，用 `@!cargo` 模糊筛选。
 输入 `@!=cargo test` 可在这些命令中查找连续的原文，区分大小写，且仅匹配命令正文。
@@ -59,6 +63,8 @@ restoration as the only copy of work in progress.
 `Ctrl+Shift+Enter` 或点 **Copy paths**，去掉行列号后按首次出现的顺序去重，
 每行一个路径。保留 Windows 盘符和 UNC 路径，跳过已识别的网址、`sandbox:`
 链接和 `host:/path` 形式的远端引用。
+快速提取的筛选条件最多为 2,048 个字符。若提示 **Filter too long**，请检查粘贴内容
+末尾的排除条件，缩短后再复制。
 
 要从日志中提取服务地址，可输入 `端口：443、3000-3100 -端口：3001`。只匹配地址和
 网址中明确写出的端口，跳过文件行号和未写明端口的网址。
@@ -886,6 +892,9 @@ Press `Ctrl+G` and enter `42:7` or `42：7` to highlight the seventh Unicode
 scalar on line 42. Tabs and wide characters each count once. Tools that
 count bytes or display cells can report a different column.
 
+In an image preview, drag to pan and use `+`, `-` or `Ctrl`+scroll to zoom
+around the center of the visible region. Press `0` to fit the image.
+
 Press `Ctrl+Alt+P` twice to switch to the previous tab and back. Each tab
 keeps its selected split. Reordering tabs, changing splits and previewing a
 drop target leave the pair intact. Tab shortcuts follow the filtered tab list
@@ -918,6 +927,8 @@ To copy the selected history command without inserting it or closing the
 palette, press `Ctrl+Shift+C`. This places the entire command, including
 any secrets or text omitted from the row, on the system clipboard. If you
 reassign or disable the default copy shortcut, use **Copy command**.
+Queries above 65,530 UTF-8 bytes clear the results. Shorten the query and
+check the end of any pasted text before picking a command.
 
 Type `@!` to list commands whose latest saved run failed, newest first.
 Use `@!cargo` for fuzzy matching within those results. To find an exact,
@@ -932,6 +943,10 @@ matches from this pane when it opens. Filter by text or type, e.g. `path`,
 `url`, `address`, `hash` or `uuid`. Use ↑/↓ or Page Up/Down, then `Enter`
 to copy. `Alt+1` through `Alt+9` copy the corresponding filtered item.
 `Ctrl+Enter` copies all matches once each, one per line. `Esc` cancels.
+Filters can contain up to 2,048 characters. If **Filter too long** appears,
+check for missing exclusions at the end of the paste and shorten the filter
+before copying.
+
 Use space-separated keywords in any order. For example, `type:path src .rs`
 matches only paths containing both `src` and `.rs`. Line anchors such as
 `lib.rs#L7-L9` and visible `sandbox:/mnt/data/…` paths are copied as displayed.
