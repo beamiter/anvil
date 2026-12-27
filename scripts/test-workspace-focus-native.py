@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify workspace picker focus, shortcuts, history recall, and Files editing after tab exit."""
+"""Verify workspace focus, keyboard selection, history recall, and Files editing after tab exit."""
 import argparse
 import json
 import os
@@ -10,7 +10,85 @@ import tempfile
 import time
 
 from native import Atspi, accessible_text, application_nodes, start_accessibility, wait_for
-from native_jsh import application, window_for, xdotool
+from native_jsh import application, send, shared_screen, window_for, xdotool
+
+
+def native_environment(root):
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(('JSH_', 'JTERM_SHARED_'))
+           and key not in ('ANVIL_SHELL', 'ANVIL_HISTORY_PATH', 'ANVIL_COMMAND_HISTORY_PATH', 'BASH_ENV')}
+    for key in ('HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'XDG_RUNTIME_DIR'):
+        directory = root / key
+        directory.mkdir(mode=0o700)
+        env[key] = str(directory)
+    # Use GTK's own Unicode preedit for the Enter and Escape candidate checks.
+    env.update(GDK_BACKEND='x11', GSK_RENDERER='cairo', GTK_A11Y='atspi', GTK_IM_MODULE='gtk-im-context-simple')
+    return env
+
+
+def run_card_selection(binary, root, mode):
+    # A canonical PTY reader retains any leaked escape sequences verbatim.
+    # A line editor could instead interpret them as history or cursor motion.
+    shell = root / 'shell'
+    shell.write_text(
+        '#!/usr/bin/python3\n'
+        'from pathlib import Path\n'
+        "prompt = '\\x1b]133;A\\x07select> \\x1b]133;B\\x07'\n"
+        'for i in (1, 2):\n'
+        '    cmd = input(prompt)\n'
+        "    print(f'\\x1b]133;C;id=probe-{i};cmdline_url={cmd}\\x07result-{i}')\n"
+        "    print(f'\\x1b]133;D;0;id=probe-{i}\\x07', end='')\n"
+        "Path(__file__).with_name('receipt').write_text(input(prompt))\n"
+        'input()\n'
+    )
+    shell.chmod(0o700)
+    config = root / 'anvil.toml'
+    config.write_text(
+        f'shell = {json.dumps(str(shell))}\nterminal_mode = {json.dumps(mode)}\n'
+        'sidebar_visible = false\nagent_workspace_enabled = false\n'
+        'eva_companion_enabled = false\njsh_update_check = "never"\n'
+    )
+    config.chmod(0o600)
+    with application(binary, config, native_environment(root), root / 'anvil.log', restore=False) as process:
+        pid = process.pid
+        xdotool('windowsize', '--sync', window_for(pid), '1200', '720')
+
+        one = 'Review selected block'
+        two = 'Review 2 selected blocks'
+
+        def review_button():
+            return next((name for node in application_nodes(pid)
+                         if node.get_role() == Atspi.Role.PUSH_BUTTON
+                         and (name := node.get_name()) in (one, two)
+                         and node.get_state_set().contains(Atspi.StateType.SHOWING)), None)
+
+        wait_for(f'active {mode} prompt', lambda: 'select> ' in accessible_text(shared_screen(pid)))
+        for cmd in ('first', 'second'):
+            send(cmd)
+            wait_for(f'completed card for {cmd}', lambda command=cmd: any(
+                node.get_name() == 'Completed command' and accessible_text(node) == command
+                for node in application_nodes(pid)))
+
+        xdotool('key', '--clearmodifiers', 'ctrl+Up')
+        wait_for('Ctrl+Up selects one card', lambda: review_button() == one)
+        xdotool('key', '--clearmodifiers', 'shift+Up')
+        wait_for('Shift+Up extends the selection', lambda: review_button() == two)
+        xdotool('key', '--clearmodifiers', 'shift+Down')
+        wait_for('Shift+Down contracts the selection', lambda: review_button() == one)
+        xdotool('key', '--clearmodifiers', 'Up', 'shift+Down')
+        wait_for('plain Up moves the anchor to the first card', lambda: review_button() == two)
+        # Cancel an IME candidate before dismissing the selection. Contracting
+        # it once more verifies that the same selection survived composition.
+        xdotool('key', '--clearmodifiers', 'ctrl+shift+u', '4', '1', 'Escape', 'shift+Up')
+        wait_for('the first Escape cancels only the Unicode candidate', lambda: review_button() == one)
+        xdotool('key', '--clearmodifiers', 'Escape')
+        wait_for('the second Escape leaves selection and restores the prompt',
+                 lambda: shared_screen(pid) and review_button() is None)
+        send('deliberate')
+        receipt = root / 'receipt'
+        wait_for(f'the {mode} PTY receives deliberate input', lambda: receipt.exists() and receipt.stat().st_size)
+        assert receipt.read_bytes() == b'deliberate', receipt.read_bytes()
+        print(f'Anvil {mode} selection extended and contracted without leaking keys into the PTY.')
 
 
 def run(binary, root, mode):
@@ -56,15 +134,7 @@ def run(binary, root, mode):
     )
     config.chmod(0o600)
     original_config = config.read_text()
-    env = {key: value for key, value in os.environ.items()
-           if not key.startswith(('JSH_', 'JTERM_SHARED_'))
-           and key not in ('ANVIL_SHELL', 'ANVIL_HISTORY_PATH', 'ANVIL_COMMAND_HISTORY_PATH', 'BASH_ENV')}
-    for key in ('HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'XDG_RUNTIME_DIR'):
-        directory = root / key
-        directory.mkdir(mode=0o700)
-        env[key] = str(directory)
-    # Use GTK's own Unicode preedit for the Enter and Escape candidate checks.
-    env.update(GDK_BACKEND='x11', GSK_RENDERER='cairo', GTK_A11Y='atspi', GTK_IM_MODULE='gtk-im-context-simple')
+    env = native_environment(root)
 
     with application(binary, config, env, root / 'anvil.log', restore=False) as process:
         pid = process.pid
@@ -562,5 +632,9 @@ if __name__ == '__main__':
     parser.add_argument('--mode', choices=('unified', 'vte'), default='unified')
     args = parser.parse_args()
     start_accessibility()
+    binary = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix='anvil-workspace-focus-') as directory:
-        run(args.binary.resolve(strict=True), Path(directory), args.mode)
+        run(binary, Path(directory), args.mode)
+    for mode in ('block', 'chat'):
+        with tempfile.TemporaryDirectory(prefix=f'anvil-{mode}-selection-') as directory:
+            run_card_selection(binary, Path(directory), mode)

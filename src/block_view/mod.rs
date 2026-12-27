@@ -12707,6 +12707,7 @@ fn exit_fullscreen(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KeyScope {
     LiveSurface,
+    SharedCardSelection,
     StrandedFocus,
 }
 
@@ -12807,6 +12808,25 @@ impl KeyCtx {
             ) else {
                 return glib::Propagation::Proceed;
             };
+            // Shared terminals own key encoding and IM input. Only take
+            // selection actions while the live Block/Chat screen has focus.
+            // In particular, never run the VTE key recorder on this path.
+            if scope == KeyScope::SharedCardSelection
+                && (selected_block_id_for_key.get().is_none()
+                    || !live.has_focus()
+                    || matches!(
+                        bstate_for_key.get(),
+                        BlockState::AltScreen | BlockState::RawFallback
+                    )
+                    || modifiers.intersects(
+                        gtk::gdk::ModifierType::SUPER_MASK
+                            | gtk::gdk::ModifierType::META_MASK
+                            | gtk::gdk::ModifierType::HYPER_MASK,
+                    )
+                    || ime_gate::blocked())
+            {
+                return glib::Propagation::Proceed;
+            }
             // The pane-root mount is only a fallback for focus stranded on a
             // finished card. Never take keys from the live VTE, a filter/search
             // entry, a context popover, or a focused button's activation.
@@ -16807,6 +16827,13 @@ impl TermView {
 
             let key_ctrl = gtk::EventControllerKey::new();
             key_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
+            #[cfg(anvil_shared_terminal)]
+            if shared_active.is_some() && !unified {
+                key_ctx
+                    .clone()
+                    .connect(&key_ctrl, KeyScope::SharedCardSelection);
+                live_focus.add_controller(key_ctrl.clone());
+            }
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             if let Some(terminal) = &active_vte {
                 key_ctx.connect(&key_ctrl, KeyScope::LiveSurface);
