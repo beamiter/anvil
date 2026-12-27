@@ -235,6 +235,19 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
         !keyboard.is_active() && text.is_focus()
     });
     assert_visible(48);
+    // GtkPaned may briefly hide the same terminal when both sidebars
+    // collapse in one resize. Validate the idle check after remapping.
+    owner.set_visible(false);
+    assert!(!owner.is_mapped());
+    owner.set_visible(true);
+    let redraw = Rc::new(Cell::new(false));
+    let idle = redraw.clone();
+    gtk::glib::idle_add_local_once(move || idle.set(true));
+    wait_for("transiently hidden owner remapped", || {
+        redraw.get() && owner.is_mapped()
+    });
+    assert!(owns_keyboard(&window));
+    assert_visible(48);
     window.set_default_size(320, 410);
     wait_for("compact dialog", || {
         window.width() <= 340 && dialog.current_breakpoint().is_some() && copy.width() > 0

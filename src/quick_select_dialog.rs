@@ -310,6 +310,10 @@ pub(crate) fn owns_keyboard(window: &adw::ApplicationWindow) -> bool {
         .is_some_and(|dialog| dialog.has_css_class("quick-select"))
 }
 
+fn owner_is_current(owner: &gtk::Widget, child: &impl IsA<gtk::Widget>) -> bool {
+    owner.is_mapped() && owner.root() == child.root()
+}
+
 fn close_picker(dialog: &adw::Dialog, closing: &Cell<bool>) {
     if closing.replace(true) {
         return;
@@ -773,7 +777,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
             };
             if !closing.get()
                 && dialog.is_mapped()
-                && owner.is_mapped()
+                && owner_is_current(&owner, &dialog)
                 && !find_input.resume_preedit()
             {
                 owner.clipboard().set_text(&text);
@@ -808,7 +812,9 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
         let owner = owner.downgrade();
         Rc::new(move |entry: &gtk::Entry| {
             if !closing.get()
-                && owner.upgrade().is_some_and(|owner| owner.is_mapped())
+                && owner
+                    .upgrade()
+                    .is_some_and(|owner| owner_is_current(&owner, entry))
                 && !find_input.resume_preedit()
             {
                 results.load(entry, reload());
@@ -974,10 +980,25 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     let on_hide = owner.connect_unmap({
         let closing = closing.clone();
         let dialog = dialog.downgrade();
-        move |_| {
-            if let Some(dialog) = dialog.upgrade() {
-                close_picker(&dialog, &closing);
-            }
+        move |owner| {
+            // A large resize can briefly unmap the terminal while GtkPaned
+            // collapses its sidebars. Closing here would tear down the sheet
+            // during Adwaita's own layout transition. On idle the same pane
+            // may already be back. An actual close, hide or move still wins.
+            let dialog = dialog.clone();
+            let closing = closing.clone();
+            let owner = owner.downgrade();
+            gtk::glib::idle_add_local_once(move || {
+                let Some(dialog) = dialog.upgrade() else {
+                    return;
+                };
+                if !owner
+                    .upgrade()
+                    .is_some_and(|pane| owner_is_current(&pane, &dialog))
+                {
+                    close_picker(&dialog, &closing);
+                }
+            });
         }
     });
     let on_hide = RefCell::new(Some(on_hide));
