@@ -39,6 +39,8 @@ restoration as the only copy of work in progress.
 先核对路径并点 **Read local file**，之后可用 `Ctrl+R` 重新加载。
 按 `Ctrl+G` 输入 `42:7` 或 `42：7`，定位到第 42 行第 7 个 Unicode 字符。
 行和列从 1 开始，制表符和宽字符各算一列。
+也可以在源码中选中一行内的文字，按 `Ctrl+F` 从选中位置开始查找，按 `F3`
+跳到下一处。查找内容最多 256 个字符。
 
 预览图片时可以拖动平移。按 `+`、`-`，或按住 `Ctrl` 滚动鼠标滚轮，即可以当前视野
 中心为基准缩放。按 `0` 让图片适应窗口。
@@ -56,6 +58,8 @@ restoration as the only copy of work in progress.
 输入 `@!=cargo test` 可在这些命令中查找连续的原文，区分大小写，且仅匹配命令正文。
 同一命令只显示一次。要查看当前窗格保留的每次失败记录，在会话导出窗口中选择
 **Failed commands**，检查脱敏预览后保存。中断、挂起和退出状态未知的命令会被跳过。
+只需要命令和退出状态时，可勾选 **Command summary only**。导出会省去终端输出、
+提示符、目录字段和时间信息。命令本身仍可能含有路径或密钥，请在保存前检查。
 
 按 `Ctrl+Shift+Space` 打开快速提取，输入 `目录：src 行号：8 列号：2-4`，
 可筛出 `src/lib.rs:8:2` 等带明确行列号的位置。按 `Enter` 复制原文，
@@ -68,6 +72,8 @@ restoration as the only copy of work in progress.
 
 要从日志中提取服务地址，可输入 `端口：443、3000-3100 -端口：3001`。只匹配地址和
 网址中明确写出的端口，跳过文件行号和未写明端口的网址。
+用 `协议：https、ssh` 筛选网址，或用 `scheme:https host:*.example.org port:443`
+同时限定协议、主机和端口。`-scheme:http` 排除 HTTP 网址，保留路径和独立地址。
 用 `主机：*.example.org 端口：443 -主机：test.example.org` 筛选子域名并排除测试主机。
 要匹配根域名本身，用 `host:example.org`。主机筛选只检查已识别为地址或网络
 网址的结果，不会把 `example.org:443` 这样的文件名和行号组合当作服务地址。
@@ -76,7 +82,8 @@ restoration as the only copy of work in progress.
 若引号或标点切断了网址的登录信息，快速提取会跳过这个有歧义的网址。
 
 按 `Ctrl+Shift+G` 跨块搜索。在搜索框里用 `F3` 和 `Shift+F3` 循环选择下一条
-或上一条结果，按 `Enter` 再跳转。要汇总分散的记录，可在搜索结果中点星标或按
+或上一条结果，用 `Ctrl+Home` 和 `Ctrl+End` 选择首条或末条，按 `Enter` 再跳转。
+搜索框有文字时，`Home` 和 `End` 移动输入光标。要汇总分散的记录，可在结果中点星标或按
 `Ctrl+Shift+B`。打开 JSON 或 Markdown 会话导出，选择 **Bookmarked blocks**，
 按执行顺序导出当前窗格的书签。书签范围在打开导出窗口时确定，之后修改书签
 需要重新打开窗口。
@@ -589,9 +596,11 @@ metadata without spending the budget on unneeded output. Result
 status includes the current position. With the query focused, `F3` selects
 the next result and `Shift+F3` selects the previous one. Both wrap around
 and keep the caret in the query. They wait for a complete, current result
-list before moving. `↑/↓` wraps, `Home/End` selects either
-edge, and `PageUp/PageDown` moves ten rows while keeping the row visible and
-the query focused. `Enter` jumps and closes; `Shift+Enter` keeps the palette
+list before moving. `Ctrl+Home` and `Ctrl+End` select the first or last result.
+Plain `Home` and `End` move the caret in a nonempty query. With an empty
+query or focus in the result list, they select the first or last result.
+`↑/↓` wraps and `PageUp/PageDown` moves ten rows while keeping the row visible
+and the query focused. `Enter` jumps and closes. `Shift+Enter` keeps the palette
 open and advances only after a successful live-terminal jump. Snapshot-only
 hits still open their snapshot, while unavailable hits stay selected with a
 diagnostic instead of fake-stepping.
@@ -619,11 +628,11 @@ pressing F5 with a modifier and then releasing that modifier while F5 remains
 held cannot accidentally refresh. Leaving the dialog focus domain clears the
 latch, so a window-manager focus change cannot strand F5 after a lost release.
 Block Search 4.0 keeps a held opening toggle from immediately closing the new
-dialog: the window capture layer remembers the opener's physical keycode before
-the asynchronous action dispatch, consumes its repeats even if modifiers are
-released mid-hold, and clears the guard on physical release or window
-deactivation. Fresh presses still toggle normally, including user-remapped
-`cross_block_search` bindings. Refresh/Reset remain in the title bar while
+dialog. The window and search dialog track the same physical key. They ignore
+repeats even if you release a modifier first. Releasing the key or switching
+away from the window clears that guard. Press the shortcut again to close
+search, including after you rebind `cross_block_search`. Refresh and Reset
+remain in the title bar while
 scope/matching and metadata controls occupy two compact content rows. Each row
 automatically scrolls horizontally when the active theme, font, or window width
 cannot fit every control, preserving their keyboard order and reachability. A
@@ -632,9 +641,9 @@ one drawable frame before the synchronous bounded rebuild; a generation check
 prevents that deferred edge from reviving stale query intent or a closed dialog.
 The pending frame callback is explicitly replaced or removed on another search
 intent, refresh, or close, so a closed widget without a frame clock cannot keep
-the dialog graph alive. A dialog also retains its singleton slot through the
-close animation; toggles during that transition keep closing the same instance,
-and only its `closed` signal permits the next one to open.
+the dialog graph alive. The pane keeps a single search dialog until it closes
+or its host disappears. Both paths stop pending scans and release the terminal
+and result rows.
 Block Search 4.1 adds `Background` as a composable metadata condition backed by
 the completed record's real commandless-output identity in both Block and
 Unified modes. Background records have no command lifecycle, so they never
@@ -702,7 +711,10 @@ change the target. Missing or duplicate IDs stop the whole export. Choose
 **Failed commands** to include every retained failure in the pane, including
 repeated attempts. Choose **Bookmarked blocks** for just the records starred
 in this pane when the dialog opened, in session order. The menu also offers
-all completed records, explicit IDs and time ranges. Review the preview before saving. See
+all completed records, explicit IDs and time ranges. Choose **Command summary
+only** to keep commands and exit statuses without output, prompts, directory
+fields or timing. Command text itself can contain secrets. Review the preview
+before saving. See
 [Reviewed session export](docs/session-export.md) for preview and saved formats.
 
 The supported Kitty subset is direct, static `a=T` display (`i`, `c/r/C`,
@@ -891,6 +903,9 @@ absolute path and highlighted line number, for example `/work/app/src/main.rs:42
 Press `Ctrl+G` and enter `42:7` or `42：7` to highlight the seventh Unicode
 scalar on line 42. Tabs and wide characters each count once. Tools that
 count bytes or display cells can report a different column.
+Select up to 256 characters on one source line and press `Ctrl+F` to find
+that text. If the selection is an indexed match, `F3` moves on from that
+occurrence even when the line contains several matches.
 
 In an image preview, drag to pan and use `+`, `-` or `Ctrl`+scroll to zoom
 around the center of the visible region. Press `0` to fit the image.
@@ -955,6 +970,13 @@ Use `type:path,url src` or `类型：路径，网址 src` to find paths and URLs
 Chinese labels are `路径`, `网址` (or `链接`), `地址`, `哈希` and `标识符` (UUID).
 Use `,`, `，` or `、` without spaces inside a list. Separate terms must all
 match. An empty or unknown type displays `Invalid type` and disables copying.
+
+Use `scheme:https,ssh` or `协议：https、ssh` to match URLs by their outer
+scheme. Combine it with host and port filters, for example
+`scheme:https host:*.example.org port:443`. An exclusion such as
+`-scheme:http` keeps paths and bare addresses. Supported schemes are
+`http`, `https`, `ws`, `wss`, `ssh`, `git`, `git+ssh`, `ftp`, `sftp` and
+`file`. Scheme names ignore case. An invalid list disables copying.
 
 Use `port:443,3000-3100 -port:3001` or `端口：443、3000-3100 -端口：3001`
 to filter addresses and URLs by explicit port. This matches `[::1]:3000`

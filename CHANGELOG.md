@@ -5,6 +5,19 @@ versioning for tagged releases while it remains experimental.
 
 ## Unreleased
 
+- Choose **Command summary only** in JSON or Markdown session exports to
+  review commands and exit statuses without terminal output, directory fields,
+  prompts or timing. Redaction stays on by default.
+- Select text in a source preview and press `Ctrl+F` to find it. `F3`
+  continues from the selected occurrence when it matches the search options.
+- Filter Quick Select URLs by scheme with `scheme:https,ssh` or `协议：https、ssh`.
+- In cross-block search, use `Ctrl+Home` and `Ctrl+End` for the first and last
+  results. Plain `Home` and `End` now edit a nonempty query.
+- Cross-block search accepts typing as the dialog opens. The next shortcut
+  press can close or reopen it, including after a shortcut change. Closing a
+  search or output snapshot releases its resources even if the host exits.
+- Keyboard and accessibility activation now apply search filters, reset
+  searches and cancel export previews immediately.
 - Quick Select and the command palette block actions on overlong filters
   so a clipped paste cannot silently change which results are selected.
 - Keyboard activation copies the current output change, preview line or
