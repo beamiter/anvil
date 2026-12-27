@@ -282,6 +282,10 @@ impl Write for PreviewWriter {
     }
 }
 impl SessionExportSnapshot {
+    pub(crate) fn record_count(&self) -> usize {
+        self.0.len()
+    }
+
     fn capture(records: &BackendRecords<'_>) -> io::Result<Self> {
         Self::capture_selected(records, &ExportSelection::All, false)
     }
@@ -298,53 +302,58 @@ impl SessionExportSnapshot {
             ExportSelection::Ids { ids } => ids.iter().copied().collect(),
             _ => std::collections::HashSet::new(),
         };
-        let matches = |record: &BackendRecordRef<'_>| {
-            let (id, start) = match record {
-                BackendRecordRef::Block(r) => (
-                    r.id,
-                    r.timing_is_authoritative()
-                        .then_some(r.start_time_ms)
-                        .flatten(),
-                ),
-                BackendRecordRef::Metadata { record: r, .. } => (
-                    r.id,
-                    r.timing_is_authoritative()
-                        .then_some(r.start_time_ms)
-                        .flatten(),
-                ),
-            };
-            match selection {
-                ExportSelection::Ids { .. } => selected_ids.contains(&id),
-                _ => selection.includes(id, start),
+        // Classify each retained record once, then size and clone only the
+        // bounded selection. Preserve backend order, including repeated failures.
+        let matches = |record: &BackendRecordRef<'_>| match selection {
+            ExportSelection::All => true,
+            ExportSelection::Failed => {
+                super::block_is_failure(record.command(), record.exit_code())
+            }
+            ExportSelection::Ids { .. } => selected_ids.contains(&record.id()),
+            ExportSelection::TimeRange { start_ms, end_ms } => {
+                let start = match record {
+                    BackendRecordRef::Block(r) => {
+                        r.timing_is_authoritative().then_some(r.start_time_ms)
+                    }
+                    BackendRecordRef::Metadata { record: r, .. } => {
+                        r.timing_is_authoritative().then_some(r.start_time_ms)
+                    }
+                };
+                super::export_policy::in_time_range(*start_ms, *end_ms, start.flatten())
             }
         };
-        let selected = if matches!(selection, ExportSelection::All) {
-            records.len()
-        } else {
-            records.iter().filter(matches).count()
+        let too_large = || {
+            io::Error::other("session exceeds export snapshot budget (4096 records / 16 MiB); export individual blocks instead")
         };
+        let selected: Vec<_> = records
+            .iter()
+            .filter(matches)
+            .take(MAX_EXPORT_RECORDS + 1)
+            .collect();
+        if selected.len() > MAX_EXPORT_RECORDS {
+            return Err(too_large());
+        }
+        if matches!(selection, ExportSelection::Failed) && selected.is_empty() {
+            return Err(io::Error::other(
+                "No failed commands in the retained session. Choose another range.",
+            ));
+        }
         if matches!(selection, ExportSelection::Ids { .. }) {
-            let found_ids: std::collections::HashSet<_> = records
-                .iter()
-                .filter(matches)
-                .map(BackendRecordRef::id)
-                .collect();
-            if found_ids != selected_ids || selected != found_ids.len() {
+            let found_ids: std::collections::HashSet<_> =
+                selected.iter().map(|record| record.id()).collect();
+            if found_ids != selected_ids || selected.len() != found_ids.len() {
                 return Err(io::Error::other(
                     "A selected block is no longer retained or unique. Select the complete set again; nothing was exported.",
                 ));
             }
         }
-        let too_large = || {
-            io::Error::other("session exceeds export snapshot budget (4096 records / 16 MiB); export individual blocks instead")
-        };
-        if selected > MAX_EXPORT_RECORDS {
-            return Err(too_large());
-        }
-        let mut bytes = selected.saturating_mul(std::mem::size_of::<OwnedRecord>());
+        let omitted_records = records.len() - selected.len();
+        let mut bytes = selected
+            .len()
+            .saturating_mul(std::mem::size_of::<OwnedRecord>());
         // Size every string before cloning any record. This is O(record count),
         // not O(output bytes), and bounds both GTK copy work and worker memory.
-        for record in records.iter().filter(matches) {
+        for record in &selected {
             let sizes = match record {
                 BackendRecordRef::Block(r) => [
                     r.prompt.len(),
@@ -372,9 +381,8 @@ impl SessionExportSnapshot {
             }
         }
         Ok(Self(
-            records
-                .iter()
-                .filter(matches)
+            selected
+                .into_iter()
                 .map(|record| match record {
                     BackendRecordRef::Block(r) => OwnedRecord::Block(r.clone()),
                     BackendRecordRef::Metadata { record, snapshot } => {
@@ -387,7 +395,7 @@ impl SessionExportSnapshot {
                 included_fields: "record ID, command, output when retained, exit/lifecycle, timing, directory; Block records also include prompt and display metadata",
                 selection: selection.clone(),
                 privacy: ExportPrivacy::Redacted,
-                omitted_records: records.len() - selected,
+                omitted_records,
                 redacted_lines: 0,
                 redacted_directory_fields: 0,
                 truncated_command_records: 0,
@@ -678,6 +686,7 @@ pub(crate) fn seed_preview_fixture(view: &TermView) {
     })).unwrap();
     let mut second = record.clone();
     second.id = 9002;
+    second.exit_code = Some(0);
     second.start_time_ms = Some(300);
     second.end_time_ms = Some(400);
     second.cmd = "echo second safe record".into();
@@ -764,6 +773,66 @@ mod tests {
             before,
             records_json(&BackendRecords::Metadata(store.borrow()))
         );
+    }
+
+    #[test]
+    fn failed_session_selection_preserves_repeated_failures_and_skips_non_failures() {
+        use super::{ExportPrivacy, ExportSelection, SessionExportSnapshot};
+        let mut store = UnifiedZoneStore::new();
+        for (id, code) in [
+            (1, Some(0)),
+            (2, None),
+            (3, Some(130)),
+            (4, Some(148)),
+            (5, Some(1)),
+        ] {
+            let mut record = metadata_record(id);
+            record.exit_code = code;
+            record.is_background = id == 5;
+            store.records.push_back(record);
+        }
+        let store = RefCell::new(store);
+        let capture = || {
+            SessionExportSnapshot::capture_selected(
+                &BackendRecords::Metadata(store.borrow()),
+                &ExportSelection::Failed,
+                true,
+            )
+        };
+        assert!(capture().is_err(), "must not fall back to all commands");
+        for id in [19, 6] {
+            store.borrow_mut().records.push_back(metadata_record(id));
+        }
+        store.borrow_mut().insert_snapshot(
+            19,
+            ZoneOutputSnapshot {
+                plain: "first error\nTOKEN=private-value\n".into(),
+                truncated: false,
+            },
+        );
+        for format in [SessionExportFormat::Json, SessionExportFormat::Markdown] {
+            let snapshot = capture().unwrap();
+            assert_eq!(snapshot.record_count(), 2);
+            let prepared = snapshot.prepare(ExportPrivacy::Redacted, format).unwrap();
+            let text = &prepared.preview;
+            assert!(!text.contains("private-value"));
+            assert!(text.contains("first error"));
+            assert!(text.contains("\"kind\": \"failed\""));
+            if format == SessionExportFormat::Json {
+                let json: serde_json::Value = serde_json::from_str(text).unwrap();
+                assert_eq!(json["export_metadata"]["omitted_records"], 5);
+                assert_eq!(json["export_metadata"]["unavailable_output_records"], 1);
+                assert_eq!(json["records"][0]["id"], 19);
+                assert_eq!(json["records"][1]["id"], 6);
+            }
+        }
+        // The same command can occur many times, each with a unique record ID.
+        // Reject over-budget selections instead of saving a misleading prefix.
+        store
+            .borrow_mut()
+            .records
+            .extend((100..100 + super::MAX_EXPORT_RECORDS as u64).map(metadata_record));
+        assert!(capture().is_err());
     }
 
     #[test]

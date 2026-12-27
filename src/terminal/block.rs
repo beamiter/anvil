@@ -110,7 +110,9 @@ fn preview_session_export(
     content.set_margin_bottom(16);
     content.set_margin_start(16);
     content.set_margin_end(16);
-    let explanation = gtk::Label::new(Some("Choose the captured block selection, all records, block IDs, or inclusive command-start Unix milliseconds. The captured selection keeps its original IDs when terminal focus changes; missing IDs stop the whole export. Unknown times are omitted from time ranges. Preview is limited to 64 KiB; retained output may already be truncated or unavailable."));
+    let explanation = gtk::Label::new(Some(
+        "Review up to 64 KiB before saving. Retained output may already be truncated or unavailable.",
+    ));
     explanation.set_wrap(true);
     content.append(&explanation);
     let mode = gtk::DropDown::from_strings(&[
@@ -118,11 +120,16 @@ fn preview_session_export(
         "Block IDs",
         "Time range (Unix ms)",
         &selection_label,
+        "Failed commands",
     ]);
     if visual_selection.is_some() {
         mode.set_selected(3);
     }
+    mode.update_property(&[gtk::accessible::Property::Label("Export range")]);
     content.append(&mode);
+    let hint = gtk::Label::new(None);
+    hint.set_wrap(true);
+    content.append(&hint);
     let ids = gtk::Entry::builder()
         .placeholder_text("Block IDs, comma-separated (example: 1,4,9)")
         .max_length(25000)
@@ -147,6 +154,28 @@ fn preview_session_export(
     let status = gtk::Label::new(None);
     status.set_wrap(true);
     content.append(&status);
+    // Keep unrelated fields out of the focus chain. Never let stale IDs or
+    // times appear to constrain the session-wide failure filter.
+    let show_range = {
+        let (ids, start, end, status) = (ids.clone(), start.clone(), end.clone(), status.clone());
+        move |mode: &gtk::DropDown| {
+            let index = mode.selected();
+            ids.set_visible(index == 1);
+            start.set_visible(index == 2);
+            end.set_visible(index == 2);
+            hint.set_text(match index {
+                0 => "Include all completed records retained in this pane.",
+                1 => "Each ID must occur once and still be available.",
+                2 => "Both endpoints are inclusive. Commands with unknown start times are omitted.",
+                3 => "Keep the IDs selected when this window opened. Missing IDs stop the export.",
+                4 => "Include all retained failures in this pane, including repeats. Skip interruptions, suspended jobs and unknown results.",
+                _ => "Choose an export range.",
+            });
+            status.set_text("");
+        }
+    };
+    show_range(&mode);
+    mode.connect_selected_notify(show_range);
     let text = gtk::TextView::new();
     text.set_editable(false);
     text.set_monospace(true);
@@ -216,7 +245,9 @@ fn preview_session_export(
             1 => ids.text().split(',').map(|id| id.trim().parse::<u64>()).collect::<Result<Vec<_>, _>>().map(|ids| ExportSelection::Ids {ids}).map_err(|_| "Enter comma-separated numeric block IDs."),
             2 => start.text().parse::<u64>().and_then(|start_ms| end.text().parse::<u64>().map(|end_ms| ExportSelection::TimeRange {start_ms,end_ms})).map_err(|_| "Enter numeric Unix milliseconds."),
             3 => visual_selection.clone().ok_or("No blocks were selected when this export opened. Close it, select blocks, and open Export again."),
-            _ => Ok(ExportSelection::All),
+            0 => Ok(ExportSelection::All),
+            4 => Ok(ExportSelection::Failed),
+            _ => Err("Choose an export range."),
         };
         let selection = match selection { Ok(s) => s, Err(e) => {status.set_text(e);return;} };
         let Some(view) = weak_view.upgrade() else { return; };
@@ -225,6 +256,7 @@ fn preview_session_export(
             return;
         };
         let snapshot = match view.selected_export_snapshot(&selection) {Ok(s) => s, Err(e) => {status.set_text(&e.to_string());return;} };
+        let count = snapshot.record_count();
         let privacy = if original.is_active() {ExportPrivacy::Original} else {ExportPrivacy::Redacted};
         // Lock range and choice. A different choice requires Cancel and a fresh
         // dialog, so a stale worker result can never authorize another range.
@@ -255,7 +287,13 @@ fn preview_session_export(
             match rx.try_recv() {
                 Ok(Ok(result)) => {
                     text.buffer().set_text(&result.preview); *prepared.borrow_mut() = Some(result.snapshot);
-                    status.set_text(if privacy == ExportPrivacy::Original {"ORIGINAL unfiltered snapshot. Review before Save. No file written yet."} else {"Redacted snapshot. Review metadata and content before Save; heuristics may miss secrets."});
+                    let message = if privacy == ExportPrivacy::Original {
+                        "ORIGINAL unfiltered text. Review before saving."
+                    } else {
+                        "Redacted text. Check for missed secrets before saving."
+                    };
+                    let noun = if count == 1 { "record" } else { "records" };
+                    status.set_text(&format!("{count} {noun} · {message}"));
                     save.set_sensitive(true); gtk::glib::ControlFlow::Break
                 }
                 Ok(Err(e)) => {status.set_text(&e.to_string());gtk::glib::ControlFlow::Break}
@@ -1530,9 +1568,9 @@ mod tests {
         assert_eq!(view.export_session_json(), source_before);
 
         // Exercise real default-redacted and explicit-Original Save paths, with
-        // ID and timestamp selection respectively. Compare the visible preview
+        // ID, timestamp and failure selection. Compare the visible preview
         // to the exact private file, not a separately reconstructed serializer.
-        for unfiltered in [false, true] {
+        for (range, unfiltered) in [(1, false), (2, true), (4, false)] {
             wait(|| !PreviewPermit::is_running());
             let before_save = files();
             let window = open();
@@ -1546,13 +1584,18 @@ mod tests {
                 .into_iter()
                 .filter_map(|w| w.downcast::<gtk::Entry>().ok())
                 .collect();
-            if unfiltered {
-                mode.set_selected(2);
+            assert!(entries
+                .iter()
+                .all(|entry| !gtk::prelude::WidgetExt::is_visible(entry)));
+            mode.set_selected(1);
+            entries[0].set_text(if range == 1 { "9001" } else { "9002" });
+            mode.set_selected(range);
+            assert_eq!(gtk::prelude::WidgetExt::is_visible(&entries[0]), range == 1);
+            assert_eq!(gtk::prelude::WidgetExt::is_visible(&entries[1]), range == 2);
+            assert_eq!(gtk::prelude::WidgetExt::is_visible(&entries[2]), range == 2);
+            if range == 2 {
                 entries[1].set_text("100");
                 entries[2].set_text("100");
-            } else {
-                mode.set_selected(1);
-                entries[0].set_text("9001");
             }
             button(&window, "Prepare redacted/original preview").emit_clicked();
             let save = button(&window, "Save reviewed export");
@@ -1578,6 +1621,11 @@ mod tests {
             );
             assert_eq!(json["export_metadata"]["omitted_records"], 1);
             assert_eq!(json["records"].as_array().unwrap().len(), 1);
+            assert_eq!(json["records"][0]["id"], 9001);
+            if range == 4 {
+                assert_eq!(json["export_metadata"]["selection"]["kind"], "failed");
+                assert!(!saved.contains("SECOND_RECORD_MARKER"));
+            }
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
                 std::fs::metadata(created[0]).unwrap().permissions().mode() & 0o777,

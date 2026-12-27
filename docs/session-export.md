@@ -10,6 +10,13 @@ dialog opens; changing the terminal selection or switching panes cannot change
 them. It never falls back to all records. A missing or duplicate ID stops the
 entire export so a partly retained selection cannot become a misleading file.
 
+Choose **Failed commands** for a troubleshooting report covering the whole pane.
+This range uses the terminal's Failed filter. It keeps each retained failure in
+session order, even if a later retry succeeded. Background output, interruptions,
+suspended jobs and unknown outcomes are skipped. If there are no failures,
+choose another range to continue. The JSON and Markdown metadata record the
+selection as `{"kind":"failed"}` and count all omitted records.
+
 You can also choose all completed records, comma-separated block IDs, or an
 inclusive range of authoritative command-start timestamps in Unix milliseconds. Unknown times
 are omitted from time-range selections. The snapshot is taken when **Prepare**

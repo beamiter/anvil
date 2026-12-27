@@ -4,6 +4,8 @@
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum ExportSelection {
     All,
+    /// The same foreground failures as the terminal’s Failed filter.
+    Failed,
     Ids {
         ids: Vec<u64>,
     },
@@ -35,16 +37,12 @@ impl ExportSelection {
             _ => Ok(()),
         }
     }
-    pub(crate) fn includes(&self, id: u64, start: Option<u64>) -> bool {
-        match self {
-            Self::All => true,
-            Self::Ids { ids } => ids.contains(&id),
-            Self::TimeRange { start_ms, end_ms } => {
-                start.is_some_and(|t| (*start_ms..=*end_ms).contains(&t))
-            }
-        }
-    }
 }
+
+pub(super) fn in_time_range(start_ms: u64, end_ms: u64, start: Option<u64>) -> bool {
+    start.is_some_and(|time| (start_ms..=end_ms).contains(&time))
+}
+
 #[derive(Clone, Copy, Debug, serde::Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ExportPrivacy {
@@ -165,12 +163,8 @@ mod tests {
     }
     #[test]
     fn range_is_inclusive_and_unknown_is_omitted() {
-        let s = ExportSelection::TimeRange {
-            start_ms: 10,
-            end_ms: 20,
-        };
-        assert!(s.includes(1, Some(10)) && s.includes(1, Some(20)));
-        assert!(!s.includes(1, None) && !s.includes(1, Some(21)));
+        assert!(in_time_range(10, 20, Some(10)) && in_time_range(10, 20, Some(20)));
+        assert!(!in_time_range(10, 20, None) && !in_time_range(10, 20, Some(21)));
         assert!(ExportSelection::TimeRange {
             start_ms: 2,
             end_ms: 1
