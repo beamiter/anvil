@@ -797,22 +797,33 @@ impl PreviewPanel {
 
         let find_query = gtk4::Entry::builder()
             .placeholder_text("Find in file…")
-            .tooltip_text("Search literal text (Enter: next, Shift+Enter: prev, Esc: close)")
+            .tooltip_text("Search literal text. Enter / Shift+Enter for next / previous, Ctrl+Home / End for first / last indexed match, Esc to close.")
             .width_chars(1)
             .truncate_multiline(false)
             // Keep one extra character to reject an overlong pasted prefix.
             .max_length(MAX_FIND_CHARS + 1)
             .hexpand(true)
             .build();
+        find_query.update_property(&[gtk4::accessible::Property::KeyShortcuts(
+            "F3 Shift+F3 Control+Home Control+End",
+        )]);
         let find_previous = gtk4::Button::with_label("Prev");
         find_previous.set_tooltip_text(Some("Previous match (Shift+F3)"));
         let find_next = gtk4::Button::with_label("Next");
         find_next.set_tooltip_text(Some("Next match (F3)"));
         let match_case = gtk4::CheckButton::with_label("Aa");
-        match_case.set_tooltip_text(Some("Match case"));
+        match_case.set_tooltip_text(Some("Match case (Alt+A in Find)"));
+        match_case.update_property(&[
+            gtk4::accessible::Property::Label("Match case"),
+            gtk4::accessible::Property::KeyShortcuts("Alt+A"),
+        ]);
         match_case.set_active(true);
         let whole_word = gtk4::CheckButton::with_label("W");
-        whole_word.set_tooltip_text(Some("Match whole word"));
+        whole_word.set_tooltip_text(Some("Match whole word (Alt+W in Find)"));
+        whole_word.update_property(&[
+            gtk4::accessible::Property::Label("Match whole word"),
+            gtk4::accessible::Property::KeyShortcuts("Alt+W"),
+        ]);
         let search_row = gtk4::FlowBox::builder()
             .min_children_per_line(1)
             .max_children_per_line(5)
@@ -1135,6 +1146,14 @@ impl PreviewPanel {
             let mods = state & gtk4::accelerator_get_default_mod_mask();
             let shift_only = mods == ModifierType::SHIFT_MASK;
             let plain_or_shift = mods.is_empty() || shift_only;
+            let editing_find = || {
+                panel.find_tools.is_visible()
+                    && panel
+                        .find_query
+                        .delegate()
+                        .and_downcast::<gtk4::Text>()
+                        .is_some_and(|text| text.is_focus())
+            };
             match key {
                 Key::f | Key::F | Key::g | Key::G
                     if mods == ModifierType::CONTROL_MASK
@@ -1168,14 +1187,26 @@ impl PreviewPanel {
                 Key::F3 if plain_or_shift && panel.find_tools.is_visible() => {
                     panel.find_step(shift_only)
                 }
-                Key::Return | Key::KP_Enter | Key::ISO_Enter
-                    if shift_only
-                        && panel
-                            .find_query
-                            .delegate()
-                            .and_downcast::<gtk4::Text>()
-                            .is_some_and(|text| text.is_focus()) =>
+                Key::a | Key::A | Key::w | Key::W
+                    if mods == ModifierType::ALT_MASK && editing_find() =>
                 {
+                    let option = if matches!(key, Key::a | Key::A) {
+                        &panel.match_case
+                    } else {
+                        &panel.whole_word
+                    };
+                    option.set_active(!option.is_active());
+                }
+                Key::Home | Key::KP_Home | Key::End | Key::KP_End
+                    if mods == ModifierType::CONTROL_MASK && editing_find() =>
+                {
+                    let last = matches!(key, Key::End | Key::KP_End);
+                    let hit = panel.matches.borrow_mut().edge(last);
+                    if let Some(hit) = hit {
+                        panel.reveal_match(hit);
+                    }
+                }
+                Key::Return | Key::KP_Enter | Key::ISO_Enter if shift_only && editing_find() => {
                     panel.find_step(true);
                 }
                 Key::Escape if mods.is_empty() => {
@@ -1275,6 +1306,9 @@ impl PreviewPanel {
                     panel
                         .find_tools
                         .set_visible(has_source && panel.find.is_active());
+                    if panel.find_tools.is_visible() {
+                        panel.update_match_tags();
+                    }
                     panel.wrap_toggle.set_visible(has_source);
                 }
                 panel.update_line_actions();
@@ -1448,20 +1482,15 @@ impl PreviewPanel {
                 panel.update_matches();
             }
         });
-        let weak = Rc::downgrade(&panel);
-        panel.match_case.connect_toggled(move |_| {
-            if let Some(panel) = weak.upgrade() {
-                panel.matches.borrow_mut().clear_active();
-                panel.update_matches();
-            }
-        });
-        let weak = Rc::downgrade(&panel);
-        panel.whole_word.connect_toggled(move |_| {
-            if let Some(panel) = weak.upgrade() {
-                panel.matches.borrow_mut().clear_active();
-                panel.update_matches();
-            }
-        });
+        for option in [&panel.match_case, &panel.whole_word] {
+            let weak = Rc::downgrade(&panel);
+            option.connect_toggled(move |_| {
+                if let Some(panel) = weak.upgrade() {
+                    // Keep the active occurrence if it survives the filter.
+                    panel.update_matches();
+                }
+            });
+        }
         let weak = Rc::downgrade(&panel);
         panel.find_query.connect_activate(move |_| {
             if let Some(panel) = weak.upgrade() {
@@ -1882,7 +1911,12 @@ impl PreviewPanel {
     fn update_matches(&self) {
         let query = self.find_query.text();
         let mut matches = self.matches.borrow_mut();
-        if query.is_empty() || invalid_find_query(&query) || !self.source_tools.is_visible() {
+        // A Markdown reload can replace the source while Rendered is open.
+        // Keep the index current even while its highlights are hidden.
+        if query.is_empty()
+            || invalid_find_query(&query)
+            || self.cached_source.borrow().display.is_empty()
+        {
             matches.update_with_options("", "", true, false);
         } else {
             let source = self.cached_source.borrow();
@@ -1913,8 +1947,15 @@ impl PreviewPanel {
         buffer.remove_tag(&self.match_tag, &start, &end);
         if self.find_tools.is_visible() {
             let matches = self.matches.borrow();
-            for hit in matches.hits(None) {
-                self.tag_occurrence(&buffer, &self.match_tag, *hit);
+            // Adjacent highlights share one GTK tag range. Keep the original
+            // hits separate for stepping and the active highlight.
+            for run in matches
+                .hits(None)
+                .chunk_by(|a, b| a.line == b.line && a.end == b.start)
+            {
+                let mut span = run[0];
+                span.end = run[run.len() - 1].end;
+                self.tag_occurrence(&buffer, &self.match_tag, span);
             }
         }
         self.update_active_match();
@@ -1945,10 +1986,27 @@ impl PreviewPanel {
         if !self.active.get() || !self.find_tools.is_visible() || self.find_input.resume_preedit() {
             return;
         }
-        let hit = self
-            .matches
-            .borrow_mut()
-            .step(self.selected_line(), previous);
+        let mut matches = self.matches.borrow_mut();
+        let origin = if matches.active().is_none() && !matches.is_empty() {
+            self.seek.get().map(|(line, column)| {
+                let byte = match column {
+                    Column::Source(n) => self
+                        .cached_source
+                        .borrow()
+                        .column_bytes(line, n)
+                        .ok()
+                        // An escaped scalar spans multiple displayed characters.
+                        // Include hits anywhere in the starting source column.
+                        .map(|r| if previous { r.end - 1 } else { r.start }),
+                    _ => None,
+                };
+                (line, byte.unwrap_or(if previous { usize::MAX } else { 0 }))
+            })
+        } else {
+            None
+        };
+        let hit = matches.step(origin, previous);
+        drop(matches);
         if let Some(hit) = hit {
             self.reveal_match(hit);
         }
@@ -2312,8 +2370,6 @@ impl PreviewPanel {
         {
             return;
         }
-        self.matches.borrow_mut().clear_active();
-        self.update_active_match();
         match parse_jump(&self.line.text()) {
             Some((line, column)) => self.jump_to(line, column, true),
             None => self.reject_jump("Enter a positive line or line:column, for example 42:8."),
@@ -2334,9 +2390,17 @@ impl PreviewPanel {
     }
 
     fn reject_jump(&self, message: &str) {
+        self.clear_active_match();
         self.clear_highlight();
         self.update_line_actions();
         self.show_status(message);
+    }
+
+    fn clear_active_match(&self) {
+        if self.matches.borrow().active().is_some() {
+            self.matches.borrow_mut().clear_active();
+            self.update_active_match();
+        }
     }
 
     fn jump_to(&self, line: usize, column: Column, reveal: bool) {
@@ -2376,6 +2440,11 @@ impl PreviewPanel {
         } else {
             (line.to_string(), None)
         };
+        // Explicit jumps, outline entries and line clicks establish a new
+        // Find origin instead of continuing from an unrelated old match.
+        if column != Column::FindMatch {
+            self.clear_active_match();
+        }
         self.clear_highlight();
         if let Some(start) = buffer.iter_at_line((line - 1) as i32) {
             let mut end = start;
@@ -2839,6 +2908,34 @@ mod tests {
         assert_eq!(panel.selected_line(), Some(1397));
         assert!(panel.selected_location().unwrap().ends_with(":1397:8"));
         assert!(at(1397, 7).has_tag(&panel.active_match_tag));
+        let alt = ModifierType::ALT_MASK;
+        assert!(!press(Key::w, ctrl));
+        assert!(!press(Key::Home, plain));
+        assert!(!press(Key::End, ctrl | ModifierType::SHIFT_MASK));
+        assert!(press(Key::a, alt));
+        assert_eq!(panel.find_count.text(), "Match 2 of 2");
+        assert!(press(Key::w, alt));
+        assert_eq!(panel.find_count.text(), "Match 2 of 3");
+        assert!(press(Key::End, ctrl));
+        assert!(panel.selected_location().unwrap().ends_with(":1397:16"));
+        assert!(press(Key::w, alt));
+        assert_eq!(panel.find_count.text(), "2 matches");
+        assert!(panel.selected_location().unwrap().ends_with(":1397"));
+        assert!(press(Key::a, alt));
+        assert!(press(Key::Home, ctrl));
+        assert_eq!(panel.find_count.text(), "Match 1 of 3");
+        assert!(press(Key::g, ctrl));
+        assert!(!press(Key::w, alt));
+        assert!(!press(Key::End, ctrl));
+        panel.line.set_text("1397:7");
+        panel.line.emit_activate();
+        assert!(press(Key::F3, plain));
+        assert!(panel.selected_location().unwrap().ends_with(":1397:8"));
+        panel.jump_to(1397, Column::LineOnly, false);
+        assert_eq!(panel.find_count.text(), "3 matches");
+        assert!(press(Key::F3, ModifierType::SHIFT_MASK));
+        assert!(panel.selected_location().unwrap().ends_with(":1397:12"));
+        assert!(press(Key::F3, ModifierType::SHIFT_MASK));
         assert!(press(Key::F3, plain));
         assert_eq!(panel.find_count.text(), "Match 3 of 3");
         assert!(panel.selected_location().unwrap().ends_with(":1397:12"));
@@ -2860,6 +2957,14 @@ mod tests {
         assert!(!at(1397, 3).has_tag(&panel.active_match_tag));
 
         panel.whole_word.set_active(false);
+        // The second displayed escape on this line represents one source
+        // character. Searching backwards from it must include its interior.
+        panel.find_query.set_text("202");
+        panel.jump_to(1399, Column::Source(11), false);
+        assert!(press(Key::F3, ModifierType::SHIFT_MASK));
+        assert!(panel.selected_location().unwrap().ends_with(":1399:11"));
+        assert!(press(Key::F3, ModifierType::SHIFT_MASK));
+        assert!(panel.selected_location().unwrap().ends_with(":1399:9"));
         find(at(1396, 0), at(1396, 256));
         assert_eq!(panel.find_query.text(), "é".repeat(256));
         assert_eq!(panel.find_count.text(), "Match 1 of 1");
@@ -3068,6 +3173,10 @@ mod tests {
         other.destroy();
         for (key, mods) in [
             (Key::F3, plain),
+            (Key::Home, ctrl),
+            (Key::End, ctrl),
+            (Key::a, alt),
+            (Key::w, alt),
             (Key::F3, shift),
             (Key::f, ctrl),
             (Key::c, alt),
@@ -3299,14 +3408,27 @@ mod tests {
 
         let unsafe_name = fixture.join("unsafe\nname.md");
         std::fs::write(&unsafe_name, "# Example").unwrap();
-        let markdown = state.present_source(&stack, ReadTarget::exact(unsafe_name), None);
+        let markdown = state.present_source(&stack, ReadTarget::exact(unsafe_name.clone()), None);
         wait("Markdown source", &|| markdown.loaded.get());
         markdown.jump_to(1, Column::LineOnly, false);
         assert!(!markdown.filename.text().contains('\n'));
         check_copy(&markdown.copy_line, Some("# Example"));
         check_copy(&markdown.copy_location, None);
+        markdown.find.set_active(true);
+        markdown.find_query.set_text("Example");
         markdown.markdown_toggle.set_active(true);
         assert!(!markdown.copy_location.is_visible() && !markdown.copy_line.is_visible());
+        std::fs::write(&unsafe_name, "# Title\nExampleExample").unwrap();
+        markdown.reload.emit_clicked();
+        wait("rendered reload", &|| !markdown.loading.get());
+        markdown.markdown_toggle.set_active(false);
+        assert_eq!(markdown.find_count.text(), "2 matches");
+        markdown.find_step(false);
+        let second = markdown.text.buffer().iter_at_line_index(1, 7).unwrap();
+        assert!(second.has_tag(&markdown.match_tag));
+        assert!(!second.has_tag(&markdown.active_match_tag));
+        markdown.find_step(false);
+        assert!(second.has_tag(&markdown.active_match_tag));
 
         let prompt =
             state.present_source(&stack, ReadTarget::terminal("source.rs".into(), None), None);

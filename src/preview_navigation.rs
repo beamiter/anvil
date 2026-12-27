@@ -18,16 +18,9 @@ pub(crate) struct SourceMatches {
 }
 
 fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
-
-fn has_word_boundaries(line: &str, start: usize, end: usize) -> bool {
-    let before_ok = line[..start]
-        .chars()
-        .next_back()
-        .is_none_or(|c| !is_word_char(c));
-    let after_ok = line[end..].chars().next().is_none_or(|c| !is_word_char(c));
-    before_ok && after_ok
+    // Include combining marks and connector punctuation, and keep the
+    // non-decimal numbers recognised by cross-block search.
+    regex_syntax::is_word_character(c) || c.is_numeric()
 }
 
 impl SourceMatches {
@@ -47,47 +40,86 @@ impl SourceMatches {
         self.hits.clear();
         self.clear_active();
         self.truncated = false;
-        if query.is_empty() {
+        if query.is_empty() || query.contains(['\r', '\n']) {
             return;
         }
-        let Ok(pattern) = regex::RegexBuilder::new(&regex::escape(query))
-            .case_insensitive(!match_case)
+        // Single-line literals can scan the complete buffer. Avoid compiling
+        // a regex on every keystroke in the default case-sensitive mode.
+        if match_case {
+            let literal = memchr::memmem::Finder::new(query.as_bytes());
+            self.collect(source, query, whole_word, |at| {
+                let start = at + literal.find(&source.as_bytes()[at..])?;
+                Some(start..start + query.len())
+            });
+        } else if let Ok(pattern) = regex::RegexBuilder::new(&regex::escape(query))
+            .case_insensitive(true)
             .build()
-        else {
-            return;
-        };
-        let check_left = whole_word && query.chars().next().is_some_and(is_word_char);
-        let check_right = whole_word && query.chars().next_back().is_some_and(is_word_char);
-        'source: for (row, line) in source.lines().enumerate() {
-            for hit in pattern.find_iter(line) {
-                if whole_word {
-                    let left_ok = !check_left
-                        || line[..hit.start()]
-                            .chars()
-                            .next_back()
-                            .is_none_or(|c| !is_word_char(c));
-                    let right_ok = !check_right
-                        || line[hit.end()..]
-                            .chars()
-                            .next()
-                            .is_none_or(|c| !is_word_char(c));
-                    if !(left_ok && right_ok) {
-                        continue;
-                    }
-                    let _ = has_word_boundaries;
-                }
-                if self.hits.len() == MATCH_LIMIT {
-                    self.truncated = true;
-                    break 'source;
-                }
-                self.hits.push(Occurrence {
-                    line: row + 1,
-                    start: hit.start(),
-                    end: hit.end(),
-                });
-            }
+        {
+            self.collect(source, query, whole_word, |at| {
+                pattern.find_at(source, at).map(|hit| hit.range())
+            });
         }
         self.current = previous.and_then(|hit| self.hits.binary_search(&hit).ok());
+    }
+
+    fn collect(
+        &mut self,
+        source: &str,
+        query: &str,
+        whole_word: bool,
+        find: impl Fn(usize) -> Option<std::ops::Range<usize>>,
+    ) {
+        // A query such as ".rs" only requires a boundary on its word side.
+        let left = whole_word && query.chars().next().is_some_and(is_word_char);
+        let right = whole_word && query.chars().next_back().is_some_and(is_word_char);
+        let retry_inside = whole_word && !query.chars().all(is_word_char);
+        let (mut line, mut line_start, mut scanned) = (1, 0, 0);
+        let mut next = 0;
+        while let Some(hit) = find(next) {
+            next = hit.end;
+            if (left
+                && source[..hit.start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(is_word_char))
+                || (right && source[hit.end..].chars().next().is_some_and(is_word_char))
+            {
+                // The rejected first hit in "xfoo.foo.foo" hides "foo.foo".
+                // Skip overlapping starts that already fail a boundary. This
+                // avoids repeatedly comparing long runs such as "aa.aa.aa".
+                // Simple folding (K vs k) preserves scalar count, not bytes.
+                if retry_inside {
+                    let mut tail = source[hit.end..].chars().peekable();
+                    for (offset, before) in source[hit.clone()].char_indices() {
+                        if tail.next().is_none() {
+                            break;
+                        }
+                        if (left && is_word_char(before))
+                            || (right && tail.peek().is_some_and(|&c| is_word_char(c)))
+                        {
+                            continue;
+                        }
+                        next = hit.start + offset + before.len_utf8();
+                        break;
+                    }
+                }
+                continue;
+            }
+            if self.hits.len() == MATCH_LIMIT {
+                self.truncated = true;
+                break;
+            }
+            for newline in memchr::memchr_iter(b'\n', &source.as_bytes()[scanned..hit.start]) {
+                line += 1;
+                line_start = scanned + newline + 1;
+            }
+            scanned = hit.end;
+            self.hits.push(Occurrence {
+                line,
+                start: hit.start - line_start,
+                end: hit.end - line_start,
+            });
+        }
     }
 
     pub fn hits(&self, line: Option<usize>) -> &[Occurrence] {
@@ -118,7 +150,14 @@ impl SourceMatches {
         self.hits.is_empty()
     }
 
-    pub fn step(&mut self, line: Option<usize>, previous: bool) -> Option<Occurrence> {
+    /// An explicit boundary jump uses no origin and ignores the active hit.
+    pub fn edge(&mut self, last: bool) -> Option<Occurrence> {
+        self.clear_active();
+        self.step(None, last)
+    }
+
+    /// Without an active match, start at the given (line, display byte).
+    pub fn step(&mut self, origin: Option<(usize, usize)>, previous: bool) -> Option<Occurrence> {
         let count = self.hits.len();
         if count == 0 {
             return None;
@@ -126,14 +165,18 @@ impl SourceMatches {
         let index = match (self.current, previous) {
             (Some(index), true) => index.checked_sub(1).unwrap_or(count - 1),
             (Some(index), false) => (index + 1) % count,
-            (None, true) => line
-                .map_or(count, |line| {
-                    self.hits.partition_point(|hit| hit.line <= line)
+            (None, true) => origin
+                .map_or(count, |position| {
+                    self.hits
+                        .partition_point(|hit| (hit.line, hit.start) <= position)
                 })
                 .checked_sub(1)
                 .unwrap_or(count - 1),
             (None, false) => {
-                line.map_or(0, |line| self.hits.partition_point(|hit| hit.line < line)) % count
+                origin.map_or(0, |position| {
+                    self.hits
+                        .partition_point(|hit| (hit.line, hit.start) < position)
+                }) % count
             }
         };
         self.current = Some(index);
@@ -277,7 +320,7 @@ mod tests {
         };
         assert_eq!(matches.hits(Some(1)), &[first, second]);
         assert_eq!(matches.step(None, false), Some(first));
-        assert_eq!(matches.step(Some(1), false), Some(second));
+        assert_eq!(matches.step(Some((1, 0)), false), Some(second));
         assert_eq!(matches.step(None, false), Some(third));
         assert_eq!(matches.step(None, false), Some(first));
         assert_eq!(matches.step(None, true), Some(third));
@@ -285,7 +328,7 @@ mod tests {
         assert_eq!(matches.active(), Some(third));
         assert_eq!(matches.status(), "Match 3 of 3");
         matches.clear_active();
-        assert_eq!(matches.step(Some(1), true), Some(second));
+        assert_eq!(matches.step(Some((1, usize::MAX)), true), Some(second));
         matches.update(source, "σ", false);
         assert_eq!(matches.hits(None).len(), 2);
         assert_eq!(matches.active(), None);
@@ -315,6 +358,71 @@ mod tests {
     }
 
     #[test]
+    fn word_search_retries_overlaps_and_preserves_source_byte_ranges() {
+        let mut matches = SourceMatches::default();
+        for case in [true, false] {
+            let source = "xfoo.foo.foo\r\n\n雪 foo.foo";
+            matches.update_with_options(source, "foo.foo", case, true);
+            assert_eq!(
+                matches.hits(None),
+                &[
+                    Occurrence {
+                        line: 1,
+                        start: 5,
+                        end: 12
+                    },
+                    Occurrence {
+                        line: 3,
+                        start: 4,
+                        end: 11
+                    },
+                ]
+            );
+            matches.update_with_options("e\u{301} e‿x e² e_ e中 e", "e", case, true);
+            assert_eq!(matches.status(), "1 match");
+            matches.update_with_options("a.rs b.rst .rs", ".rs", case, true);
+            assert_eq!(matches.status(), "2 matches");
+            matches.update_with_options("aa.aa.aa.aa.a", "aa.aa.a", case, true);
+            assert_eq!(matches.hits(None)[0].start, 6);
+        }
+        matches.update_with_options("xK.k.K", "k.k", false, true);
+        assert_eq!(
+            matches.hits(None),
+            &[Occurrence {
+                line: 1,
+                start: 5,
+                end: 10
+            }]
+        );
+        matches.update_with_options("旧日本/日本/日本", "日本/日本", true, true);
+        assert_eq!(matches.hits(None)[0].start, "旧日本/".len());
+    }
+
+    #[test]
+    fn navigation_uses_start_columns_and_keeps_surviving_hits_when_filters_change() {
+        let mut matches = SourceMatches::default();
+        let source = "猫 cat CAT cat catalog\ncat";
+        matches.update(source, "cat", false);
+        let hit = matches.step(Some((1, 9)), false).unwrap();
+        assert_eq!(hit.start, 12);
+        matches.update_with_options(source, "cat", true, true);
+        assert_eq!(matches.active(), Some(hit));
+        assert_eq!(matches.status(), "Match 2 of 3");
+        assert_eq!(matches.edge(true).unwrap().line, 2);
+        assert_eq!(matches.edge(false).unwrap().start, 4);
+        matches.clear_active();
+        assert_eq!(matches.step(Some((1, 9)), true).unwrap().start, 4);
+        matches.clear_active();
+        assert_eq!(matches.step(Some((1, 12)), true), Some(hit));
+        matches.clear_active();
+        assert_eq!(matches.step(Some((1, 0)), true).unwrap().line, 2);
+        matches.clear_active();
+        assert_eq!(matches.step(Some((2, 1)), false).unwrap().start, 4);
+        matches.update(source, "", true);
+        assert_eq!(matches.edge(true), None);
+    }
+
+    #[test]
     fn broad_search_reports_the_retained_match_limit() {
         let mut matches = SourceMatches::default();
         matches.update(&"a".repeat(MATCH_LIMIT + 1), "a", true);
@@ -334,6 +442,8 @@ mod tests {
 
     #[test]
     fn image_zoom_steps_and_toggles_cleanly() {
+        assert_eq!(ImageZoom::Fit.scale(), None);
+        assert_eq!(ImageZoom::Percent(150).scale(), Some(1.5));
         assert_eq!(ImageZoom::Fit.zoom_in(), ImageZoom::Percent(100));
         assert_eq!(ImageZoom::Fit.zoom_out(), ImageZoom::Percent(75));
         assert_eq!(ImageZoom::Percent(25).zoom_out(), ImageZoom::Fit);

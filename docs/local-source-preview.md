@@ -40,8 +40,15 @@ sign to the count when more exist. **Prev** and **Next** wrap through the
 matches and scroll the active occurrence into view.
 
 While Find is open, **F3** advances and **Shift+F3** goes back.
-In the search field, **Enter** and **Shift+Enter** do the same. **Esc** closes
-Find first, then the preview. During text composition, the input method handles
+In the search field, **Enter** and **Shift+Enter** do the same. After a
+line click or a **Ctrl+G** jump, stepping starts at that line or column.
+**Ctrl+Home** and **Ctrl+End** in the field jump to the first and last
+indexed matches. **Alt+A** toggles case sensitivity and **Alt+W** toggles
+whole words. A match that still qualifies stays active. Combining marks
+belong to the word, so a whole-word search for `e` skips an `e` with a
+combining accent.
+
+**Esc** closes Find first, then the preview. During text composition, the input method handles
 confirmation and cancellation first. Switching fields or reloading clears
 unfinished input.
 
