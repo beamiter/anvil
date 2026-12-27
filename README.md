@@ -85,6 +85,12 @@ jwm-remote terminal serve --apps anvil --allow-lan
 完整的脱敏报告不超过 64 KiB 时，按 `Alt+C` 或点 **Copy redacted export**
 即可复制 JSON 或 Markdown，无需保存文件。原文模式和截断预览不提供一键复制。
 
+同一个命令在多个项目里运行过时，可用 `@目录：项目名 cargo` 或
+`@cwd:"my project" =cargo test` 查找。目录条件区分大小写，按最近一次保存的
+完整工作目录做子串匹配。目录含空格时请加引号。后面的文字只匹配命令正文，
+以 `=` 开头时查找区分大小写的原文。历史面板（`Ctrl+Shift+H`）里可省略 `@`。
+一次历史查询只能选目录或退出码其中一个条件。
+
 要按退出码排查，打开命令面板并输入 `@退出码：101 cargo`，或用
 `@exit:101 =cargo test` 在命令正文中区分大小写查找原文。历史面板
 （`Ctrl+Shift+H`）里可以省略 `@`。每个退出码为 0–255，使用 1 到 3 位半角数字。
@@ -98,6 +104,15 @@ jwm-remote terminal serve --apps anvil --allow-lan
 要看上次失败的输出，按 `Ctrl+Shift+G`，在 **Exit** 中填入 `101` 后按 `Enter`
 回到搜索框。要导出所有返回 101 的记录，在会话导出中选 **Exit codes** 并输入
 `101`。后台输出和状态未知的命令都不会匹配。
+
+要找出耗时较长的命令，按 `Ctrl+Shift+G` 打开跨块搜索，再按 `Alt+D` 进入
+**Duration**。输入 `2s` 查找至少两秒的命令，`500ms..2s` 匹配半秒到两秒，
+`..1.5s` 匹配不超过一秒半的命令。按 `Enter` 回到搜索框。可同时设置退出码和
+书签等条件。**Slow** 额外要求至少一秒，`Ctrl+Shift+U` 重置全部条件。
+
+会话导出中的 **Command duration** 接受相同写法。两端都包含在范围内，纯数字
+按毫秒计算。也可以写 `500毫秒..2秒` 或 `1分钟..`。仅匹配有可靠计时的前台命令。
+勾选 **Command summary only** 后，导出内容会省略具体耗时和筛选的上下限。
 
 按 `Ctrl+Shift+Space` 打开快速提取，输入 `目录：src 行号：8 列号：2-4`，
 可筛出 `src/lib.rs:8:2` 等带明确行列号的位置。按 `Enter` 复制原文，
@@ -657,13 +672,20 @@ after activation share the exact same options. `All / Cmd / Out` restricts the
 scan to all text, commands, or output, with `Ctrl+O` cycling the scope before
 the 500-hit cap is applied.
 
-**Failed**, **Exit**, **Slow**, **Bookmarked** and **Background** all apply
+**Failed**, **Exit**, **Slow**, **Duration**, **Bookmarked** and **Background** apply
 before that cap. Type a code or a list such as `1,101,126-127` in **Exit**
 and press `Enter` to return to the query. This matches any listed status
 and excludes background output and unknown outcomes. Clear the field to
 match any status. All selected filters must
 match, so clear **Failed** to find successful runs (`0`) or interruptions
 (`130`).
+
+Press `Alt+D` to focus **Duration**. Use `2s` for at least two seconds,
+`500ms..2s` for an inclusive range, or `..1.5s` for a maximum. Press
+`Enter` to return to the query. Bare numbers mean milliseconds. **Slow**
+adds a one-second minimum even when a custom range is set. Duration
+filters skip background output and runs without reliable timing. Clear
+the field and turn off **Slow** to remove both constraints.
 
 An empty text query immediately opens a metadata browser, with optional
 filters and one representative row for each eligible retained block that has
@@ -686,13 +708,13 @@ diagnostic instead of fake-stepping.
 
 Reopening restores the query as entered (up to 8 KiB), matching controls,
 scope and metadata filters. Anvil keeps them in memory for the lifetime of
-this pane. It clears an oversized query on close. An invalid **Exit** value
-stays visible until corrected or cleared.
+this pane. It clears an oversized query on close. Invalid **Exit** and **Duration**
+values stay visible until corrected or cleared.
 
 `Ctrl+U` clears only the query. **Reset** or `Ctrl+Shift+U` restores the
 query, matching controls, scope and all filters to defaults. Changing a
-toggle or scope returns focus to the query. You can edit **Exit** without
-losing focus as results update.
+toggle or scope returns focus to the query. You can edit **Exit** or
+**Duration** without losing focus as results update.
 While open, a 500 ms identity-and-bookmark-revision probe detects completed-block
 additions, same-length retention rotation, and bookmark changes, then refreshes
 through the existing debounce.
@@ -821,7 +843,8 @@ The selected IDs are captured when the dialog opens, so later navigation cannot
 change the target. Missing or duplicate IDs stop the whole export. Choose
 **Failed commands** to include every retained failure in the pane, including
 repeated attempts. Choose **Exit codes** to include each command with any
-listed status, even after a later retry. Choose **Bookmarked blocks**
+listed status, even after a later retry. **Command duration** accepts the
+same runtime bounds as cross-block search. Choose **Bookmarked blocks**
 to include the records starred in this pane when the dialog opened. They
 appear in session order. The menu also offers
 all completed records, explicit IDs and time ranges. Choose **Command summary
@@ -1076,6 +1099,19 @@ case-sensitive sequence in the command itself, use `@!=cargo test`. This
 also finds `cargo test --release`. Each command appears once. A later
 saved success, interruption or suspension clears that failure.
 Live commands without a saved outcome cannot establish a failure.
+
+Use `@cwd:project cargo` to filter by the last saved working directory
+of each command. Anvil looks for a case-sensitive substring of the full
+directory, even if the displayed label is shorter. No path is expanded
+or read. Commands without a saved directory are skipped. With no command
+text, results appear in saved order, newest first.
+
+Quote a directory containing spaces, as in `@cwd:"my project" =cargo test`
+or `@目录：“my project” =cargo test`. The text after the folder searches
+only the command, fuzzily by default or literally with `=`. History also
+accepts `cwd:project` without the `@`. To find a literal `cwd:` in the
+command, use `@=cwd:`. A history query can filter by either directory or
+exit code. It treats a second filter as command text.
 
 Use `@exit:101 cargo` for a fuzzy search among commands whose latest saved
 run reported 101. Use `@exit:101 =cargo test` for case-sensitive text in the

@@ -46,6 +46,29 @@ never duplicate a record. Multiple distinct codes use ascending numeric
 metadata, for example `{"kind":"exit_codes","codes":[1,101,126,127]}`.
 A list resolving to just one code keeps the single-code format.
 
+Choose **Command duration** to collect foreground commands by elapsed time.
+It uses the same inclusive bounds as **Duration** in cross-block search.
+
+| Input | Commands included |
+| --- | --- |
+| `2s` or `2s..` | At least two seconds |
+| `500ms..2s` | From 500 through 2,000 milliseconds |
+| `..1.5s` | At most 1,500 milliseconds |
+| `250..250` | Exactly 250 milliseconds |
+| `1分钟..2分钟` | From one through two minutes |
+
+Each endpoint accepts an unsigned integer in milliseconds or a value with a
+unit. Use `ms`, `s`, `m` or `h`, or `毫秒`, `秒`, `分`, `分钟` or `小时`.
+Seconds, minutes and hours accept up to three decimal places. Units apply
+to each endpoint separately. Use at most 64 characters without spaces.
+Empty input, reversed bounds and ranges with no matches stop preparation.
+
+A measured zero is valid. Background output, missing durations and inferred
+command boundaries are skipped. A full export records the range in milliseconds,
+for example `{"kind":"command_duration","min_ms":2000,"max_ms":null}`.
+A null endpoint is open. **Command summary only** keeps just the selection
+kind and omits both bounds as well as individual runtimes.
+
 You can also choose all completed records, comma-separated block IDs, or an
 inclusive range of authoritative command-start timestamps in Unix milliseconds.
 The ID field accepts up to 25,000 characters. Each timestamp accepts up to 20
