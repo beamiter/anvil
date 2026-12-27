@@ -5,6 +5,21 @@ versioning for tagged releases while it remains experimental.
 
 ## Unreleased
 
+- Local source previews now require **Read local file** before `Ctrl+R`
+  can reload a terminal reference. Search and line navigation leave
+  uncommitted input to the input method, and reload clears stale candidates.
+- Choose **Bookmarked blocks** to export the current pane’s starred records
+  in session order. Overlong block ID lists and timestamps now stop preview
+  preparation so a truncated paste cannot change the exported range.
+- Copy a selected palette history command with `Ctrl+Shift+C` without
+  inserting it into the terminal. The clipboard receives the full command,
+  even if the displayed row is shortened. If the default shortcut is
+  disabled or reassigned, choose **Copy command**.
+- Quick dismissal of the command palette now returns focus to the
+  workspace on libadwaita 1.5, including when the dialog is reused.
+- Filter Quick Select addresses and URLs by host with `host:example.org`,
+  `主机：*.example.org` or `-host:test.example.org`. Combine with `port:443`
+  for endpoints with an explicit port.
 - Type `@!` or `@!cargo` in the palette to find commands whose latest saved
   run failed. Choose **Failed commands** in session export to review repeated
   failures in the current pane.

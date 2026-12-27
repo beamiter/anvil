@@ -35,13 +35,16 @@ restoration as the only copy of work in progress.
 在 **Files** 侧栏点放大镜，输入文件名，或用 `path:src/main.rs`、`路径：资料 夹/说明`
 筛选相对于当前根目录的路径。筛选只检查已加载的项目，未展开的目录需要先展开。
 在本地源码预览中，点击一行或用 **Find** 定位，再点 **Copy location** 即可复制
-绝对路径和行号，例如 `/work/app/src/main.rs:42`。
+绝对路径和行号，例如 `/work/app/src/main.rs:42`。从终端打开本地文件引用时，
+先核对路径并点 **Read local file**，之后可用 `Ctrl+R` 重新加载。
 
 按 `Ctrl+Shift+P` 打开命令面板，输入 `@git` 模糊查找历史。记得原文时可输入
 `@=git status`，这会按时间从新到旧列出包含这段文字的命令，例如
 `git status --short`。查找区分大小写，只匹配命令正文。按 `Enter` 将整条命令
 填入当前终端，确认后再按一次执行。命令超出显示上限且命中位置靠后时，结果会
-同时显示命令开头和匹配片段，省略处用 `…` 标出。
+同时显示命令开头和匹配片段，省略处用 `…` 标出。选中历史结果后，按
+`Ctrl+Shift+C` 可将完整命令复制到系统剪贴板，面板保持打开，终端输入不变。
+复制前请留意命令中的敏感信息。如果已改绑或停用默认复制键，可点击 **Copy command**。
 
 输入 `@!` 查看最近一次已保存结果为失败的命令，用 `@!cargo` 进一步筛选。
 同一命令只显示一次。要查看当前窗格保留的每次失败记录，在会话导出窗口中选择
@@ -56,9 +59,15 @@ restoration as the only copy of work in progress.
 
 要从日志中提取服务地址，可输入 `端口：443、3000-3100 -端口：3001`。只匹配地址和
 网址中明确写出的端口，跳过文件行号和未写明端口的网址。
+用 `主机：*.example.org 端口：443 -主机：test.example.org` 筛选子域名并排除测试主机。
+要匹配根域名本身，用 `host:example.org`。主机筛选只检查已识别为地址或网络
+网址的结果，不会把 `example.org:443` 这样的文件名和行号组合当作服务地址。
 
 按 `Ctrl+Shift+G` 跨块搜索。在搜索框里用 `F3` 和 `Shift+F3` 循环选择下一条
-或上一条结果，按 `Enter` 再跳转。
+或上一条结果，按 `Enter` 再跳转。要汇总分散的记录，可在搜索结果中点星标或按
+`Ctrl+Shift+B`。打开 JSON 或 Markdown 会话导出，选择 **Bookmarked blocks**，
+按执行顺序导出当前窗格的书签。书签范围在打开导出窗口时确定，之后修改书签
+需要重新打开窗口。
 
 在 **Compare command output** 窗口中，用 `F3` 或 `Shift+F3` 在改动段之间循环跳转。
 标题栏显示当前位置，点击复制按钮仍会复制整份可见比较报告。
@@ -674,8 +683,9 @@ Session export starts with the current visual selection when one exists.
 The selected IDs are captured when the dialog opens, so later navigation cannot
 change the target. Missing or duplicate IDs stop the whole export. Choose
 **Failed commands** to include every retained failure in the pane, including
-repeated attempts. The menu also offers all completed records, explicit IDs
-and time ranges. Review the preview before saving. See
+repeated attempts. Choose **Bookmarked blocks** for just the records starred
+in this pane when the dialog opened, in session order. The menu also offers
+all completed records, explicit IDs and time ranges. Review the preview before saving. See
 [Reviewed session export](docs/session-export.md) for preview and saved formats.
 
 The supported Kitty subset is direct, static `a=T` display (`i`, `c/r/C`,
@@ -890,6 +900,10 @@ the result shows the start of the command and the matching passage,
 with an ellipsis marking omitted text.
 Press `Enter` on a history result to insert the full command for editing.
 Press `Enter` again in the terminal to run it.
+To copy the selected history command without inserting it or closing the
+palette, press `Ctrl+Shift+C`. This places the entire command, including
+any secrets or text omitted from the row, on the system clipboard. If you
+reassign or disable the default copy shortcut, use **Copy command**.
 
 Type `@!` to list commands whose latest saved run failed, newest first.
 Use `@!cargo` for fuzzy matching within those results. Each command appears
@@ -915,6 +929,14 @@ Use `port:443,3000-3100 -port:3001` or `端口：443、3000-3100 -端口：3001`
 to filter addresses and URLs by explicit port. This matches `[::1]:3000`
 and `https://example.org:443` but skips `src/app.rs:443` and URLs without an
 explicit port. Use numbers from 1 through 65535.
+
+Use `host:example.org` for an exact host or `主机：*.example.org` to match
+subdomains at any depth. The wildcard excludes the bare domain. Combine
+`host:*.example.org port:443 -host:test.example.org` to skip a test host.
+Matching uses the host in a network URL or address, ignoring case. It
+performs no DNS lookups. For IPv6, try `host:[::1]`. A bare
+`example.org:443` can also be a filename and line number, so only a
+recognized network item such as `https://example.org:443` matches this filter.
 
 Use `source:grid` or `来源：屏幕` for the displayed grid and `source:history`
 or `来源：历史` for items from completed command output. If a value occurs
