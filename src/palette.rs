@@ -1,6 +1,7 @@
 //! Command palette: fuzzy-ranked search over multiple sources (actions, shell
 //! history), with prefix-driven filters (`>` commands, `@` history, `@=` literal
-//! history, `@!` failed history, `@!=` literal failed history, `@exit:101` exit code).
+//! history, `@!` failed history, `@!=` literal failed history, `@exit:101` exit code,
+//! `@cwd:project` saved working directory).
 //!
 //! The UI lives in the `dialogs::command_palette` Relm4 component — this
 //! module is the pure data + ranking layer so it can be tested independently
@@ -41,9 +42,17 @@ pub(crate) enum PaletteMode {
     /// Case-sensitive command text restricted to those same saved failures.
     LiteralFailedHistory,
     /// Reported statuses of the latest saved run, including interruptions.
-    ExitHistory { codes: ExitCodes, literal: bool },
+    ExitHistory {
+        codes: ExitCodes,
+        literal: bool,
+    },
     /// Never reinterpret an incomplete or invalid code as a broader search.
     InvalidExitHistory,
+    /// Case-sensitive substring of the latest saved working directory.
+    CwdHistory {
+        literal: bool,
+    },
+    InvalidCwdHistory,
     /// `?` prefix: AI natural-language → shell command. The remaining text
     /// becomes the user prompt; gather returns a single "Ask AI" entry.
     Ai,
@@ -55,14 +64,20 @@ impl PaletteMode {
     fn saved_only(self) -> bool {
         matches!(
             self,
-            Self::FailedHistory | Self::LiteralFailedHistory | Self::ExitHistory { .. }
+            Self::FailedHistory
+                | Self::LiteralFailedHistory
+                | Self::ExitHistory { .. }
+                | Self::CwdHistory { .. }
         )
     }
 
     pub(crate) fn history_only(self) -> bool {
         matches!(
             self,
-            Self::History | Self::LiteralHistory | Self::InvalidExitHistory
+            Self::History
+                | Self::LiteralHistory
+                | Self::InvalidExitHistory
+                | Self::InvalidCwdHistory
         ) || self.saved_only()
     }
 }
@@ -73,29 +88,33 @@ impl PaletteMode {
 pub(crate) struct Query {
     pub mode: PaletteMode,
     pub text: String,
+    cwd: Option<String>,
 }
 
 impl Query {
+    fn new(mode: PaletteMode, text: &str) -> Self {
+        Self {
+            mode,
+            text: text.trim_start().to_string(),
+            cwd: None,
+        }
+    }
+
     /// `>foo` forces command-only, `@foo` searches history fuzzily,
     /// `@=foo` searches commands in history literally, `@!foo` filters
     /// failed commands with the usual fuzzy matcher, `@!=foo` searches
     /// failed commands literally. `@exit:101 cargo` narrows history by exit
-    /// code, with `=cargo` for a literal phrase. `?foo` forces
+    /// code and `@cwd:"my project" cargo` by directory, with `=cargo` for
+    /// literal command text. `?foo` forces
     /// AI natural-language → command, `:foo` forces workflows-only. Otherwise
     /// the query inherits `default_mode`.
     pub fn parse(raw: &str, default_mode: PaletteMode) -> Self {
         let trimmed = raw.trim_start();
         if let Some(rest) = trimmed.strip_prefix('>') {
-            return Query {
-                mode: PaletteMode::Commands,
-                text: rest.trim_start().to_string(),
-            };
+            return Self::new(PaletteMode::Commands, rest);
         }
         if let Some(rest) = trimmed.strip_prefix("@=") {
-            return Query {
-                mode: PaletteMode::LiteralHistory,
-                text: rest.trim_start().to_string(),
-            };
+            return Self::new(PaletteMode::LiteralHistory, rest);
         }
         if let Some(rest) = trimmed.strip_prefix("@!") {
             // Only an adjacent '=' changes modes. '@! =foo' remains a fuzzy
@@ -104,65 +123,95 @@ impl Query {
                 Some(text) => (PaletteMode::LiteralFailedHistory, text),
                 None => (PaletteMode::FailedHistory, rest),
             };
-            return Query {
-                mode,
-                text: rest.trim_start().to_string(),
-            };
+            return Self::new(mode, rest);
         }
         if let Some(rest) = trimmed.strip_prefix('@') {
             let rest = rest.trim_start();
-            return Self::exit_filter(rest).unwrap_or_else(|| Query {
-                mode: PaletteMode::History,
-                text: rest.to_string(),
-            });
+            return Self::saved_filter(rest)
+                .unwrap_or_else(|| Self::new(PaletteMode::History, rest));
         }
         if default_mode == PaletteMode::History {
-            if let Some(query) = Self::exit_filter(trimmed) {
+            if let Some(query) = Self::saved_filter(trimmed) {
                 return query;
             }
         }
         if let Some(rest) = trimmed.strip_prefix('?') {
-            return Query {
-                mode: PaletteMode::Ai,
-                text: rest.trim_start().to_string(),
-            };
+            return Self::new(PaletteMode::Ai, rest);
         }
         if let Some(rest) = trimmed.strip_prefix(':') {
-            return Query {
-                mode: PaletteMode::Workflows,
-                text: rest.trim_start().to_string(),
-            };
+            return Self::new(PaletteMode::Workflows, rest);
         }
-        Query {
-            mode: default_mode,
-            text: trimmed.to_string(),
-        }
+        Self::new(default_mode, trimmed)
     }
 
     // Require a complete first token. For example, @exit:1010 or
     // @exit:101cargo must not select a command that exited with 101.
-    fn exit_filter(raw: &str) -> Option<Self> {
+    fn saved_filter(raw: &str) -> Option<Self> {
         let (key, rest) = raw.split_once([':', '：'])?;
-        if !key.eq_ignore_ascii_case("exit") && key != "退出码" {
+        let by_cwd = key.eq_ignore_ascii_case("cwd") || key == "目录";
+        let (value, text) = if by_cwd {
+            let Some(parts) = directory_value(rest) else {
+                return Some(Self::new(PaletteMode::InvalidCwdHistory, ""));
+            };
+            parts
+        } else if key.eq_ignore_ascii_case("exit") || key == "退出码" {
+            rest.split_once(char::is_whitespace).unwrap_or((rest, ""))
+        } else {
             return None;
-        }
-        let (value, text) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-        let Some(codes) = ExitCodes::parse(value) else {
-            return Some(Self {
-                mode: PaletteMode::InvalidExitHistory,
-                text: String::new(),
-            });
         };
         let text = text.trim_start();
-        let literal = text.strip_prefix('=');
+        let (literal, text) = match text.strip_prefix('=') {
+            Some(command) => (true, command.trim_start()),
+            None => (false, text),
+        };
+        let mode = if by_cwd {
+            PaletteMode::CwdHistory { literal }
+        } else if let Some(codes) = ExitCodes::parse(value) {
+            PaletteMode::ExitHistory { codes, literal }
+        } else {
+            return Some(Self::new(PaletteMode::InvalidExitHistory, ""));
+        };
         Some(Self {
-            mode: PaletteMode::ExitHistory {
-                codes,
-                literal: literal.is_some(),
-            },
-            text: literal.map(str::trim_start).unwrap_or(text).to_string(),
+            mode,
+            text: text.to_owned(),
+            cwd: by_cwd.then(|| value.to_owned()),
         })
     }
+}
+
+// Quotes delimit the entire value. No shell expansion or backslash escapes.
+// Require a separator before command text so an unfinished paste never
+// silently broadens a directory search to the part before a quote.
+fn directory_value(raw: &str) -> Option<(&str, &str)> {
+    const QUOTES: [(char, char); 6] = [
+        ('"', '"'),
+        ('\'', '\''),
+        ('“', '”'),
+        ('‘', '’'),
+        ('「', '」'),
+        ('『', '』'),
+    ];
+    let (value, rest) = if let Some((tail, close)) = QUOTES
+        .into_iter()
+        .find_map(|(open, close)| raw.strip_prefix(open).map(|tail| (tail, close)))
+    {
+        let (value, rest) = tail.split_once(close)?;
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        (value, rest)
+    } else {
+        let (value, rest) = raw.split_once(char::is_whitespace).unwrap_or((raw, ""));
+        if QUOTES
+            .iter()
+            .any(|&(open, close)| value.contains([open, close]))
+        {
+            return None;
+        }
+        (value, rest)
+    };
+    crate::review_input::validate(value).ok()?;
+    Some((value, rest))
 }
 
 /// What happens when the user activates an entry.
@@ -337,6 +386,9 @@ struct SavedRun {
     rank: usize,
     exit_code: i32,
     failed: bool,
+    // Keep the original metadata from the bounded history tail. The row
+    // label can be shortened to ~, sanitized, clipped or include an exit badge.
+    cwd: Option<String>,
     sublabel: String,
 }
 
@@ -364,24 +416,30 @@ impl HistoryItem {
     fn from_record((rank, record): (usize, command_history::CommandHistoryRecord)) -> Option<Self> {
         let mut item = Self::new(&record.command)?;
         item.live = false;
-        item.attach_saved(rank, &record);
+        item.attach_saved(rank, record);
         Some(item)
     }
 
-    fn attach_saved(&mut self, rank: usize, record: &command_history::CommandHistoryRecord) {
+    fn attach_saved(&mut self, rank: usize, record: command_history::CommandHistoryRecord) {
         self.saved = Some(SavedRun {
             rank,
             exit_code: record.exit_code,
             failed: crate::block_view::block_is_failure(&record.command, Some(record.exit_code)),
-            sublabel: history_sublabel(record),
+            sublabel: history_sublabel(&record),
+            cwd: record.cwd,
         });
     }
 
-    fn saved_rank(&self, mode: PaletteMode) -> Option<usize> {
+    fn saved_rank(
+        &self,
+        mode: PaletteMode,
+        cwd: Option<&memchr::memmem::Finder<'_>>,
+    ) -> Option<usize> {
         let saved = self.saved.as_ref()?;
         match mode {
             PaletteMode::FailedHistory | PaletteMode::LiteralFailedHistory => saved.failed,
             PaletteMode::ExitHistory { codes, .. } => codes.contains(saved.exit_code),
+            PaletteMode::CwdHistory { .. } => cwd?.find(saved.cwd.as_deref()?.as_bytes()).is_some(),
             _ => false,
         }
         .then_some(saved.rank)
@@ -445,7 +503,7 @@ pub(crate) fn load_history_snapshot(
             return Vec::new();
         }
         if let Some(&index) = live.get(record.command.as_str()) {
-            items[index].attach_saved(rank, &record);
+            items[index].attach_saved(rank, record);
         } else if items.len() < HISTORY_SNAPSHOT_LIMIT {
             if let Some(item) = HistoryItem::from_record((rank, record)) {
                 items.push(item);
@@ -551,15 +609,25 @@ pub(crate) fn gather(
     workflows: &[Workflow],
     limit: usize,
 ) -> Vec<Entry> {
-    if limit == 0 || query.mode == PaletteMode::InvalidExitHistory {
+    if limit == 0
+        || matches!(
+            query.mode,
+            PaletteMode::InvalidExitHistory | PaletteMode::InvalidCwdHistory
+        )
+    {
         return Vec::new();
     }
+    let cwd = query
+        .cwd
+        .as_deref()
+        .map(|value| memchr::memmem::Finder::new(value.as_bytes()));
     let saved_only = query.mode.saved_only();
     if matches!(
         query.mode,
         PaletteMode::LiteralHistory
             | PaletteMode::LiteralFailedHistory
             | PaletteMode::ExitHistory { literal: true, .. }
+            | PaletteMode::CwdHistory { literal: true }
     ) {
         if query.text.is_empty() {
             return Vec::new();
@@ -584,7 +652,7 @@ pub(crate) fn gather(
             // in saved history. Restore saved order before applying the limit.
             let mut saved = history
                 .iter()
-                .filter_map(|item| Some((item.saved_rank(query.mode)?, item)))
+                .filter_map(|item| Some((item.saved_rank(query.mode, cwd.as_ref())?, item)))
                 .collect::<Vec<_>>();
             saved.sort_unstable_by_key(|&(rank, _)| rank);
             return saved
@@ -743,7 +811,7 @@ pub(crate) fn gather(
         let mut hits = Vec::new();
         for (index, item) in history.iter().enumerate() {
             let recency = if saved_only {
-                let Some(rank) = item.saved_rank(query.mode) else {
+                let Some(rank) = item.saved_rank(query.mode, cwd.as_ref()) else {
                     continue;
                 };
                 (HISTORY_SNAPSHOT_LIMIT - rank) as i64
@@ -756,7 +824,9 @@ pub(crate) fn gather(
                 &matcher,
                 &query.text,
                 &item.command,
-                [item.sublabel(query.mode)],
+                // A directory filter already matched the folder. The
+                // remaining command query must not hit it a second time.
+                cwd.is_none().then(|| item.sublabel(query.mode)),
             ) else {
                 continue;
             };
@@ -1243,13 +1313,128 @@ mod tests {
     }
 
     #[test]
+    fn directory_history_requires_one_complete_value_and_preserves_literal_text() {
+        for raw in [
+            "@cwd:\"my project\" =cargo test ",
+            "@CWD：'my project'　= cargo test ",
+            "@目录：“my project” =cargo test ",
+            "@目录:‘my project’ =cargo test ",
+            "@cwd:「my project」 =cargo test ",
+            "@cwd:『my project』 =cargo test ",
+        ] {
+            let query = Query::parse(raw, PaletteMode::Workflows);
+            assert_eq!(query.mode, PaletteMode::CwdHistory { literal: true });
+            assert_eq!(query.cwd.as_deref(), Some("my project"));
+            assert_eq!(query.text, "cargo test ");
+        }
+        let plain = Query::parse("目录：项目 cargo", PaletteMode::History);
+        assert_eq!(plain.mode, PaletteMode::CwdHistory { literal: false });
+        assert_eq!(plain.cwd.as_deref(), Some("项目"));
+        assert_eq!(plain.text, "cargo");
+        assert_eq!(
+            Query::parse("cwd:project", PaletteMode::All).mode,
+            PaletteMode::All
+        );
+        let escaped = Query::parse("@=cwd:project", PaletteMode::All);
+        assert_eq!(escaped.mode, PaletteMode::LiteralHistory);
+        assert_eq!(escaped.text, "cwd:project");
+        let kb = KeybindingMap::from_defaults();
+        for raw in [
+            "@cwd:",
+            "@cwd: project",
+            "@cwd:''",
+            "@cwd:\"  \" cargo",
+            "@cwd:\"my project",
+            "@目录：‘项目”",
+            "@cwd:project”",
+            "@cwd:\"my project\"cargo",
+            "@目录：「项目」=cargo",
+            "@cwd:『项目",
+        ] {
+            let query = Query::parse(raw, PaletteMode::All);
+            assert_eq!(query.mode, PaletteMode::InvalidCwdHistory, "{raw}");
+            assert!(gather(&query, &kb, &[HistoryItem::new(raw).unwrap()], &[], 10).is_empty());
+        }
+    }
+
+    #[test]
+    fn directory_history_uses_full_latest_saved_paths_and_matches_commands_separately() {
+        let path = std::env::temp_dir().join(format!("palette-cwd-{}.jsonl", uuid::Uuid::new_v4()));
+        let distant = format!("/{}项目/my project", "深".repeat(2048));
+        let records = [
+            ("cargo test", Some("/old")),
+            ("cargo moved", Some("/my project")),
+            ("cargo test", Some(distant.as_str())),
+            ("cargo check", Some("/项目/my project")),
+            ("cargo moved", None),
+            ("echo hello", Some("/my project/cargo")),
+        ];
+        let data = records
+            .into_iter()
+            .map(|(command, cwd)| {
+                format!(
+                    "{}\n",
+                    serde_json::json!({"command": command, "cwd": cwd, "exit_code": 101})
+                )
+            })
+            .collect::<String>();
+        std::fs::write(&path, data).unwrap();
+        let snapshot = history_snapshot(Some(&path), &["cargo live".into(), "cargo test".into()]);
+        std::fs::remove_file(path).unwrap();
+        let kb = KeybindingMap::from_defaults();
+        let rows = |raw, limit| {
+            gather(
+                &Query::parse(raw, PaletteMode::All),
+                &kb,
+                &snapshot,
+                &[],
+                limit,
+            )
+        };
+        let labels = |raw, limit| {
+            rows(raw, limit)
+                .into_iter()
+                .map(|row| row.label)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(labels("@cwd:project", 2), ["echo hello", "cargo check"]);
+        assert_eq!(labels("@cwd:project =cargo", 1), ["cargo check"]);
+        assert_eq!(labels("@cwd:\"my project\" cgt", 10), ["cargo test"]);
+        assert_eq!(labels("@目录：项目 =cargo test", 10), ["cargo test"]);
+        let result = rows("@cwd:project =cargo test", 1);
+        assert_eq!(
+            HistoryItem::command_for_copy(&snapshot, &result[0].accept),
+            Some("cargo test")
+        );
+        assert!(result[0]
+            .sublabel
+            .as_deref()
+            .unwrap()
+            .ends_with("…  · exit 101"));
+        for raw in [
+            "@cwd:old",
+            "@cwd:Project",
+            "@cwd:project =",
+            "@cwd:project =Cargo",
+            "@cwd:project =my project",
+            "@cwd:project =cargo moved",
+            "@cwd:project =cargo live",
+            "@cwd:project 101",
+            "@cwd:project =cgt",
+            "@cwd:exit",
+            "@cwd:cargo cargo",
+        ] {
+            assert!(rows(raw, 10).is_empty(), "{raw}");
+        }
+        assert!(rows("@cwd:project", 0).is_empty());
+        assert_eq!(labels("@", 2), ["cargo live", "cargo test"]);
+    }
+
+    #[test]
     fn empty_query_keeps_all_entries() {
         let kbmap = KeybindingMap::from_defaults();
         let entries = gather(
-            &Query {
-                mode: PaletteMode::Commands,
-                text: String::new(),
-            },
+            &Query::new(PaletteMode::Commands, ""),
             &kbmap,
             &[],
             &[],
@@ -1272,10 +1457,7 @@ mod tests {
             Action::ToggleBlockCollapsed,
         ] {
             let entries = gather(
-                &Query {
-                    mode: PaletteMode::Commands,
-                    text: action.name().to_string(),
-                },
+                &Query::new(PaletteMode::Commands, action.name()),
                 &bindings,
                 &[],
                 &[],
@@ -1295,10 +1477,7 @@ mod tests {
     fn delete_selected_blocks_reaches_the_palette() {
         let bindings = KeybindingMap::from_defaults();
         let entries = gather(
-            &Query {
-                mode: PaletteMode::Commands,
-                text: "delete selected".to_string(),
-            },
+            &Query::new(PaletteMode::Commands, "delete selected"),
             &bindings,
             &[],
             &[],
@@ -1425,10 +1604,7 @@ mod tests {
     #[test]
     fn a_keybinding_hint_is_not_searchable_text() {
         let kbmap = KeybindingMap::from_defaults();
-        let query = Query {
-            mode: PaletteMode::Commands,
-            text: "Ctrl".to_string(),
-        };
+        let query = Query::new(PaletteMode::Commands, "Ctrl");
         let entries = gather(&query, &kbmap, &[], &[], 500);
         let matcher = SkimMatcherV2::default().smart_case();
         for entry in &entries {
@@ -1489,10 +1665,7 @@ mod tests {
         // disk, while the next opening must observe the new contents.
         std::fs::write(&path, "{\"command\":\"after\",\"exit_code\":0}\n").unwrap();
         let kbmap = KeybindingMap::from_defaults();
-        let query = Query {
-            mode: PaletteMode::History,
-            text: String::new(),
-        };
+        let query = Query::new(PaletteMode::History, "");
         let cached = gather(&query, &kbmap, &snapshot, &[], 10);
         assert_eq!(cached.len(), 1);
         assert_eq!(cached[0].label, "before");
@@ -1718,7 +1891,7 @@ mod tests {
                 let mut item = HistoryItem::new(command).unwrap();
                 item.attach_saved(
                     2 - index,
-                    &command_history::CommandHistoryRecord {
+                    command_history::CommandHistoryRecord {
                         command: command.into(),
                         cwd: Some("/tmp/project".into()),
                         exit_code: 255,
@@ -1779,10 +1952,7 @@ mod tests {
             .filter_map(HistoryItem::from_record)
             .collect::<Vec<_>>();
         let entries = gather(
-            &Query {
-                mode: PaletteMode::History,
-                text: String::new(),
-            },
+            &Query::new(PaletteMode::History, ""),
             &KeybindingMap::from_defaults(),
             &history,
             &[],
@@ -1841,10 +2011,7 @@ mod tests {
             );
             // A pasted full command must also avoid a quadratic score pass.
             let exact = gather(
-                &Query {
-                    mode: PaletteMode::History,
-                    text: command.clone(),
-                },
+                &Query::new(PaletteMode::History, &command),
                 &KeybindingMap::from_defaults(),
                 &history,
                 &[],
