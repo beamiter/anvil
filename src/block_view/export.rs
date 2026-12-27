@@ -6,7 +6,7 @@
 //! bounded snapshot retained beside it, and `output_available: false` with no
 //! `output` key when none is retained.
 
-use super::export_policy::{redact, WARNING};
+use super::export_policy::{redact, MAX_EXPORT_RECORDS, WARNING};
 pub(crate) use super::export_policy::{ExportPrivacy, ExportSelection};
 use super::session_export_io::{self, Cancellation};
 use gtk::prelude::*;
@@ -213,7 +213,6 @@ pub(crate) fn set_test_sync(hook: impl FnOnce(&std::fs::File) -> io::Result<()> 
     TEST_SYNC.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
 
-const MAX_EXPORT_RECORDS: usize = 4096;
 // Bound GTK selection scanning even when a retained history exceeds the copy budget.
 const MAX_EXPORT_SCAN_RECORDS: usize = 65_536;
 const MAX_EXPORT_BYTES: usize = 16 * 1024 * 1024;
@@ -294,14 +293,10 @@ impl SessionExportSnapshot {
         selection: &ExportSelection,
         metadata: bool,
     ) -> io::Result<Self> {
-        selection.validate().map_err(io::Error::other)?;
+        let selected_ids = selection.validated_ids().map_err(io::Error::other)?;
         if !matches!(selection, ExportSelection::All) && records.len() > MAX_EXPORT_SCAN_RECORDS {
             return Err(io::Error::other("history exceeds the 65536-record selection scan budget; export an individual block instead"));
         }
-        let selected_ids: std::collections::HashSet<_> = match selection {
-            ExportSelection::Ids { ids } => ids.iter().copied().collect(),
-            _ => std::collections::HashSet::new(),
-        };
         // Classify each retained record once, then size and clone only the
         // bounded selection. Preserve backend order, including repeated failures.
         let matches = |record: &BackendRecordRef<'_>| match selection {
@@ -309,7 +304,9 @@ impl SessionExportSnapshot {
             ExportSelection::Failed => {
                 super::block_is_failure(record.command(), record.exit_code())
             }
-            ExportSelection::Ids { .. } => selected_ids.contains(&record.id()),
+            ExportSelection::Ids { .. } | ExportSelection::Bookmarked { .. } => {
+                selected_ids.contains(&record.id())
+            }
             ExportSelection::TimeRange { start_ms, end_ms } => {
                 let start = match record {
                     BackendRecordRef::Block(r) => {
@@ -338,7 +335,7 @@ impl SessionExportSnapshot {
                 "No failed commands in the retained session. Choose another range.",
             ));
         }
-        if matches!(selection, ExportSelection::Ids { .. }) {
+        if !selected_ids.is_empty() {
             let found_ids: std::collections::HashSet<_> =
                 selected.iter().map(|record| record.id()).collect();
             if found_ids != selected_ids || selected.len() != found_ids.len() {
@@ -646,6 +643,12 @@ impl TermView {
         SessionExportSnapshot::capture_selected(&self.render_backend.records(), selection, true)
     }
 
+    /// Freeze only pane-local IDs. Retention and uniqueness are checked
+    /// against the backend at preparation, before any record is copied.
+    pub(crate) fn bookmarked_export_ids(&self) -> Option<Vec<u64>> {
+        self.bookmarks.bounded_ids(MAX_EXPORT_RECORDS)
+    }
+
     /// Capture the visual selection before an export dialog can change focus.
     /// Keep even retired IDs here so preparation refuses a partial selection.
     pub(crate) fn explicit_export_selection(&self) -> Option<ExportSelection> {
@@ -869,6 +872,54 @@ mod tests {
         .unwrap();
         assert_eq!(selected.0.len(), 1);
         assert_eq!(selected.1.unwrap().omitted_records, 1);
+    }
+
+    #[test]
+    fn bookmarked_export_keeps_session_order_and_checks_every_retained_id() {
+        use super::{ExportPrivacy, ExportSelection, SessionExportSnapshot};
+        let store = RefCell::new(UnifiedZoneStore::new());
+        for id in [30, 1, 2] {
+            let mut record = metadata_record(id);
+            record.cmd = format!("echo marker-{id}");
+            store.borrow_mut().records.push_back(record);
+        }
+        store.borrow_mut().insert_snapshot(
+            2,
+            ZoneOutputSnapshot {
+                plain: "retained output\nTOKEN=private-value\n".into(),
+                truncated: false,
+            },
+        );
+        let capture = |ids| {
+            SessionExportSnapshot::capture_selected(
+                &BackendRecords::Metadata(store.borrow()),
+                &ExportSelection::Bookmarked { ids },
+                true,
+            )
+        };
+        for format in [SessionExportFormat::Json, SessionExportFormat::Markdown] {
+            let snapshot = capture(vec![2, 30]).unwrap();
+            assert_eq!(snapshot.record_count(), 2);
+            let prepared = snapshot.prepare(ExportPrivacy::Redacted, format).unwrap();
+            let text = &prepared.preview;
+            assert!(text.contains("\"kind\": \"bookmarked\""));
+            assert!(text.find("marker-30").unwrap() < text.find("marker-2").unwrap());
+            assert!(!text.contains("marker-1"));
+            assert!(text.contains("retained output"));
+            assert!(!text.contains("private-value"));
+            if format == SessionExportFormat::Json {
+                let json: serde_json::Value = serde_json::from_str(text).unwrap();
+                assert_eq!(json["export_metadata"]["omitted_records"], 1);
+                assert_eq!(json["export_metadata"]["unavailable_output_records"], 1);
+            }
+        }
+        for ids in [vec![], vec![2, 2], vec![30, 99]] {
+            assert!(capture(ids).is_err());
+        }
+        // A duplicate in the backend cannot stand in for a missing record.
+        store.borrow_mut().records.push_back(metadata_record(2));
+        assert!(capture(vec![2, 30]).is_err());
+        assert!(capture(vec![2, 99]).is_err());
     }
 
     #[test]

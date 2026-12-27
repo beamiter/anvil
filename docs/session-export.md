@@ -10,6 +10,15 @@ dialog opens; changing the terminal selection or switching panes cannot change
 them. It never falls back to all records. A missing or duplicate ID stops the
 entire export so a partly retained selection cannot become a misleading file.
 
+To collect related commands, press `Ctrl+Shift+G` and use the star or
+`Ctrl+Shift+B` on each result you want to keep. Close search and open the
+JSON or Markdown session export. Choose **Bookmarked blocks** to export those
+records in session order, even when you marked them in a different order.
+Only this pane’s bookmarks at the time the dialog opened count. Reopen
+Export after changing them. An empty set, more than 4096 bookmarks, or a
+missing or duplicate record stops preparation. The metadata records
+`{"kind":"bookmarked"}` without repeating the entire list of IDs in the preview.
+
 Choose **Failed commands** for a troubleshooting report covering the whole pane.
 This range uses the terminal's Failed filter. It keeps each retained failure in
 session order, even if a later retry succeeded. Background output, interruptions,
@@ -18,10 +27,12 @@ choose another range to continue. The JSON and Markdown metadata record the
 selection as `{"kind":"failed"}` and count all omitted records.
 
 You can also choose all completed records, comma-separated block IDs, or an
-inclusive range of authoritative command-start timestamps in Unix milliseconds. Unknown times
-are omitted from time-range selections. The snapshot is taken when **Prepare**
-is pressed; later terminal activity is not added. Range and privacy controls
-are locked for this preview. Cancel and reopen to change them.
+inclusive range of authoritative command-start timestamps in Unix milliseconds.
+The ID field accepts up to 25,000 characters. Each timestamp accepts up to 20
+digits. An overlong paste stops preparation. Commands with unknown timestamps
+are omitted from time ranges. Press **Prepare** to take the snapshot and lock
+the range and privacy controls. Later terminal activity stays out of this
+preview. Cancel and reopen to change the settings.
 
 Redacted is the default. **Export ORIGINAL text, including secrets and private
 paths** explicitly opts into unfiltered text. Both choices show the same bounded

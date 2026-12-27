@@ -92,6 +92,12 @@ fn preview_session_export(
         return;
     }
     let visual_selection = view.explicit_export_selection();
+    let bookmarks = view.bookmarked_export_ids();
+    let bookmark_label = match &bookmarks {
+        Some(ids) if ids.is_empty() => "Bookmarked blocks (none)".to_string(),
+        Some(ids) => format!("Bookmarked blocks ({})", ids.len()),
+        None => "Bookmarked blocks (over limit)".to_string(),
+    };
     let selection_label = match &visual_selection {
         Some(ExportSelection::Ids { ids }) => format!("Current selection ({} blocks)", ids.len()),
         _ => "Current selection (none)".to_string(),
@@ -121,6 +127,7 @@ fn preview_session_export(
         "Time range (Unix ms)",
         &selection_label,
         "Failed commands",
+        &bookmark_label,
     ]);
     if visual_selection.is_some() {
         mode.set_selected(3);
@@ -130,17 +137,21 @@ fn preview_session_export(
     let hint = gtk::Label::new(None);
     hint.set_wrap(true);
     content.append(&hint);
+    // GtkEntry silently truncates pasted text. Reserve one extra character
+    // so even a syntactically valid prefix is rejected before capture.
+    const ID_LIST_LIMIT: i32 = 25_000;
+    const TIMESTAMP_LIMIT: i32 = 20;
     let ids = gtk::Entry::builder()
         .placeholder_text("Block IDs, comma-separated (example: 1,4,9)")
-        .max_length(25000)
+        .max_length(ID_LIST_LIMIT + 1)
         .build();
     let start = gtk::Entry::builder()
         .placeholder_text("Start Unix milliseconds, inclusive")
-        .max_length(20)
+        .max_length(TIMESTAMP_LIMIT + 1)
         .build();
     let end = gtk::Entry::builder()
         .placeholder_text("End Unix milliseconds, inclusive")
-        .max_length(20)
+        .max_length(TIMESTAMP_LIMIT + 1)
         .build();
     content.append(&ids);
     content.append(&start);
@@ -169,6 +180,7 @@ fn preview_session_export(
                 2 => "Both endpoints are inclusive. Commands with unknown start times are omitted.",
                 3 => "Keep the IDs selected when this window opened. Missing IDs stop the export.",
                 4 => "Include all retained failures in this pane, including repeats. Skip interruptions, suspended jobs and unknown results.",
+                5 => "Keep this pane’s bookmarks from when this window opened. Reopen Export to include later changes.",
                 _ => "Choose an export range.",
             });
             status.set_text("");
@@ -241,27 +253,71 @@ fn preview_session_export(
     let weak_slot = Rc::downgrade(slot);
     let weak_window = window.downgrade();
     preview.connect_clicked(move |button| {
+        if !button.is_sensitive() || cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         let selection = match mode.selected() {
-            1 => ids.text().split(',').map(|id| id.trim().parse::<u64>()).collect::<Result<Vec<_>, _>>().map(|ids| ExportSelection::Ids {ids}).map_err(|_| "Enter comma-separated numeric block IDs."),
-            2 => start.text().parse::<u64>().and_then(|start_ms| end.text().parse::<u64>().map(|end_ms| ExportSelection::TimeRange {start_ms,end_ms})).map_err(|_| "Enter numeric Unix milliseconds."),
-            3 => visual_selection.clone().ok_or("No blocks were selected when this export opened. Close it, select blocks, and open Export again."),
             0 => Ok(ExportSelection::All),
+            1 if i32::from(ids.text_length()) > ID_LIST_LIMIT => {
+                Err("Block ID list too long. Enter at most 25,000 characters.")
+            }
+            1 => ids.text().split(',')
+                .map(|id| id.trim().parse::<u64>())
+                .collect::<Result<Vec<_>, _>>()
+                .map(|ids| ExportSelection::Ids { ids })
+                .map_err(|_| "Enter comma-separated numeric block IDs."),
+            2 if i32::from(start.text_length()) > TIMESTAMP_LIMIT
+                || i32::from(end.text_length()) > TIMESTAMP_LIMIT =>
+            {
+                Err("Timestamp too long. Enter at most 20 digits per endpoint.")
+            }
+            2 => start.text().parse::<u64>()
+                .and_then(|start_ms| end.text().parse::<u64>().map(|end_ms| {
+                    ExportSelection::TimeRange { start_ms, end_ms }
+                }))
+                .map_err(|_| "Enter numeric Unix milliseconds."),
+            3 => visual_selection.clone().ok_or(
+                "No blocks were selected when this export opened. Close it, select blocks, and open Export again.",
+            ),
             4 => Ok(ExportSelection::Failed),
+            5 => bookmarks.clone()
+                .map(|ids| ExportSelection::Bookmarked { ids })
+                .ok_or("More than 4096 bookmarks. Choose fewer blocks and reopen Export."),
             _ => Err("Choose an export range."),
         };
-        let selection = match selection { Ok(s) => s, Err(e) => {status.set_text(e);return;} };
+        let selection = match selection {
+            Ok(selection) => selection,
+            Err(message) => {
+                status.set_text(message);
+                return;
+            }
+        };
         let Some(view) = weak_view.upgrade() else { return; };
         let Some(permit) = crate::block_view::export_policy::PreviewPermit::try_acquire() else {
             status.set_text("Another preview is still preparing or finishing cancellation. No new snapshot was copied. Retry Prepare when it finishes.");
             return;
         };
-        let snapshot = match view.selected_export_snapshot(&selection) {Ok(s) => s, Err(e) => {status.set_text(&e.to_string());return;} };
+        let snapshot = match view.selected_export_snapshot(&selection) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                status.set_text(&error.to_string());
+                return;
+            }
+        };
         let count = snapshot.record_count();
-        let privacy = if original.is_active() {ExportPrivacy::Original} else {ExportPrivacy::Redacted};
-        // Lock range and choice. A different choice requires Cancel and a fresh
-        // dialog, so a stale worker result can never authorize another range.
-        for widget in [mode.clone().upcast::<gtk::Widget>(), ids.clone().upcast(), start.clone().upcast(), end.clone().upcast(), original.clone().upcast()] {widget.set_sensitive(false);}
-        button.set_sensitive(false); status.set_text("Preparing preview… no file has been written.");
+        let privacy = if original.is_active() {
+            ExportPrivacy::Original
+        } else {
+            ExportPrivacy::Redacted
+        };
+        // Only Save or Cancel may proceed once the reviewed scope is locked.
+        mode.set_sensitive(false);
+        ids.set_sensitive(false);
+        start.set_sensitive(false);
+        end.set_sensitive(false);
+        original.set_sensitive(false);
+        button.set_sensitive(false);
+        status.set_text("Preparing preview… no file has been written.");
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         #[cfg(test)]
         let test_hook = PREVIEW_TEST_HOOK.with(|slot| slot.borrow_mut().take());
@@ -278,15 +334,28 @@ fn preview_session_export(
             let _ = tx.send(result);
             // The permit remains held through calculation and result delivery,
             // including when the preview window was closed long ago.
-        }) {status.set_text(&e.to_string());return;}
-        let weak_window = weak_window.clone(); let weak_slot = weak_slot.clone();
-        let text = text.clone(); let status = status.clone(); let save = save.clone(); let prepared = prepared.clone();
+        }) {
+            status.set_text(&e.to_string());
+            return;
+        }
+        let weak_window = weak_window.clone();
+        let weak_slot = weak_slot.clone();
+        let text = text.clone();
+        let status = status.clone();
+        let save = save.clone();
+        let prepared = prepared.clone();
         gtk::glib::timeout_add_local(Duration::from_millis(50), move || {
-            let Some(window) = weak_window.upgrade() else {return gtk::glib::ControlFlow::Break;};
-            if weak_slot.upgrade().is_none() || !window.is_visible() { window.destroy(); return gtk::glib::ControlFlow::Break; }
+            let Some(window) = weak_window.upgrade() else {
+                return gtk::glib::ControlFlow::Break;
+            };
+            if weak_slot.upgrade().is_none() || !window.is_visible() {
+                window.destroy();
+                return gtk::glib::ControlFlow::Break;
+            }
             match rx.try_recv() {
                 Ok(Ok(result)) => {
-                    text.buffer().set_text(&result.preview); *prepared.borrow_mut() = Some(result.snapshot);
+                    text.buffer().set_text(&result.preview);
+                    *prepared.borrow_mut() = Some(result.snapshot);
                     let message = if privacy == ExportPrivacy::Original {
                         "ORIGINAL unfiltered text. Review before saving."
                     } else {
@@ -294,12 +363,13 @@ fn preview_session_export(
                     };
                     let noun = if count == 1 { "record" } else { "records" };
                     status.set_text(&format!("{count} {noun} · {message}"));
-                    save.set_sensitive(true); gtk::glib::ControlFlow::Break
+                    save.set_sensitive(true);
                 }
-                Ok(Err(e)) => {status.set_text(&e.to_string());gtk::glib::ControlFlow::Break}
-                Err(std::sync::mpsc::TryRecvError::Empty) => gtk::glib::ControlFlow::Continue,
-                Err(_) => {status.set_text("Preview worker stopped. Cancel and retry.");gtk::glib::ControlFlow::Break}
+                Ok(Err(error)) => status.set_text(&error.to_string()),
+                Err(std::sync::mpsc::TryRecvError::Empty) => return gtk::glib::ControlFlow::Continue,
+                Err(_) => status.set_text("Preview worker stopped. Cancel and retry."),
             }
+            gtk::glib::ControlFlow::Break
         });
     });
     *dialogs.borrow_mut() = Some(window.clone());
@@ -1567,10 +1637,29 @@ mod tests {
         assert_eq!(files(), before);
         assert_eq!(view.export_session_json(), source_before);
 
-        // Exercise real default-redacted and explicit-Original Save paths, with
-        // ID, timestamp and failure selection. Compare the visible preview
-        // to the exact private file, not a separately reconstructed serializer.
-        for (range, unfiltered) in [(1, false), (2, true), (4, false)] {
+        // An empty bookmark set must never silently expand to all records,
+        // even when a bookmark is added before Prepare.
+        let window = open();
+        let mode = children(&window)
+            .into_iter()
+            .find_map(|w| w.downcast::<gtk::DropDown>().ok())
+            .unwrap();
+        mode.set_selected(5);
+        assert_eq!(view.set_record_bookmarked(9001, true), Some(true));
+        button(&window, "Prepare redacted/original preview").emit_clicked();
+        assert!(children(&window)
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Label>().ok())
+            .any(|label| label.text().contains("No bookmarks")));
+        assert!(!button(&window, "Save reviewed export").is_sensitive());
+        assert!(visible_preview(&window).is_empty());
+        window.close();
+        wait(|| dialogs.borrow().is_none());
+        assert_eq!(files(), before);
+
+        // Compare the visible preview to the exact owner-only file across
+        // ID, timestamp, failure and bookmark ranges.
+        for (range, unfiltered) in [(1, false), (2, true), (4, false), (5, false)] {
             wait(|| !PreviewPermit::is_running());
             let before_save = files();
             let window = open();
@@ -1587,9 +1676,29 @@ mod tests {
             assert!(entries
                 .iter()
                 .all(|entry| !gtk::prelude::WidgetExt::is_visible(entry)));
+            if range == 1 || range == 2 {
+                // The old GTK limits could leave a valid 9001 or 100 prefix.
+                // Even a one-character overflow must stop before preparation.
+                mode.set_selected(range);
+                entries[0].set_text(&format!("{:>25000} ,9002", "9001"));
+                entries[1].set_text("100");
+                entries[2].set_text("0000000000000000010000");
+                button(&window, "Prepare redacted/original preview").emit_clicked();
+                assert!(children(&window)
+                    .into_iter()
+                    .filter_map(|w| w.downcast::<gtk::Label>().ok())
+                    .any(|label| label.text().contains("too long")));
+                assert!(mode.is_sensitive());
+                assert!(!button(&window, "Save reviewed export").is_sensitive());
+                assert!(visible_preview(&window).is_empty());
+            }
             mode.set_selected(1);
             entries[0].set_text(if range == 1 { "9001" } else { "9002" });
             mode.set_selected(range);
+            if range == 5 {
+                assert_eq!(view.set_record_bookmarked(9001, false), Some(false));
+                assert_eq!(view.set_record_bookmarked(9002, true), Some(true));
+            }
             assert_eq!(gtk::prelude::WidgetExt::is_visible(&entries[0]), range == 1);
             assert_eq!(gtk::prelude::WidgetExt::is_visible(&entries[1]), range == 2);
             assert_eq!(gtk::prelude::WidgetExt::is_visible(&entries[2]), range == 2);
@@ -1604,6 +1713,13 @@ mod tests {
             assert!(!mode.is_sensitive());
             let preview = visible_preview(&window);
             assert_content(&preview, unfiltered);
+            // Stale Prepare signals cannot replace a reviewed snapshot.
+            wait(|| !PreviewPermit::is_running());
+            button(&window, "Prepare redacted/original preview").emit_clicked();
+            assert!(children(&window)
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk::Label>().ok())
+                .any(|label| label.text().starts_with("1 record · ")));
             assert_eq!(files(), before_save);
             save.emit_clicked();
             wait(|| slot.borrow().is_none());
@@ -1622,9 +1738,10 @@ mod tests {
             assert_eq!(json["export_metadata"]["omitted_records"], 1);
             assert_eq!(json["records"].as_array().unwrap().len(), 1);
             assert_eq!(json["records"][0]["id"], 9001);
-            if range == 4 {
-                assert_eq!(json["export_metadata"]["selection"]["kind"], "failed");
-                assert!(!saved.contains("SECOND_RECORD_MARKER"));
+            assert!(!saved.contains("SECOND_RECORD_MARKER"));
+            if range == 4 || range == 5 {
+                let expected_kind = if range == 4 { "failed" } else { "bookmarked" };
+                assert_eq!(json["export_metadata"]["selection"]["kind"], expected_kind);
             }
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(

@@ -21,6 +21,12 @@ impl BookmarkState {
         self.ids.borrow().clone()
     }
 
+    /// Capture a complete selection or refuse it before allocating a copy.
+    pub(super) fn bounded_ids(&self, limit: usize) -> Option<Vec<u64>> {
+        let ids = self.ids.borrow();
+        (ids.len() <= limit).then(|| ids.iter().copied().collect())
+    }
+
     pub(super) fn revision(&self) -> u64 {
         self.revision.get()
     }
@@ -121,6 +127,20 @@ mod tests {
         assert_eq!(state.revision(), 4);
         assert_eq!(state.clear(), 0);
         assert_eq!(state.revision(), 4);
+    }
+
+    #[test]
+    fn bounded_snapshot_never_returns_a_partial_set_or_follows_later_edits() {
+        let state = BookmarkState::default();
+        assert_eq!(state.bounded_ids(0), Some(vec![]));
+        for id in [41, 7] {
+            state.set_existing(id, true, true);
+        }
+        assert!(state.bounded_ids(1).is_none());
+        let mut captured = state.bounded_ids(2).unwrap();
+        state.clear();
+        captured.sort_unstable();
+        assert_eq!(captured, [7, 41]);
     }
 
     #[test]

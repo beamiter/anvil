@@ -1,11 +1,20 @@
 //! Conservative export-only text filtering. Never changes persisted history.
 //! This is a heuristic, not a guarantee that all secrets can be detected.
+use std::collections::HashSet;
+
+pub(super) const MAX_EXPORT_RECORDS: usize = 4096;
+
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum ExportSelection {
     All,
     /// The same foreground failures as the terminal’s Failed filter.
     Failed,
+    /// IDs are frozen at dialog open. Keep large sets out of the review prefix.
+    Bookmarked {
+        #[serde(skip)]
+        ids: Vec<u64>,
+    },
     Ids {
         ids: Vec<u64>,
     },
@@ -16,25 +25,27 @@ pub(crate) enum ExportSelection {
     },
 }
 impl ExportSelection {
-    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+    /// Build the membership index once. An empty index means a predicate
+    /// range only. Explicit selections must contain at least one unique ID.
+    pub(super) fn validated_ids(&self) -> Result<HashSet<u64>, &'static str> {
         match self {
-            Self::Ids { ids } if ids.is_empty() || ids.len() > 4096 => {
-                Err("Choose 1–4096 block IDs.")
+            Self::Bookmarked { ids } if ids.is_empty() => {
+                Err("No bookmarks when this window opened. Bookmark blocks and reopen Export.")
             }
-            Self::Ids { ids }
-                if ids
-                    .iter()
-                    .copied()
-                    .collect::<std::collections::HashSet<_>>()
-                    .len()
-                    != ids.len() =>
-            {
-                Err("Choose each block ID only once.")
+            Self::Ids { ids } | Self::Bookmarked { ids } => {
+                if ids.is_empty() || ids.len() > MAX_EXPORT_RECORDS {
+                    return Err("Choose 1–4096 block IDs.");
+                }
+                let selected: HashSet<_> = ids.iter().copied().collect();
+                if selected.len() != ids.len() {
+                    return Err("Choose each block ID only once.");
+                }
+                Ok(selected)
             }
             Self::TimeRange { start_ms, end_ms } if start_ms > end_ms => {
                 Err("Start must precede end.")
             }
-            _ => Ok(()),
+            _ => Ok(HashSet::new()),
         }
     }
 }
@@ -169,10 +180,14 @@ mod tests {
             start_ms: 2,
             end_ms: 1
         }
-        .validate()
+        .validated_ids()
         .is_err());
-        assert!(ExportSelection::Ids { ids: vec![] }.validate().is_err());
-        assert!(ExportSelection::Ids { ids: vec![7, 7] }.validate().is_err());
+        assert!(ExportSelection::Ids { ids: vec![] }
+            .validated_ids()
+            .is_err());
+        assert!(ExportSelection::Ids { ids: vec![7, 7] }
+            .validated_ids()
+            .is_err());
     }
 }
 
