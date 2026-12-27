@@ -2027,21 +2027,19 @@ mod tests {
         use std::cell::RefCell;
         use std::rc::Rc;
         use std::time::{Duration, Instant};
-        fn pump(duration: Duration) {
-            let end = Instant::now() + duration;
-            let context = gtk::glib::MainContext::default();
-            while Instant::now() < end {
-                while context.pending() {
-                    context.iteration(false);
-                }
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        }
-        fn wait(condition: impl Fn() -> bool) {
+        fn wait(label: &str, mut condition: impl FnMut() -> bool) {
             let end = Instant::now() + Duration::from_secs(5);
+            let context = gtk::glib::MainContext::default();
             while !condition() {
-                assert!(Instant::now() < end, "GUI export test timed out");
-                pump(Duration::from_millis(10));
+                assert!(
+                    Instant::now() < end,
+                    "GUI export timed out waiting for {label}"
+                );
+                // Recheck readiness after every dispatch, even with a
+                // continuously ready redraw source.
+                if !context.iteration(false) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
             }
         }
         crate::child_env::capture_inherited_environment().unwrap();
@@ -2062,7 +2060,23 @@ mod tests {
             .child(&tabs)
             .build();
         window.present();
-        wait(|| entry.is_mapped());
+        // A map alone can precede the first allocation and render of the
+        // terminal. Start the export from an already laid-out notebook.
+        wait("terminal layout", || {
+            entry.is_mapped() && view.widget().height() > 0
+        });
+        let result = std::process::Command::new("xdotool")
+            .args(["search", "--name", "^A01 export responsiveness$"])
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        let id = String::from_utf8(result.stdout).unwrap();
+        let id = id.lines().last().unwrap();
+        let focused = |widget: &gtk::Widget| {
+            gtk::prelude::GtkWindowExt::focus(&window)
+                .is_some_and(|owner| owner == *widget || owner.is_ancestor(widget))
+        };
+        let recorder = crate::block_view::organism_settings_test_recorder(&view);
         let slot = Rc::new(RefCell::new(None));
         let (output, received) = relm4::channel();
         let notices = Rc::new(RefCell::new(Vec::new()));
@@ -2075,13 +2089,19 @@ mod tests {
             }
         });
         let directory = gtk::glib::user_data_dir().join("anvil/exports");
-        let before = std::fs::read_dir(&directory)
-            .map(|d| d.count())
-            .unwrap_or(0);
+        let file_count = || {
+            std::fs::read_dir(&directory)
+                .map(|d| d.count())
+                .unwrap_or(0)
+        };
+        let before = file_count();
         for close_pane in [false, true] {
+            // The second pass must observe fresh X11 input, even when the
+            // first pass already left the expected text in the entry.
+            entry.set_text("replace me");
             let (entered, entered_rx) = std::sync::mpsc::channel();
             crate::block_view::export::set_test_sync(move |file| {
-                entered.send(()).unwrap();
+                entered.send(Instant::now()).unwrap();
                 std::thread::sleep(Duration::from_secs(2));
                 file.sync_all()
             });
@@ -2091,20 +2111,18 @@ mod tests {
                 &output,
                 crate::block_view::SessionExportFormat::Json,
             );
-            wait(|| entered_rx.try_recv().is_ok());
+            // Include any delay in dispatching the worker's notification.
+            let mut started = None;
+            wait("worker fsync", || {
+                started = entered_rx.try_recv().ok();
+                started.is_some()
+            });
+            let now = started.unwrap();
             assert!(slot.borrow().is_some());
-            let now = Instant::now();
             window.present();
             tabs.set_current_page(Some(0));
-            entry.grab_focus();
-            pump(Duration::from_millis(80));
-            let result = std::process::Command::new("xdotool")
-                .args(["search", "--name", "^A01 export responsiveness$"])
-                .output()
-                .unwrap();
-            assert!(result.status.success());
-            let id = String::from_utf8(result.stdout).unwrap();
-            let id = id.lines().last().unwrap();
+            assert!(entry.grab_focus());
+            wait("entry focus", || focused(entry.upcast_ref()));
             assert!(std::process::Command::new("xdotool")
                 .args([
                     "windowfocus",
@@ -2113,73 +2131,73 @@ mod tests {
                     "key",
                     "ctrl+a",
                     "type",
+                    "--delay",
+                    "0",
                     "responsive"
                 ])
                 .status()
                 .unwrap()
                 .success());
-            wait(|| entry.text() == "responsive");
+            wait("entry text", || entry.text() == "responsive");
             // Deliver real X11 key events through TermView/VTE into the kernel
             // PTY while fsync is sleeping. An auxiliary entry alone would only
             // establish GTK-loop responsiveness, not terminal input delivery.
             view.grab_focus();
-            pump(Duration::from_millis(50));
-            crate::block_view::organism_settings_test_pty_bytes(&view);
+            wait("terminal focus", || focused(&view.widget()));
+            recorder.drain_test_slave(Duration::ZERO);
             assert!(std::process::Command::new("xdotool")
-                .args(["type", "terminal-responsive"])
+                .args(["type", "--delay", "0", "terminal-responsive"])
                 .status()
                 .unwrap()
                 .success());
-            let delivered = RefCell::new(Vec::new());
-            wait(|| {
+            let mut delivered = Vec::new();
+            wait("terminal PTY input", || {
+                delivered.extend(recorder.drain_test_slave(Duration::ZERO));
                 delivered
-                    .borrow_mut()
-                    .extend(crate::block_view::organism_settings_test_pty_bytes(&view));
-                delivered
-                    .borrow()
                     .windows(b"terminal-responsive".len())
                     .any(|bytes| bytes == b"terminal-responsive")
             });
-            entry.grab_focus();
-            pump(Duration::from_millis(30));
+            assert!(entry.grab_focus());
+            wait("entry refocus", || focused(entry.upcast_ref()));
 
             assert!(std::process::Command::new("xdotool")
                 .args(["key", "ctrl+Page_Down"])
                 .status()
                 .unwrap()
                 .success());
-            wait(|| tabs.current_page() == Some(1));
+            wait("tab switch", || tabs.current_page() == Some(1));
+            let elapsed = now.elapsed();
             assert!(
-                now.elapsed() < Duration::from_millis(1500),
-                "input/tab interaction waited for 2-second fsync"
+                elapsed < Duration::from_millis(1500),
+                "input/tab interaction took {elapsed:?} during 2-second fsync (close_pane={close_pane})"
             );
             let notices_before = notices.borrow().len();
+            let export_window = gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk::Window>().ok())
+                .find(|w| w.title().as_deref() == Some("Exporting session"))
+                .unwrap();
             if close_pane {
                 // Exact shutdown path: dropping the job cancels; the next main
                 // tick retires the UI callback without posting stale results.
                 slot.borrow_mut().take();
             } else {
                 // Closing the real progress window requests cancellation.
-                let export_window = gtk::Window::list_toplevels()
-                    .into_iter()
-                    .filter_map(|w| w.downcast::<gtk::Window>().ok())
-                    .find(|w| w.title().as_deref() == Some("Exporting session"))
-                    .unwrap();
                 export_window.close();
             }
-            wait(|| slot.borrow().is_none());
-            pump(Duration::from_millis(2200));
+            // Dropping the pane retires the callback before the worker
+            // finishes. Wait for both UI teardown and temporary-file removal.
+            wait("cancelled export cleanup", || {
+                slot.borrow().is_none()
+                    && !export_window.is_visible()
+                    && file_count() == before
+                    && (close_pane || notices.borrow().len() > notices_before)
+            });
             if close_pane {
                 assert_eq!(notices.borrow().len(), notices_before);
             } else {
                 assert!(notices.borrow().last().unwrap().contains("cancelled"));
             }
-            assert_eq!(
-                std::fs::read_dir(&directory)
-                    .map(|d| d.count())
-                    .unwrap_or(0),
-                before
-            );
         }
         window.destroy();
         view.kill();
