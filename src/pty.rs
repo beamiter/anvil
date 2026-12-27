@@ -1156,6 +1156,11 @@ impl OwnedPty {
                 }
                 let slave_fd = slave.into_raw_fd();
                 unsafe {
+                    // A graphical launcher can inherit a shell's background
+                    // signal policy. Restore job control only in the child.
+                    if !jterm_core::native_pty_launch::reset_terminal_signals() {
+                        child_startup_failed!(Signals, 126);
+                    }
                     if libc::setsid() < 0 {
                         child_startup_failed!(Session, 126);
                     }

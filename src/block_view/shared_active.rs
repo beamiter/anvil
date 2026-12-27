@@ -75,6 +75,13 @@ impl Pty for Transport {
         self.pty.foreground_is_codex()
     }
 
+    #[cfg(target_os = "linux")]
+    fn foreground_uses_inline_history(&self, mouse_reporting: bool) -> bool {
+        self.foreground_is_codex()
+            || crate::immersive_command::foreground_inline_cli(self.pty.pid_i32())
+                .is_some_and(|agent| agent.owns_inline_history(mouse_reporting))
+    }
+
     fn before_input(&self) {
         if let Some(input) = self.input.get() {
             input.hold.flush_now();
@@ -123,88 +130,6 @@ impl Pty for Transport {
     }
 }
 
-// Chat can clip a partial line at each edge of the embedded grid. Leave
-// one full line in common even when both edges are clipped.
-#[cfg(target_os = "linux")]
-fn chat_page_rows(rows: u16, history: f64) -> Option<u16> {
-    (history >= 1.0).then_some(rows.saturating_sub(3).max(1))
-}
-
-// Check the foreground at the gesture, since a shell can launch an agent
-// after the pane has been created.
-#[cfg(target_os = "linux")]
-fn install_agent_paging(
-    widget: &gtk::Widget,
-    terminal: &Rc<EmbeddedTerminal<Transport>>,
-    chat: bool,
-) {
-    use gtk::{gdk::Key, glib::Propagation, EventControllerKey, PropagationPhase};
-    use jterm_core::process::{foreground_pgid_via_stat, read_proc_cmdline};
-
-    if std::env::var_os("JTERM_AGENT_SCROLLBACK").is_some_and(|value| value == "0") {
-        return;
-    }
-    let weak = Rc::downgrade(terminal);
-    let keys = EventControllerKey::new();
-    keys.set_propagation_phase(PropagationPhase::Capture);
-    keys.connect_key_pressed(move |_, key, _, modifiers| {
-        let direction = match key {
-            Key::Page_Up | Key::KP_Page_Up => -1,
-            Key::Page_Down | Key::KP_Page_Down => 1,
-            _ => return Propagation::Proceed,
-        };
-        let Some(terminal) = weak.upgrade() else {
-            return Propagation::Proceed;
-        };
-        let pane = terminal.pane();
-        if modifiers.intersects(gtk::accelerator_get_default_mod_mask())
-            || !pane.screen().has_focus()
-            || !terminal.inspect(|t| {
-                !t.alternate_screen_active() && !t.publication_held() && t.history_rows() != 0
-            })
-        {
-            return Propagation::Proceed;
-        }
-        let Some(transport) = pane.pty() else {
-            return Propagation::Proceed;
-        };
-        if chat && transport.pty.foreground_is_codex() {
-            // This controller runs before the pane's input method. Defer
-            // while composing or until the scrollback rail is published.
-            if super::ime_gate::blocked() {
-                return Propagation::Proceed;
-            }
-            let rail = terminal.scrollback_adjustment();
-            let history = rail.upper() - rail.lower() - rail.page_size();
-            let Some(rows) = chat_page_rows(pane.grid_size().1, history) else {
-                return Propagation::Proceed;
-            };
-            pane.scroll(direction * i64::from(rows));
-            return Propagation::Stop;
-        }
-        // The pane already owns page keys for inline Codex even when the
-        // child requests mouse reports. Keep agy's pointer guard separate.
-        if terminal.inspect(|t| t.mouse_report_profile().is_some()) {
-            return Propagation::Proceed;
-        }
-        let child = transport.pty.pid_i32();
-        let Some(pid) = foreground_pgid_via_stat(child).filter(|pid| *pid > 1) else {
-            return Propagation::Proceed;
-        };
-        if !std::fs::read_link(format!("/proc/{pid}/exe"))
-            .is_ok_and(|exe| exe.file_name().is_some_and(|name| name == "agy"))
-            || !read_proc_cmdline(pid).is_some_and(|args| crate::immersive_command::agy_argv(&args))
-            || foreground_pgid_via_stat(child) != Some(pid)
-        {
-            return Propagation::Proceed;
-        }
-        let rows = pane.grid_size().1.saturating_sub(1).max(1);
-        pane.scroll(direction * i64::from(rows));
-        Propagation::Stop
-    });
-    widget.add_controller(keys);
-}
-
 impl SharedActiveTerminal {
     pub(super) fn new(config: &Config, pty: Rc<OwnedPty>) -> Result<Rc<Self>, String> {
         let input = Rc::new(OnceCell::new());
@@ -238,11 +163,7 @@ impl SharedActiveTerminal {
         let phone =
             crate::terminal_remote_gtk::embedded(crate::terminal_remote::App::Anvil, &terminal);
         #[cfg(target_os = "linux")]
-        install_agent_paging(
-            &widget,
-            &terminal,
-            config.terminal_mode == crate::config::TerminalMode::Chat,
-        );
+        terminal.install_inline_paging(&widget, super::ime_gate::blocked);
         terminal
             .pane()
             .screen()
@@ -596,16 +517,4 @@ impl SubmissionSurface for SharedActiveTerminal {
 pub(super) fn directory_uri(bytes: &[u8]) -> Option<&str> {
     let payload = bytes.strip_prefix(b"\x1b]7;")?.strip_suffix(b"\x1b\\")?;
     std::str::from_utf8(payload).ok()
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn chat_paging_keeps_a_readable_row_between_clipped_edges() {
-        assert_eq!(chat_page_rows(26, 0.0), None);
-        assert_eq!(chat_page_rows(26, 100_000.0), Some(23));
-        assert_eq!(chat_page_rows(3, 1.0), Some(1));
-    }
 }

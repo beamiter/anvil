@@ -3588,7 +3588,9 @@ fn running_header_mode(
 /// pane: a Block-mode card whose top edge (`live_top_px`) is above the
 /// readout's bottom edge and whose bottom edge reaches the viewport's
 /// (`viewport_height_px`), all in the history viewport's coordinates. That is
-/// an inline agent owning the pane. A short card near the top — the first
+/// an inline agent owning the pane. A scrollable card may end a few pixels
+/// earlier due to the chat dock. Its thumb must still be reachable at row zero.
+/// A short card near the top — the first
 /// command of a fresh tab, or after Clear Blocks — keeps the pill: printing
 /// nothing is exactly when it is needed. Unified's one surface always starts
 /// at the top and fills the viewport, and keeps the pill it always had.
@@ -3598,10 +3600,11 @@ fn running_readout_covers_live(
     live_height_px: f32,
     viewport_height_px: f32,
     readout_bottom_px: f32,
+    has_live_scrollbar: bool,
 ) -> bool {
     !unified
         && live_top_px < readout_bottom_px
-        && live_top_px + live_height_px >= viewport_height_px - 1.0
+        && (has_live_scrollbar || live_top_px + live_height_px >= viewport_height_px - 1.0)
 }
 
 /// Consecutive change-free frames after which the pane resize settle tick
@@ -16282,19 +16285,17 @@ impl TermView {
                                 }
                             }
                             let readout_bottom = RUNNING_PILL_MARGIN_TOP as f32 + pill_height.get();
-                            active_for_pill
-                                .borrow()
-                                .widget()
-                                .compute_bounds(&scroll)
-                                .is_some_and(|bounds| {
-                                    running_readout_covers_live(
-                                        unified,
-                                        bounds.y(),
-                                        bounds.height(),
-                                        scroll.height() as f32,
-                                        readout_bottom,
-                                    )
-                                })
+                            let live = active_for_pill.borrow();
+                            live.widget().compute_bounds(&scroll).is_some_and(|bounds| {
+                                running_readout_covers_live(
+                                    unified,
+                                    bounds.y(),
+                                    bounds.height(),
+                                    scroll.height() as f32,
+                                    readout_bottom,
+                                    live.live_scrollbar.is_mapped(),
+                                )
+                            })
                         });
                     let show_pill = running_header_mode(scrolled, Some(elapsed), covers_live)
                         == RunningHeaderMode::Compact;
@@ -20658,20 +20659,25 @@ mod tests {
         let bottom = super::RUNNING_PILL_MARGIN_TOP as f32 + 28.0;
         // An agent filling the pane: its card starts 7 px down and runs past
         // the viewport's bottom.
-        let covered = covers(false, 7.0, 900.0, 600.0, bottom);
+        let covered = covers(false, 7.0, 900.0, 600.0, bottom, false);
         assert!(covered);
         assert_eq!(mode(false, Some(60), covered), M::Hidden);
         // A short command below a few finished blocks keeps its pill.
-        let clear = covers(false, 400.0, 40.0, 600.0, bottom);
+        let clear = covers(false, 400.0, 40.0, 600.0, bottom, false);
         assert!(!clear);
         assert_eq!(mode(false, Some(60), clear), M::Compact);
         // `sleep 30` as a fresh tab's first command: a short card at the top.
-        let fresh = covers(false, 4.0, 60.0, 600.0, bottom);
+        let fresh = covers(false, 4.0, 60.0, 600.0, bottom, false);
         assert!(!fresh);
         assert_eq!(mode(false, Some(60), fresh), M::Compact);
         // Unified's one surface starts at 0 and fills the viewport, and keeps
         // its pill.
-        assert!(!covers(true, 0.0, 600.0, 600.0, bottom));
+        assert!(!covers(true, 0.0, 600.0, 600.0, bottom, false));
+        // A clipped chat session can be shorter than the outer viewport
+        // while its inner scrollbar still extends behind the readout.
+        assert!(covers(false, -10.0, 596.0, 600.0, bottom, true));
+        assert!(!covers(false, 80.0, 500.0, 600.0, bottom, true));
+        assert!(!covers(true, 0.0, 600.0, 600.0, bottom, true));
         // Too young for the pill, and nothing running.
         assert_eq!(mode(false, Some(1), false), M::Hidden);
         assert_eq!(mode(false, None, false), M::Hidden);

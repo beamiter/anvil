@@ -192,17 +192,17 @@ pub(super) fn install(
         if prompt.text().as_str() != draft_text {
             prompt.set_text(draft_text);
         }
-        let conversation = codex_conversation::project(&lines);
+        let conversation = codex_conversation::project_reader(&lines);
         let blocked = dialog
             || conversation.blocked
             || interactive_prompt(&input_text)
             || (!input_text.is_empty()
                 && codex_conversation::project(std::slice::from_ref(&input_text)).blocked);
-        let attachment = conversation.items.iter().any(|item| match item {
-            Item::User(t) | Item::Assistant(t) => !codex_conversation::links(t).is_empty(),
-            _ => false,
-        });
-        let groups = conversation.groups + usize::from(attachment);
+        // A linked message without activity still qualifies. Ordinary
+        // path listings stay in the native grid with its selection intact.
+        let groups = conversation
+            .groups
+            .max(usize::from(!conversation.items.is_empty()));
         eligible.set(show_summary(groups, blocked, false));
         // A native confirmation must not be covered even by the header.
         if !eligible.get()
