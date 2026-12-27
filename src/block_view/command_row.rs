@@ -18,6 +18,8 @@ mod imp {
         pub columns: Cell<i64>,
         pub command: RefCell<String>,
         pub allocated_width: Cell<i32>,
+        #[cfg(anvil_shared_terminal)]
+        pub refit_pending: Cell<bool>,
     }
 
     #[glib::object_subclass]
@@ -160,6 +162,25 @@ mod imp {
             self.content.allocate(width, height, baseline, None);
             if width_changed {
                 self.obj().queue_resize();
+                // Compact Block headers give the document a second, wider
+                // allocation when the status stacks. GtkTextView can cache
+                // its first wrap height until its own next measurement.
+                #[cfg(anvil_shared_terminal)]
+                if self.obj().has_css_class("block-reference-command")
+                    && !self.refit_pending.replace(true)
+                {
+                    let row = self.obj().downgrade();
+                    glib::idle_add_local_once(move || {
+                        let Some(row) = row.upgrade() else { return };
+                        let imp = row.imp();
+                        imp.refit_pending.set(false);
+                        if let Some(text) =
+                            imp.content.first_child().and_downcast::<gtk::TextView>()
+                        {
+                            text.queue_resize();
+                        }
+                    });
+                }
             }
         }
 

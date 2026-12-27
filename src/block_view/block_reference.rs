@@ -46,6 +46,7 @@ fn status_badge(text: &str, class: &str, role: &'static str, detail: Option<&str
     }
     let label = gtk::Label::new(Some(text));
     label.set_wrap(false);
+    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
     trace_label_font(&label, role);
     if let Some(detail) = detail {
         label.update_property(&[gtk::accessible::Property::Description(detail)]);
@@ -262,6 +263,52 @@ pub(super) struct FinishedChrome<'a> {
     pub collapse: &'a gtk::Button,
 }
 
+// A split can be much narrower than its window. Observe the card's own
+// content width without consuming space or changing the command's parent
+// (the filter uses that parent as its insertion point).
+fn adapt_finished_header(
+    content: &gtk::Box,
+    header: &gtk::Box,
+    icon: &gtk::DrawingArea,
+    details: &gtk::Box,
+) {
+    use gtk::glib;
+
+    let observer = gtk::DrawingArea::new();
+    observer.set_can_target(false);
+    let compact = std::cell::Cell::new(false);
+    observer.connect_resize(glib::clone!(
+        #[weak]
+        header,
+        #[weak]
+        details,
+        #[weak]
+        icon,
+        move |_, width, _| {
+            // The inline controls need about 225px before the command.
+            let narrow = width < 340;
+            if width <= 0 || compact.replace(narrow) == narrow {
+                return;
+            }
+            // Changing a sibling's layout during allocation can leave GTK
+            // showing the old command grid until the next window resize.
+            glib::idle_add_local_once(move || {
+                details.set_orientation(if narrow {
+                    gtk::Orientation::Vertical
+                } else {
+                    gtk::Orientation::Horizontal
+                });
+                details.set_spacing(if narrow { 0 } else { 8 });
+                header.set_spacing(if narrow { 4 } else { 8 });
+                header.set_margin_start(if narrow { 4 } else { 16 });
+                header.set_margin_end(if narrow { 4 } else { 12 });
+                icon.set_margin_end(if narrow { 0 } else { 8 });
+            });
+        }
+    ));
+    content.append(&observer);
+}
+
 pub(super) fn decorate_finished(chrome: FinishedChrome<'_>) {
     let FinishedChrome {
         outer,
@@ -345,7 +392,9 @@ pub(super) fn decorate_finished(chrome: FinishedChrome<'_>) {
         }
         _ => None,
     };
-    header.append(&status_badge(
+    let details = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    details.set_valign(gtk::Align::Center);
+    details.append(&status_badge(
         text,
         class,
         "completed-status",
@@ -355,8 +404,11 @@ pub(super) fn decorate_finished(chrome: FinishedChrome<'_>) {
         let elapsed = gtk::Label::new(Some(&super::format_block_duration(duration)));
         elapsed.add_css_class("block-reference-elapsed");
         elapsed.set_tooltip_text(Some(&format!("{duration} ms")));
-        header.append(&elapsed);
+        elapsed.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        details.append(&elapsed);
     }
+    header.append(&details);
+    adapt_finished_header(content, header, &icon, &details);
     more.add_css_class("block-reference-more");
     more.set_valign(gtk::Align::Center);
     more.set_child(Some(&crate::workspace_shell::icon(
@@ -368,6 +420,68 @@ pub(super) fn decorate_finished(chrome: FinishedChrome<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an isolated GTK display"]
+    fn finished_header_stacks_details_and_recovers_inline_spacing() {
+        relm4::adw::init().unwrap();
+        let mut config = crate::config::Config::safe_defaults();
+        config.terminal_mode = crate::config::TerminalMode::Block;
+        super::super::install_block_css(&config);
+        crate::workspace_shell::install_css();
+        let card = super::super::blocks::FinishedBlock::new(
+            8,
+            "$ ",
+            "cargo test --lib",
+            None,
+            "ok",
+            Some(0),
+            &config,
+            Some(1450),
+            None,
+            None,
+            80,
+        );
+        let canvas = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        canvas.add_css_class("block-command-canvas");
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        list.add_css_class("block-list");
+        list.append(card.widget());
+        canvas.append(&list);
+        let details = card
+            .more_btn
+            .prev_sibling()
+            .and_downcast::<gtk::Box>()
+            .unwrap();
+        let command = details.prev_sibling().unwrap();
+        assert!(command.has_css_class("block-reference-command"));
+        let window = gtk::Window::builder().child(&canvas).build();
+        // The 55px workspace rail leaves 265px of a 320px window.
+        for (width, layout, gap) in [
+            (265, gtk::Orientation::Vertical, 4),
+            (720, gtk::Orientation::Horizontal, 8),
+            (265, gtk::Orientation::Vertical, 4),
+        ] {
+            window.set_default_size(width, 480);
+            window.present();
+            let started = std::time::Instant::now();
+            while window.width() != width
+                || details.orientation() != layout
+                || command.width() < 48
+                || !card.more_btn.is_mapped()
+            {
+                assert!(started.elapsed() < std::time::Duration::from_secs(3));
+                gtk::glib::MainContext::default().iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert_eq!(card.header_row.spacing(), gap);
+            assert!(card.widget().measure(gtk::Orientation::Horizontal, -1).0 <= 265);
+            assert!(details.first_child().unwrap().is_mapped());
+            assert!(details.last_child().unwrap().is_mapped());
+        }
+        window.close();
+    }
+
     #[test]
     fn gutter_labels_logical_lines_and_leaves_soft_wraps_blank() {
         assert_eq!(

@@ -64,6 +64,7 @@ tests=(
     block_view::blocks::tests::completed_output_keeps_full_capture_and_restores_projection_notices
     block_view::blocks::tests::completed_output_uses_shared_documents_for_blink_edits_and_empty_control_streams
     block_view::blocks::tests::completed_headings_keep_large_blank_and_control_bearing_commands_as_documents
+    block_view::block_reference::tests::finished_header_stacks_details_and_recovers_inline_spacing
     shared_terminal::tests::configured_standalone_shell_uses_runtime_beyond_probe_profile
     local_preview::tests::mapped_preview_jumps_reloads_and_retires_the_page
     eva_companion::work_plans::tests::retained_reports_require_explicit_native_actions_and_clear_at_scope_boundaries
