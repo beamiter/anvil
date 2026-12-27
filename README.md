@@ -177,13 +177,20 @@ jwm-remote terminal serve --apps anvil --allow-lan
 搜索框中选中的文字。命中行不做脱敏，分享前请检查。搜索尚未完成、命中行可能不完整
 或超过 64 KiB 时，剪贴板保持不变。
 
+如果一次构建的报错就占满了 500 行，按 `Alt+I` 开启 **One per block**，
+每个块只显示首条命中行。范围为 **All** 时先查命令，再查输出。
+按 `Alt+N` 开启 **Newest first**，从最近的块开始查找，块内行序保持不变。
+两个开关都在截取前 500 条之前生效，可以叠加。窄窗口下，悬停在结果行或
+状态标签上，可查看省略的预览文字或目录信息。当前窗格会记住选择，
+按 `Ctrl+Shift+U` 可重置整个搜索。快捷键已改绑时可直接点击相应按钮。
+
 要一次复制结果列表里的命中行，点 **Copy matches** 或按未被改绑的 `Alt+M`。
 最多复制 500 条，按显示顺序保留重复行。同一行有多处命中时只复制一次。
 整批连同换行最多 64 KiB。任何一条无法完整复制时，原剪贴板都不会改变。
 
 想把报错前后的内容一起发给同事时，点 **Export results** 或按未被改绑的
-`Alt+E`。例如，三次执行共命中八行，审阅窗口会列出八行、三个块。每次执行只
-导出一次，包含该块保留的完整上下文。最多取结果列表前 500 行对应的块。
+`Alt+E`。例如，三次执行共命中八行，审阅窗口会列出八行、三个块。每个块按
+列表顺序导出一次，包含该块保留的完整上下文。最多取前 500 行对应的块。
 即使搜索框为空，也能按目录、退出码或耗时等条件筛选后导出。默认使用脱敏
 JSON，也可选择 Markdown 或 **Command summary only**。检查预览后再复制或保存。
 
@@ -693,7 +700,9 @@ first to retry it. Hard limits still apply. Closing Find discards
 unfinished IME input.
 
 In cross-block search (`Ctrl+Shift+G`), a long result line shows the first
-match with nearby text. An ellipsis marks each clipped end. Completed text
+match with nearby text. An ellipsis marks each clipped end. In a narrow
+window, hover over a row to read the full preview or over its status
+badge to read the outcome, duration and folder when available. Completed text
 cards use the same line-by-line regular expression for the result, selection
 and highlights. Editing the query clears old results immediately. During a
 history refresh you can still move the selection, then jump once the results
@@ -705,6 +714,13 @@ them while the query keeps focus; the result scan and the VTE highlight used
 after activation share the exact same options. `All / Cmd / Out` restricts the
 scan to all text, commands, or output, with `Ctrl+O` cycling the scope before
 the 500-hit cap is applied.
+
+If a long build fills the list, turn on **One per block** (`Alt+I`) to
+see the first matching line from each run. In **All**, the command is
+searched before its output. **Newest first** (`Alt+N`) searches recent
+blocks first and keeps the original line order within each block. Both
+options apply before the 500-row limit. You can combine them. Use the
+buttons if the shortcuts are already assigned.
 
 **Failed**, **Exit**, **Slow**, **Duration**, **Folder**, **Bookmarked** and **Background** apply
 before that cap. Type a code or a list such as `1,101,126-127` in **Exit**
@@ -749,9 +765,10 @@ hits still open their snapshot, while unavailable hits stay selected with a
 diagnostic instead of fake-stepping.
 
 Reopening restores the query as entered (up to 8 KiB), matching controls,
-scope and metadata filters. Anvil keeps them in memory for the lifetime of
-this pane. It clears an oversized query on close. Invalid **Exit**, **Duration**
-and **Folder** values stay visible until corrected or cleared.
+scope, filters and both result options. These settings stay in memory
+for the lifetime of this pane. Anvil clears an oversized query on close.
+Invalid **Exit**, **Duration** and **Folder** values stay visible until
+corrected or cleared.
 
 `Ctrl+U` clears only the query. **Reset** or `Ctrl+Shift+U` restores the
 query, matching controls, scope and all filters to defaults. Changing a
@@ -779,8 +796,8 @@ dialog. The window and search dialog track the same physical key. They ignore
 repeats even if you release a modifier first. Releasing the key or switching
 away from the window clears that guard. Press the shortcut again to close
 search, including after you rebind `cross_block_search`. Refresh and Reset
-remain in the title bar while
-scope/matching and metadata controls occupy two compact content rows. Each row
+remain in the title bar while scope, filters and result actions occupy
+three compact rows. Each row
 automatically scrolls horizontally when the active theme, font, or window width
 cannot fit every control, preserving their keyboard order and reachability. A
 manual refresh now exposes `Refreshing blocks…` as an accessible status for
@@ -820,10 +837,12 @@ If any line fails the checks above, the clipboard stays unchanged.
 
 Choose **Export results** or press `Alt+E` if unassigned to review the
 blocks behind the displayed rows. This also works when browsing with an
-empty query. Each block appears once in session order, even if several
-lines match. At the 500-row limit the review includes only the blocks
-represented in those rows. Full reports can include sensitive context
-outside the matches. Check the preview or select **Command summary only**.
+empty query. Each block appears once in the displayed order, including
+when **Newest first** is active. Even with **One per block**, a full
+report retains all available lines from each included block. At the
+500-row limit, only blocks represented in those rows are included. Check
+for sensitive context outside the matches in the preview or select
+**Command summary only**.
 See [Export search results](docs/session-export.md#export-search-results).
 
 Bookmarked search is pane-local and runtime-only in both Block and Unified modes.

@@ -23,17 +23,23 @@ writes nothing, including while the CPU-only preview worker is running.
    export again from the updated search.
 
 For example, if two lines in the first run and one in a retry match, the
-report contains both runs in session order. Its selection metadata is
+default report contains both runs in session order. Its selection metadata is
 `{"kind":"search_results","displayed_rows":3,"unique_blocks":2,"at_limit":false}`.
 Both full reports and summaries omit the query, filters and ID list from
 this metadata. Individual records retain their IDs and can contain the
 searched text. For a plain copy of matching lines alone, use **Copy
 matches** in the search window.
 
-The display limit applies to rows before grouping. When the list reaches
-500 rows, `at_limit` is true even if there are exactly 500 matches. Only
-blocks represented in those rows are included. Narrow the search to reach
-other runs. Opening the review fixes the set of block IDs. **Prepare**
+Choose **One per block** (`Alt+I`) to take the first match per block
+before applying the 500-row limit. In the example above, the review now
+shows two rows and two blocks. The full report still contains both
+complete retained outputs. With **Newest first** (`Alt+N`), the retry
+comes first and the selection metadata gains `"order":"newest_first"`.
+This order also applies to Markdown and command summaries.
+
+Only blocks represented in the displayed rows are included. At 500 rows,
+`at_limit` is true even if all matches fit. Opening the review fixes the
+set of block IDs and their order. **Prepare**
 captures the retained content for those IDs. If an ID has disappeared or
 is ambiguous, preparation stops without a partial export.
 

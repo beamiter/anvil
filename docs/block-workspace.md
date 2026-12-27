@@ -7,7 +7,7 @@ pane navigation. Their GTK ownership and dispatch code remain frontend-specific.
 
 Open **Search Blocks** (`Ctrl+Shift+G`) with an empty query to browse the retained
 history immediately. Filters are optional. Each eligible block contributes one
-representative row, in terminal order, up to the existing 500-result cap.
+representative row, oldest first by default, up to the 500-result cap.
 In Anvil, `Failed`, `Exit`, `Slow`, `Duration`, `Folder`, `Bookmarked` and
 `Background` all apply before that cap.
 
@@ -33,7 +33,28 @@ rules apply in both modes. Clearing the query returns to browsing. Reset clears
 the query and search controls and then browses the retained history again.
 Running output is not promoted into completed-record browse results.
 
-To review the matching blocks, choose **Export results** (`Alt+E` when
+## Search across repeated runs
+
+Suppose the first build printed 600 lines containing `warning` and the
+next two builds each printed one. By default, the first 500 rows all
+come from the first build. In Anvil you can combine two controls to
+reach the later runs.
+
+- **One per block** (`Alt+I`) stops at the first matching line of each
+  block, so all three builds appear. In `All`, a command match takes
+  priority over any output. Use `Out` for the first matching output line.
+  An empty query already shows one row per block.
+- **Newest first** (`Alt+N`) starts with the latest block, then the
+  preceding block. Within each block, lines stay in their original order.
+  With both options enabled, the third build comes first and the first
+  build comes last.
+
+These shortcuts work when unassigned. Both settings survive closing
+and reopening the search in that pane. `Ctrl+U` clears just the query.
+`Ctrl+Shift+U` resets the entire search.
+
+**Copy matches** (`Alt+M`) copies the displayed lines in that order
+without redaction. To review the matching blocks, choose **Export results** (`Alt+E` when
 unassigned). Anvil freezes the distinct block IDs from the displayed rows
 without changing the selection or bookmarks. See
 [Export search results](session-export.md#export-search-results) for the

@@ -5,6 +5,15 @@ versioning for tagged releases while it remains experimental.
 
 ## Unreleased
 
+- Use **One per block** (`Alt+I`) in cross-block search to keep one
+  verbose run from filling the 500-row list. Combine it with **Newest
+  first** (`Alt+N`) to start with the latest runs. Copied lines and
+  reviewed blocks follow the displayed order.
+- Long directory badges now leave space for matching text in narrow
+  search windows. Hover over a shortened badge to read it in full.
+- Editing the command palette cancels queued Enter presses and row
+  clicks from the previous query. You can still type and immediately
+  press Enter to accept the current result.
 - Choose **Export results** (`Alt+E`) in cross-block search to review
   the distinct blocks behind up to 500 displayed rows. Choose JSON or
   Markdown and review the full context or just command summaries.
