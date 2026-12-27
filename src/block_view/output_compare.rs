@@ -1,94 +1,22 @@
 //! Read-only comparison of two explicit, completed command identities.
 //! GTK captures bounded strings; ANSI removal and alignment run off the UI thread.
 
+mod changes;
 mod search;
+
+use changes::{all_changes, displayed_changes, Changes};
 
 use super::{BackendRecordRef, BackendRecords, BlockState, TermView};
 use gtk::prelude::*;
-use jterm_core::output_compare::{compare, OutputComparison, OutputSnapshot, MAX_RENDER_BYTES};
+use jterm_core::output_compare::{compare, OutputSnapshot, MAX_RENDER_BYTES};
 use relm4::{adw, gtk};
-use std::{cell::Cell, collections::HashSet, ops::Range, rc::Rc, time::Duration};
+use std::{cell::Cell, collections::HashSet, rc::Rc, time::Duration};
 
 const MAX_SOURCE_BYTES: usize = 256 * 1024;
 const MAX_METADATA_BYTES: usize = 4096;
 const NARROW_TITLE: &str = "Compare";
 pub(super) const BACKGROUND_NOTICE: &str =
     "Background output has no command to compare. Choose completed commands instead.";
-
-// One replacement may contain a "No newline" annotation between its
-// deleted and inserted lines. Keep it in one stop, but don't highlight
-// the annotation. Offsets are GTK character positions, not UTF-8 bytes.
-#[derive(Default)]
-struct Change {
-    highlights: Vec<Range<i32>>,
-    // Include a trailing missing-newline annotation in the excerpt too.
-    excerpt_end: i32,
-}
-
-impl Change {
-    fn excerpt(&self) -> Range<i32> {
-        self.highlights[0].start..self.excerpt_end
-    }
-}
-
-fn displayed_changes(report: &str) -> Vec<Change> {
-    // jterm_core counts the entire bounded input, even when the display
-    // ends in a clipping notice. Only index the actual rendered body.
-    let mut changes = Vec::new();
-    let mut current = Change::default();
-    let mut offset = 0;
-    let mut body = false;
-    for line in report.split_inclusive('\n') {
-        let start = offset;
-        offset += line.chars().count() as i32;
-        if !body {
-            // Skip the ---/+++ file labels and any capture/alignment notices.
-            body = line.starts_with("@@ -");
-        } else if line.starts_with(['+', '-']) {
-            match current.highlights.last_mut() {
-                Some(span) if span.end == start => span.end = offset,
-                _ => current.highlights.push(start..offset),
-            }
-            current.excerpt_end = offset;
-        } else if !current.highlights.is_empty() {
-            if line.starts_with("\\ ") {
-                current.excerpt_end = offset;
-            } else {
-                changes.push(std::mem::take(&mut current));
-            }
-        }
-    }
-    if !current.highlights.is_empty() {
-        changes.push(current);
-    }
-    changes
-}
-
-// Use the same stops as F3 and Alt+C. A blank edited line is always marked
-// '+' or '-', so a bare blank line separates groups unambiguously. Advance
-// one character iterator across all excerpts, even with thousands of groups.
-fn all_changes(report: &OutputComparison, changes: &[Change]) -> Option<String> {
-    if changes.is_empty() {
-        return None;
-    }
-    let mut text = if report.is_complete() {
-        String::new()
-    } else {
-        format!("[Displayed changes only · {}]\n", report.summary())
-    };
-    let mut chars = report.text.chars();
-    let mut offset = 0;
-    for change in changes {
-        if offset != 0 {
-            text.push('\n');
-        }
-        let range = change.excerpt();
-        let gap = (range.start - offset) as usize;
-        text.extend(chars.by_ref().skip(gap).take(range.len()));
-        offset = range.end;
-    }
-    Some(text)
-}
 
 // Only a space-prefixed line in the escaped report is unchanged output.
 // Keep both ends of each run, including the line a trailing annotation
@@ -207,13 +135,13 @@ impl CopyFeedback {
 // GTK offsets differ between the two views. Switch the text and its index
 // together, retaining one navigation position across both.
 struct ComparisonPages {
-    full: (gtk::TextBuffer, Vec<Change>),
-    folded: Option<(gtk::TextBuffer, Vec<Change>)>,
+    full: (gtk::TextBuffer, Changes),
+    folded: Option<(gtk::TextBuffer, Changes)>,
     folding: Cell<bool>,
 }
 
 impl ComparisonPages {
-    fn visible(&self) -> &(gtk::TextBuffer, Vec<Change>) {
+    fn visible(&self) -> &(gtk::TextBuffer, Changes) {
         self.folded
             .as_ref()
             .filter(|_| self.folding.get())
@@ -222,6 +150,7 @@ impl ComparisonPages {
 }
 
 struct ChangeNavigation {
+    keys: gtk::EventControllerKey,
     title: adw::WindowTitle,
     previous: gtk::Button,
     next: gtk::Button,
@@ -307,8 +236,9 @@ impl ChangeNavigation {
                 true.into()
             }
         });
-        dialog.add_controller(keys);
+        dialog.add_controller(keys.clone());
         Self {
+            keys,
             title,
             previous,
             next,
@@ -332,8 +262,8 @@ impl ChangeNavigation {
     fn bind(
         &self,
         output: &gtk::TextView,
-        changes: Vec<Change>,
-        folded: Option<(String, Vec<Change>)>,
+        changes: Changes,
+        folded: Option<(String, Changes)>,
         notice: String,
     ) {
         if changes.is_empty() {
@@ -343,14 +273,23 @@ impl ChangeNavigation {
         let title = self.title.clone();
         let output = output.clone();
         let buffer = output.buffer();
-        let highlight = gtk::TextTag::builder()
-            .paragraph_background_rgba(&gtk::gdk::RGBA::new(0.24, 0.36, 0.62, 0.34))
-            .build();
-        buffer.tag_table().add(&highlight);
+        // Only the active change carries backgrounds. Its +/- markers
+        // remain visible in high contrast themes and plain-text copies.
+        let tag = |name: &str, color| {
+            let tag = gtk::TextTag::builder()
+                .name(name)
+                .paragraph_background_rgba(&color)
+                .build();
+            buffer.tag_table().add(&tag);
+            tag
+        };
+        let removed = tag("removed", gtk::gdk::RGBA::new(0.91, 0.26, 0.27, 0.23));
+        let added = tag("added", gtk::gdk::RGBA::new(0.15, 0.68, 0.37, 0.25));
+        title.set_tooltip_text(Some("First change (Alt+Home) · Last change (Alt+End)"));
+        let total = changes.len() as i32;
         let current = Rc::new(Cell::new(0));
         let update_count = {
             let current = current.clone();
-            let total = changes.len();
             move |title: &adw::WindowTitle| {
                 let number = current.get() + 1;
                 if title.title() == NARROW_TITLE {
@@ -385,7 +324,7 @@ impl ChangeNavigation {
                     return;
                 }
                 let (buffer, changes) = pages.visible();
-                let range = changes[current.get() as usize].excerpt();
+                let range = changes.excerpt(current.get() as usize);
                 let text = buffer.text(
                     &buffer.iter_at_offset(range.start),
                     &buffer.iter_at_offset(range.end),
@@ -397,18 +336,18 @@ impl ChangeNavigation {
         self.copy_change.set_sensitive(true);
         let pending = Rc::new(Cell::new(None));
         let feedback = self.feedback.clone();
-        let reveal = Rc::new(move |step: i32, fold: Option<bool>| {
+        let active = current.clone();
+        let reveal = Rc::new(move |index: i32, fold: Option<bool>| {
             let (buffer, changes) = pages.visible();
-            let index = (current.get() + step).rem_euclid(changes.len() as i32);
-            let old = current.replace(index);
+            let old = active.replace(index);
             if old != index || fold.is_some() {
                 feedback.clear();
             }
-            for span in &changes[old as usize].highlights {
+            for run in changes.highlights(old as usize) {
                 buffer.remove_tag(
-                    &highlight,
-                    &buffer.iter_at_offset(span.start),
-                    &buffer.iter_at_offset(span.end),
+                    if run.added { &added } else { &removed },
+                    &buffer.iter_at_offset(run.range.start),
+                    &buffer.iter_at_offset(run.range.end),
                 );
             }
             if let Some(fold) = fold {
@@ -416,15 +355,14 @@ impl ChangeNavigation {
                 output.set_buffer(Some(&pages.visible().0));
             }
             let (buffer, changes) = pages.visible();
-            let change = &changes[index as usize];
-            for span in &change.highlights {
+            for run in changes.highlights(index as usize) {
                 buffer.apply_tag(
-                    &highlight,
-                    &buffer.iter_at_offset(span.start),
-                    &buffer.iter_at_offset(span.end),
+                    if run.added { &added } else { &removed },
+                    &buffer.iter_at_offset(run.range.start),
+                    &buffer.iter_at_offset(run.range.end),
                 );
             }
-            scroll_to_change(&output, &pending, change.excerpt().start);
+            scroll_to_change(&output, &pending, changes.excerpt(index as usize).start);
             update_count(&title);
             output.announce(
                 &format!("Change {} of {}", index + 1, changes.len()),
@@ -434,14 +372,30 @@ impl ChangeNavigation {
         reveal(0, None);
         for (button, step) in [(&self.previous, -1), (&self.next, 1)] {
             let reveal = reveal.clone();
-            button.connect_clicked(move |_| reveal(step, None));
+            let current = current.clone();
+            button.connect_clicked(move |_| reveal((current.get() + step).rem_euclid(total), None));
             button.set_sensitive(true);
         }
+        self.keys.connect_key_pressed({
+            use gtk::gdk::{Key, ModifierType};
+            let reveal = reveal.clone();
+            move |_, key, _, state| {
+                if state & gtk::accelerator_get_default_mod_mask() != ModifierType::ALT_MASK {
+                    return false.into();
+                }
+                match key {
+                    Key::Home | Key::KP_Home => reveal(0, None),
+                    Key::End | Key::KP_End => reveal(total - 1, None),
+                    _ => return false.into(),
+                }
+                true.into()
+            }
+        });
         self.fold.connect_toggled(move |button| {
             if let Some((page, text)) = pending_fold.take() {
                 page.set_text(&text);
             }
-            reveal(0, Some(button.is_active()));
+            reveal(current.get(), Some(button.is_active()));
         });
     }
 }
@@ -1044,13 +998,15 @@ mod tests {
         partial.truncated = true;
         let report = compare(partial, snapshot(after));
         let chars: Vec<_> = report.text.chars().collect();
-        let stops: Vec<Vec<String>> = displayed_changes(&report.text)
-            .into_iter()
-            .map(|change| {
-                change
-                    .highlights
-                    .into_iter()
-                    .map(|span| {
+        let changes = displayed_changes(&report.text);
+        let stops: Vec<Vec<String>> = (0..changes.len())
+            .map(|index| {
+                changes
+                    .highlights(index)
+                    .iter()
+                    .map(|run| {
+                        let span = &run.range;
+                        assert_eq!(run.added, chars[span.start as usize] == '+');
                         chars[span.start as usize..span.end as usize]
                             .iter()
                             .collect()
@@ -1060,7 +1016,7 @@ mod tests {
             .collect();
         assert_eq!(
             stops,
-            [vec!["---old\n-\n+++new\n"], vec!["-old\n", "+new\n"]]
+            [vec!["---old\n-\n", "+++new\n"], vec!["-old\n", "+new\n"]]
         );
         for (old, new) in [("", "\n"), ("\n", ""), ("line", "line\n")] {
             assert_eq!(
@@ -1087,7 +1043,7 @@ mod tests {
             let report = compare(snapshot(&before), snapshot(&after));
             let changes = displayed_changes(&report.text);
             assert_eq!(changes.len(), 1);
-            let span = changes[0].excerpt();
+            let span = changes.excerpt(0);
             let excerpt: String = report
                 .text
                 .chars()
@@ -1111,8 +1067,8 @@ mod tests {
         assert!(report.rendering_limited);
         let changes = displayed_changes(&report.text);
         assert_eq!(changes.len(), 1);
-        let last = changes[0].highlights.last().unwrap();
-        assert_eq!(report.text.chars().nth(last.end as usize), Some('['));
+        let last = changes.highlights(0).last().unwrap();
+        assert_eq!(report.text.chars().nth(last.range.end as usize), Some('['));
         let copied = all_changes(&report, &changes).unwrap();
         assert!(copied.lines().next().unwrap().contains("display clipped"));
         assert!(!copied.contains("new\n"));
@@ -1156,6 +1112,39 @@ mod tests {
     }
 
     #[test]
+    fn many_alternating_edits_use_the_same_utf8_ranges_in_both_views() {
+        let context = " 不变 🦀\n".repeat(8);
+        let edits = "-旧\n+新\n-甲\n+乙\n";
+        let mut report = compare(snapshot("a\n"), snapshot("b\n"));
+        report.text = format!(
+            "--- a\n+++ b\n@@ -1 +1 @@\n{}",
+            format!("{context}{edits}").repeat(2048)
+        );
+        let expected = vec![edits; 2048].join("\n");
+        let folded = fold_context(&report.text).unwrap();
+        for text in [report.text.clone(), folded] {
+            report.text = text;
+            let changes = displayed_changes(&report.text);
+            assert_eq!(changes.len(), 2048);
+            assert_eq!(all_changes(&report, &changes).unwrap(), expected);
+            let chars: Vec<_> = report.text.chars().collect();
+            for index in 0..changes.len() {
+                let span = changes.excerpt(index);
+                assert!(chars[span.start as usize..span.end as usize]
+                    .iter()
+                    .copied()
+                    .eq(edits.chars()));
+                let runs = changes.highlights(index);
+                assert_eq!(runs.len(), 4);
+                for (i, run) in runs.iter().enumerate() {
+                    assert_eq!(run.added, i % 2 == 1);
+                    assert_eq!(run.range.len(), 3);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn folded_context_keeps_change_boundaries_and_both_edges_of_each_run() {
         let short = "x\n".repeat(7);
         let report = compare(snapshot(&short), snapshot(&format!("{short}new\n")));
@@ -1175,10 +1164,10 @@ mod tests {
             "{edge}-old\n+new\n{edge}-gone\n{marker}+added\n{marker}"
         )));
         let excerpts = |text: &str| {
-            displayed_changes(text)
-                .iter()
-                .map(|change| {
-                    let span = change.excerpt();
+            let changes = displayed_changes(text);
+            (0..changes.len())
+                .map(|index| {
+                    let span = changes.excerpt(index);
                     text.chars()
                         .skip(span.start as usize)
                         .take(span.len())
@@ -1371,6 +1360,28 @@ mod tests {
                     && line.y() + line.height() <= rect.y() + rect.height()
             });
         };
+        let jump =
+            |key: Key, mods: Mods| keys.emit_by_name::<bool>("key-pressed", &[&key, &0u32, &mods]);
+        let tagged = |needle: &str, name: &str| {
+            let buffer = view.buffer();
+            let (iter, _) = buffer
+                .start_iter()
+                .forward_search(needle, gtk::TextSearchFlags::empty(), None)
+                .unwrap();
+            iter.has_tag(&buffer.tag_table().lookup(name).unwrap())
+        };
+        visible(1, "-old");
+        assert!(tagged("-old", "removed") && tagged("+new", "added"));
+        assert!(!tagged("-old", "added") && !tagged("+new", "removed"));
+        assert!(!jump(Key::End, Mods::empty()));
+        assert!(!jump(Key::End, Mods::CONTROL_MASK));
+        assert!(!jump(Key::Home, Mods::ALT_MASK | Mods::SHIFT_MASK));
+        assert!(jump(Key::End, Mods::ALT_MASK));
+        visible(2, "-gone");
+        assert!(!tagged("-old", "removed") && !tagged("+new", "added"));
+        assert!(tagged("-gone", "removed") && tagged("+added", "added"));
+        assert!(!tagged("No newline", "removed") && !tagged("No newline", "added"));
+        assert!(jump(Key::Home, Mods::ALT_MASK));
         visible(1, "-old");
         wait_for("copy action fits below the report", || {
             copy.compute_bounds(&window).is_some_and(|bounds| {
@@ -1474,6 +1485,9 @@ mod tests {
         assert!(press(Mods::empty()));
         assert!(fold_key(Mods::ALT_MASK));
         assert!(fold.is_active());
+        assert!(jump(Key::KP_Home, Mods::ALT_MASK));
+        assert!(tagged("-old", "removed") && tagged("+new", "added"));
+        assert!(jump(Key::KP_End, Mods::ALT_MASK));
         assert!(gtk::prelude::WidgetExt::activate(&all));
         assert_eq!(clipboard(), all_edits);
         assert!(copy_key(Mods::ALT_MASK));
