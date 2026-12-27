@@ -1,5 +1,5 @@
 //! Command palette: fuzzy-ranked search over multiple sources (actions, shell
-//! history), with prefix-driven filters (`>` commands, `@` history).
+//! history), with prefix-driven filters (`>` commands, `@` history, `@=` literal history).
 //!
 //! The UI lives in the `dialogs::command_palette` Relm4 component — this
 //! module is the pure data + ranking layer so it can be tested independently
@@ -30,6 +30,8 @@ pub(crate) enum PaletteMode {
     Commands,
     /// Only shell history.
     History,
+    /// Case-sensitive substring of the command itself, newest first.
+    LiteralHistory,
     /// `?` prefix: AI natural-language → shell command. The remaining text
     /// becomes the user prompt; gather returns a single "Ask AI" entry.
     Ai,
@@ -38,7 +40,7 @@ pub(crate) enum PaletteMode {
 }
 
 /// Parsed query: a mode (possibly tightened by a prefix) and the remaining
-/// text used as the fuzzy needle.
+/// text used for matching.
 #[derive(Debug, Clone)]
 pub(crate) struct Query {
     pub mode: PaletteMode,
@@ -46,7 +48,8 @@ pub(crate) struct Query {
 }
 
 impl Query {
-    /// `>foo` forces command-only, `@foo` forces history-only, `?foo` forces
+    /// `>foo` forces command-only, `@foo` searches history fuzzily,
+    /// `@=foo` searches commands in history literally, `?foo` forces
     /// AI natural-language → command, `:foo` forces workflows-only. Otherwise
     /// the query inherits `default_mode`.
     pub fn parse(raw: &str, default_mode: PaletteMode) -> Self {
@@ -54,6 +57,12 @@ impl Query {
         if let Some(rest) = trimmed.strip_prefix('>') {
             return Query {
                 mode: PaletteMode::Commands,
+                text: rest.trim_start().to_string(),
+            };
+        }
+        if let Some(rest) = trimmed.strip_prefix("@=") {
+            return Query {
+                mode: PaletteMode::LiteralHistory,
                 text: rest.trim_start().to_string(),
             };
         }
@@ -383,6 +392,27 @@ pub(crate) fn gather(
     workflows: &[Workflow],
     limit: usize,
 ) -> Vec<Entry> {
+    if query.mode == PaletteMode::LiteralHistory {
+        if query.text.is_empty() {
+            return Vec::new();
+        }
+        // The snapshot is already newest first. Search the full command before
+        // formatting any metadata, then stop as soon as the visible list fills.
+        let finder = memchr::memmem::Finder::new(query.text.as_bytes());
+        return history
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                item.command.len() <= MAX_PALETTE_COMMAND_BYTES
+                    && finder.find(item.command.as_bytes()).is_some()
+                    && palette_command_is_safe(&item.command)
+            })
+            .take(limit)
+            .map(|(index, item)| {
+                history_entry(item, (history.len() - index) as i64, history_sublabel(item))
+            })
+            .collect();
+    }
     // Skim's score-only matrix has two rows regardless of query length.
     // Scale its column limit by the query too, bounding quadratic scoring work
     // while its linear fallback still finds matches in the complete command.
@@ -547,21 +577,29 @@ pub(crate) fn gather(
         out.extend(
             hits.into_iter()
                 .take(remaining)
-                .map(|(score, item, sublabel)| Entry {
-                    tier: 2,
-                    score,
-                    label: crate::review_input::safe_inline_display(
-                        &item.command,
-                        MAX_PALETTE_METADATA_DISPLAY_BYTES,
-                    ),
-                    sublabel: Some(sublabel),
-                    right: None,
-                    search_extra: None,
-                    accept: Accept::TypeCommand(item.command.clone()),
-                }),
+                .map(|(score, item, sublabel)| history_entry(item, score, sublabel)),
         );
     }
     out
+}
+
+fn history_entry(
+    item: &command_history::CommandHistoryRecord,
+    score: i64,
+    sublabel: String,
+) -> Entry {
+    Entry {
+        tier: 2,
+        score,
+        label: crate::review_input::safe_inline_display(
+            &item.command,
+            MAX_PALETTE_METADATA_DISPLAY_BYTES,
+        ),
+        sublabel: Some(sublabel),
+        right: None,
+        search_extra: None,
+        accept: Accept::TypeCommand(item.command.clone()),
+    }
 }
 
 fn push_if_match(matcher: &SkimMatcherV2, needle: &str, mut e: Entry, out: &mut Vec<Entry>) {
@@ -1306,6 +1344,83 @@ mod tests {
             assert!(missing.is_empty());
         }
     }
+
+    #[test]
+    fn literal_history_matches_only_safe_command_text_in_snapshot_order() {
+        let kb = KeybindingMap::from_defaults();
+        let record = |command: &str| command_history::CommandHistoryRecord {
+            command: command.into(),
+            cwd: Some("/git status".into()),
+            exit_code: 1,
+            end_time_ms: None,
+        };
+        let history = [
+            record("git status\nrm"),
+            record("git status\u{ad}"),
+            record(&format!(
+                "git status{}",
+                "x".repeat(MAX_PALETTE_COMMAND_BYTES)
+            )),
+            record("pwd"),
+            record("Git status"),
+            record("git  status"),
+            record("git status --short"),
+            record("git status"),
+            record("echo '?部署[.*]'"),
+        ];
+        let result = |text, limit| {
+            gather(
+                &Query::parse(text, PaletteMode::All),
+                &kb,
+                &history,
+                &[],
+                limit,
+            )
+            .into_iter()
+            .map(|e| e.accept)
+            .collect::<Vec<_>>()
+        };
+        let both = [
+            Accept::TypeCommand("git status --short".into()),
+            Accept::TypeCommand("git status".into()),
+        ];
+        assert_eq!(result("  @= git status", 10), both);
+        assert_eq!(result("@=git status", 1), both[..1]);
+        assert_eq!(result("@=git status ", 10), both[..1]);
+        assert!(result("@=git status", 0).is_empty());
+        assert!(result("@=  ", 10).is_empty());
+        assert!(result("@=exit 1", 10).is_empty());
+        assert_eq!(
+            result("@=?部署[.*]", 10),
+            [Accept::TypeCommand("echo '?部署[.*]'".into())]
+        );
+        assert_eq!(
+            Query::parse("@ =foo", PaletteMode::All).mode,
+            PaletteMode::History
+        );
+    }
+
+    #[test]
+    fn literal_history_finds_past_the_label_and_keeps_the_whole_command() {
+        let command = format!("echo {}--指定=42", "界".repeat(4096));
+        let history = [command_history::CommandHistoryRecord {
+            command: command.clone(),
+            cwd: None,
+            exit_code: 0,
+            end_time_ms: None,
+        }];
+        let hits = gather(
+            &Query::parse("@=--指定=42", PaletteMode::Ai),
+            &KeybindingMap::from_defaults(),
+            &history,
+            &[],
+            1,
+        );
+        assert_eq!(hits.len(), 1);
+        assert!(!hits[0].label.contains("指定"));
+        assert_eq!(hits[0].accept, Accept::TypeCommand(command));
+    }
+
     #[test]
     fn limited_history_preserves_ranking_safety_and_metadata_matches() {
         let kb = KeybindingMap::from_defaults();

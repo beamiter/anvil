@@ -378,6 +378,7 @@ impl Component for PaletteModel {
                     gtk::SearchEntry {
                         set_hexpand: true,
                         set_margin_all: 12,
+                        set_tooltip_text: Some("@ searches history. Use @=git status to find that exact text in commands, including case."),
                         connect_search_changed[sender, generation = model.opening.active.clone()] => move |_| {
                             if let Some(generation) = generation.get() {
                                 sender.input(PaletteMsg::Search(generation));
@@ -398,7 +399,6 @@ impl Component for PaletteModel {
 
                     #[name(empty_state)]
                     gtk::Label {
-                        set_label: "No matching results — try > commands, @ history, : workflows, or ? AI",
                         set_visible: false,
                         set_halign: gtk::Align::Center,
                         set_valign: gtk::Align::Center,
@@ -583,6 +583,9 @@ impl Component for PaletteModel {
                     .filter_entry
                     .set_placeholder_text(Some(placeholder(mode)));
                 widgets.filter_entry.set_text("");
+                let load_history = history_path.is_some() || !live_history.is_empty();
+                widgets.history_status.set_label("Loading command history…");
+                widgets.history_status.set_visible(load_history);
                 self.rebuild_rows();
                 self.select_first(widgets);
                 let already_mapped = root.is_mapped();
@@ -598,12 +601,9 @@ impl Component for PaletteModel {
                     root.set_focus(Some(&widgets.filter_entry));
                 }
 
-                if history_path.is_none() && live_history.is_empty() {
-                    widgets.history_status.set_visible(false);
+                if !load_history {
                     return;
                 }
-                widgets.history_status.set_label("Loading command history…");
-                widgets.history_status.set_visible(true);
                 let request = HistoryLoadRequest {
                     generation,
                     history_path,
@@ -643,6 +643,10 @@ impl Component for PaletteModel {
                             widgets.history_status.set_visible(false);
                             if refresh {
                                 self.rebuild_preserving_selection(widgets);
+                            } else if self.rows.is_empty() {
+                                // A successful empty snapshot ends the loading
+                                // message without changing the result list.
+                                self.sync_empty_state(widgets);
                             }
                         }
                         Err(error) => {
@@ -798,7 +802,26 @@ impl PaletteModel {
     fn sync_empty_state(&self, widgets: &PaletteModelWidgets) {
         let count = self.rows.len();
         let empty = count == 0;
-        widgets.empty_state.set_visible(empty);
+        let mut show_empty = empty;
+        if empty {
+            let query = Query::parse(&self.query, self.mode);
+            if matches!(
+                query.mode,
+                PaletteMode::History | PaletteMode::LiteralHistory
+            ) {
+                show_empty = !widgets.history_status.is_visible();
+            }
+            widgets.empty_state.set_label(match query.mode {
+                PaletteMode::LiteralHistory if query.text.is_empty() => {
+                    "Enter case-sensitive command text after @="
+                }
+                PaletteMode::LiteralHistory => "No history commands contain this exact text",
+                _ => {
+                    "No matches — try > commands, @ history, @= literal text, : workflows, or ? AI"
+                }
+            });
+        }
+        widgets.empty_state.set_visible(show_empty);
         widgets.list_scroll.set_visible(!empty);
         widgets.count_label.set_label(&match count {
             0 => "0 results".to_string(),
@@ -897,7 +920,7 @@ fn title(mode: PaletteMode) -> &'static str {
     match mode {
         PaletteMode::All => "Palette",
         PaletteMode::Commands => "Command Palette",
-        PaletteMode::History => "History",
+        PaletteMode::History | PaletteMode::LiteralHistory => "History",
         PaletteMode::Ai => "Ask AI",
         PaletteMode::Workflows => "Workflows",
     }
@@ -907,7 +930,7 @@ fn history_affects_rows(query: &str, mode: PaletteMode, old: usize, new: usize) 
     (old != 0 || new != 0)
         && matches!(
             Query::parse(query, mode).mode,
-            PaletteMode::All | PaletteMode::History
+            PaletteMode::All | PaletteMode::History | PaletteMode::LiteralHistory
         )
 }
 
@@ -922,7 +945,8 @@ fn placeholder(mode: PaletteMode) -> &'static str {
     match mode {
         PaletteMode::All => "Search everything…  (> commands, @ history, : workflows, ? AI)",
         PaletteMode::Commands => "Search commands…  (@ history, : workflows, ? AI)",
-        PaletteMode::History => "Search history…  (> commands, : workflows, ? AI)",
+        PaletteMode::History => "Search history…  (@= literal command text)",
+        PaletteMode::LiteralHistory => "Find exact text in commands…",
         PaletteMode::Ai => "Describe what you want…",
         PaletteMode::Workflows => "Search workflows…  (> commands, @ history)",
     }
@@ -1223,6 +1247,41 @@ mod tests {
             outputs.borrow().as_slice(),
             [PaletteOutput::QuickSelect(Some(42))]
         ));
+
+        // Reopen on another pane. An empty literal query must not recall
+        // anything. Enter after a new query can only insert the matching text.
+        wait(&|| palette.widget().parent().is_none());
+        palette.emit(PaletteMsg::Toggle {
+            workflow_target: Some(43),
+            mode: PaletteMode::History,
+            history_path: None,
+            live_history: vec!["git  status".into(), "git status --short".into()],
+        });
+        wait(&|| text.is_mapped() && text.is_focus());
+        filter.set_text("@=");
+        wait(&|| {
+            let widgets = palette.widgets();
+            widgets.empty_state.is_visible()
+                && widgets.empty_state.label().contains("@=")
+                && !widgets.history_status.is_visible()
+                && list.selected_row().is_none()
+        });
+        filter.set_text("@=git status");
+        wait(&|| list.selected_row().is_some() && list.row_at_index(1).is_none());
+        assert!(controller.emit_by_name::<bool>(
+            "key-pressed",
+            &[
+                &gtk::gdk::Key::Return,
+                &0u32,
+                &gtk::gdk::ModifierType::empty()
+            ],
+        ));
+        wait(&|| outputs.borrow().len() >= 2);
+        assert!(matches!(
+            outputs.borrow().as_slice(),
+            [PaletteOutput::QuickSelect(Some(42)), PaletteOutput::TypeCommand(command, Some(43))]
+                if command == "git status --short"
+        ));
         parent.close();
     }
 
@@ -1414,6 +1473,12 @@ mod tests {
         assert!(!history_affects_rows("> codex", PaletteMode::All, 0, 3));
         assert!(!history_affects_rows("agy", PaletteMode::Commands, 0, 3));
         assert!(history_affects_rows("@ agy", PaletteMode::Commands, 0, 3));
+        assert!(history_affects_rows(
+            "@=git status",
+            PaletteMode::Commands,
+            0,
+            3
+        ));
         assert!(history_affects_rows("codex", PaletteMode::All, 1, 0));
         assert!(history_affects_rows("", PaletteMode::History, 2, 2));
     }
@@ -1426,6 +1491,7 @@ mod tests {
         assert!(query_uses_workflows("deploy", PaletteMode::Workflows));
         assert!(query_uses_workflows("", PaletteMode::All));
         assert!(!query_uses_workflows("@ history", PaletteMode::All));
+        assert!(!query_uses_workflows("@=:deploy", PaletteMode::Workflows));
         assert!(!query_uses_workflows("> commands", PaletteMode::Workflows));
         assert!(!query_uses_workflows("? request", PaletteMode::All));
     }
