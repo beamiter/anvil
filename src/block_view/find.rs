@@ -6,6 +6,8 @@
 
 use gtk::glib;
 use gtk::prelude::*;
+#[cfg(anvil_shared_terminal)]
+use jterm_gtk_view::document_find::{self, DocumentCursor, DocumentMatches};
 use relm4::gtk;
 #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
 use std::cell::{Cell, RefCell};
@@ -366,7 +368,9 @@ pub(crate) struct FindState {
     highlighted_commands: Vec<gtk::TextView>,
     /// Indexed by surface ordinal. Live and native surfaces have no document.
     #[cfg(anvil_shared_terminal)]
-    document_matches: Vec<Option<Rc<super::document_highlights::DocumentMatches>>>,
+    document_matches: Vec<Option<Rc<DocumentMatches>>>,
+    #[cfg(anvil_shared_terminal)]
+    document_cursor: DocumentCursor,
     #[cfg(anvil_shared_terminal)]
     command_pattern: Option<regex::Regex>,
     #[cfg(anvil_shared_terminal)]
@@ -2092,18 +2096,20 @@ impl TermView {
         #[cfg(anvil_shared_terminal)]
         let mut document_matches = vec![None; surfaces.len()];
         #[cfg(anvil_shared_terminal)]
-        let highlighted_commands = pending_highlights
-            .into_iter()
-            .map(|(index, document, reset_cursor, text, spans)| {
-                if reset_cursor {
-                    let buffer = document.buffer();
-                    buffer.place_cursor(&buffer.start_iter());
-                }
-                document_matches[index] =
-                    super::document_highlights::paint_indexed(&document, spans, Some(&text));
-                document
-            })
-            .collect();
+        let indexed =
+            pending_highlights
+                .into_iter()
+                .all(|(index, document, reset_cursor, text, spans)| {
+                    let Some(matches) = DocumentMatches::install(&document, &text, spans) else {
+                        return false;
+                    };
+                    if reset_cursor && matches.is_current() {
+                        let buffer = document.buffer();
+                        buffer.place_cursor(&buffer.start_iter());
+                    }
+                    document_matches[index] = Some(matches);
+                    true
+                });
         let capped = match_limited || scan_limited;
         let live_stamp = live_observed.then_some(live_stamp_at_start);
         {
@@ -2126,10 +2132,23 @@ impl TermView {
             }
             #[cfg(anvil_shared_terminal)]
             {
-                st.highlighted_commands = highlighted_commands;
                 st.document_matches = document_matches;
-                st.command_pattern = Some(re.clone());
                 st.shared = shared_find;
+                // Synchronous GTK callbacks on a later document can edit
+                // an earlier one. Never publish counts for an incomplete index.
+                if !indexed
+                    || st
+                        .document_matches
+                        .iter()
+                        .flatten()
+                        .any(|index| !index.is_current())
+                {
+                    drop(st);
+                    self.clear_find();
+                    self.find_state.borrow_mut().invalidated = true;
+                    return FindSearchResult::ScanLimit;
+                }
+                st.command_pattern = Some(re.clone());
             }
             st.live_anchor = live_anchor;
             st.live_stamp = live_stamp;
@@ -2782,6 +2801,10 @@ impl TermView {
             (surface.clone(), state.query.clone(), state.cursor)
         };
         #[cfg(anvil_shared_terminal)]
+        let document_cursor = self.find_state.borrow().document_cursor.clone();
+        #[cfg(anvil_shared_terminal)]
+        document_cursor.clear();
+        #[cfg(anvil_shared_terminal)]
         {
             let shared = self.find_state.borrow().shared.clone();
             if let Some(find) = shared {
@@ -2848,8 +2871,11 @@ impl TermView {
                     .document_matches
                     .get(surface_index)
                     .and_then(Clone::clone);
+                let Some(matches) = matches else {
+                    return FindFocusResult::Invalidated;
+                };
                 if occurrence >= surface.count
-                    || !matches.is_some_and(|index| index.select(command, occurrence))
+                    || !matches.select(command, occurrence, &document_cursor)
                 {
                     return FindFocusResult::Invalidated;
                 }
@@ -2857,6 +2883,11 @@ impl TermView {
                 if state.query != query_at_start
                     || state.cursor != cursor_at_start
                     || state.surfaces.get(surface_index) != Some(&surface)
+                    || state
+                        .document_matches
+                        .get(surface_index)
+                        .and_then(Option::as_ref)
+                        .is_none_or(|index| !Rc::ptr_eq(index, &matches))
                 {
                     return FindFocusResult::Invalidated;
                 }
@@ -3354,12 +3385,12 @@ impl TermView {
             ) else {
                 return false;
             };
+            let cursor = self.find_state.borrow().document_cursor.clone();
             if expression.check_numeric_budget().is_err()
-                || !jterm_gtk_view::select_finished_text_bytes(command, hit.selected)
+                || !cursor.jump(command, &text, hit.selected, hit.highlights)
             {
                 return false;
             }
-            super::document_highlights::paint(command, hit.highlights);
             let mut state = self.find_state.borrow_mut();
             if !state.highlighted_commands.contains(command) {
                 state.highlighted_commands.push(command.clone());
@@ -3484,8 +3515,12 @@ pub(super) fn clear_find_state(
         find.terminal.clear_find();
     }
     #[cfg(anvil_shared_terminal)]
+    for index in state.document_matches.into_iter().flatten() {
+        index.clear();
+    }
+    #[cfg(anvil_shared_terminal)]
     for command in state.highlighted_commands {
-        super::document_highlights::clear(&command);
+        document_find::clear(&command);
         super::TerminalTextSurface::Document(command).clear_selection();
     }
     #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
