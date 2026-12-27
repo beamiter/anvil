@@ -1,6 +1,6 @@
 //! Visible local Codex artifact links. The terminal owns gesture validation;
 //! link detection never touches the filesystem or trusts a hidden OSC target.
-use crate::artifact_uri::{artifact_path, unsafe_character, visible_uri, INVALID, PREFIX};
+use jterm_core::artifact_uri::{artifact_path, unsafe_character, visible_uri, INVALID, PREFIX};
 use std::path::{Path, PathBuf};
 
 const MISSING: &str = "无法预览：本机找不到此文件，或文件不可读。";
@@ -96,7 +96,7 @@ pub(crate) fn open(uri: &str) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::artifact_uri::MAX_URI;
+    use jterm_core::artifact_uri::MAX_URI;
 
     #[test]
     fn visible_link_only_with_cjk_emoji_and_adjacent_delimiters() {
