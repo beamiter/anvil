@@ -389,6 +389,9 @@ struct PreviewPanel {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Column {
     LineOnly,
+    // Resolve from the current match at copy time. A reload may change the
+    // source column even when the visible text and byte range are identical.
+    FindMatch,
     // External tools may use bytes, UTF-16 units or screen positions.
     Reported(usize),
     Source(usize),
@@ -746,8 +749,9 @@ impl PreviewPanel {
         copy_line.set_sensitive(false);
         let copy_location = crate::immediate_button::with_label("Copy location");
         copy_location.set_tooltip_text(Some(
-            "Copy the full local path and highlighted line number (path:line)",
+            "Copy the full local path and highlighted line, including the column for a jump or active match (Alt+C)",
         ));
+        copy_location.update_property(&[gtk4::accessible::Property::KeyShortcuts("Alt+C")]);
         copy_location.set_visible(false);
         copy_location.set_sensitive(false);
         copy_path.set_sensitive(false);
@@ -1153,6 +1157,13 @@ impl PreviewPanel {
                         && panel.reload.is_sensitive() =>
                 {
                     panel.read()
+                }
+                Key::c | Key::C
+                    if mods == ModifierType::ALT_MASK
+                        && panel.copy_location.is_mapped()
+                        && panel.copy_location.is_sensitive() =>
+                {
+                    panel.copy_location.emit_clicked();
                 }
                 Key::F3 if plain_or_shift && panel.find_tools.is_visible() => {
                     panel.find_step(shift_only)
@@ -1776,7 +1787,7 @@ impl PreviewPanel {
         .then_some(line)
     }
 
-    fn selected_location(&self) -> Option<String> {
+    fn location_prefix(&self) -> Option<String> {
         if self.remote.is_some() {
             return None;
         }
@@ -1787,6 +1798,26 @@ impl PreviewPanel {
         location_text(&target.as_ref()?.path, line)
     }
 
+    fn selected_location(&self) -> Option<String> {
+        let prefix = self.location_prefix()?;
+        let (line, column) = self.seek.get()?;
+        // Walk the source map only when copying, never on every F3 step.
+        let column = match column {
+            Column::Source(column) => Some(column),
+            Column::FindMatch if self.find_tools.is_visible() => self
+                .matches
+                .borrow()
+                .active()
+                .filter(|hit| hit.line == line)
+                .and_then(|hit| self.cached_source.borrow().source_column(line, hit.start)),
+            _ => None,
+        };
+        Some(match column {
+            Some(column) => format!("{prefix}:{column}"),
+            None => prefix,
+        })
+    }
+
     fn update_line_actions(&self) {
         let visible = self.source_tools.get_visible();
         self.copy_line.set_visible(visible);
@@ -1794,7 +1825,7 @@ impl PreviewPanel {
         self.copy_location
             .set_visible(visible && self.remote.is_none());
         self.copy_location
-            .set_sensitive(self.selected_location().is_some());
+            .set_sensitive(self.location_prefix().is_some());
     }
 
     fn selected_source_line(&self) -> Option<gtk4::glib::GString> {
@@ -1924,7 +1955,7 @@ impl PreviewPanel {
     }
 
     fn reveal_match(&self, hit: Occurrence) {
-        self.jump_to(hit.line, Column::LineOnly, false);
+        self.jump_to(hit.line, Column::FindMatch, false);
         self.update_active_match();
         self.scroll_to_line(
             (hit.line - 1) as i32,
@@ -2312,7 +2343,7 @@ impl PreviewPanel {
         let buffer = self.text.buffer();
         let count = buffer.line_count() as usize;
         let location = match column {
-            Column::LineOnly => format!("Line {line}"),
+            Column::LineOnly | Column::FindMatch => format!("Line {line}"),
             Column::Reported(n) => format!("Line {line}, column {n} (reported)"),
             Column::Source(n) => format!("Line {line}, column {n}"),
         };
@@ -2806,9 +2837,11 @@ mod tests {
         assert_eq!(panel.find_query.selection_bounds(), Some((0, 3)));
         assert_eq!(panel.find_count.text(), "Match 2 of 3");
         assert_eq!(panel.selected_line(), Some(1397));
+        assert!(panel.selected_location().unwrap().ends_with(":1397:8"));
         assert!(at(1397, 7).has_tag(&panel.active_match_tag));
         assert!(press(Key::F3, plain));
         assert_eq!(panel.find_count.text(), "Match 3 of 3");
+        assert!(panel.selected_location().unwrap().ends_with(":1397:12"));
         assert!(at(1397, 11).has_tag(&panel.active_match_tag));
 
         // A repeat in the query field and a source with no selection both
@@ -2823,6 +2856,7 @@ mod tests {
         assert_eq!(panel.find_count.text(), "Match 1 of 3");
         find(at(1397, 15), at(1397, 18)); // part of "catalog"
         assert_eq!(panel.find_count.text(), "3 matches");
+        assert!(panel.selected_location().unwrap().ends_with(":1397"));
         assert!(!at(1397, 3).has_tag(&panel.active_match_tag));
 
         panel.whole_word.set_active(false);
@@ -2918,10 +2952,12 @@ mod tests {
         };
         let ctrl = ModifierType::CONTROL_MASK;
         let shift = ModifierType::SHIFT_MASK;
+        let alt = ModifierType::ALT_MASK;
         let plain = ModifierType::empty();
         assert!(panel.approval.is_visible() && !panel.loading.get());
         assert!(panel.target.borrow().as_ref().unwrap().path.is_absolute());
         assert!(!press(Key::r, ctrl));
+        assert!(!press(Key::c, alt));
         panel.reload.emit_clicked();
         panel.read();
         assert!(!panel.loading.get() && !panel.loaded.get() && panel.approval.is_visible());
@@ -2955,6 +2991,7 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), source.as_bytes());
         assert!(panel.status.text().contains("column 3 (reported)"));
         assert_eq!(panel.seek.get(), Some((1400, Column::Reported(3))));
+        assert!(panel.selected_location().unwrap().ends_with(":1400"));
         assert_eq!(panel.target.borrow().as_ref().unwrap().path, path);
         let bounds = panel.copy_location.compute_bounds(&window).unwrap();
         assert_eq!(window.width(), 280);
@@ -3033,6 +3070,7 @@ mod tests {
             (Key::F3, plain),
             (Key::F3, shift),
             (Key::f, ctrl),
+            (Key::c, alt),
             (Key::g, ctrl),
             (Key::r, ctrl),
             (Key::Return, plain),
@@ -3093,7 +3131,7 @@ mod tests {
         assert_eq!(panel.selected_line(), Some(160));
         check_copy(
             &panel.copy_location,
-            Some(&format!("{}:160", path.display())),
+            Some(&format!("{}:160:1", path.display())),
         );
         assert!(press(Key::F3, shift));
         assert_eq!(panel.find_count.text(), "Match 3 of 3");
@@ -3103,6 +3141,7 @@ mod tests {
         assert_eq!(panel.selected_line(), Some(160));
         assert!(press(Key::Escape, plain));
         assert!(!panel.find.is_active() && panel.text.is_focus());
+        assert!(panel.selected_location().unwrap().ends_with(":160"));
         exercise_find_selection(&panel, &press, &compose);
 
         let jump = |input: &str| {
@@ -3118,11 +3157,19 @@ mod tests {
         assert!(at(start).has_tag(&panel.column_tag));
         assert!(at(end - 1).has_tag(&panel.column_tag));
         assert!(!at(end).has_tag(&panel.column_tag));
-        check_copy(
-            &panel.copy_location,
-            Some(&format!("{}:1398", path.display())),
-        );
+        let precise = format!("{}:1398:4", path.display());
+        check_copy(&panel.copy_location, Some(&precise));
+        let clipboard = panel.copy_location.clipboard();
+        clipboard.set_text("untouched");
+        assert!(!press(Key::c, ctrl));
+        assert!(!press(Key::C, ctrl | shift));
+        assert!(press(Key::c, alt));
         jump("1398:605");
+        let copied = gtk4::glib::MainContext::default()
+            .block_on(clipboard.read_text_future())
+            .unwrap()
+            .unwrap();
+        assert_eq!(copied.as_str(), precise);
         let last = at(end + 600);
         assert!(last.has_tag(&panel.column_tag));
         assert!(!at(start).has_tag(&panel.column_tag));
@@ -3155,6 +3202,7 @@ mod tests {
             assert!(!panel.copy_line.is_sensitive() && !panel.copy_location.is_sensitive());
         }
         check_copy(&panel.copy_location, None);
+        assert!(!press(Key::c, alt));
         panel.jump_to(1400, Column::Reported(3), true);
         wait("source navigation after find", &target_visible);
 
@@ -3228,6 +3276,26 @@ mod tests {
         exact.reload.emit_clicked();
         wait("escaped control", &|| !exact.loading.get());
         assert!(!tagged(1) && tagged(6));
+        let line = format!("{}:1", reference.display());
+        check_copy(&exact.copy_location, Some(&format!("{line}:2")));
+
+        // The active Find hit stays at byte 6 but its source column changes.
+        exact.find.set_active(true);
+        exact.find_query.set_text("X");
+        exact.find_step(false);
+        check_copy(&exact.copy_location, Some(&format!("{line}:2")));
+        std::fs::write(&reference, "\\u{1b}X").unwrap();
+        exact.reload.emit_clicked();
+        wait("find in literal escape", &|| !exact.loading.get());
+        check_copy(&exact.copy_location, Some(&format!("{line}:7")));
+        exact.jump_to(1, Column::LineOnly, false);
+        check_copy(&exact.copy_location, Some(&line));
+        exact.find_step(false);
+        std::fs::write(&reference, "new text").unwrap();
+        exact.reload.emit_clicked();
+        wait("removed match", &|| !exact.loading.get());
+        check_copy(&exact.copy_location, Some(&line));
+        check_copy(&exact.copy_line, Some("new text"));
 
         let unsafe_name = fixture.join("unsafe\nname.md");
         std::fs::write(&unsafe_name, "# Example").unwrap();

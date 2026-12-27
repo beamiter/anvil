@@ -49,10 +49,17 @@ Use **Copy path** for the displayed path or **Copy text** for the full source.
 Two actions follow the highlighted line, including when you step through matches.
 
 - **Copy line** copies the line's text without the line break.
-- **Copy location** copies the absolute local path and line number as plain text,
-  such as `/work/src/main.rs:42`. It uses the file actually read, preserves spaces
-  and literal colons in the filename, and omits the column. It is
-  disabled for non-UTF-8 paths and paths containing controls or hidden formatting.
+- **Copy location** or **Alt+C** copies the absolute local path and highlighted
+  line, such as `/work/src/main.rs:42`. A **Ctrl+G** jump to a specific column
+  or an active **Find** match includes the source column, as in
+  `/work/src/main.rs:42:8`. For a match, the column points to its first
+  character. A match inside a displayed escape points to the original control.
+  Closing Find, losing the match after a reload, or following a column reported
+  by a terminal tool gives a line-only location.
+
+Locations use the file actually read and preserve spaces and literal colons in
+its name. Copy location is disabled for non-UTF-8 paths and paths containing
+controls or hidden formatting. **Ctrl+C** still copies selected text.
 
 Both line actions require a valid highlight in source view. Submitting an invalid
 line or column clears the highlight. **Reload** reads the resolved filename and

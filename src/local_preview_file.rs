@@ -98,6 +98,23 @@ pub struct SourceText {
 }
 
 impl SourceText {
+    fn line_widths(&self, line: usize) -> Option<&[u8]> {
+        self.widths.split(|&n| n == 0).nth(line.checked_sub(1)?)
+    }
+
+    /// One-based column of the source scalar containing the display byte.
+    /// Every byte in a rendered control escape belongs to the same column.
+    pub fn source_column(&self, line: usize, mut byte: usize) -> Option<usize> {
+        for (index, &width) in self.line_widths(line)?.iter().enumerate() {
+            let width = usize::from(width);
+            if byte < width {
+                return Some(index + 1);
+            }
+            byte -= width;
+        }
+        None
+    }
+
     /// Resolve one-based source coordinates to a byte range within the
     /// displayed line. An invalid column returns the actual line length.
     pub fn column_bytes(
@@ -105,11 +122,7 @@ impl SourceText {
         line: usize,
         column: usize,
     ) -> Result<std::ops::Range<usize>, usize> {
-        let widths = self
-            .widths
-            .split(|&n| n == 0)
-            .nth(line.checked_sub(1).ok_or(0usize)?)
-            .ok_or(0usize)?;
+        let widths = self.line_widths(line).ok_or(0usize)?;
         let index = column.checked_sub(1).ok_or(widths.len())?;
         let width = *widths.get(index).ok_or(widths.len())?;
         let start = widths[..index]
@@ -270,8 +283,16 @@ mod tests {
             .iter()
             .enumerate()
         {
-            assert_eq!(&line[source.column_bytes(2, index + 1).unwrap()], *expected);
+            let bytes = source.column_bytes(2, index + 1).unwrap();
+            assert_eq!(&line[bytes.clone()], *expected);
+            for offset in bytes {
+                assert_eq!(source.source_column(2, offset), Some(index + 1));
+            }
         }
+        assert_eq!(source.source_column(2, line.len()), None);
+        assert_eq!(source.source_column(3, 6), Some(7));
+        assert_eq!(source.source_column(4, 0), None);
+        assert_eq!(source.source_column(0, 0), None);
         assert_eq!(source.column_bytes(2, 8), Err(7));
         assert_eq!(source.column_bytes(3, 1), Ok(0..1));
         assert_eq!(source.column_bytes(4, 1), Err(0));
