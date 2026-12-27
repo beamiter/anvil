@@ -3394,12 +3394,14 @@ mod tests {
             }
         };
         pty.set_test_foreground_group(Some(101));
-        assert_eq!(pty.display_idle_input_stamp(), Some(0));
+        // The stamp uses try_lock. The writer can briefly own the queue
+        // during startup even before the first byte has been admitted.
+        wait_idle(0);
         assert!(pty.try_dispatch_chat_byte(3, 101, false, || false).is_err());
         assert!(pty
             .try_dispatch_chat_byte(b'X', 101, false, || true)
             .is_err());
-        assert_eq!(pty.display_idle_input_stamp(), Some(0));
+        wait_idle(0);
 
         for (i, byte) in [3, b'\r'].into_iter().enumerate() {
             pty.try_dispatch_chat_byte(byte, 101, false, || true)
