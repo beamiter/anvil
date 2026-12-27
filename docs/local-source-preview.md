@@ -21,14 +21,18 @@ The directory is locked after preparation. Close and reopen the preview to selec
 a different directory. **Ctrl+R** can retry or reload an approved file. The first
 read of a terminal reference always requires **Read local file**.
 
-Click a line in the source or enter its one-based number and press **Go** to
-highlight it. **Find** marks each literal occurrence, including multiple matches
+Click a line to highlight it, or press **Ctrl+G**, enter a line number and press
+**Enter** or **Go**. Use `42:8` or `42：8` to reveal and highlight the eighth
+character on line 42, even when the line wraps. Both numbers start at 1.
+Columns count Unicode scalar values in the source. Each tab, combining mark
+and escaped control counts as one. On an empty line, enter just the line number.
+
+**Ctrl+F** opens **Find** and marks each literal occurrence, including multiple matches
 on one line. **Prev** and **Next** wrap through the matches and reveal the active
 occurrence horizontally. **Match case** is on by default. The preview indexes
 the first 4,096 matches and adds a plus sign to the count when more exist.
 
-With focus in the preview, use **Ctrl+F** to search and **Ctrl+G** to enter a
-line number. While Find is open, **F3** advances and **Shift+F3** goes back.
+While Find is open, **F3** advances and **Shift+F3** goes back.
 In the search field, **Enter** and **Shift+Enter** do the same. **Esc** closes
 Find first, then the preview. During text composition, the input method handles
 confirmation and cancellation first. Switching fields or reloading clears
@@ -40,13 +44,14 @@ Two actions follow the highlighted line, including when you step through matches
 - **Copy line** copies the line's text without the line break.
 - **Copy location** copies the absolute local path and line number as plain text,
   such as `/work/src/main.rs:42`. It uses the file actually read, preserves spaces
-  and literal colons in the filename, and omits any reported column. It is
+  and literal colons in the filename, and omits the column. It is
   disabled for non-UTF-8 paths and paths containing controls or hidden formatting.
 
 Both line actions require a valid highlight in source view. Submitting an invalid
-line number clears the highlight. **Reload** reads the resolved filename and
+line or column clears the highlight. **Reload** reads the resolved filename and
 keeps the previous preview available during a read or after an error. If the
-new file is shorter and the line is gone, choose another line before copying.
+new file no longer contains the selected line or column, choose a new position
+before copying.
 For Markdown, turn off **Rendered** to return to the source and its line actions.
 
 Images show pixel dimensions and offer **Fit image** and preset zoom levels from
@@ -77,12 +82,10 @@ The confirmation panel discloses both candidates before reading; only a definite
 path-lookup NotFound permits the displayed suffix-free fallback. Permission,
 symlink, decoding, and post-open errors never fall back. The result names the
 file actually read. Text fallback navigates to the requested one-based line if
-present; columns are informational because source tools may use different units
-and the viewer escapes controls. Out-of-range lines are not clamped. Non-numeric
+present. Columns reported by terminal tools are informational because tools may
+use different units. To jump to a source column, enter it with **Ctrl+G**.
+Out-of-range lines are not clamped. Non-numeric
 ambiguous bare colon forms and ordinary prose remain excluded.
-
-This guide covers local files. The preview does not infer a working directory
-or jump to an exact column.
 
 ## Image resource bounds
 
@@ -122,7 +125,7 @@ and OSC 8 priority; it never launches a browser or claims physical-device covera
 
 CRLF source line endings are displayed as ordinary line breaks. This only
 normalizes the read-only presentation; source bytes and line numbers are unchanged.
-A lone carriage return, ESC, bidi controls, and the Unicode paragraph separator
-(U+2029) appear as visible escapes in the preview and its copy commands. Escaping
-U+2029 keeps GTK from creating an extra paragraph that would shift source line
-numbers or search highlights; it does not alter the file.
+A lone carriage return, ESC, bidi controls, the Unicode line separator (U+2028)
+and the Unicode paragraph separator (U+2029) appear as visible escapes in the
+preview and its copy commands. Escaping both separators keeps the text aligned
+with the line numbers and makes each character available for column navigation.

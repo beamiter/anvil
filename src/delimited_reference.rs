@@ -52,7 +52,9 @@ mod tests {
         ))
         .unwrap()
         {
-            crate::local_preview_content::Content::Text(text) => assert_eq!(text, "EXACT SPACES"),
+            crate::local_preview_content::Content::Text(text) => {
+                assert_eq!(text.display, "EXACT SPACES")
+            }
             _ => panic!("expected literal source"),
         }
         std::fs::remove_dir_all(dir).unwrap();

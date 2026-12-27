@@ -86,10 +86,41 @@ fn non_lookup_error(error: io::Error) -> io::Error {
 
 #[cfg(test)]
 pub fn read_source(path: &Path) -> io::Result<String> {
-    source_text(read_bounded(path, MAX_BYTES)?)
+    Ok(source_text(read_bounded(path, MAX_BYTES)?)?.display)
 }
 
-pub fn source_text(bytes: Vec<u8>) -> io::Result<String> {
+#[derive(Default)]
+pub struct SourceText {
+    pub display: String,
+    // Displayed UTF-8 bytes per original scalar, zero at a line break.
+    // At most MAX_BYTES entries, without retaining an unescaped copy.
+    widths: Vec<u8>,
+}
+
+impl SourceText {
+    /// Resolve one-based source coordinates to a byte range within the
+    /// displayed line. An invalid column returns the actual line length.
+    pub fn column_bytes(
+        &self,
+        line: usize,
+        column: usize,
+    ) -> Result<std::ops::Range<usize>, usize> {
+        let widths = self
+            .widths
+            .split(|&n| n == 0)
+            .nth(line.checked_sub(1).ok_or(0usize)?)
+            .ok_or(0usize)?;
+        let index = column.checked_sub(1).ok_or(widths.len())?;
+        let width = *widths.get(index).ok_or(widths.len())?;
+        let start = widths[..index]
+            .iter()
+            .map(|&n| usize::from(n))
+            .sum::<usize>();
+        Ok(start..start + usize::from(width))
+    }
+}
+
+pub fn source_text(bytes: Vec<u8>) -> io::Result<SourceText> {
     if bytes.len() as u64 > MAX_BYTES || bytes.contains(&0) {
         return Err(io::Error::other(
             "Preview is too large or contains binary data",
@@ -101,13 +132,26 @@ pub fn source_text(bytes: Vec<u8>) -> io::Result<String> {
     // Lone CR remains a visible escape; it must never act as cursor movement.
     let text = text.replace("\r\n", "\n");
     // Render controls explicitly, including bidi direction and invisible formatting.
-    // GTK treats U+2029 as a paragraph delimiter, but source line numbers use LF.
-    Ok(text.chars().flat_map(|c| {
+    // GTK starts another display row at U+2028 and a paragraph at U+2029.
+    // Only LF should advance the source gutter.
+    let mut display = String::with_capacity(text.len());
+    let mut widths = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        let start = display.len();
         if (c.is_control() && c != '\n' && c != '\t')
-            || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2029}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}') {
-            c.escape_unicode().collect::<Vec<_>>()
-        } else { vec![c] }
-    }).collect())
+            || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+        {
+            display.extend(c.escape_unicode());
+        } else {
+            display.push(c);
+        }
+        widths.push(if c == '\n' {
+            0
+        } else {
+            (display.len() - start) as u8
+        });
+    }
+    Ok(SourceText { display, widths })
 }
 
 #[cfg(target_os = "linux")]
@@ -205,13 +249,32 @@ mod tests {
     }
 
     #[test]
-    fn unicode_paragraph_separator_does_not_create_a_source_line() {
-        let original = "first\u{2029}inline\r\nsecond\nthird";
+    fn unicode_separators_do_not_create_extra_display_rows_or_source_lines() {
+        let original = "a\u{2028}b\u{2029}c\r\nsecond\nthird";
         let displayed = super::source_text(original.as_bytes().to_vec()).unwrap();
         assert_eq!(
-            displayed.lines().collect::<Vec<_>>(),
-            ["first\\u{2029}inline", "second", "third"]
+            displayed.display.lines().collect::<Vec<_>>(),
+            ["a\\u{2028}b\\u{2029}c", "second", "third"]
         );
+        assert_eq!(displayed.column_bytes(1, 2), Ok(1..9));
+        assert_eq!(displayed.column_bytes(1, 5), Ok(18..19));
+    }
+
+    #[test]
+    fn source_columns_distinguish_unicode_controls_and_literal_escapes() {
+        let source =
+            super::source_text("a\r\n中🙂e\u{301}\t\u{1b}X\n\\u{1b}X\n".as_bytes().to_vec())
+                .unwrap();
+        let line = source.display.lines().nth(1).unwrap();
+        for (index, expected) in ["中", "🙂", "e", "\u{301}", "\t", "\\u{1b}", "X"]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(&line[source.column_bytes(2, index + 1).unwrap()], *expected);
+        }
+        assert_eq!(source.column_bytes(2, 8), Err(7));
+        assert_eq!(source.column_bytes(3, 1), Ok(0..1));
+        assert_eq!(source.column_bytes(4, 1), Err(0));
     }
 
     #[test]

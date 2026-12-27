@@ -4,7 +4,7 @@ use jterm_core::link::SourceLocation;
 use std::{io, path::Path};
 
 pub enum Content {
-    Text(String),
+    Text(file::SourceText),
     Image(image::RgbaPreview),
 }
 
@@ -134,7 +134,7 @@ mod tests {
         let result = read_reference(&exact).unwrap();
         assert_eq!(result.path, exact);
         assert!(result.location.is_none());
-        assert!(matches!(result.content, Content::Text(s) if s == "LITERAL"));
+        assert!(matches!(result.content, Content::Text(s) if s.display == "LITERAL"));
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&exact, std::fs::Permissions::from_mode(0o000)).unwrap();
         let denied = read_reference(&exact);
@@ -150,7 +150,7 @@ mod tests {
         let result = read_reference(&exact).unwrap();
         assert_eq!(result.path, base);
         assert_eq!(result.location.unwrap().line, 12);
-        assert!(matches!(result.content, Content::Text(s) if s == "BASE"));
+        assert!(matches!(result.content, Content::Text(s) if s.display == "BASE"));
         std::os::unix::fs::symlink(&base, &exact).unwrap();
         assert!(read_reference(&exact).is_err());
         std::fs::remove_file(&exact).unwrap();
@@ -191,7 +191,7 @@ mod tests {
         let source = dir.join("sample.svg");
         std::fs::write(&source, b"<svg onload='alert(1)'/>").unwrap();
         assert!(
-            matches!(read_confirmed(&source).unwrap(), Content::Text(s) if s == "<svg onload='alert(1)'/>")
+            matches!(read_confirmed(&source).unwrap(), Content::Text(s) if s.display == "<svg onload='alert(1)'/>")
         );
         std::fs::write(&path, vec![0; image::MAX_IMAGE_BYTES as usize + 1]).unwrap();
         assert!(read_confirmed(&path).is_err());

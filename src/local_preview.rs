@@ -359,7 +359,7 @@ struct PreviewPanel {
     find_previous: gtk4::Button,
     find_next: gtk4::Button,
     matches: RefCell<SourceMatches>,
-    cached_source: RefCell<String>,
+    cached_source: RefCell<local_preview_file::SourceText>,
     cached_outline: RefCell<Vec<OutlineItem>>,
     zoom_bar: gtk4::FlowBox,
     zoom: gtk4::DropDown,
@@ -370,6 +370,7 @@ struct PreviewPanel {
     text: gtk4::TextView,
     markdown_box: gtk4::Box,
     highlight: gtk4::TextTag,
+    column_tag: gtk4::TextTag,
     syntax_tags: [gtk4::TextTag; 7],
     match_tag: gtk4::TextTag,
     active_match_tag: gtk4::TextTag,
@@ -381,13 +382,40 @@ struct PreviewPanel {
     loaded: Cell<bool>,
     loading: Cell<bool>,
     is_markdown: Cell<bool>,
-    seek: Cell<Option<(usize, Option<usize>)>>,
+    seek: Cell<Option<(usize, Column)>>,
     pending_scroll: RefCell<Option<gtk4::TickCallbackId>>,
 }
 
-enum HorizontalTarget {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Column {
+    LineOnly,
+    // External tools may use bytes, UTF-16 units or screen positions.
+    Reported(usize),
+    Source(usize),
+}
+
+const MAX_JUMP_BYTES: usize = 32;
+
+fn parse_jump(input: &str) -> Option<(usize, Column)> {
+    fn number(value: &str) -> Option<usize> {
+        let value = value.trim_matches(' ');
+        if !value.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        value.parse().ok().filter(|&n| n > 0)
+    }
+    if input.len() > MAX_JUMP_BYTES {
+        return None;
+    }
+    match input.split_once([':', '：']) {
+        Some((line, column)) => Some((number(line)?, Column::Source(number(column)?))),
+        None => Some((number(input)?, Column::LineOnly)),
+    }
+}
+
+enum ScrollTarget {
     Offset(f64),
-    MatchStart(usize),
+    DisplayByte(usize),
 }
 
 fn match_tag(active: bool) -> gtk4::TextTag {
@@ -709,15 +737,16 @@ impl PreviewPanel {
 
         let source_tools = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
         let line = gtk4::Entry::builder()
-            .placeholder_text("Line #")
-            .tooltip_text("One-based source line (Ctrl+G)")
-            .input_purpose(gtk4::InputPurpose::Digits)
-            .max_length(10)
+            .placeholder_text("Line:column")
+            .tooltip_text("Go to a line or line:column (Ctrl+G). Count Unicode characters from 1.")
+            .truncate_multiline(false)
+            // One extra character makes a truncated paste fail validation.
+            .max_length((MAX_JUMP_BYTES + 1) as i32)
             .width_chars(4)
             .hexpand(true)
             .build();
         let jump = gtk4::Button::with_label("Go");
-        jump.set_tooltip_text(Some("Jump to line"));
+        jump.set_tooltip_text(Some("Jump to line or line:column"));
         source_tools.append(&line);
         source_tools.append(&jump);
         let find = gtk4::ToggleButton::with_label("Find");
@@ -825,17 +854,23 @@ impl PreviewPanel {
         let highlight = gtk4::TextTag::builder()
             .paragraph_background_rgba(&gtk4::gdk::RGBA::new(0.24, 0.36, 0.62, 0.34))
             .build();
+        let column_tag = gtk4::TextTag::builder()
+            .background_rgba(&gtk4::gdk::RGBA::new(0.55, 0.81, 1.0, 1.0))
+            .foreground_rgba(&gtk4::gdk::RGBA::new(0.05, 0.10, 0.20, 1.0))
+            .underline(gtk4::pango::Underline::Single)
+            .build();
         let syntax_tags = TokenKind::ALL.map(syntax_tag);
         let table = text.buffer().tag_table();
         let active_match_tag = match_tag(true);
         let match_tag = match_tag(false);
-        // Add highlight and syntax tags before match tags so search matches always take precedence.
+        // Highlight the exact jump target even when it falls inside a match.
         table.add(&highlight);
         for tag in &syntax_tags {
             table.add(tag);
         }
         table.add(&match_tag);
         table.add(&active_match_tag);
+        table.add(&column_tag);
 
         let source_scroll = scroll_body();
         source_scroll.set_child(Some(&text));
@@ -924,7 +959,7 @@ impl PreviewPanel {
             find_previous,
             find_next,
             matches: RefCell::new(SourceMatches::default()),
-            cached_source: RefCell::new(String::new()),
+            cached_source: RefCell::default(),
             cached_outline: RefCell::new(Vec::new()),
             zoom_bar,
             zoom,
@@ -935,6 +970,7 @@ impl PreviewPanel {
             text,
             markdown_box,
             highlight,
+            column_tag,
             syntax_tags,
             match_tag,
             active_match_tag,
@@ -1060,7 +1096,7 @@ impl PreviewPanel {
                 Key::f | Key::F | Key::g | Key::G
                     if mods == ModifierType::CONTROL_MASK
                         && panel.loaded.get()
-                        && !panel.cached_source.borrow().is_empty() =>
+                        && !panel.cached_source.borrow().display.is_empty() =>
                 {
                     panel.markdown_toggle.set_active(false);
                     let entry = if matches!(key, Key::f | Key::F) {
@@ -1152,7 +1188,7 @@ impl PreviewPanel {
             );
             let (iter, _) = panel.text.line_at_y(by);
             let target_line = (iter.line() + 1).max(1) as usize;
-            panel.jump_to(target_line, None, false);
+            panel.jump_to(target_line, Column::LineOnly, false);
         });
         panel.text.add_controller(text_click);
 
@@ -1542,7 +1578,7 @@ impl PreviewPanel {
                     if panel.markdown_toggle.is_active() {
                         panel.markdown_toggle.set_active(false);
                     }
-                    panel.jump_to(target_line, None, true);
+                    panel.jump_to(target_line, Column::LineOnly, true);
                 }
             });
             self.outline_box.append(&btn);
@@ -1553,7 +1589,7 @@ impl PreviewPanel {
         while let Some(child) = self.markdown_box.first_child() {
             self.markdown_box.remove(&child);
         }
-        let source = self.cached_source.borrow().clone();
+        let source = self.cached_source.borrow().display.clone();
         for block in parse_markdown_blocks(source.as_str()) {
             match block {
                 MdBlock::Heading { level, text } => {
@@ -1736,7 +1772,7 @@ impl PreviewPanel {
         } else {
             let source = self.cached_source.borrow();
             matches.update_with_options(
-                source.as_str(),
+                &source.display,
                 query.as_str(),
                 self.match_case.is_active(),
                 self.whole_word.is_active(),
@@ -1797,11 +1833,11 @@ impl PreviewPanel {
             .borrow_mut()
             .step(self.selected_line(), previous);
         if let Some(hit) = hit {
-            self.jump_to(hit.line, None, false);
+            self.jump_to(hit.line, Column::LineOnly, false);
             self.update_active_match();
             self.scroll_to_line(
                 (hit.line - 1) as i32,
-                HorizontalTarget::MatchStart(hit.start),
+                ScrollTarget::DisplayByte(hit.start),
                 None,
             );
         }
@@ -1814,7 +1850,7 @@ impl PreviewPanel {
         self.body.set_visible(false);
         self.text.buffer().set_text("");
         self.gutter.buffer().set_text("");
-        self.cached_source.borrow_mut().clear();
+        self.cached_source.take();
         self.cached_outline.borrow_mut().clear();
         while let Some(child) = self.markdown_box.first_child() {
             self.markdown_box.remove(&child);
@@ -2028,11 +2064,11 @@ impl PreviewPanel {
         self.target.replace(Some(ReadTarget::exact(preview.path)));
         self.body.set_visible(true);
         match preview.content {
-            PreviewContent::Text(source) => {
+            PreviewContent::Text(document) => {
+                let source = document.display.as_str();
                 let same_kind = matches!(previous.as_deref(), Some("source" | "markdown"));
                 let buffer = self.text.buffer();
-                let (start, end) = buffer.bounds();
-                let changed = !same_kind || buffer.text(&start, &end, true).as_str() != source;
+                let changed = !same_kind || self.cached_source.borrow().display != source;
                 let anchor = if same_kind && changed {
                     let y = self.text.visible_rect().y();
                     let (line, top) = self.text.line_at_y(y);
@@ -2063,8 +2099,7 @@ impl PreviewPanel {
                 let byte_size = format_byte_size(source.len());
                 if changed {
                     self.cancel_scroll();
-                    *self.cached_source.borrow_mut() = source.clone();
-                    let outline = extract_outline(&source, lang);
+                    let outline = extract_outline(source, lang);
                     let has_outline = !outline.is_empty();
                     *self.cached_outline.borrow_mut() = outline;
                     self.outline_toggle.set_visible(has_outline);
@@ -2074,19 +2109,28 @@ impl PreviewPanel {
                     } else if self.outline_toggle.is_active() {
                         self.rebuild_outline_view();
                     }
-                    buffer.set_text(&source);
-                    self.apply_syntax_highlighting(&source, lang);
+                    buffer.set_text(source);
+                    self.apply_syntax_highlighting(source, lang);
                     self.update_gutter_numbers(buffer.line_count());
-                    if showing_md {
-                        self.rebuild_markdown_view();
-                    }
+                }
+                // A literal escape and an escaped control look identical but
+                // have different source columns. Refresh the map on every read.
+                let empty = source.is_empty();
+                self.cached_source.replace(document);
+                if changed && showing_md {
+                    self.rebuild_markdown_view();
                 }
                 self.set_meta_chips(&[(lang_label, true), (&byte_size, false)]);
                 let target = preview
                     .location
-                    .map(|location| (location.line, location.column))
+                    .map(|location| {
+                        (
+                            location.line,
+                            location.column.map_or(Column::LineOnly, Column::Reported),
+                        )
+                    })
                     .or(self.seek.get());
-                if source.is_empty() {
+                if empty {
                     self.seek.set(None);
                     self.line.set_text("");
                     self.show_status("Empty file");
@@ -2095,10 +2139,10 @@ impl PreviewPanel {
                 } else {
                     self.show_status(&format!("{} lines", buffer.line_count()));
                 }
-                if let Some((line, x, offset)) = anchor.filter(|_| !source.is_empty()) {
+                if let Some((line, x, offset)) = anchor.filter(|_| !empty) {
                     self.scroll_to_line(
                         line.min(buffer.line_count() - 1),
-                        HorizontalTarget::Offset(x),
+                        ScrollTarget::Offset(x),
                         Some(offset),
                     );
                 }
@@ -2111,7 +2155,7 @@ impl PreviewPanel {
                 self.outline_toggle.set_active(false);
                 self.outline_toggle.set_visible(false);
                 self.outline_scroll.set_visible(false);
-                self.cached_source.borrow_mut().clear();
+                self.cached_source.take();
                 self.cached_outline.borrow_mut().clear();
                 self.wrap_toggle.set_visible(false);
                 self.body.set_visible_child_name("image");
@@ -2149,39 +2193,70 @@ impl PreviewPanel {
         }
         self.matches.borrow_mut().clear_active();
         self.update_active_match();
-        match self.line.text().trim().parse() {
-            Ok(line) => self.jump_to(line, None, true),
-            Err(_) => {
-                self.clear_highlight();
-                self.show_status("Enter a line number.");
-            }
+        match parse_jump(&self.line.text()) {
+            Some((line, column)) => self.jump_to(line, column, true),
+            None => self.reject_jump("Enter a positive line or line:column, for example 42:8."),
         }
     }
 
     fn clear_highlight(&self) {
-        self.seek.set(None);
+        self.cancel_scroll();
+        let Some((_, column)) = self.seek.take() else {
+            return;
+        };
         let buffer = self.text.buffer();
-        buffer.remove_tag(&self.highlight, &buffer.start_iter(), &buffer.end_iter());
-        self.update_line_actions();
+        let (start, end) = buffer.bounds();
+        buffer.remove_tag(&self.highlight, &start, &end);
+        if matches!(column, Column::Source(_)) {
+            buffer.remove_tag(&self.column_tag, &start, &end);
+        }
     }
 
-    fn jump_to(&self, line: usize, column: Option<usize>, reveal: bool) {
+    fn reject_jump(&self, message: &str) {
+        self.clear_highlight();
+        self.update_line_actions();
+        self.show_status(message);
+    }
+
+    fn jump_to(&self, line: usize, column: Column, reveal: bool) {
         let buffer = self.text.buffer();
         let count = buffer.line_count() as usize;
         let location = match column {
-            Some(column) => format!("Line {line}, column {column} (reported)"),
-            None => format!("Line {line}"),
+            Column::LineOnly => format!("Line {line}"),
+            Column::Reported(n) => format!("Line {line}, column {n} (reported)"),
+            Column::Source(n) => format!("Line {line}, column {n}"),
         };
         if !(1..=count).contains(&line) {
-            self.clear_highlight();
-            self.show_status(&format!(
+            self.reject_jump(&format!(
                 "{location} is outside this file. Choose 1–{count}."
             ));
             return;
         }
-
+        let (entry, hit) = if let Column::Source(n) = column {
+            let range = match self.cached_source.borrow().column_bytes(line, n) {
+                Ok(range) => range,
+                Err(0) => {
+                    return self.reject_jump(&format!(
+                        "Line {line} is empty. Enter {line} without a column."
+                    ))
+                }
+                Err(length) => {
+                    return self.reject_jump(&format!(
+                        "Column {n} is outside line {line}. Choose 1–{length}."
+                    ))
+                }
+            };
+            let hit = Occurrence {
+                line,
+                start: range.start,
+                end: range.end,
+            };
+            (format!("{line}:{n}"), Some(hit))
+        } else {
+            (line.to_string(), None)
+        };
+        self.clear_highlight();
         if let Some(start) = buffer.iter_at_line((line - 1) as i32) {
-            buffer.remove_tag(&self.highlight, &buffer.start_iter(), &buffer.end_iter());
             let mut end = start;
             if !end.ends_line() {
                 end.forward_to_line_end();
@@ -2191,12 +2266,18 @@ impl PreviewPanel {
                 end.forward_char();
             }
             buffer.apply_tag(&self.highlight, &start, &end);
+            if let Some(hit) = hit {
+                self.tag_occurrence(&buffer, &self.column_tag, hit);
+            }
             if reveal {
-                self.scroll_to_line(start.line(), HorizontalTarget::Offset(0.0), None);
+                let target = hit.map_or(ScrollTarget::Offset(0.0), |hit| {
+                    ScrollTarget::DisplayByte(hit.start)
+                });
+                self.scroll_to_line(start.line(), target, None);
             }
             self.seek.set(Some((line, column)));
             self.update_line_actions();
-            self.line.set_text(&line.to_string());
+            self.line.set_text(&entry);
             self.show_status(&format!("{location} · {count} lines"));
         }
     }
@@ -2213,7 +2294,7 @@ impl PreviewPanel {
         self.cancel_scroll();
     }
 
-    fn scroll_to_line(&self, line: i32, target: HorizontalTarget, offset: Option<f64>) {
+    fn scroll_to_line(&self, line: i32, target: ScrollTarget, offset: Option<f64>) {
         self.cancel_scroll();
         // The adjustment describes a partially validated layout just after a
         // buffer replacement. Wait for the target row to have real geometry.
@@ -2222,10 +2303,30 @@ impl PreviewPanel {
             let Some(scroll) = view.vadjustment() else {
                 return gtk4::glib::ControlFlow::Break;
             };
-            let Some(iter) = view.buffer().iter_at_line(line) else {
-                return gtk4::glib::ControlFlow::Break;
+            // Tick precedes allocation. Let pending wrap/gutter changes settle
+            // before measuring a character's position within a long line.
+            if matches!(target, ScrollTarget::DisplayByte(_)) && ticks.get() == 0 {
+                ticks.set(1);
+                return gtk4::glib::ControlFlow::Continue;
+            }
+            // Wrapped columns may be several screens below the line start.
+            let (y, height, x) = match target {
+                ScrollTarget::Offset(x) => {
+                    let Some(iter) = view.buffer().iter_at_line(line) else {
+                        return gtk4::glib::ControlFlow::Break;
+                    };
+                    let (y, height) = view.line_yrange(&iter);
+                    (y, height, x)
+                }
+                ScrollTarget::DisplayByte(index) => {
+                    let Some(hit) = view.buffer().iter_at_line_index(line, index as i32) else {
+                        return gtk4::glib::ControlFlow::Break;
+                    };
+                    let rect = view.iter_location(&hit);
+                    let x = f64::from(rect.x()) - f64::from(view.visible_rect().width()) * 0.2;
+                    (rect.y(), rect.height(), x)
+                }
             };
-            let (y, height) = view.line_yrange(&iter);
             if scroll.page_size() <= 1.0 || height <= 0 || f64::from(y + height) > scroll.upper() {
                 ticks.set(ticks.get() + 1);
                 return if ticks.get() < 30 {
@@ -2238,15 +2339,6 @@ impl PreviewPanel {
             let offset = offset.unwrap_or_else(|| -scroll.page_size() * 0.12);
             scroll.set_value((f64::from(y) + offset).clamp(0.0, limit));
             if let Some(horizontal) = view.hadjustment() {
-                let x = match target {
-                    HorizontalTarget::Offset(x) => x,
-                    HorizontalTarget::MatchStart(index) => view
-                        .buffer()
-                        .iter_at_line_index(line, index as i32)
-                        .map_or(0.0, |hit| {
-                            f64::from(view.iter_location(&hit).x()) - horizontal.page_size() * 0.2
-                        }),
-                };
                 horizontal.set_value(x.max(0.0));
             }
             gtk4::glib::ControlFlow::Break
@@ -2474,6 +2566,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn jump_input_requires_complete_positive_coordinates() {
+        assert_eq!(parse_jump(" 42 "), Some((42, Column::LineOnly)));
+        for input in ["42:8", " 42 ： 08 "] {
+            assert_eq!(parse_jump(input), Some((42, Column::Source(8))));
+        }
+        for input in [
+            "",
+            "0",
+            "-2",
+            "+3",
+            "1:0",
+            "0:1",
+            ":2",
+            "1:",
+            "1：:2",
+            "1:2:3",
+            "1:2x",
+            "1\n2",
+            "18446744073709551616",
+        ] {
+            assert_eq!(parse_jump(input), None, "{input:?}");
+        }
+        assert_eq!(
+            parse_jump(&format!("1{}", " ".repeat(MAX_JUMP_BYTES))),
+            None
+        );
+    }
+
+    #[test]
     fn location_text_preserves_literal_paths_and_rejects_unsafe_names() {
         let path = Path::new(r"/tmp/示例 folder/a\b.rs:12:3");
         assert_eq!(
@@ -2588,7 +2709,8 @@ mod tests {
         let path = fixture.join("source.rs");
         let source = (1..=1600)
             .map(|line| match line {
-                1399 => "row 1399\u{2029}inline\n".to_owned(),
+                1398 => format!("中🙂\t\u{1b}{}Z\n", "x".repeat(600)),
+                1399 => "row 1399\u{2028}a\u{2029}inline\n".to_owned(),
                 1600 => format!("row 1600 {} ROW 1600\n", "x".repeat(220)),
                 _ => format!("row {line}\n"),
             })
@@ -2664,10 +2786,11 @@ mod tests {
         let (start, end) = buffer.bounds();
         assert!(buffer
             .text(&start, &end, true)
-            .contains("row 1399\\u{2029}inline"));
+            .contains("row 1399\\u{2028}a\\u{2029}inline"));
         assert_eq!(buffer.line_count(), 1601);
         assert_eq!(std::fs::read(&path).unwrap(), source.as_bytes());
-        assert!(panel.status.text().contains("column 3"));
+        assert!(panel.status.text().contains("column 3 (reported)"));
+        assert_eq!(panel.seek.get(), Some((1400, Column::Reported(3))));
         assert_eq!(panel.target.borrow().as_ref().unwrap().path, path);
         let bounds = panel.copy_location.compute_bounds(&window).unwrap();
         assert_eq!(window.width(), 280);
@@ -2806,11 +2929,58 @@ mod tests {
         assert_eq!(panel.selected_line(), Some(160));
         assert!(press(Key::Escape, plain));
         assert!(!panel.find.is_active() && panel.text.is_focus());
-        panel.line.set_text("0");
-        panel.line.emit_activate();
-        assert_eq!(panel.selected_line(), None);
+
+        let jump = |input: &str| {
+            panel.line.set_text(input);
+            panel.line.emit_activate();
+        };
+        assert!(press(Key::g, ctrl));
+        jump("1398：4");
+        assert_eq!(panel.line.text(), "1398:4");
+        let at = |byte| buffer.iter_at_line_index(1397, byte).unwrap();
+        let start = "中🙂\t".len() as i32;
+        let end = start + "\\u{1b}".len() as i32;
+        assert!(at(start).has_tag(&panel.column_tag));
+        assert!(at(end - 1).has_tag(&panel.column_tag));
+        assert!(!at(end).has_tag(&panel.column_tag));
+        check_copy(
+            &panel.copy_location,
+            Some(&format!("{}:1398", path.display())),
+        );
+        jump("1398:605");
+        let last = at(end + 600);
+        assert!(last.has_tag(&panel.column_tag));
+        assert!(!at(start).has_tag(&panel.column_tag));
+        let visible = || {
+            let rect = panel.text.iter_location(&last);
+            let view = panel.text.visible_rect();
+            rect.x() >= view.x()
+                && rect.x() + rect.width() <= view.x() + view.width()
+                && rect.y() >= view.y()
+                && rect.y() + rect.height() <= view.y() + view.height()
+        };
+        wait("horizontal column reveal", &visible);
+        assert!(panel.text.hadjustment().unwrap().value() > 100.0);
+        panel.wrap_toggle.set_active(true);
+        jump("1398:605");
+        wait("wrapped column reveal", &|| {
+            visible() && panel.text.line_yrange(&last).0 < panel.text.visible_rect().y()
+        });
+        panel.wrap_toggle.set_active(false);
+        jump("1398:606");
+        assert!(panel.status.text().contains("1–605"));
+        assert!(!last.has_tag(&panel.column_tag));
+        jump("1601:1");
+        assert!(panel.status.text().contains("empty"));
+        for invalid in ["0", "1:2x", &format!("1{}x", " ".repeat(MAX_JUMP_BYTES))] {
+            jump("1400");
+            assert_eq!(panel.selected_line(), Some(1400));
+            jump(invalid);
+            assert_eq!(panel.selected_line(), None);
+            assert!(!panel.copy_line.is_sensitive() && !panel.copy_location.is_sensitive());
+        }
         check_copy(&panel.copy_location, None);
-        panel.jump_to(1400, Some(3), true);
+        panel.jump_to(1400, Column::Reported(3), true);
         wait("source navigation after find", &target_visible);
 
         std::fs::write(&reference, "literal colon filename").unwrap();
@@ -2854,17 +3024,37 @@ mod tests {
         assert!(!panel.active.get());
         check_copy(&panel.copy_location, None);
         check_copy(&exact.copy_location, None);
-        exact.jump_to(1, None, false);
+        exact.jump_to(1, Column::LineOnly, false);
         check_copy(
             &exact.copy_location,
             Some(&format!("{}:1", reference.display())),
         );
 
+        // Identical visible text, different source columns after reload.
+        std::fs::write(&reference, "\\u{1b}X").unwrap();
+        exact.reload.emit_clicked();
+        wait("literal escape", &|| !exact.loading.get());
+        exact.line.set_text("1:2");
+        exact.line.emit_activate();
+        let tagged = |byte| {
+            exact
+                .text
+                .buffer()
+                .iter_at_line_index(0, byte)
+                .unwrap()
+                .has_tag(&exact.column_tag)
+        };
+        assert!(tagged(1) && !tagged(6));
+        std::fs::write(&reference, "\u{1b}X").unwrap();
+        exact.reload.emit_clicked();
+        wait("escaped control", &|| !exact.loading.get());
+        assert!(!tagged(1) && tagged(6));
+
         let unsafe_name = fixture.join("unsafe\nname.md");
         std::fs::write(&unsafe_name, "# Example").unwrap();
         let markdown = state.present_source(&stack, ReadTarget::exact(unsafe_name), None);
         wait("Markdown source", &|| markdown.loaded.get());
-        markdown.jump_to(1, None, false);
+        markdown.jump_to(1, Column::LineOnly, false);
         assert!(!markdown.filename.text().contains('\n'));
         check_copy(&markdown.copy_line, Some("# Example"));
         check_copy(&markdown.copy_location, None);
