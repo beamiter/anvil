@@ -53,6 +53,9 @@ elif [[ ! -r /etc/dbus-1/session.conf ]]; then
 fi
 
 tests=(
+    composition_belongs_to_one_entry_and_clears_on_commit_cancel_or_unmap
+    interrupted_paint_never_overwrites_a_new_query_or_replacement_document
+    dialogs::command_palette::tests::composition_and_pending_filters_cannot_activate_stale_results
     dialogs::command_palette::tests::opening_editor_selects_to_bounds_and_routes_clipboard_once
     workspace_context_ui::tests::eva_review_requires_a_saved_clean_context_revision
     block_view::blocks::tests::completed_output_keeps_full_capture_and_restores_projection_notices

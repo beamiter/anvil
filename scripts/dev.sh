@@ -67,6 +67,7 @@ case "${CMD}" in
 
     test)
         echo "Running tests..."
+        run_in_nix python3 -I scripts/test-codex-html-preview.py
         run_in_nix python3 tools/vte-oracle/run.py test --all-targets --locked --no-fail-fast
         ;;
 
@@ -102,6 +103,7 @@ case "${CMD}" in
         run_in_nix bash -c '
             set -euo pipefail
             python3 tools/check-process-bundle.py
+            python3 -I scripts/test-codex-html-preview.py
             cargo fmt --all -- --check
             cargo check --all-targets --locked
             python3 tools/vte-oracle/run.py test --all-targets --locked --no-fail-fast

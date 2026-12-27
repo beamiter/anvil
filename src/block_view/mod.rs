@@ -11838,7 +11838,7 @@ fn sync_active_to_pty(
 type SettleKick = Rc<dyn Fn()>;
 
 /// The winsize the pane last told its PTY, shared by the two places that tell
-/// it: the synchronous push at state transitions ([`sync_active_to_pty`]) and
+/// it: the synchronous push at state transitions (`sync_active_to_pty`) and
 /// the frame-clock settle tick that follows pane resizes.
 #[derive(Clone, Default)]
 struct PtyWinsize {
@@ -12068,7 +12068,7 @@ fn live_visible_rows_for_layout(
 ///
 /// `CommandStart` switches the block state and synchronously lays out the live
 /// surface before VTE has necessarily applied the prompt/command bytes already
-/// queued through `feed()`. During that short window [`live_content_extent`]
+/// queued through `feed()`. During that short window `live_content_extent`
 /// can expose either an unmeasurable extent or a coherent-looking stale extent
 /// from the previous grid generation. Growing from either sample pushes
 /// finished history off screen before the command has drawn anything. Until
@@ -12328,7 +12328,7 @@ fn prompt_area_rows(vte: &Terminal) -> i64 {
     })
 }
 
-/// The arithmetic behind [`prompt_area_rows`], separated so it can be tested
+/// The arithmetic behind `prompt_area_rows`, separated so it can be tested
 /// without a display: how many of the `displayed_rows` rows, counted from the
 /// top, it takes to reach the last one holding text.
 ///
@@ -12360,7 +12360,7 @@ fn drawn_rows_in_displayed_text(text: &str, displayed_rows: i64) -> i64 {
 
 /// Height of the compact input card: the typed command, never less than
 /// `MIN_INPUT_ROWS`, never more than the viewport — and never less than what
-/// the shell has actually drawn at this prompt (see [`prompt_area_rows`]).
+/// the shell has actually drawn at this prompt (see `prompt_area_rows`).
 fn compact_card_rows(input_rows: i64, drawn_rows: i64, viewport_rows: i64) -> i64 {
     let floor = (MIN_INPUT_ROWS as i64).min(viewport_rows);
     input_rows
@@ -12368,7 +12368,7 @@ fn compact_card_rows(input_rows: i64, drawn_rows: i64, viewport_rows: i64) -> i6
         .clamp(floor, viewport_rows.max(floor))
 }
 
-/// The arithmetic behind [`live_content_extent`], separated so it can be tested
+/// The arithmetic behind `live_content_extent`, separated so it can be tested
 /// without a display.
 ///
 /// A cursor that moved backwards — a full-screen repaint homing to `[H`, or an

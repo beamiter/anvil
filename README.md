@@ -11,9 +11,9 @@ Eva 工作卡以两列按钮提供十段全屏 ASCII 动画。面板与工作区
 在 Eva 工作卡的记忆管理区为当前终端指定项目后，打开 **Project plans** 可编写和审阅依赖计划。就绪节点可绑定已审阅的建议，收到绑定回执后再批准任务草稿，由工作区队列控制后续启动。通过 **Transfer plan control** 可让同项目的另一已连接窗格认领计划，原任务和验证回执随计划保留。
 
 anvil is an experimental Linux terminal emulator built with Rust, GTK 4,
-libadwaita, Relm4, and VTE. It can behave like a conventional VTE terminal or
-turn completed commands into navigable blocks with their command, output, exit
-status, duration, and working directory.
+libadwaita, Relm4, and the shared jterm runtime. It can act as a conventional
+terminal or turn completed commands into navigable blocks with their command,
+output, exit status, duration, and working directory.
 
 The project is currently at version `0.2.0`. Treat it as an early-stage daily
 driver: keep backups of important configuration and do not rely on session
@@ -55,6 +55,17 @@ Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取�
 远端项目的绝对路径。选择 **View terminal screen** 查看当前画面，或在原端释放写入权后
 选择 **Continue terminal here** 续接同一个终端。**Detach terminal**、修改项目路径或
 关闭该窗口会释放写入权。远端需要运行支持项目续接的 `jterm-sessiond`。
+
+### 在 Codex 中预览本地网页
+
+选中 HTML 文件后，按 `o` 打开预览，按 `e` 编辑源码。预览窗口中按
+`Ctrl+F` 或点放大镜查找页面文字。默认忽略大小写，点 **Aa** 区分大小写。
+用 `Enter` 或 `F3` 跳到下一处，按住 `Shift` 反向查找。到达末尾后会从头继续。
+超过 1,000 处时显示 **1000+ matches**。按 `Esc` 先收起查找栏。
+
+开启 **Live** 时，保存文件后预览会保留查找词并重新计数，尽量保持当前阅读位置。
+按 `Enter` 继续定位。`Ctrl+Shift+R` 切换自动刷新，`Ctrl+R` 手动刷新，
+`Ctrl+O` 在系统浏览器中打开原文件。
 
 ## Highlights
 
@@ -128,6 +139,9 @@ instead with `--backend system`.
 
 Runtime integrations are optional:
 
+- System Python with PyGObject, GTK 3 and WebKitGTK 4.1 for the separate
+  Codex HTML preview window. Without these bindings Anvil tries the system
+  browser or desktop opener.
 - `notify-send` for long-command desktop notifications
 - `jq` for `scripts/show-state.sh`
 - `cargo-watch` for `make watch`
@@ -284,16 +298,17 @@ instructions are in
 For development:
 
 Clean checkouts fetch the exact published shared-core revision through Cargo. No
-`../jterm_core` sibling or source-materialization step is required. With the GTK,
-libadwaita and VTE development packages installed,
+`../jterm_core` sibling or source-materialization step is required. With the GTK 4
+and libadwaita development packages installed,
 `cargo check --all-targets --locked` and `cargo build --release --locked` work directly.
 `scripts/check-clean-build.sh` checks the committed tree in a fresh directory
 without a sibling checkout. The historical packaged core archive is not a
-production input.
+production input. Only the independent comparison tests need libvte.
+See [Contributing](CONTRIBUTING.md) for the production and test targets.
 
 ```bash
 make run       # debug build and launch
-make test      # cargo test --all-targets
+make test      # historical comparison suite and headless HTML preview checks
 cargo test --locked --test terminal_entry jvide_title  # OSC title stack and privacy
 make test-display # isolated GTK/VTE regressions under Xvfb
 make check     # cargo check --all-targets
@@ -304,7 +319,7 @@ make verify    # full tests, Xvfb regressions, docs, release, script contracts
 make help      # all helpers
 ```
 
-`make package` deliberately uses the host Cargo and system GTK/VTE development
+`make package` deliberately uses the host Cargo and system GTK development
 libraries. The relocatable archive targets a compatible system-library ABI;
 building its bare binary inside Nix would bake `/nix/store` paths into it.
 
@@ -788,6 +803,8 @@ Open the command palette with `Ctrl+Shift+P` and type `查找文本` (Find),
 (Quick Select). Press `Enter` to run the highlighted command. Use `左右分屏`
 for side-by-side panes and `上下分屏` for stacked panes. Complete phrases
 also match with spaces, including full-width spaces as in `左右　分屏`.
+While composing text, the input method handles the arrow keys, `Enter`
+and `Esc`. Confirm the candidate before selecting a command.
 
 Press `Ctrl+Shift+Space` to open **Quick Select**. You can also press
 `Ctrl+Shift+P`, search for `Quick Select` and press `Enter`. The picker freezes
@@ -859,6 +876,14 @@ characters. Try `ext:rs -name:*.test.*` to exclude test files, or
 `name:"annual report*.pdf"` for names with spaces. An empty pattern,
 unpaired quotes, directory separators or `?` disable copying. To search
 for the literal text `name:main.rs`, type `"name:main.rs"`.
+
+Use `dir:src` or `目录：src` to match a complete directory name at any
+depth, ignoring case. Try `dir:src ext:rs -dir:generated` to select Rust
+files under `src` and skip generated code. `dir:test*` matches `test` and
+`tests` within a single path component. Use `目录：“My Files”` for spaces.
+The filter skips filenames, URL hosts, queries and fragments, Windows
+drive letters and UNC hosts, and the components `.` and `..`. The same
+pattern rules as `name:` apply. Copying preserves the original location.
 
 Adjacent Markdown links appear as separate entries. For example, when the
 terminal displays `[source](./src/file name.rs#L1-L2)`, type `type:path file`,

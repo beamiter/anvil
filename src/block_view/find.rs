@@ -552,7 +552,7 @@ fn live_vte_search_text(vte: &vte4::Terminal, from_row: i64) -> Option<String> {
 ///
 /// VTE starts a forward search with no selection at the top of its view, so
 /// the view is put at `view_row` before the first step (see
-/// [`anchor_live_native_search`]). A view cannot start below its last page,
+/// `anchor_live_native_search`). A view cannot start below its last page,
 /// so `view_row` is `from_row` clamped there; the matches between the two
 /// are stepped over silently ([`LiveAnchor::skip`]). What is counted is then
 /// exactly what Next walks.

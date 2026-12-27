@@ -7314,7 +7314,7 @@ pub(crate) struct ActiveBlock {
     pub(crate) widget: gtk::Box,
     pub(super) surface: ActiveSurface,
     /// The measured wrapper around the live VTE. It carries the terminal's
-    /// requested pixel size — see [`ActiveBlock::set_live_geometry`], which
+    /// requested pixel size — see `ActiveBlock::set_live_geometry`, which
     /// keeps the grid at the full viewport while the card shows less.
     vte_overlay: gtk::Overlay,
     /// Sole measured child of the clip: its height IS the live card's height.

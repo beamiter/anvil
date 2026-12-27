@@ -5,6 +5,18 @@ versioning for tagged releases while it remains experimental.
 
 ## Unreleased
 
+- Find text in local Codex HTML previews with `Ctrl+F`. Use `F3` or
+  `Shift+F3` to move between matches. Saving updates the count without
+  jumping back to the first result.
+- In Quick Select, combine `dir:src` or `目录：src` with other filters.
+  Use `dir:src ext:rs -dir:generated` to skip generated Rust files.
+- Reuse match positions when navigating completed commands and output
+  in Find. Clicking a navigation button during composition returns focus
+  to the input method.
+- Keep the command palette open while choosing an input method candidate.
+  Ignore clicks on results removed by a pending filter. Only copy full
+  history commands into rows that make the result list.
+
 - Keep the selected Quick Select row visible after filtering or resizing.
   While text is being composed, pause copy and refresh actions.
 - Retry timed-out Find scans of completed commands when navigating past

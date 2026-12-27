@@ -43,6 +43,19 @@ shell retains VTE development libraries solely for that comparison suite.
 After changing a shared Git pin, update the oracle lockfile deliberately as well
 as the production lock; `--locked` rejects a stale fixture lock.
 
+## Local HTML preview tests
+
+`make test` and `make verify` include the headless Python checks. To run
+only those checks, use `python3 -I scripts/test-codex-html-preview.py`.
+
+For rendering, keyboard and live reload tests, install PyGObject and
+the GTK 3, Soup 3 and WebKit2 4.1 introspection bindings for system Python.
+Run the viewer on a private display with the optional tests enabled.
+
+```bash
+CODEX_TEST_WEBKIT=1 xvfb-run -a /usr/bin/python3 -I scripts/test-codex-html-preview.py
+```
+
 ## Quality gate
 
 Before opening a pull request, run:
