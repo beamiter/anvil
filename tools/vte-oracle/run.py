@@ -36,12 +36,6 @@ def fixture_lock():
     if locked.keys() & {package_id(block) for block in extra}:
         raise ValueError('oracle-only package already present in the production lock')
 
-    # Adding the oracle's io-lifetimes 2 makes the existing reference ambiguous.
-    (lifetime_version,) = (version for name, version in locked if name == 'io-lifetimes')
-    packages = [
-        block.replace(' "io-lifetimes",\n', f' "io-lifetimes {lifetime_version}",\n')
-        for block in packages
-    ]
     app = next(index for index, block in enumerate(packages) if package_id(block)[0] == 'anvil')
     packages[app] = once(packages[app], ' "uuid",\n', ' "uuid",\n "vte4",\n')
 

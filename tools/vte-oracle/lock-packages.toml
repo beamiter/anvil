@@ -15,7 +15,7 @@ dependencies = [
  "gio",
  "glib",
  "gtk4",
- "io-lifetimes 2.0.4",
+ "io-lifetimes",
  "libc",
  "pango",
  "vte4-sys",

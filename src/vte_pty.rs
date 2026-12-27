@@ -35,7 +35,7 @@ use nix::libc;
 use nix::pty::OpenptyResult;
 use relm4::gtk;
 use std::io::{self, Read as _};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{mpsc, Arc, Mutex};
 
 extern "C" {
@@ -146,12 +146,7 @@ impl VtePty {
                 libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &tio);
             }
         }
-        // vte4::Pty::foreign_sync takes io_lifetimes::OwnedFd, which is the
-        // same underlying type as std's; round-trip via raw fd to bridge the
-        // two crates without taking a hard dep on io-lifetimes here.
-        let master_raw = master.into_raw_fd();
-        let master_fd = unsafe { io_lifetimes::OwnedFd::from_raw_fd(master_raw) };
-        let vte_pty = vte4::Pty::foreign_sync(master_fd, None::<&gtk::gio::Cancellable>)
+        let vte_pty = vte4::Pty::foreign_sync(master, None::<&gtk::gio::Cancellable>)
             .map_err(|e| io::Error::other(e.to_string()))?;
         let writer_fd = slave.try_clone()?;
         let write_tx = crate::pty::spawn_fd_writer(writer_fd, "anvil-vte-writer")?;

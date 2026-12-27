@@ -81,7 +81,6 @@ dependencies = [
  "fuzzy-matcher",
  "gdk4-wayland",
  "image",
- "io-lifetimes",
  "jterm_core",
  "jterm_engine",
  "jterm_gtk_view",
@@ -1200,12 +1199,6 @@ dependencies = [
  "equivalent",
  "hashbrown",
 ]
-
-[[package]]
-name = "io-lifetimes"
-version = "3.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f0fb0570afe1fed943c5c3d4102d5358592d8625fda6a0007fdbe65a92fba96"
 
 [[package]]
 name = "is_terminal_polyfill"
