@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify workspace focus, keyboard selection, history recall, and Files editing after tab exit."""
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -9,7 +10,7 @@ import subprocess
 import tempfile
 import time
 
-from native import Atspi, accessible_text, application_nodes, start_accessibility, wait_for
+from native import Atspi, accessible_text, application_nodes, first_named, start_accessibility, wait_for
 from native_jsh import application, send, shared_screen, window_for, xdotool
 
 
@@ -24,6 +25,59 @@ def native_environment(root):
     # Use GTK's own Unicode preedit for the Enter and Escape candidate checks.
     env.update(GDK_BACKEND='x11', GSK_RENDERER='cairo', GTK_A11Y='atspi', GTK_IM_MODULE='gtk-im-context-simple')
     return env
+
+
+@contextmanager
+def workspace_application(binary, config):
+    # The GUI can start a detached host that outlives --no-restore. Own a
+    # private one, keeping the Unix socket path short even with a long TMPDIR.
+    root = config.parent
+    env = native_environment(root)
+    with tempfile.TemporaryDirectory(prefix='anvil-host-', dir='/tmp') as state:
+        env['JTERM_WORKSPACE_STATE_DIR'] = state
+        socket = Path(state) / 'run/host.sock'
+        host = subprocess.Popen([binary, '--jterm-session-host'], cwd=root, env=env,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        try:
+            def ready():
+                if host.poll() is not None:
+                    raise RuntimeError(f'Private session host exited with status {host.returncode}')
+                return socket.is_socket()
+
+            wait_for('private session host', ready)
+            with application(binary, config, env, root / 'anvil.log', restore=False) as process:
+                yield process
+            if host.poll() is not None:
+                raise RuntimeError('Private session host exited during the test')
+        finally:
+            host.terminate()
+            try:
+                host.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                host.kill()
+                host.wait()
+
+
+def resize(window, find_control, width, height, *, replace_query=None):
+    # A sheet can replace its controls after the X window has already resized.
+    # Wait for the new GTK allocation and refetch the live control together.
+    def allocated():
+        control = find_control()
+        frame = control
+        while frame and frame.get_role() != Atspi.Role.FRAME:
+            frame = frame.get_parent()
+        if frame:
+            size = frame.get_component_iface().get_extents(Atspi.CoordType.WINDOW)
+            bounds = control.get_component_iface().get_extents(Atspi.CoordType.WINDOW)
+            if (size.width, size.height) == (width, height) and bounds.width > 0 and bounds.height > 0:
+                return control
+
+    xdotool('windowsize', '--sync', window, str(width), str(height))
+    if replace_query is not None:
+        # Send the edit before waiting for GTK to remap the query entry.
+        xdotool('key', '--clearmodifiers', 'ctrl+a')
+        xdotool('type', '--clearmodifiers', '--delay', '2', replace_query)
+    return wait_for(f'{find_control.__name__} at {width}x{height}', allocated)
 
 
 def run_card_selection(binary, root, mode):
@@ -51,7 +105,7 @@ def run_card_selection(binary, root, mode):
         'eva_companion_enabled = false\njsh_update_check = "never"\n'
     )
     config.chmod(0o600)
-    with application(binary, config, native_environment(root), root / 'anvil.log', restore=False) as process:
+    with workspace_application(binary, config) as process:
         pid = process.pid
         main_window = window_for(pid)
         xdotool('windowsize', '--sync', main_window, '1200', '720')
@@ -145,7 +199,7 @@ def run_card_selection(binary, root, mode):
             xdotool('key', '--clearmodifiers', 'ctrl+a')
             xdotool('type', '--clearmodifiers', 'probe')
             wait_for('two matches in the filtered block', lambda: enabled_button('Export results') and any(
-                node.get_role() == Atspi.Role.STATUS_BAR and node.get_name() == '1 of 2 matches'
+                node.get_role() == Atspi.Role.STATUS_BAR and (node.get_name() or accessible_text(node)) == '1 of 2 matches'
                 for node in application_nodes(pid)))
             report = review_results()
             assert report['export_metadata']['selection'] == {
@@ -162,8 +216,25 @@ def run_card_selection(binary, root, mode):
             xdotool('key', '--clearmodifiers', 'alt+l')
             wait_for('normalized locations collapse both diagnostics and return focus',
                      lambda: clipboard_bytes() == b'src/probe.cs:8:3' and shared_screen(pid))
+            # Type before the sheet has mapped. A dropped prefix could still
+            # produce the expected name here, so check the live edit as well.
+            def quick_filter():
+                return first_named(pid, 'Filter Quick Select results', Atspi.StateType.FOCUSED)
+
+            xdotool('key', '--clearmodifiers', 'ctrl+shift+space')
+            xdotool('type', '--clearmodifiers', '--delay', '2', 'ext:cs')
+            wait_for('opening query prefix', lambda: accessible_text(quick_filter()) == 'ext:cs')
+            assert accessible_text(resize(main_window, quick_filter, 320, 480)) == 'ext:cs'
+            xdotool('key', '--clearmodifiers', 'ctrl+F1')
+            wait_for('compact shortcuts guide', lambda: first_named(pid, 'Keyboard shortcuts'))
+            xdotool('key', '--clearmodifiers', 'Page_Down', 'Escape')
+            wait_for('filter after shortcuts', lambda: accessible_text(quick_filter()) == 'ext:cs')
+            xdotool('keydown', 'Alt_L', 'keydown', 'n', 'keyup', 'Alt_L', 'sleep', '1.3', 'keyup', 'n')
+            wait_for('one file name for both diagnostics', lambda:
+                     clipboard_bytes() == b'probe.cs' and shared_screen(pid))
+            resize(main_window, lambda: shared_screen(pid), 1200, 720)
             assert not (root / 'receipt').exists()
-            print('Anvil copied both lines, one folder match and one normalized source location.')
+            print('Anvil copied matching lines, a folder match, one source location and one file name.')
 
         xdotool('key', '--clearmodifiers', 'ctrl+Up')
         wait_for('Ctrl+Up selects one card', lambda: review_button() == one)
@@ -236,9 +307,8 @@ def run(binary, root, mode):
     )
     config.chmod(0o600)
     original_config = config.read_text()
-    env = native_environment(root)
 
-    with application(binary, config, env, root / 'anvil.log', restore=False) as process:
+    with workspace_application(binary, config) as process:
         pid = process.pid
         window = window_for(pid)
         xdotool('windowsize', '--sync', window, '1200', '720')

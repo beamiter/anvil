@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Exercise output comparisons from live Block, Chat and Unified searches under Xvfb."""
 import argparse
-from contextlib import contextmanager
 import json
 from pathlib import Path
 import runpy
@@ -9,63 +8,12 @@ import subprocess
 import tempfile
 
 from native import Atspi, accessible_text, application_nodes, start_accessibility, wait_for
-from native_jsh import application, send, shared_screen, window_for, xdotool
+from native_jsh import send, shared_screen, window_for, xdotool
 
 workspace_test = Path(__file__).with_name('test-workspace-focus-native.py')
-native_environment = runpy.run_path(str(workspace_test))['native_environment']
-
-
-@contextmanager
-def comparison_app(binary, config):
-    # The GUI can start a detached host that outlives --no-restore. Own a
-    # private one, keeping the Unix socket path short even with a long TMPDIR.
-    root = config.parent
-    env = native_environment(root)
-    with tempfile.TemporaryDirectory(prefix='anvil-host-', dir='/tmp') as state:
-        env['JTERM_WORKSPACE_STATE_DIR'] = state
-        socket = Path(state) / 'run/host.sock'
-        host = subprocess.Popen([binary, '--jterm-session-host'], cwd=root, env=env,
-                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
-        try:
-            def ready():
-                if host.poll() is not None:
-                    raise RuntimeError(f'Private session host exited with status {host.returncode}')
-                return socket.is_socket()
-
-            wait_for('private session host', ready)
-            with application(binary, config, env, root / 'anvil.log', restore=False) as process:
-                yield process
-            if host.poll() is not None:
-                raise RuntimeError('Private session host exited during the test')
-        finally:
-            host.terminate()
-            try:
-                host.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                host.kill()
-                host.wait()
-
-
-def resize(window, find_control, width, height, *, replace_query=None):
-    # A sheet can replace its controls after the X window has already resized.
-    # Wait for the new GTK allocation and refetch the live control together.
-    def allocated():
-        control = find_control()
-        frame = control
-        while frame and frame.get_role() != Atspi.Role.FRAME:
-            frame = frame.get_parent()
-        if frame:
-            size = frame.get_component_iface().get_extents(Atspi.CoordType.WINDOW)
-            bounds = control.get_component_iface().get_extents(Atspi.CoordType.WINDOW)
-            if (size.width, size.height) == (width, height) and bounds.width > 0 and bounds.height > 0:
-                return control
-
-    xdotool('windowsize', '--sync', window, str(width), str(height))
-    if replace_query is not None:
-        # Send the edit before waiting for GTK to remap the query entry.
-        xdotool('key', '--clearmodifiers', 'ctrl+a')
-        xdotool('type', '--clearmodifiers', '--delay', '2', replace_query)
-    return wait_for(f'{find_control.__name__} at {width}x{height}', allocated)
+workspace = runpy.run_path(str(workspace_test))
+comparison_app = workspace['workspace_application']
+resize = workspace['resize']
 
 
 def run(binary, root, mode):
