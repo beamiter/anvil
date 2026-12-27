@@ -34,9 +34,9 @@ def run_card_selection(binary, root, mode):
         '#!/usr/bin/python3\n'
         'from pathlib import Path\n'
         "prompt = '\\x1b]133;A\\x07select> \\x1b]133;B\\x07'\n"
-        'for i in (1, 2):\n'
+        'for i, loc in enumerate(("src/probe.cs(8,3)", "src/probe.cs:8:3"), start=1):\n'
         '    cmd = input(prompt)\n'
-        "    print(f'\\x1b]133;C;id=probe-{i};cmdline_url={cmd}\\x07result-{i}')\n"
+        "    print(f'\\x1b]133;C;id=probe-{i};cmdline_url={cmd}\\x07{loc}: result-{i}')\n"
         "    print(f'\\x1b]133;D;0;id=probe-{i}\\x07', end='')\n"
         "Path(__file__).with_name('receipt').write_text(input(prompt))\n"
         'input()\n'
@@ -68,6 +68,36 @@ def run_card_selection(binary, root, mode):
             wait_for(f'completed card for {cmd}', lambda command=cmd: any(
                 node.get_name() == 'Completed command' and accessible_text(node) == command
                 for node in application_nodes(pid)))
+
+        if mode == 'block':
+            def can_copy(name):
+                return any(node.get_role() == Atspi.Role.PUSH_BUTTON and node.get_name() == name
+                           and node.get_state_set().contains(Atspi.StateType.SHOWING)
+                           and node.get_state_set().contains(Atspi.StateType.SENSITIVE)
+                           for node in application_nodes(pid))
+
+            def clipboard_bytes():
+                return subprocess.run(['xclip', '-selection', 'clipboard', '-o'],
+                                      capture_output=True, timeout=5).stdout
+
+            # The same location in two compiler dialects is two matching
+            # lines, but only one destination when copying source positions.
+            xdotool('key', '--clearmodifiers', 'ctrl+shift+g')
+            xdotool('type', '--clearmodifiers', 'result-')
+            wait_for('complete results for both cards', lambda: can_copy('Copy matches'))
+            xdotool('key', '--clearmodifiers', 'alt+m')
+            wait_for('all matching lines in session order',
+                     lambda: clipboard_bytes() == b'src/probe.cs(8,3): result-1\nsrc/probe.cs:8:3: result-2')
+            xdotool('key', '--clearmodifiers', 'Escape')
+            wait_for('closing block search restores the prompt', lambda: shared_screen(pid))
+
+            xdotool('key', '--clearmodifiers', 'ctrl+shift+space')
+            wait_for('Quick Select has source locations', lambda: can_copy('Copy locations'))
+            xdotool('key', '--clearmodifiers', 'alt+l')
+            wait_for('normalized locations collapse both diagnostics and return focus',
+                     lambda: clipboard_bytes() == b'src/probe.cs:8:3' and shared_screen(pid))
+            assert not (root / 'receipt').exists()
+            print('Anvil copied two matching output lines and one normalized source location.')
 
         xdotool('key', '--clearmodifiers', 'ctrl+Up')
         wait_for('Ctrl+Up selects one card', lambda: review_button() == one)
