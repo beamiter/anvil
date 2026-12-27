@@ -168,7 +168,7 @@ fn comparison_button(
     snapshot: &[ReviewRecord],
     status: &gtk::Label,
 ) -> gtk::Button {
-    use super::output_compare::{card_comparison_ids, show};
+    use super::output_compare::{card_comparison_ids, show, BACKGROUND_NOTICE};
 
     let single = selected.len() == 1;
     let button = gtk::Button::with_label(if single {
@@ -180,6 +180,11 @@ fn comparison_button(
     // the dialog is open, a different run must never take its place.
     let pair = if snapshot.len() != selected.len() {
         Err("A selected command is no longer retained. Review the selection again.")
+    } else if snapshot
+        .iter()
+        .any(|record| record.command.trim().is_empty())
+    {
+        Err(BACKGROUND_NOTICE)
     } else {
         card_comparison_ids(&records.borrow(), selected)
     };

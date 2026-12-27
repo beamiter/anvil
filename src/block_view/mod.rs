@@ -31451,6 +31451,21 @@ started_at_ms=1700000000000;cmdline_url=echo%20stamped\x07",
             dialog.force_close();
         }
         records.borrow_mut()[0].command_truncated = false;
+        // Background output remains reviewable but has no command to compare.
+        records.borrow_mut().push_back(test_block(87, "", None));
+        *selected.borrow_mut() = HashSet::from([2, 87]);
+        let (dialog, _) = open();
+        let compare = find_named_button(dialog.upcast_ref(), "Compare selected output").unwrap();
+        assert!(!compare.is_sensitive());
+        assert!(compare
+            .tooltip_text()
+            .unwrap()
+            .contains("Background output"));
+        compare.emit_clicked();
+        assert_eq!(window.visible_dialog(), Some(dialog.clone()));
+        dialog.force_close();
+        records.borrow_mut().pop_back();
+
         // With one selected card, resolve the earlier run when opening
         // Review. Neither a new completion nor eviction may retarget it.
         selected.borrow_mut().clear();

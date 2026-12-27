@@ -9,6 +9,8 @@ use std::{cell::Cell, collections::HashSet, ops::Range, rc::Rc, time::Duration};
 
 const MAX_SOURCE_BYTES: usize = 256 * 1024;
 const MAX_METADATA_BYTES: usize = 4096;
+pub(super) const BACKGROUND_NOTICE: &str =
+    "Background output has no command to compare. Choose completed commands instead.";
 
 // One replacement may contain a "No newline" annotation between its
 // deleted and inserted lines. Keep it in one stop, but don't highlight
@@ -334,9 +336,7 @@ fn capture_record(
     let (id, command, cwd, exit, timing, source, output, ansi, capture_limited) = match record {
         BackendRecordRef::Block(record) => {
             if record.is_background() {
-                return Err(
-                    "Choose two completed commands; background output has no command to compare.",
-                );
+                return Err(BACKGROUND_NOTICE);
             }
             (
                 record.id,
@@ -360,9 +360,7 @@ fn capture_record(
         }
         BackendRecordRef::Metadata { record, snapshot } => {
             if record.is_background {
-                return Err(
-                    "Choose two completed commands; background output has no command to compare.",
-                );
+                return Err(BACKGROUND_NOTICE);
             }
             let snapshot = snapshot.ok_or("One of these commands has no retained output snapshot. Its output cannot be compared.")?;
             (
