@@ -5,6 +5,16 @@ versioning for tagged releases while it remains experimental.
 
 ## Unreleased
 
+- Copy a complete redacted JSON or Markdown session report with `Alt+C`
+  without saving a file. Redaction now covers URLs with embedded logins.
+- In cross-block search, **Copy match** copies the full line behind a result,
+  including text omitted from its preview. Search now waits for a complete
+  scan before enabling copy and keeps the selected match across history rotation.
+- In a source preview, `Alt+C` copies the location with the source column
+  when you jump to a column or select a Find match.
+- Use `Alt+Enter` in Quick Select to copy unique parent directories.
+  File and directory copies skip ambiguous URL login information. Compact
+  controls now fit the 250 px minimum with DejaVu Sans.
 - Choose **Command summary only** in JSON or Markdown session exports to
   review commands and exit statuses without terminal output, directory fields,
   prompts or timing. Redaction stays on by default.

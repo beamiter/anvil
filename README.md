@@ -34,9 +34,11 @@ restoration as the only copy of work in progress.
 
 在 **Files** 侧栏点放大镜，输入文件名，或用 `path:src/main.rs`、`路径：资料 夹/说明`
 筛选相对于当前根目录的路径。筛选只检查已加载的项目，未展开的目录需要先展开。
-在本地源码预览中，点击一行或用 **Find** 定位，再点 **Copy location** 即可复制
-绝对路径和行号，例如 `/work/app/src/main.rs:42`。从终端打开本地文件引用时，
-先核对路径并点 **Read local file**，之后可用 `Ctrl+R` 重新加载。
+在本地源码预览中，点击一行后按 `Alt+C` 或点 **Copy location**，即可复制
+绝对路径和行号，例如 `/work/app/src/main.rs:42`。通过 **Find** 选中匹配项或用
+`Ctrl+G` 指定列后，复制的位置还会带上列号，例如 `/work/app/src/main.rs:42:7`。
+从终端打开本地文件引用时，先核对路径并点 **Read local file**，之后可用
+`Ctrl+R` 重新加载。
 按 `Ctrl+G` 输入 `42:7` 或 `42：7`，定位到第 42 行第 7 个 Unicode 字符。
 行和列从 1 开始，制表符和宽字符各算一列。
 也可以在源码中选中一行内的文字，按 `Ctrl+F` 从选中位置开始查找，按 `F3`
@@ -59,7 +61,9 @@ restoration as the only copy of work in progress.
 同一命令只显示一次。要查看当前窗格保留的每次失败记录，在会话导出窗口中选择
 **Failed commands**，检查脱敏预览后保存。中断、挂起和退出状态未知的命令会被跳过。
 只需要命令和退出状态时，可勾选 **Command summary only**。导出会省去终端输出、
-提示符、目录字段和时间信息。命令本身仍可能含有路径或密钥，请在保存前检查。
+提示符、目录字段和时间信息。命令本身仍可能含有路径或密钥，请在分享前检查。
+完整的脱敏报告不超过 64 KiB 时，按 `Alt+C` 或点 **Copy redacted export**
+即可复制 JSON 或 Markdown，无需保存文件。原文模式和截断预览不提供一键复制。
 
 按 `Ctrl+Shift+Space` 打开快速提取，输入 `目录：src 行号：8 列号：2-4`，
 可筛出 `src/lib.rs:8:2` 等带明确行列号的位置。按 `Enter` 复制原文，
@@ -67,6 +71,9 @@ restoration as the only copy of work in progress.
 `Ctrl+Shift+Enter` 或点 **Copy paths**，去掉行列号后按首次出现的顺序去重，
 每行一个路径。保留 Windows 盘符和 UNC 路径，跳过已识别的网址、`sandbox:`
 链接和 `host:/path` 形式的远端引用。
+只需父目录时，按 `Alt+Enter` 或点 **Copy dirs**。`src/a.rs:7` 和
+`src/b.rs:9` 只会输出一行 `src`。没有明确目录的文件名会被跳过。
+在窄窗口里，路径、目录和主机按钮分别简写为 **Paths**、**Dirs** 和 **Hosts**。
 快速提取的筛选条件最多为 2,048 个字符。若提示 **Filter too long**，请检查粘贴内容
 末尾的排除条件，缩短后再复制。
 
@@ -83,8 +90,13 @@ restoration as the only copy of work in progress.
 
 按 `Ctrl+Shift+G` 跨块搜索。在搜索框里用 `F3` 和 `Shift+F3` 循环选择下一条
 或上一条结果，用 `Ctrl+Home` 和 `Ctrl+End` 选择首条或末条，按 `Enter` 再跳转。
-搜索框有文字时，`Home` 和 `End` 移动输入光标。要汇总分散的记录，可在结果中点星标或按
-`Ctrl+Shift+B`。打开 JSON 或 Markdown 会话导出，选择 **Bookmarked blocks**，
+搜索框有文字时，`Home` 和 `End` 移动输入光标。输入查询并选中结果后，点 **Copy match**
+或按默认的 `Ctrl+Shift+C` 可复制完整命中行，包括预览中省略的文字。快捷键优先复制
+搜索框中选中的文字。命中行不做脱敏，分享前请检查。搜索尚未完成、命中行可能不完整
+或超过 64 KiB 时，剪贴板保持不变。
+
+要汇总分散的记录，可在结果中点星标或按 `Ctrl+Shift+B`。
+打开 JSON 或 Markdown 会话导出，选择 **Bookmarked blocks**，
 按执行顺序导出当前窗格的书签。书签范围在打开导出窗口时确定，之后修改书签
 需要重新打开窗口。
 
@@ -654,6 +666,17 @@ without requiring a filter: `All` prefers the first meaningful command line,
 and `Cmd` lists command rows without reading their output. `Out` uses the first
 meaningful retained output line. Commandless background records in `All` also
 require retained output; absent text never becomes a synthetic hit.
+
+With a nonempty search, choose **Copy match** to copy the entire matching
+line without its line ending. Rows marked **(preview)** can omit text that the
+clipboard will include. Check for sensitive data before sharing these unredacted
+lines. The default
+`Ctrl+Shift+C` shortcut is available while bound to Copy. It prioritizes
+selected query text. `Ctrl+C` keeps the normal text selection behavior.
+The search stays open. Pending or stale results, empty lines, lines over
+64 KiB, unsafe controls and potentially incomplete lines leave the clipboard
+unchanged.
+
 Bookmarked search is pane-local and runtime-only in both Block and Unified modes.
 Use the visible star on any result or `Ctrl+Shift+B` on the selected result;
 `Bookmarked` composes with the other metadata filters before scope and the
@@ -714,8 +737,9 @@ in this pane when the dialog opened, in session order. The menu also offers
 all completed records, explicit IDs and time ranges. Choose **Command summary
 only** to keep commands and exit statuses without output, prompts, directory
 fields or timing. Command text itself can contain secrets. Review the preview
-before saving. See
-[Reviewed session export](docs/session-export.md) for preview and saved formats.
+before saving. Press `Alt+C` or choose **Copy redacted export** to put a
+complete redacted report of up to 64 KiB on the clipboard without writing a
+file. See [Reviewed session export](docs/session-export.md) for preview and saved formats.
 
 The supported Kitty subset is direct, static `a=T` display (`i`, `c/r/C`,
 PNG/RGB/RGBA) plus `a=q`; transmit-only storage, `I`, crop/z/relative placement,
@@ -897,9 +921,11 @@ To search the displayed path relative to the current root, use
 parent directories visible. The filter uses loaded rows only and respects
 the hidden-file setting. Expand a directory first to load its children.
 
-In a [local source preview](docs/local-source-preview.md), click a line or
-step through **Find** results, then choose **Copy location** to copy the
-absolute path and highlighted line number, for example `/work/app/src/main.rs:42`.
+In a [local source preview](docs/local-source-preview.md), click a line and
+press `Alt+C` or choose **Copy location** to copy its absolute path and line
+number, for example `/work/app/src/main.rs:42`. A **Find** match or a jump to
+an explicit column includes that column, as in `/work/app/src/main.rs:42:7`.
+An external tool’s reported column is omitted until you select a source position.
 Press `Ctrl+G` and enter `42:7` or `42：7` to highlight the seventh Unicode
 scalar on line 42. Tabs and wide characters each count once. Tools that
 count bytes or display cells can report a different column.
@@ -1061,6 +1087,12 @@ Windows drive letters and UNC paths are preserved. Quick Select skips
 recognized URLs, `sandbox:` links and `host:/path` references. It does
 not look up files or hosts. With no eligible paths the clipboard stays
 unchanged.
+
+Press `Alt+Enter` or choose **Copy dirs** (**Dirs** in a narrow window)
+to collect the distinct parent directories in the same order. For example,
+`src/a.rs:7`, `src/b.rs:9` and `tests/c.rs` produce two lines, `src` and
+`tests`. Anvil skips bare filenames and preserves explicit parents such as
+`.`, `..`, drive roots and UNC share roots without resolving them on disk.
 
 Use `name:main.rs` or `文件名：main.rs` to match the complete filename,
 ignoring case. For example, this finds `src/Main.RS:7:2` and keeps the
