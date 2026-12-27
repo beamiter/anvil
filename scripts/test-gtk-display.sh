@@ -101,6 +101,7 @@ tests=(
     agent_task_ui::feedback_tests::task_feedback_keeps_input_draft_and_focus
     block_view::ime_gate::tests::preedit_lifecycle_tracks_each_live_context_without_text
     block_view::more_menu_tests::more_opens_complete_menu_preserves_selection_and_retires_stale_cards
+    block_view::more_menu_tests::more_fold_round_trip_reconciles_the_actual_document_height
     block_view::blocks::command_reuse_labels_tests::recall_header_describes_insert_only_action
     block_view::shortcut_hints::tests::menu_hints_follow_current_mapping_without_dispatch
     block_view::blocks::fold_preview_tests::folded_preview_tracks_filters_and_preserves_output
