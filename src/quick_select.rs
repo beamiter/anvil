@@ -1,11 +1,12 @@
 //! Quick Select works on a frozen, local snapshot. No query or candidate is
 //! a command, an OSC 8 target, a path to resolve, or a request to a provider.
 pub(crate) use jterm_core::quick_select::MAX_BYTES;
+use jterm_core::quick_select::{explicit_port, PortGroup, SchemeFilter};
 #[cfg(test)]
 use jterm_core::quick_select::{grep_location, MAX_ITEMS, MAX_VALUE};
 use jterm_core::quick_select::{
-    local_root, matches_location, position, windows_path, Candidate, FileReference, GridLine,
-    PositionGroup, PositionRange, Scanner, URL_SCHEMES,
+    local_root, matches_location, windows_path, Candidate, FileReference, GridLine, PositionGroup,
+    Scanner,
 };
 use jterm_core::quick_select::{path_components, unique_lines, WildcardPattern};
 use std::{
@@ -60,16 +61,6 @@ impl Item {
     fn host(&self) -> Option<&str> {
         let range = self.endpoint().host.clone();
         (!range.is_empty()).then(|| &self.search_value()[range])
-    }
-
-    fn scheme_bit(&self) -> u16 {
-        if self.kind != "URL" {
-            return NO_SCHEME;
-        }
-        self.search_value()
-            .split_once("://")
-            .and_then(|(scheme, _)| scheme_bit(scheme))
-            .unwrap_or(0)
     }
 
     fn local(&self) -> Option<&LocalPath> {
@@ -325,8 +316,7 @@ fn endpoint(kind: &str, value: &str) -> Option<Endpoint> {
         (start + 1, host.split('%').next()?, port)
     } else {
         let (host, port) = match server.split_once(':') {
-            Some((host, port)) if !port.starts_with('+') => (host, Some(port.parse::<u16>().ok()?)),
-            Some(_) => return None,
+            Some((host, port)) => (host, Some(explicit_port(port)?)),
             None => (server, None),
         };
         if host.is_empty() || host.contains(['@', '[', ']']) {
@@ -499,7 +489,7 @@ impl QuickSelect {
         // labels before complementing a group so a typo can never widen a copy.
         let mut allowed = ALL_KINDS;
         let mut origins = Origin::Grid as u16 | Origin::History as u16;
-        let mut schemes = ALL_SCHEMES;
+        let mut schemes = SchemeFilter::default();
         let mut words = Vec::new();
         let mut phrases = Vec::new();
         let mut extensions = Vec::new();
@@ -570,16 +560,29 @@ impl QuickSelect {
                 patterns.push(WildcardPattern::new(pattern, exclude));
                 continue;
             }
+            if matches!(field, "scheme" | "协议") {
+                let Some(narrower) = schemes.intersect(list, exclude) else {
+                    self.error = Some(FilterError::Scheme);
+                    return;
+                };
+                schemes = narrower;
+                continue;
+            }
+            if matches!(field, "port" | "端口") {
+                let Some(group) = PortGroup::parse_nonzero(list, exclude) else {
+                    self.error = Some(FilterError::Port);
+                    return;
+                };
+                ports.push(group);
+                continue;
+            }
             let numeric = match field {
-                "line" | "行号" => Some((&mut lines, FilterError::Line, u32::MAX)),
-                "col" | "列号" => Some((&mut columns, FilterError::Column, u32::MAX)),
-                "port" | "端口" => Some((&mut ports, FilterError::Port, u32::from(u16::MAX))),
+                "line" | "行号" => Some((&mut lines, FilterError::Line)),
+                "col" | "column" | "列" | "列号" => Some((&mut columns, FilterError::Column)),
                 _ => None,
             };
-            if let Some((groups, error, max)) = numeric {
-                let Some(group) = PositionGroup::parse_with(list, exclude, |text| {
-                    position(text).filter(|n| *n <= max)
-                }) else {
+            if let Some((groups, error)) = numeric {
+                let Some(group) = PositionGroup::parse(list, exclude) else {
                     self.error = Some(error);
                     return;
                 };
@@ -605,11 +608,6 @@ impl QuickSelect {
                     label_mask(list, exclude, kind_bit),
                     FilterError::Type,
                 ),
-                "scheme" | "协议" => (
-                    &mut schemes,
-                    label_mask(list, exclude, scheme_bit),
-                    FilterError::Scheme,
-                ),
                 _ => {
                     words.push(token);
                     continue;
@@ -621,7 +619,7 @@ impl QuickSelect {
             };
             *allowed_labels &= mask;
         }
-        if allowed == 0 || origins == 0 || schemes == 0 {
+        if allowed == 0 || origins == 0 || schemes.is_empty() {
             return;
         }
         words.sort_unstable();
@@ -641,7 +639,7 @@ impl QuickSelect {
                 if origins & item.origin as u16 == 0
                     || (allowed != ALL_KINDS
                         && kind_bit(item.kind).is_none_or(|bit| allowed & bit == 0))
-                    || (schemes != ALL_SCHEMES && schemes & item.scheme_bit() == 0)
+                    || !schemes.matches(item.kind, &item.value)
                 {
                     return None;
                 }
@@ -649,9 +647,7 @@ impl QuickSelect {
                 if !ports.is_empty() || !hosts.is_empty() {
                     let server = item.endpoint();
                     let host = &value[server.host.clone()];
-                    let port = server
-                        .port
-                        .map(|number| PositionRange::single(number.into()));
+                    let port = server.port;
                     if !ports.iter().all(|group| group.matches(port))
                         || !WildcardPattern::accepts(&hosts, host)
                     {
@@ -885,16 +881,6 @@ fn kind_bit(label: &str) -> Option<u16> {
         "UUID" | "uuid" | "标识符" => Some(16),
         _ => None,
     }
-}
-
-const NO_SCHEME: u16 = 1 << URL_SCHEMES.len();
-const ALL_SCHEMES: u16 = (NO_SCHEME << 1) - 1;
-
-fn scheme_bit(label: &str) -> Option<u16> {
-    URL_SCHEMES
-        .iter()
-        .position(|s| label.eq_ignore_ascii_case(s))
-        .map(|index| 1 << index)
 }
 
 #[cfg(test)]

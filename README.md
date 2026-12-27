@@ -268,6 +268,11 @@ Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取�
 按 `Esc` 或 `q` 可取消。Anvil、Forge、Ember、Frost 和 Aether 都支持这两个选项。
 如果原进程已经重启或被其他视图接回，请重新打开列表选择。
 
+会话较多时，给上面任一命令加上 `--filter "codex 发布"`。
+每个词都要出现在提供方、标题或运行编号中，英文忽略大小写，终端输出不参与筛选。
+例如 `anvil --jterm-reattach --pick --filter "codex 发布"` 会从 1 开始给匹配的已分离会话编号。
+即使只匹配一个会话，也要输入编号并按回车才能接回。
+
 展开左侧 **Agent Workspace**，点带终端图标的 **Codex CLI**，即可只看 Codex CLI 会话。
 也可按 `Ctrl+Shift+P`，输入 `codex cli`，选择 **Show Codex CLI conversations**，直接定位到侧栏搜索框。
 项目、搜索词、置顶和活动筛选会保留。再点一次 **Codex CLI**，恢复之前的会话类型和提供方。
