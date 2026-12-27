@@ -16,6 +16,15 @@ use crate::keybindings::{Action, KeybindingMap};
 use crate::palette::{self as palette_data, Accept, Entry, PaletteMode, Query};
 use crate::workflows::Workflow;
 
+// Even without max-length, GtkEntryBuffer silently clips pastes at 65,534
+// bytes and can back up three more bytes to a UTF-8 boundary. Check the raw
+// text before trimming spaces or prefixes could turn it into a valid query.
+const MAX_FILTER_BYTES: usize = 65_530;
+
+fn filter_query(raw: &str, mode: PaletteMode) -> Option<Query> {
+    (raw.len() <= MAX_FILTER_BYTES).then(|| Query::parse(raw, mode))
+}
+
 fn history_copy_shortcut(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
     use gtk::gdk::{Key, ModifierType};
     matches!(key, Key::c | Key::C)
@@ -882,7 +891,10 @@ impl Component for PaletteModel {
                 let Some(row) = widgets.list_box.selected_row() else {
                     return;
                 };
-                let accept = self.rows.guard()[row.index() as usize].accept.clone();
+                let Some(row) = self.rows.get(row.index() as usize) else {
+                    return;
+                };
+                let accept = row.accept.clone();
                 self.accept(accept, &sender, root, widgets);
             }
             PaletteMsg::Close(_) => {
@@ -994,7 +1006,10 @@ impl PaletteModel {
         let Some(generation) = self.opening.active() else {
             return;
         };
-        let query = Query::parse(&self.query, self.mode);
+        let Some(query) = filter_query(&self.query, self.mode) else {
+            self.rows.guard().clear();
+            return;
+        };
         let entries = palette_data::gather(
             &query,
             &self.keybindings.borrow(),
@@ -1036,7 +1051,11 @@ impl PaletteModel {
         let count = self.rows.len();
         let empty = count == 0;
         let mut show_empty = empty;
-        if empty {
+        if empty && self.query.len() > MAX_FILTER_BYTES {
+            widgets.empty_state.set_label(&format!(
+                "Filter too long. Shorten it to {MAX_FILTER_BYTES} UTF-8 bytes or fewer."
+            ));
+        } else if empty {
             let query = Query::parse(&self.query, self.mode);
             if query.mode.history_only() {
                 show_empty = !widgets.history_status.is_visible();
@@ -1191,15 +1210,13 @@ fn history_affects_rows(query: &str, mode: PaletteMode, old: usize, new: usize) 
     if old == 0 && new == 0 {
         return false;
     }
-    let mode = Query::parse(query, mode).mode;
-    mode == PaletteMode::All || mode.history_only()
+    filter_query(query, mode)
+        .is_some_and(|query| query.mode == PaletteMode::All || query.mode.history_only())
 }
 
 fn query_uses_workflows(query: &str, default_mode: PaletteMode) -> bool {
-    matches!(
-        Query::parse(query, default_mode).mode,
-        PaletteMode::All | PaletteMode::Workflows
-    )
+    filter_query(query, default_mode)
+        .is_some_and(|query| matches!(query.mode, PaletteMode::All | PaletteMode::Workflows))
 }
 
 fn placeholder(mode: PaletteMode) -> &'static str {
@@ -1414,6 +1431,23 @@ mod tests {
     use super::{HistoryLoadRequest, HistoryLoadState, PaletteOpeningGeneration};
 
     #[test]
+    fn filter_limit_checks_raw_bytes_before_parsing_any_palette_mode() {
+        use super::*;
+
+        for prefix in ["", ">", ":", "?", "@", "@!", "@=", "@!="] {
+            let raw = format!(
+                "{prefix}{}界",
+                " ".repeat(MAX_FILTER_BYTES - prefix.len() - "界".len())
+            );
+            assert_eq!(filter_query(&raw, PaletteMode::All).unwrap().text, "界");
+            let overlong = format!("{raw}x");
+            assert!(filter_query(&overlong, PaletteMode::All).is_none());
+            assert!(!query_uses_workflows(&overlong, PaletteMode::All));
+            assert!(!history_affects_rows(&overlong, PaletteMode::All, 0, 2));
+        }
+    }
+
+    #[test]
     #[ignore = "requires a private GTK display"]
     fn composition_and_pending_filters_cannot_activate_stale_results() {
         use super::*;
@@ -1565,6 +1599,38 @@ mod tests {
         filter.set_text("@=git status");
         wait(&|| list.selected_row().is_some() && list.row_at_index(1).is_none());
         assert!(copy.is_visible());
+
+        // The native buffer can drop the suffix and leave a valid literal
+        // match. Even before search-changed, no action may use that prefix.
+        let stale = list.selected_row().unwrap();
+        let oversized = format!(
+            "@={}git statusNO-MATCH",
+            " ".repeat(65_534 - "@=git status".len())
+        );
+        parent.clipboard().set_text(&oversized);
+        filter.select_region(0, -1);
+        text.emit_paste_clipboard();
+        wait(&|| filter.text().len() > MAX_FILTER_BYTES);
+        parent.clipboard().set_text("untouched");
+        assert!(press(Key::Return, Mods::empty()));
+        stale.emit_by_name::<()>("activated", &[]);
+        copy.emit_clicked();
+        assert!(press(Key::C, copy_mods));
+        wait(&|| {
+            let widgets = palette.widgets();
+            widgets.empty_state.is_visible()
+                && widgets.empty_state.label().contains("Filter too long")
+                && !copy.is_visible()
+                && list.row_at_index(0).is_none()
+                && list.selected_row().is_none()
+        });
+        assert!(press(Key::KP_Enter, Mods::empty()));
+        assert_eq!(clipboard(), "untouched");
+        assert_eq!(outputs.borrow().len(), 1);
+        filter.set_text("@=git status");
+        wait(&|| list.selected_row().is_some() && copy.is_visible());
+        assert!(!palette.widgets().empty_state.is_visible());
+
         // A copy in the delay between editing and search-changed can use
         // neither the old selection nor the unseen replacement.
         filter.set_text("@=--完整");
