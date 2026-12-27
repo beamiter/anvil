@@ -2286,11 +2286,27 @@ mod tests {
             .split("fn spawn_history_snapshot_load")
             .next()
             .unwrap();
+        // The sheet may defer the native close until its opening ticks
+        // finish. Preserve the original target before retiring the opening,
+        // and never dispatch a pending action before native focus returns.
+        let capture = accept
+            .find("let workflow_target = self.workflow_target")
+            .unwrap();
+        let retire = accept.find("self.close_opening(widgets)").unwrap();
+        let close = accept
+            .find("self.close_sheet(root, sender, Some(output))")
+            .unwrap();
+        assert!(capture < retire && retire < close);
+        let sheet = palette
+            .split("    fn close_sheet(")
+            .nth(1)
+            .unwrap()
+            .split("    fn accept(")
+            .next()
+            .unwrap();
         assert!(
-            accept
-                .find("let workflow_target = self.workflow_target")
-                .unwrap()
-                < accept.find("root.force_close()").unwrap()
+            sheet.find("root.force_close()").unwrap()
+                < sheet.find("sender.output(output)").unwrap()
         );
         assert!(accept.contains("PaletteOutput::SetVteCompanionExpanded(workflow_target, true)"));
         assert!(accept.contains("PaletteOutput::SetVteCompanionExpanded(workflow_target, false)"));
