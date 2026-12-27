@@ -891,6 +891,7 @@ pub(crate) fn seed_preview_fixture(view: &TermView) {
     second.start_time_ms = Some(300);
     second.end_time_ms = Some(2_300);
     second.duration_ms = Some(2_000);
+    second.cwd = Some("/work/Beam Project/src".into());
     second.cmd = "echo second safe record".into();
     second.output = "SECOND_RECORD_MARKER".into();
     view.block_data.borrow_mut().extend([record, second]);

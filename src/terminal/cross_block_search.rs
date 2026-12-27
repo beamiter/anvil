@@ -13,8 +13,10 @@ use std::time::Duration;
 
 use crate::block_view::{CrossBlockHit, RecordNavigationResult, TermView};
 use crate::dialogs::{close_sheet, forward_opening_key};
+use crate::directory_filter::{DirectoryFilter, DIRECTORY_FILTER_ERROR, DIRECTORY_FILTER_LIMIT};
 use crate::duration_filter::{DurationFilter, DURATION_FILTER_ERROR, DURATION_FILTER_LIMIT};
 use crate::exit_code::{ExitCodes, EXIT_FILTER_LIMIT};
+use crate::find_input::FindInput;
 
 use super::record_snapshot;
 
@@ -43,6 +45,7 @@ struct Metadata {
     // paste. Reopening a rejected filter must not silently widen the search.
     exit: String,
     duration: String,
+    directory: String,
     failed_only: bool,
     slow_only: bool,
     bookmarked_only: bool,
@@ -52,20 +55,15 @@ struct Metadata {
 const EXIT_ERROR: &str =
     "Use codes from 0 to 255 without spaces (e.g. 1,101,126-127, max 64 characters), or clear Exit.";
 
-fn exit_filter(text: &str) -> Result<Option<ExitCodes>, &'static str> {
+fn optional_filter<T>(
+    text: &str,
+    parse: fn(&str) -> Option<T>,
+    error: &'static str,
+) -> Result<Option<T>, &'static str> {
     if text.is_empty() {
         return Ok(None);
     }
-    ExitCodes::parse(text).map(Some).ok_or(EXIT_ERROR)
-}
-
-fn duration_filter(text: &str) -> Result<Option<DurationFilter>, &'static str> {
-    if text.is_empty() {
-        return Ok(None);
-    }
-    DurationFilter::parse(text)
-        .map(Some)
-        .ok_or(DURATION_FILTER_ERROR)
+    parse(text).map(Some).ok_or(error)
 }
 
 impl Metadata {
@@ -74,8 +72,17 @@ impl Metadata {
             return Err(error);
         }
         Ok(crate::block_view::BlockFilters {
-            exit_codes: exit_filter(&self.exit)?,
-            duration: duration_filter(&self.duration)?,
+            exit_codes: optional_filter(&self.exit, ExitCodes::parse, EXIT_ERROR)?,
+            duration: optional_filter(
+                &self.duration,
+                DurationFilter::parse,
+                DURATION_FILTER_ERROR,
+            )?,
+            directory: optional_filter(
+                &self.directory,
+                DirectoryFilter::parse,
+                DIRECTORY_FILTER_ERROR,
+            )?,
             failed_only: self.failed_only,
             slow_only: self.slow_only,
             bookmarked_only: self.bookmarked_only,
@@ -155,13 +162,14 @@ fn is_match_copy_key(
         && ctrl_shift_only(state)
 }
 
-fn is_copy_matches_key(
+fn is_unassigned_alt_key(
     key: gtk::gdk::Key,
+    letter: gtk::gdk::Key,
     state: gtk::gdk::ModifierType,
     action: Option<crate::keybindings::Action>,
 ) -> bool {
-    use gtk::gdk::{Key, ModifierType};
-    matches!(key, Key::m | Key::M)
+    use gtk::gdk::ModifierType;
+    key.to_lower() == letter
         && action.is_none()
         && state - ModifierType::LOCK_MASK == ModifierType::ALT_MASK
 }
@@ -478,11 +486,13 @@ fn overlay_scan_status(
     total: usize,
     selected: Option<usize>,
     scan_incomplete: bool,
-    bookmarked_empty: Option<&str>,
+    bookmarked_empty: impl FnOnce() -> Option<&'static str>,
     query: &str,
 ) -> String {
     if total == 0 && !scan_incomplete {
-        if let Some(message) = bookmarked_empty {
+        // Explaining an empty selection walks retained history. Avoid
+        // repeating that work on each slice or for nonempty results.
+        if let Some(message) = bookmarked_empty() {
             return message.to_string();
         }
     }
@@ -867,6 +877,46 @@ fn filter_toggle(label: &str, tooltip: &str) -> gtk::ToggleButton {
     toggle
 }
 
+fn metadata_entry(
+    placeholder: &str,
+    hint: &str,
+    width: i32,
+    limit: usize,
+    remembered: &str,
+) -> gtk::Entry {
+    // Keep an overflow character so a long or multiline paste cannot
+    // silently turn into a valid prefix and widen the search.
+    gtk::Entry::builder()
+        .width_chars(width)
+        .max_width_chars(width + 3)
+        .max_length((limit + 1) as i32)
+        .truncate_multiline(false)
+        .placeholder_text(placeholder)
+        .tooltip_text(hint)
+        .text(remembered)
+        .build()
+}
+
+fn bind_metadata_entry<T: 'static>(
+    entry: &gtk::Entry,
+    query: &gtk::SearchEntry,
+    parse: fn(&str) -> Option<T>,
+) -> FindInput {
+    let input = FindInput::default();
+    input.bind(entry);
+    entry.connect_activate({
+        let query = query.clone();
+        let input = input.clone();
+        move |entry| {
+            let text = entry.text();
+            if !input.composing() && (text.is_empty() || parse(&text).is_some()) {
+                query.grab_focus();
+            }
+        }
+    });
+    input
+}
+
 fn search_entry() -> gtk::SearchEntry {
     let filter_entry = gtk::SearchEntry::new();
     filter_entry.set_placeholder_text(Some("Browse blocks or type to search…"));
@@ -945,16 +995,13 @@ pub(super) fn toggle(
 
     let filter_entry = search_entry();
     let exit_label = gtk::Label::new(Some("Exit"));
-    let exit_entry = gtk::Entry::builder()
-        .width_chars(9)
-        .max_width_chars(12)
-        .max_length((EXIT_FILTER_LIMIT + 1) as i32)
-        .truncate_multiline(false)
-        .placeholder_text("Any")
-        .tooltip_text(
-            "Exit codes (0–255), e.g. 1,101,126-127. Leave blank for any. Enter returns to search.",
-        )
-        .build();
+    let exit_entry = metadata_entry(
+        "Any",
+        "Exit codes (0–255), e.g. 1,101,126-127. Leave blank for any. Enter returns to search.",
+        9,
+        EXIT_FILTER_LIMIT,
+        &remembered.metadata.exit,
+    );
     exit_label.set_mnemonic_widget(Some(&exit_entry));
     exit_entry.update_property(&[
         gtk::accessible::Property::Label("Exit code"),
@@ -962,24 +1009,36 @@ pub(super) fn toggle(
             "One or more codes from 0 to 255, e.g. 1,101,126-127. Leave blank for any.",
         ),
     ]);
-    exit_entry.set_text(&remembered.metadata.exit);
     let duration_label = gtk::Label::with_mnemonic("_Duration");
     let duration_hint = "Duration (Alt+D). Try 2s for at least two seconds, 500ms..2s for an inclusive range, or ..1.5s for a maximum. Numbers default to milliseconds. Clear for any duration. Enter returns to search.";
-    let duration_entry = gtk::Entry::builder()
-        .width_chars(11)
-        .max_width_chars(14)
-        .max_length((DURATION_FILTER_LIMIT + 1) as i32)
-        .truncate_multiline(false)
-        .placeholder_text("500ms..2s")
-        .tooltip_text(duration_hint)
-        .build();
+    let duration_entry = metadata_entry(
+        "500ms..2s",
+        duration_hint,
+        11,
+        DURATION_FILTER_LIMIT,
+        &remembered.metadata.duration,
+    );
     duration_label.set_mnemonic_widget(Some(&duration_entry));
     duration_entry.update_property(&[
         gtk::accessible::Property::Label("Duration"),
         gtk::accessible::Property::Description(duration_hint),
         gtk::accessible::Property::KeyShortcuts("Alt+D"),
     ]);
-    duration_entry.set_text(&remembered.metadata.duration);
+    let directory_label = gtk::Label::new(Some("Folder"));
+    let directory_hint = "Folder (Alt+P if unassigned). Match part of the recorded working directory of foreground commands. Case and spaces matter. Enter paths without quotes or expansion. Clear for any folder. Enter returns to search.";
+    let directory_entry = metadata_entry(
+        "Part of path",
+        directory_hint,
+        13,
+        DIRECTORY_FILTER_LIMIT,
+        &remembered.metadata.directory,
+    );
+    directory_label.set_mnemonic_widget(Some(&directory_entry));
+    directory_entry.update_property(&[
+        gtk::accessible::Property::Label("Folder"),
+        gtk::accessible::Property::Description(directory_hint),
+        gtk::accessible::Property::KeyShortcuts("Alt+P"),
+    ]);
     case_toggle.set_active(remembered.options.case_sensitive);
     regex_toggle.set_active(remembered.options.regex);
     whole_word_toggle.set_active(remembered.options.whole_word);
@@ -1012,7 +1071,7 @@ pub(super) fn toggle(
         .vexpand(true)
         .child(&list_box)
         .build();
-    // Keep outcome and duration controls together. Both rows can scroll
+    // Keep metadata controls together. Both rows can scroll
     // horizontally so focusing a field still works on a narrow sheet.
     let matching_controls = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     matching_controls.set_margin_start(12);
@@ -1058,6 +1117,8 @@ pub(super) fn toggle(
     metadata_controls.append(&slow_toggle);
     metadata_controls.append(&duration_label);
     metadata_controls.append(&duration_entry);
+    metadata_controls.append(&directory_label);
+    metadata_controls.append(&directory_entry);
     metadata_controls.append(&background_toggle);
     let metadata_controls_scroll = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Automatic)
@@ -1066,7 +1127,21 @@ pub(super) fn toggle(
         .child(&metadata_controls)
         .build();
     let search_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    search_box.append(&filter_entry);
+    // On narrow sheets a remembered directory can be outside the visible
+    // metadata row. Signal the filter beside the query without echoing a path.
+    let query_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    let folder_indicator = gtk::Label::new(Some("Folder filter"));
+    folder_indicator.set_margin_end(12);
+    folder_indicator.add_css_class("accent");
+    folder_indicator.set_tooltip_text(Some(directory_hint));
+    directory_entry
+        .bind_property("text", &folder_indicator, "visible")
+        .transform_to(|_, value: String| Some(!value.is_empty()))
+        .sync_create()
+        .build();
+    query_row.append(&filter_entry);
+    query_row.append(&folder_indicator);
+    search_box.append(&query_row);
     search_box.append(&matching_controls_scroll);
     search_box.append(&metadata_controls_scroll);
     search_box.append(&status_label);
@@ -1144,6 +1219,7 @@ pub(super) fn toggle(
     let read_metadata = {
         let exit_entry = exit_entry.clone();
         let duration_entry = duration_entry.clone();
+        let directory_entry = directory_entry.clone();
         let failed_toggle = failed_toggle.clone();
         let slow_toggle = slow_toggle.clone();
         let bookmarked_toggle = bookmarked_toggle.clone();
@@ -1151,6 +1227,7 @@ pub(super) fn toggle(
         move || Metadata {
             exit: exit_entry.text().to_string(),
             duration: duration_entry.text().to_string(),
+            directory: directory_entry.text().to_string(),
             failed_only: failed_toggle.is_active(),
             slow_only: slow_toggle.is_active(),
             bookmarked_only: bookmarked_toggle.is_active(),
@@ -1235,11 +1312,7 @@ pub(super) fn toggle(
                         total,
                         None,
                         report.scan_incomplete,
-                        if filters.bookmarked_only {
-                            view.bookmarked_empty_search_status(&query, scope, &filters)
-                        } else {
-                            None
-                        },
+                        || view.bookmarked_empty_search_status(&query, scope, &filters),
                         &query,
                     );
                     status_label.set_text(&status);
@@ -1369,16 +1442,15 @@ pub(super) fn toggle(
                                         }
                                     }
                                     update_copy(&list_box);
-                                    let bookmarked_empty = if filters.bookmarked_only {
-                                        view.bookmarked_empty_search_status(&query, scope, &filters)
-                                    } else {
-                                        None
-                                    };
                                     status_label.set_text(&overlay_scan_status(
                                         total,
                                         list_box.selected_row().map(|row| row.index() as usize),
                                         more.scan_incomplete,
-                                        bookmarked_empty,
+                                        || {
+                                            view.bookmarked_empty_search_status(
+                                                &query, scope, &filters,
+                                            )
+                                        },
                                         &query,
                                     ));
                                     *cursor.borrow_mut() = more.resume;
@@ -1513,7 +1585,7 @@ pub(super) fn toggle(
         // Drop the old rows immediately. The rebuild already has its own debounce.
         let edited = invalidate.clone();
         filter_entry.connect_changed(move |_| edited());
-        for entry in [&exit_entry, &duration_entry] {
+        for entry in [&exit_entry, &duration_entry, &directory_entry] {
             let edited = invalidate.clone();
             entry.connect_changed(move |_| edited());
         }
@@ -1546,12 +1618,16 @@ pub(super) fn toggle(
         let slow_toggle = slow_toggle.clone();
         let bookmarked_toggle = bookmarked_toggle.clone();
         let background_toggle = background_toggle.clone();
-        let exit_entry = exit_entry.clone();
-        let duration_entry = duration_entry.clone();
+        let fields = [
+            exit_entry.clone(),
+            duration_entry.clone(),
+            directory_entry.clone(),
+        ];
         reset_button.connect_clicked(move |_| {
             filter_entry.set_text("");
-            exit_entry.set_text("");
-            duration_entry.set_text("");
+            for entry in &fields {
+                entry.set_text("");
+            }
             case_toggle.set_active(false);
             regex_toggle.set_active(false);
             whole_word_toggle.set_active(false);
@@ -1653,31 +1729,15 @@ pub(super) fn toggle(
     };
     let refresh_source = Rc::new(Cell::new(Some(refresh_source)));
 
-    let find_input = crate::find_input::FindInput::default();
+    let find_input = FindInput::default();
     find_input.bind(&filter_entry);
-    let exit_input = crate::find_input::FindInput::default();
-    exit_input.bind(&exit_entry);
-    let duration_input = crate::find_input::FindInput::default();
-    duration_input.bind(&duration_entry);
-    exit_entry.connect_activate({
-        let filter_entry = filter_entry.clone();
-        let exit_input = exit_input.clone();
-        move |entry| {
-            if !exit_input.composing() && exit_filter(entry.text().as_str()).is_ok() {
-                filter_entry.grab_focus();
-            }
-        }
-    });
-    duration_entry.connect_activate({
-        let filter_entry = filter_entry.clone();
-        let duration_input = duration_input.clone();
-        move |entry| {
-            if !duration_input.composing() && duration_filter(entry.text().as_str()).is_ok() {
-                filter_entry.grab_focus();
-            }
-        }
-    });
-    bind_query_navigation(&filter_entry, &list_box, &scrolled, find_input.clone(), {
+    let inputs = [
+        find_input.clone(),
+        bind_metadata_entry(&exit_entry, &filter_entry, ExitCodes::parse),
+        bind_metadata_entry(&duration_entry, &filter_entry, DurationFilter::parse),
+        bind_metadata_entry(&directory_entry, &filter_entry, DirectoryFilter::parse),
+    ];
+    bind_query_navigation(&filter_entry, &list_box, &scrolled, find_input, {
         let results_current = results_current.clone();
         let hits = hits.clone();
         let scan_incomplete = scan_incomplete.clone();
@@ -1694,9 +1754,7 @@ pub(super) fn toggle(
         let view = Rc::downgrade(&view);
         let list_box = list_box.downgrade();
         let filter_entry = filter_entry.downgrade();
-        let find_input = find_input.clone();
-        let exit_input = exit_input.clone();
-        let duration_input = duration_input.clone();
+        let inputs = inputs.clone();
         let results_current = results_current.clone();
         let scan_incomplete = scan_incomplete.clone();
         let hits = hits.clone();
@@ -1708,9 +1766,7 @@ pub(super) fn toggle(
                 || !dialog
                     .upgrade()
                     .is_some_and(|dialog| dialog.is_mapped() && dialog.is_sensitive())
-                || find_input.resume_preedit()
-                || exit_input.resume_preedit()
-                || duration_input.resume_preedit()
+                || inputs.iter().any(FindInput::resume_preedit)
             {
                 return;
             }
@@ -1883,7 +1939,7 @@ pub(super) fn toggle(
             if closing.get() {
                 return gtk::glib::Propagation::Stop;
             }
-            if find_input.composing() || exit_input.composing() || duration_input.composing() {
+            if inputs.iter().any(FindInput::composing) {
                 return forward_opening_key(controller).into();
             }
             // A modal owns its shortcuts. Only the pane search binding
@@ -1908,18 +1964,24 @@ pub(super) fn toggle(
                 duration_entry.grab_focus();
                 return gtk::glib::Propagation::Stop;
             }
-            if is_copy_matches_key(key, state, action) {
+            if is_unassigned_alt_key(key, Key::p, state, action) {
+                directory_entry.grab_focus();
+                return gtk::glib::Propagation::Stop;
+            }
+            if is_unassigned_alt_key(key, Key::m, state, action) {
                 if copy_matches_button.is_sensitive() {
                     copy_matches_button.emit_clicked();
                 }
                 return gtk::glib::Propagation::Stop;
             }
             let focus = filter_entry.root().and_then(|root| root.focus());
-            let editing_filter = [&exit_entry, &duration_entry].into_iter().find(|entry| {
-                focus
-                    .as_ref()
-                    .is_some_and(|widget| widget.is_ancestor(*entry))
-            });
+            let editing_filter = [&exit_entry, &duration_entry, &directory_entry]
+                .into_iter()
+                .find(|entry| {
+                    focus
+                        .as_ref()
+                        .is_some_and(|widget| widget.is_ancestor(*entry))
+                });
             if is_match_copy_key(key, state, action) {
                 if let Some(entry) = editing_filter {
                     if let Some(text) = entry.delegate().and_downcast::<gtk::Text>() {
@@ -2207,7 +2269,7 @@ mod tests {
             cmd_preview: "cargo build".to_string(),
             exit_code,
             duration_ms,
-            cwd: cwd.map(str::to_string),
+            cwd: cwd.map(Into::into),
             occurrence: 0,
         }
     }
@@ -2439,10 +2501,31 @@ mod tests {
             );
             slot.borrow().clone().unwrap()
         };
+        let field = |dialog: &adw::Dialog, placeholder: &str| {
+            find(dialog.upcast_ref(), &|widget| {
+                widget
+                    .downcast_ref::<gtk::Entry>()
+                    .is_some_and(|entry| entry.placeholder_text().as_deref() == Some(placeholder))
+            })
+            .and_downcast::<gtk::Entry>()
+            .unwrap()
+        };
         let dialog = open();
         // Queue real events before GTK can run a single frame of the sheet.
         assert!(std::process::Command::new("xdotool")
-            .args(["key", "--clearmodifiers", "--delay", "1", "x", "y", "z"])
+            .args([
+                "key",
+                "--clearmodifiers",
+                "--delay",
+                "1",
+                "x",
+                "y",
+                "z",
+                "alt+p",
+                "s",
+                "r",
+                "c"
+            ])
             .status()
             .unwrap()
             .success());
@@ -2451,7 +2534,22 @@ mod tests {
             .and_then(|r| r.focus())
             .and_downcast::<gtk::Text>()
             .unwrap();
-        wait("the full opening query", || query.text() == "xyz");
+        let folder = field(&dialog, "Part of path");
+        let folder_text = folder.delegate().and_downcast::<gtk::Text>().unwrap();
+        wait("opening query and Folder edits", || {
+            query.text() == "xyz" && folder.text() == "src" && folder_text.is_focus()
+        });
+        let indicator = find(dialog.upcast_ref(), &|widget| {
+            widget
+                .downcast_ref::<gtk::Label>()
+                .is_some_and(|label| label.text() == "Folder filter")
+        })
+        .unwrap();
+        assert!(indicator.is_visible());
+        folder.set_text("");
+        assert!(!indicator.is_visible());
+        drop(indicator);
+        assert!(query.grab_focus_without_selecting());
         query.set_text("echo");
         let action = |label: &str| {
             find(dialog.upcast_ref(), &|widget| {
@@ -2586,15 +2684,6 @@ mod tests {
         wait("latest command result", || copy.is_sensitive());
         assert!(query.is_focus());
         assert!(crate::block_view::organism_settings_test_pty_bytes(&view).is_empty());
-        let field = |dialog: &adw::Dialog, placeholder: &str| {
-            find(dialog.upcast_ref(), &|widget| {
-                widget
-                    .downcast_ref::<gtk::Entry>()
-                    .is_some_and(|entry| entry.placeholder_text().as_deref() == Some(placeholder))
-            })
-            .and_downcast::<gtk::Entry>()
-            .unwrap()
-        };
         let has_status = |expected: &str| {
             find(dialog.upcast_ref(), &|widget| {
                 widget
@@ -2703,7 +2792,7 @@ mod tests {
         copy.emit_clicked();
         assert_eq!(copied(), pasted);
         send("ctrl+shift+u");
-        wait("reset clears all three fields", || {
+        wait("reset clears query, Exit and Duration", || {
             duration.text().is_empty() && exit.text().is_empty() && query.text().is_empty()
         });
         query.set_text("echo");
@@ -2714,7 +2803,87 @@ mod tests {
         wait("Duration returns to query without a jump", || {
             query.is_focus() && copy.is_sensitive()
         });
+        window.set_default_size(400, 520);
+        let metadata = folder
+            .ancestor(gtk::ScrolledWindow::static_type())
+            .and_downcast::<gtk::ScrolledWindow>()
+            .unwrap();
+        wait("narrow metadata toolbar", || {
+            metadata.width() > 0 && metadata.width() <= 420
+        });
+        send("alt+p");
+        wait("Folder shortcut scrolls the editor into view", || {
+            folder_text.is_focus()
+                && folder_text.compute_bounds(&metadata).is_some_and(|bounds| {
+                    bounds.x() >= -0.5
+                        && bounds.x() + bounds.width() <= metadata.width() as f32 + 0.5
+                })
+        });
+        drop(metadata);
+        folder.set_text("beam project");
+        assert!(selected_result(dialog.upcast_ref()).is_none());
+        assert!(!copy.is_sensitive() && !copy_matches.is_sensitive());
+        copy.emit_clicked();
+        copy_matches.emit_clicked();
+        assert_eq!(copied(), pasted);
+        wait("Folder is case sensitive", || has_status("No matches."));
+        folder.set_text("Beam Project");
+        wait("Folder combines with Exit and Duration", || {
+            copy.is_sensitive() && copy_matches.is_sensitive()
+        });
+        folder_text.emit_by_name::<()>("preedit-changed", &[&"zhong"]);
+        copy.emit_clicked();
+        copy_matches.emit_clicked();
+        assert_eq!(copied(), pasted);
+        folder_text.emit_by_name::<()>("preedit-changed", &[&""]);
+        folder.select_region(0, 4);
+        send("ctrl+shift+c");
+        wait("Folder selection copy", || copied() == "Beam");
+        let too_long = "界".repeat(super::DIRECTORY_FILTER_LIMIT + 8);
+        for invalid in ["Beam Project\nother", &too_long] {
+            clipboard.set_text(invalid);
+            folder.select_region(0, -1);
+            folder_text.emit_paste_clipboard();
+            wait("invalid pasted Folder", || {
+                folder.text_length() as usize
+                    == invalid
+                        .chars()
+                        .count()
+                        .min(super::DIRECTORY_FILTER_LIMIT + 1)
+                    && has_status(super::DIRECTORY_FILTER_ERROR)
+            });
+            assert!(!copy.is_sensitive() && !copy_matches.is_sensitive());
+            assert!(selected_result(dialog.upcast_ref()).is_none());
+        }
+        send("F5");
+        wait("invalid Folder after refresh", || {
+            query.is_focus() && has_status(super::DIRECTORY_FILTER_ERROR)
+        });
+        copy_matches.emit_clicked();
+        assert_eq!(copied(), too_long);
+        send("ctrl+shift+u");
+        wait("reset clears all metadata editors", || {
+            folder.text().is_empty()
+                && duration.text().is_empty()
+                && exit.text().is_empty()
+                && query.text().is_empty()
+        });
+        folder.set_text("Beam Project");
+        wait("browse one folder with no text query", || {
+            has_status("1 of 1 block")
+        });
+        assert!(!copy.is_sensitive() && !copy_matches.is_sensitive());
+        query.set_text("echo");
+        exit.set_text("0,126-127");
+        duration.set_text("500ms..2s");
+        assert!(folder.grab_focus());
+        send("Return");
+        wait("Folder returns to search", || {
+            query.is_focus() && copy.is_sensitive()
+        });
         assert_eq!(query.text(), "echo");
+        drop(folder_text);
+        drop(folder);
         drop(duration_text);
         drop(duration);
         assert!(crate::block_view::organism_settings_test_pty_bytes(&view).is_empty());
@@ -2734,9 +2903,10 @@ mod tests {
         assert_eq!(memory.borrow().query, "echo");
         assert_eq!(memory.borrow().metadata.exit, "0,126-127");
         assert_eq!(memory.borrow().metadata.duration, "500ms..2s");
+        assert_eq!(memory.borrow().metadata.directory, "Beam Project");
         copy.emit_clicked();
         copy_matches.emit_clicked();
-        assert_eq!(copied(), pasted);
+        assert_eq!(copied(), too_long);
         drop(copy);
         drop(copy_matches);
         let early = open().downgrade();
@@ -2755,6 +2925,7 @@ mod tests {
         let dialog = open();
         assert_eq!(field(&dialog, "Any").text(), "0,126-127");
         assert_eq!(field(&dialog, "500ms..2s").text(), "500ms..2s");
+        assert_eq!(field(&dialog, "Part of path").text(), "Beam Project");
         let second = dialog.downgrade();
         // Host destruction can skip the closed signal. Retire the poll and
         // the debounced initial scan even if the new sheet never draws.
@@ -2986,35 +3157,35 @@ mod tests {
     }
 
     #[test]
-    fn copy_matches_shortcut_leaves_other_bindings_and_modifiers_alone() {
+    fn folder_and_copy_shortcuts_leave_other_bindings_and_modifiers_alone() {
         use crate::keybindings::Action;
         use relm4::gtk::gdk::{Key, ModifierType as Mods};
         let alt = Mods::ALT_MASK;
-        assert!(super::is_copy_matches_key(Key::m, alt, None));
-        assert!(super::is_copy_matches_key(
-            Key::M,
-            alt | Mods::LOCK_MASK,
-            None
-        ));
-        for action in [
-            Action::Copy,
-            Action::CrossBlockSearch,
-            Action::ToggleCommandPalette,
-        ] {
-            assert!(!super::is_copy_matches_key(Key::m, alt, Some(action)));
+        for (key, upper) in [(Key::m, Key::M), (Key::p, Key::P)] {
+            let press =
+                |input, state, action| super::is_unassigned_alt_key(input, key, state, action);
+            assert!(press(key, alt, None));
+            assert!(press(upper, alt | Mods::LOCK_MASK, None));
+            for action in [
+                Action::Copy,
+                Action::CrossBlockSearch,
+                Action::ToggleCommandPalette,
+            ] {
+                assert!(!press(key, alt, Some(action)));
+            }
+            for state in [
+                Mods::empty(),
+                Mods::CONTROL_MASK,
+                alt | Mods::SHIFT_MASK,
+                alt | Mods::CONTROL_MASK,
+                alt | Mods::SUPER_MASK,
+                alt | Mods::META_MASK,
+                alt | Mods::HYPER_MASK,
+            ] {
+                assert!(!press(key, state, None));
+            }
+            assert!(!press(Key::d, alt, None));
         }
-        for state in [
-            Mods::empty(),
-            Mods::CONTROL_MASK,
-            alt | Mods::SHIFT_MASK,
-            alt | Mods::CONTROL_MASK,
-            alt | Mods::SUPER_MASK,
-            alt | Mods::META_MASK,
-            alt | Mods::HYPER_MASK,
-        ] {
-            assert!(!super::is_copy_matches_key(Key::m, state, None));
-        }
-        assert!(!super::is_copy_matches_key(Key::d, alt, None));
     }
 
     #[test]
@@ -3346,6 +3517,42 @@ mod tests {
     }
 
     #[test]
+    fn folder_preserves_literal_paths_and_clears_without_affecting_other_filters() {
+        let mut metadata = super::Metadata {
+            directory: "Beam Project".to_string(),
+            exit: "1,101".to_string(),
+            duration: "2s".to_string(),
+            bookmarked_only: true,
+            ..Default::default()
+        };
+        for query in ["", "echo"] {
+            let filters = metadata.filters(query).unwrap();
+            let folder = filters.directory.unwrap();
+            assert!(folder.matches(Some("/work/Beam Project/src")));
+            assert!(!folder.matches(Some("/work/beam project/src")));
+            assert!(!folder.matches(None));
+            assert!(filters.bookmarked_only && filters.duration.unwrap().contains(2000));
+            assert_eq!(filters.exit_codes, super::ExitCodes::parse("1,101"));
+        }
+        for invalid in ["  ", "project\nother", "a\tb", "src\u{200b}"] {
+            metadata.directory = invalid.to_string();
+            assert_eq!(
+                metadata.filters("").err(),
+                Some(super::DIRECTORY_FILTER_ERROR)
+            );
+            assert_eq!(
+                metadata.filters("echo").err(),
+                Some(super::DIRECTORY_FILTER_ERROR)
+            );
+        }
+        metadata.directory.clear();
+        let filters = metadata.filters("echo").unwrap();
+        assert!(filters.directory.is_none() && filters.bookmarked_only);
+        assert_eq!(filters.duration, super::DurationFilter::parse("2s"));
+        assert_eq!(filters.exit_codes, super::ExitCodes::parse("1,101"));
+    }
+
+    #[test]
     fn cross_block_search_memory_is_bounded_and_keeps_all_filters() {
         let options = CrossBlockSearchOptions {
             case_sensitive: true,
@@ -3359,6 +3566,7 @@ mod tests {
             super::Metadata {
                 exit: "130".to_owned(),
                 duration: "..1.5s".to_owned(),
+                directory: "Beam Project".to_owned(),
                 failed_only: true,
                 slow_only: true,
                 bookmarked_only: true,
@@ -3370,6 +3578,7 @@ mod tests {
         assert_eq!(remembered.scope, CrossBlockSearchScope::Output);
         assert_eq!(remembered.metadata.exit, "130");
         assert_eq!(remembered.metadata.duration, "..1.5s");
+        assert_eq!(remembered.metadata.directory, "Beam Project");
         assert!(remembered.metadata.failed_only);
         assert!(remembered.metadata.slow_only);
         assert!(remembered.metadata.bookmarked_only);
@@ -3382,6 +3591,7 @@ mod tests {
             super::Metadata {
                 exit: "0001".to_owned(),
                 duration: "0".repeat(super::DURATION_FILTER_LIMIT + 1),
+                directory: "界".repeat(super::DIRECTORY_FILTER_LIMIT + 1),
                 failed_only: true,
                 slow_only: false,
                 bookmarked_only: true,
@@ -3395,6 +3605,10 @@ mod tests {
         assert_eq!(
             oversized.metadata.duration.len(),
             super::DURATION_FILTER_LIMIT + 1
+        );
+        assert_eq!(
+            oversized.metadata.directory.chars().count(),
+            super::DIRECTORY_FILTER_LIMIT + 1
         );
         assert!(oversized.metadata.failed_only);
         assert!(!oversized.metadata.slow_only);
@@ -3414,7 +3628,7 @@ mod tests {
                 0,
                 None,
                 false,
-                Some("No bookmarked blocks in retained history."),
+                || Some("No bookmarked blocks in retained history."),
                 "needle",
             ),
             "No bookmarked blocks in retained history."
@@ -3424,7 +3638,7 @@ mod tests {
                 0,
                 None,
                 true,
-                Some("No bookmarked blocks in retained history."),
+                || panic!("only completed empty scans may inspect bookmark history"),
                 "needle",
             ),
             search_status(0, None, true),
@@ -3435,7 +3649,7 @@ mod tests {
                 1,
                 Some(0),
                 false,
-                Some("No bookmarked blocks in retained history."),
+                || panic!("only completed empty scans may inspect bookmark history"),
                 "needle",
             ),
             "1 of 1 match"

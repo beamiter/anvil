@@ -1128,7 +1128,7 @@ pub struct CrossBlockHit {
     /// jump to each one to find out.
     pub exit_code: Option<i32>,
     pub duration_ms: Option<u64>,
-    pub cwd: Option<String>,
+    pub cwd: Option<std::sync::Arc<str>>,
     /// Zero-based index of this row's first match within its command/output
     /// surface. VTE advances by matches (not matching lines), so this is the
     /// position required to make an activated result land where its label says.
@@ -1190,7 +1190,8 @@ fn duration_matches(duration: Option<u64>, filters: &BlockFilters) -> bool {
 }
 
 fn has_command_lifecycle_filters(filters: &BlockFilters) -> bool {
-    filters.exit_codes.is_some()
+    filters.directory.is_some()
+        || filters.exit_codes.is_some()
         || filters.duration.is_some()
         || filters.failed_only
         || filters.slow_only
@@ -1204,10 +1205,10 @@ fn record_matches_filters_with_bookmark(
     let is_background = record.is_background();
     (!filters.background_only || is_background)
         && (!filters.bookmarked_only || is_bookmarked)
-        // A background record belongs to no command lifecycle. Its raw status
-        // and duration are therefore never outcome/timing matches, even if a
-        // legacy or contradictory source happened to carry either field.
+        // Background output has no command lifecycle, even when legacy
+        // metadata carries a directory, exit code or duration.
         && (!is_background || !has_command_lifecycle_filters(filters))
+        && filters.directory.as_ref().is_none_or(|filter| filter.matches(record.cwd()))
         && record_outcome_matches_filters(record, filters)
         && duration_matches(record.duration_ms(), filters)
 }
@@ -1264,19 +1265,6 @@ fn first_meaningful_line(text: &str) -> Option<(usize, &str)> {
         .find(|(_, line)| !line.trim().is_empty())
 }
 
-fn record_has_meaningful_text_in_scope(
-    record: BackendRecordRef<'_>,
-    scope: CrossBlockSearchScope,
-) -> bool {
-    let has_command = first_meaningful_line(record.command()).is_some();
-    let has_output = record.output().and_then(first_meaningful_line).is_some();
-    match scope {
-        CrossBlockSearchScope::All => has_command || has_output,
-        CrossBlockSearchScope::Command => has_command,
-        CrossBlockSearchScope::Output => has_output,
-    }
-}
-
 /// Explain an empty Bookmarked result without conflating missing retained
 /// identity, metadata-filter exclusion, unavailable scoped text, and a real
 /// query miss. The caller invokes this only after the bounded search returned
@@ -1291,7 +1279,6 @@ fn bookmarked_empty_reason<'a>(
 ) -> Option<BookmarkedEmptyReason> {
     let mut has_live_bookmark = false;
     let mut has_metadata_match = false;
-    let mut has_scoped_text = false;
 
     for record in records {
         if !bookmarks.contains(&record.id()) {
@@ -1302,19 +1289,17 @@ fn bookmarked_empty_reason<'a>(
             continue;
         }
         has_metadata_match = true;
-        has_scoped_text |= record_has_meaningful_text_in_scope(record, scope);
+        if metadata_filter_line(record.command(), || record.output(), scope).is_some() {
+            return (!query.is_empty()).then_some(BookmarkedEmptyReason::QueryMismatch);
+        }
     }
 
     if !has_live_bookmark {
         Some(BookmarkedEmptyReason::NoRetainedBookmarks)
     } else if !has_metadata_match {
         Some(BookmarkedEmptyReason::MetadataMismatch)
-    } else if !has_scoped_text {
-        Some(BookmarkedEmptyReason::NoRetainedTextInScope)
-    } else if !query.is_empty() {
-        Some(BookmarkedEmptyReason::QueryMismatch)
     } else {
-        None
+        Some(BookmarkedEmptyReason::NoRetainedTextInScope)
     }
 }
 
@@ -1361,7 +1346,7 @@ fn metadata_filter_hit(
         cmd_preview: command_preview(command),
         exit_code: record.exit_code(),
         duration_ms: record.duration_ms(),
-        cwd: record.cwd().map(str::to_string),
+        cwd: record.cwd().map(std::sync::Arc::from),
         occurrence: 0,
     })
 }
@@ -1432,6 +1417,9 @@ fn metadata_filter_hits_with_budget<'a>(
             );
         }
         scan_budget.consume_bytes(record.command().len());
+        if filters.directory.is_some() {
+            scan_budget.consume_bytes(record.cwd().map_or(0, str::len));
+        }
         // All/Cmd browse resolves directly from command metadata. Do not
         // charge or inspect a multi-megabyte output which this row never uses.
         // Output-only browsing and commandless background records retain the
@@ -1530,6 +1518,9 @@ fn pattern_search_hits_with_budget<'a>(
         }
 
         let resume_mid = mid.take();
+        if resume_mid.is_none() && filters.directory.is_some() {
+            scan_budget.consume_bytes(record.cwd().map_or(0, str::len));
+        }
         // Metadata predicates run before this record contributes any
         // command/output *hit*, so an excluded record cannot spend the
         // bounded result budget and starve a later eligible record.
@@ -1565,7 +1556,9 @@ fn pattern_search_hits_with_budget<'a>(
         let cmd_preview = command_preview(command);
         let exit_code = record.exit_code();
         let duration_ms = record.duration_ms();
-        let cwd = record.cwd().map(str::to_string);
+        // Share the full path between matches on both surfaces. Records
+        // without a matching line never need to allocate a path.
+        let cwd = std::cell::LazyCell::new(|| record.cwd().map(std::sync::Arc::<str>::from));
         let (skip_command, start_line, mut occurrence) = match resume_mid {
             Some(CrossBlockSearchMidRecord {
                 on_output: true,
@@ -1615,7 +1608,7 @@ fn pattern_search_hits_with_budget<'a>(
                         cmd_preview: cmd_preview.clone(),
                         exit_code,
                         duration_ms,
-                        cwd: cwd.clone(),
+                        cwd: (*cwd).clone(),
                         occurrence,
                     });
                     occurrence = occurrence.saturating_add(matches);
@@ -1662,7 +1655,7 @@ fn pattern_search_hits_with_budget<'a>(
                         cmd_preview: cmd_preview.clone(),
                         exit_code,
                         duration_ms,
-                        cwd: cwd.clone(),
+                        cwd: (*cwd).clone(),
                         occurrence,
                     });
                     occurrence = occurrence.saturating_add(matches);
@@ -1702,6 +1695,13 @@ fn matching_record_ids_with_bookmarks<'a>(
     records
         .into_iter()
         .filter_map(|record| {
+            if !record_matches_filters_with_bookmark(
+                record,
+                filters,
+                bookmarks.contains(&record.id()),
+            ) {
+                return None;
+            }
             let prompt = record.prompt().unwrap_or("");
             let command = record.command();
             let output = record.output().unwrap_or("");
@@ -1714,16 +1714,7 @@ fn matching_record_ids_with_bookmarks<'a>(
                     || contains_case_insensitive(command.as_bytes(), q_bytes)
                     || contains_case_insensitive(output.as_bytes(), q_bytes)
             };
-            if !text_match
-                || !record_matches_filters_with_bookmark(
-                    record,
-                    filters,
-                    bookmarks.contains(&record.id()),
-                )
-            {
-                return None;
-            }
-            Some(record.id())
+            text_match.then_some(record.id())
         })
         .collect()
 }
@@ -4908,6 +4899,122 @@ mod tests {
     }
 
     #[test]
+    fn directory_filters_use_each_foreground_record_before_limiting_hits() {
+        let make = |id, path: Option<&str>, code, ms| {
+            let mut item = metadata_record(id, "needle".into(), Some(code));
+            item.cwd = path.map(str::to_owned);
+            item.duration_ms = Some(ms);
+            item
+        };
+        let path = Some("/archive/Beam Project/deep/folder/src");
+        let mut background = make(3, path, 1, 900);
+        background.is_background = true;
+        let records = [
+            make(1, Some("/archive/beam Project"), 1, 900),
+            make(2, None, 1, 900),
+            background,
+            make(4, path, 0, 900),
+            make(5, path, 1, 10),
+            make(6, path, 1, 900),
+            make(7, path, 1, 900),
+        ];
+        let retained = || {
+            records.iter().map(|record| BackendRecordRef::Metadata {
+                record,
+                snapshot: None,
+            })
+        };
+        let filters = BlockFilters {
+            directory: crate::directory_filter::DirectoryFilter::parse("Beam Project"),
+            ..Default::default()
+        };
+        assert!(has_metadata_filters(&filters));
+        assert_eq!(matching_record_ids(retained(), "", &filters), [4, 5, 6, 7]);
+        // A path match alone does not create command or output text hits.
+        assert!(matching_record_ids(retained(), "Beam", &filters).is_empty());
+        let filters = BlockFilters {
+            bookmarked_only: true,
+            exit_codes: crate::exit_code::ExitCodes::parse("1"),
+            duration: crate::duration_filter::DurationFilter::parse("500ms.."),
+            ..filters
+        };
+        let mut bookmarks = HashSet::from([1, 2, 3, 4, 5]);
+        let scope = CrossBlockSearchScope::All;
+        assert_eq!(
+            bookmarked_empty_reason(retained(), &bookmarks, scope, &filters, ""),
+            Some(BookmarkedEmptyReason::MetadataMismatch)
+        );
+        bookmarks.insert(7);
+        assert_eq!(
+            matching_record_ids_with_bookmarks(retained(), "needle", &filters, &bookmarks),
+            [7]
+        );
+        let hits = metadata_filter_hits_with_bookmarks(retained(), scope, 1, &filters, &bookmarks);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].block_id, 7);
+        assert_eq!(hits[0].cwd.as_deref(), path);
+    }
+
+    #[test]
+    fn directory_scan_charges_excluded_paths_and_shares_matching_paths() {
+        let block = |id, path| {
+            serde_json::from_value::<BlockData>(serde_json::json!({
+                "id":id, "prompt":"", "cmd":"needle", "cwd":path,
+                "output":"needle\nneedle", "estimated_height":20, "line_count":2
+            }))
+            .unwrap()
+        };
+        let excluded = block(1, "/x".repeat(50));
+        let target = block(2, "/work/project".to_owned());
+        let records = [
+            BackendRecordRef::Block(&excluded),
+            BackendRecordRef::Block(&target),
+        ];
+        let filters = BlockFilters {
+            directory: crate::directory_filter::DirectoryFilter::parse("project"),
+            ..Default::default()
+        };
+        let budget = |remaining_bytes| FindScanBudget {
+            remaining_bytes,
+            time_limit: Duration::MAX,
+            ..FindScanBudget::for_cross_block()
+        };
+        let bookmarks = HashSet::new();
+        let scope = CrossBlockSearchScope::All;
+        let (hits, resume) = metadata_filter_hits_with_budget(
+            records,
+            scope,
+            1,
+            &filters,
+            &bookmarks,
+            &mut budget(32),
+            None,
+        );
+        assert!(hits.is_empty());
+        assert_eq!(resume.unwrap().record_index, 1);
+        let re = regex::Regex::new("needle").unwrap();
+        let query = || PatternSearchQuery {
+            re: &re,
+            options: CrossBlockSearchOptions::default(),
+            scope,
+            max_hits: 3,
+            filters: &filters,
+            bookmarks: &bookmarks,
+        };
+        let (hits, resume) =
+            pattern_search_hits_with_budget(records, query(), &mut budget(32), None);
+        assert!(hits.is_empty());
+        assert_eq!(resume.as_ref().unwrap().record_index, 1);
+        let (hits, end) =
+            pattern_search_hits_with_budget(records, query(), &mut budget(64), resume.as_ref());
+        assert!(end.is_none());
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].cwd.as_deref(), Some("/work/project"));
+        assert!(hits.iter().all(|hit| hit.block_id == 2
+            && std::sync::Arc::ptr_eq(hits[0].cwd.as_ref().unwrap(), hit.cwd.as_ref().unwrap())));
+    }
+
+    #[test]
     fn duration_filters_use_authoritative_timing_before_the_result_limit() {
         use super::super::CompletionProvenance;
         let make = |id, provenance, started, duration| {
@@ -5402,7 +5509,7 @@ mod tests {
         // still be checked before the first row consumes the one-hit cap.
         let exact = BlockFilters {
             exit_codes: crate::exit_code::ExitCodes::parse("9"),
-            ..failed_slow
+            ..failed_slow.clone()
         };
         let hits = metadata_filter_hits_with_bookmarks(
             records(),
@@ -5416,7 +5523,7 @@ mod tests {
 
         let multiple = BlockFilters {
             exit_codes: crate::exit_code::ExitCodes::parse("0,8-10"),
-            ..failed_slow
+            ..failed_slow.clone()
         };
         let all_marked = HashSet::from([1, 2, 3]);
         assert_eq!(
