@@ -85,24 +85,8 @@ impl Item {
     }
 
     fn parse_local(&self) -> Option<LocalPath> {
-        // The picker also labels sandbox: links as paths. Skip URIs and
-        // host:path references, but preserve drive roots and UNC paths.
-        if self.kind != "Path"
-            || self
-                .value
-                .split_once(['/', '\\'])
-                .is_some_and(|(root, _)| root.contains(':') && !windows_path(&self.value))
-        {
+        if self.kind != "Path" || !local_root(&self.value) {
             return None;
-        }
-        // A plain //host/share can be a UNC path. Keep URL authorities
-        // with userinfo or ports out of both file and directory copies.
-        if let Some(rest) = self.value.strip_prefix("//") {
-            let authority = rest.split_once('/').map_or(rest, |(host, _)| host);
-            if !authority.is_empty() && (authority.contains(['@', ':', '#']) || rest.contains('?'))
-            {
-                return None;
-            }
         }
         let file = self.file_parts();
         let suffix = if file.lines.is_some() {
@@ -449,7 +433,10 @@ fn file_parts(kind: &str, value: &str) -> FileParts {
     } else {
         0
     };
-    let (name, lines, column) = local_file_parts(leaf, start == 0);
+    let (name, lines, column) = match local_line_range(value, leaf) {
+        Some((name, lines)) => (name, Some(lines), None),
+        None => local_file_parts(leaf, start == 0),
+    };
     FileParts {
         dir_start,
         name: start..start + name.len(),
@@ -458,9 +445,53 @@ fn file_parts(kind: &str, value: &str) -> FileParts {
     }
 }
 
+// The picker also labels sandbox: links as paths. Skip URIs and host:path
+// references, but preserve drive roots and UNC paths. A plain //host/share
+// can be a UNC path. Userinfo, ports and queries indicate a URL instead.
+fn local_root(value: &str) -> bool {
+    if value
+        .split_once(['/', '\\'])
+        .is_some_and(|(root, _)| root.contains(':') && !windows_path(value))
+    {
+        return false;
+    }
+    if let Some(rest) = value.strip_prefix("//") {
+        let authority = rest.split_once('/').map_or(rest, |(host, _)| host);
+        if !authority.is_empty() && (authority.contains(['@', ':', '#']) || rest.contains('?')) {
+            return false;
+        }
+    }
+    true
+}
+
+// Require an explicit path. A bare sibling such as app.rs:80-90 could be
+// a host with a port range. Only a complete :start-end is a line range.
+fn local_line_range<'a>(value: &str, leaf: &'a str) -> Option<(&'a str, PositionRange)> {
+    if value.len() == leaf.len() {
+        return None;
+    }
+    let (name, range) = leaf.split_once(':')?;
+    if !range.contains('-')
+        || matches!(name, "" | "." | "..")
+        || name.contains(['?', '#'])
+        || diagnostic_location(name).is_some()
+        || !local_root(value)
+    {
+        return None;
+    }
+    Some((name, PositionRange::parse(range, "-")?))
+}
+
 fn local_file_parts(mut leaf: &str, bare: bool) -> (&str, Option<PositionRange>, Option<u32>) {
     if let Some((name, fragment)) = leaf.rsplit_once("#l") {
         if let Some(lines) = PositionRange::parse(fragment, "-l") {
+            // A second marker must not turn a rejected :12-16#L8 into
+            // a line-8 match or a partially stripped path.
+            if name.rsplit_once(':').is_some_and(|(_, range)| {
+                range.contains('-') && range.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+            }) {
+                return (leaf, None, None);
+            }
             return (
                 name,
                 (!name.is_empty() && !name.contains('#')).then_some(lines),
@@ -1662,6 +1693,14 @@ fn classify(value: &str) -> Option<&'static str> {
     if base.is_some_and(|(path, _)| path.contains('.') && !path.starts_with(':'))
         || path_tail(value).is_some_and(|name| !name.is_empty())
         || windows_path(value)
+        // A relative Windows path lacks both a drive root and a slash.
+        // Require a valid range before admitting this extra spelling.
+        || value.rsplit_once('\\').is_some_and(|(dir, leaf)| {
+            !dir.is_empty()
+                && !dir.contains('=')
+                && !value.starts_with(r"\\")
+                && local_line_range(value, leaf).is_some()
+        })
     {
         return Some("Path");
     }
@@ -1850,6 +1889,118 @@ mod tests {
                 "{query}"
             );
         }
+    }
+
+    #[test]
+    fn local_line_ranges_filter_by_overlap_and_copy_originals_or_stripped_paths() {
+        let mut picker = QuickSelect::new();
+        let values = [
+            "/src/İtem-3.RS:12-16",
+            "/src/İtem-3.RS:14:2",
+            "./lib.rs:0016-0020",
+            "src/lib.rs:16-16",
+            "项目 甲/源文件.rs:9-13",
+            r"C:\My Files\Main.cs:10-20",
+            r"\\host\share\lib.cpp:1-12",
+            r"src\main.cs:16-24",
+            "./Makefile:1-4294967295",
+            "src/lib.rs:13-17",
+        ];
+        picker.scan(&values[..4].join(" "));
+        picker.scan(&format!(r#""{}" "{}""#, values[4], values[5]));
+        picker.scan(&values[6..9].join(" "));
+        picker.scan_archive(values[9], std::iter::empty());
+        assert_eq!(picker.copy_all(), Some(values.join("\n")));
+        for (query, ids) in [
+            ("line:16 ext:rs", &[0, 2, 3, 9][..]),
+            ("行号：1-12，21-30 -line:13-17", &[6]),
+            ("line:13 line:15 name:lib.rs", &[9]),
+            ("line:13 line:15 -line:16 ext:rs", &[]),
+            ("path:/src/İtem-3.rs line:14", &[0, 1]),
+            ("path:* line:14 col:2", &[1]),
+            ("dir:src line:12-16 -col:1-99", &[0, 3, 7, 9]),
+            ("路径：「项目 甲/*」 行号：13-15", &[4]),
+            (r"path:c:\* ext:cs line:20", &[5]),
+            ("端口：12-16", &[]),
+            ("line:4294967295", &[8]),
+            ("source:history line:17", &[9]),
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.filter_error(), None, "{query}");
+            let hits: Vec<_> = ids.iter().map(|&id| values[id]).collect();
+            assert_eq!(
+                picker.copy_json(),
+                (!hits.is_empty()).then(|| serde_json::to_string(&hits).unwrap()),
+                "{query}"
+            );
+        }
+        picker.filter("line:14-16 ext:rs");
+        assert_eq!(picker.copy_at(0).as_deref(), Some(values[0]));
+        assert_eq!(
+            picker.copy_paths().as_deref(),
+            Some("/src/İtem-3.RS\n./lib.rs\nsrc/lib.rs")
+        );
+        assert_eq!(picker.copy_dirs().as_deref(), Some("/src\n.\nsrc"));
+    }
+
+    #[test]
+    fn malformed_line_ranges_and_hyphenated_filenames_stay_literal() {
+        for value in [
+            "./x.rs:0-2",
+            "./x.rs:3-2",
+            "./x.rs:3-",
+            "./x.rs:-4",
+            "./x.rs:+1-2",
+            "./x.rs:1-+2",
+            "./x.rs:１-２",
+            "./x.rs:1-4294967296",
+            "./x.rs:1-2-3",
+            "./x.rs:1-2:3",
+            "./x.rs:1:2-3",
+            "./x.rs#L1:2-3",
+            "./x.rs:2-4#L8",
+            "./x.rs:2-4#L8-L9",
+            "./x.rs(1,2):3-4",
+            "./x.rs?query:3-4",
+            "./x.rs-1-2",
+            "./x-1-2.rs",
+            "./release-2026-10-27",
+        ] {
+            let mut picker = QuickSelect::new();
+            picker.scan(value);
+            assert_eq!(picker.copy_paths().as_deref(), Some(value), "{value}");
+            picker.filter("line:1-4294967295");
+            assert_eq!(picker.copy_all(), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn ranges_require_a_local_file_not_a_host_url_or_directory() {
+        let mut picker = QuickSelect::new();
+        for value in [
+            "example.org:12-16",
+            "127.0.0.1:12-16",
+            "[::1]:12-16",
+            "localhost:12-16",
+            "https://example.org:12-16",
+            "https://example.org/src/x.rs:12-16",
+            "file:///src/x.rs:12-16",
+            "sandbox:/mnt/data/x.rs:12-16",
+            "host:/src/x.rs:12-16",
+            "//user@site/src/x.rs:12-16",
+            "//site:8080/src/x.rs:12-16",
+            "./dir/:12-16",
+            "./dir/.:12-16",
+            "./dir/..:12-16",
+        ] {
+            picker.scan(value);
+        }
+        picker.scan_archive("./hidden.rs:12-16", std::iter::once(0..5));
+        picker.scan("./example.org:12-16");
+        picker.filter("行号：14");
+        assert_eq!(picker.copy_all().as_deref(), Some("./example.org:12-16"));
+        picker.filter("port:12-16");
+        assert_eq!(picker.copy_all(), None);
     }
 
     #[test]

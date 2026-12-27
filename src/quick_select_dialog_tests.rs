@@ -383,7 +383,7 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
         owner.clipboard().set_text("untouched");
         let mut picker = QuickSelect::new();
         picker.scan(
-            "src/a.rs:7 https://site/src/a.rs src/a.rs:9:1 ./b.rs#L2 \
+            "src/a.rs:7 https://site/src/a.rs src/a.rs:9:1 ./b.rs#L2 tests/c.rs:12-16 \
              ssh://User:secret@SITE:22/repo https://ignored:3000/ \
              https://[::1]:443/?next=secret 192.0.2.7:443 https://site:443/",
         );
@@ -422,8 +422,13 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     // Main Enter intentionally arrives as soon as the dialog maps, before
     // its sheet opens on libadwaita 1.5. Also exercise a fully mapped sheet.
     for (label, mods, filter, expected) in [
-        ("Copy paths", path_mods, "", "src/a.rs\n./b.rs"),
-        ("Copy dirs", dir_mods, "ext:rs", "src\n."),
+        ("Copy paths", path_mods, "", "src/a.rs\n./b.rs\ntests/c.rs"),
+        (
+            "Copy dirs",
+            dir_mods,
+            "ext:rs 行号：2,7,14",
+            "src\n.\ntests",
+        ),
         (
             "Copy hosts",
             host_mods,

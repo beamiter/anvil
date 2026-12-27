@@ -603,7 +603,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     status.add_css_class("dim-label");
     let paths = crate::immediate_button::with_label("Copy paths");
     paths.set_tooltip_text(Some(
-        "Copy unique file paths without line or column numbers, one per line (Ctrl+Shift+Enter)",
+        "Copy unique file paths without line numbers, ranges or columns, one per line (Ctrl+Shift+Enter)",
     ));
     let dirs = crate::immediate_button::with_label("Copy dirs");
     dirs.set_tooltip_text(Some(
