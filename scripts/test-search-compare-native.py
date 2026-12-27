@@ -33,8 +33,8 @@ def resize(window, find_control, width, height):
 
 
 def run(binary, root, mode):
-    # The canonical PTY reader never executes input. Keep the changed line
-    # between identical lines so copied edits have unambiguous delimiters.
+    # The canonical PTY reader never executes input. Three separated edits
+    # distinguish a jump to either end from a single step through changes.
     shell = root / 'shell'
     shell.write_text(r'''#!/usr/bin/python3
 from pathlib import Path
@@ -45,6 +45,10 @@ for i, (folder, value) in enumerate((
     cmd = input(prompt)
     print(f'\x1b]133;C;id=run-{i};cmdline_url={cmd};cwd_url=%2Fwork%2F{folder}%20Project\x07context')
     print('result-' + value)
+    print('middle')
+    print('extra-' + value)
+    print('separator')
+    print('tail-' + value)
     print('end')
     print(f'\x1b]133;D;0;id=run-{i}\x07', end='', flush=True)
     Path(__file__).with_name('completed').write_text(str(i))
@@ -78,9 +82,13 @@ input()
                          if node.get_role() == role and node.get_name() == name
                          and node.get_state_set().contains(Atspi.StateType.SHOWING)), None)
 
-        def clipboard():
-            return subprocess.run(['xclip', '-selection', 'clipboard', '-o'],
-                                  capture_output=True, timeout=5).stdout
+        def clipboard(selection='clipboard'):
+            result = subprocess.run(['xclip', '-selection', selection, '-o'],
+                                    capture_output=True, timeout=5)
+            return result.stdout if result.returncode == 0 else None
+
+        def check_primary(expected):
+            wait_for(f'X11 PRIMARY {expected!r}', lambda: clipboard('primary') == expected)
 
         def focused_query():
             return next((node for node in application_nodes(pid) if node.get_role() == Atspi.Role.ENTRY
@@ -108,14 +116,28 @@ input()
 
         sizes = ((400, 640), (1200, 720))
 
-        def compare(previous, current, resize_dialog=False):
+        def resize_query(primary):
+            nonlocal entry
+            cursor = query_cursor()
+            for width, height in sizes:
+                entry = resize(window, focused_query, width, height)
+                assert accessible_text(entry) == 'result-'
+                assert query_cursor() == cursor, (cursor, query_cursor())
+                check_primary(primary)
+
+        def compare(previous, current, resize_primary=None):
             nonlocal entry
             cursor = query_cursor()
             key('alt+r')
             wait_for('comparison ready', copy_change)
-            if resize_dialog:
+            if resize_primary is not None:
                 for width, height in sizes:
                     resize(window, copy_change, width, height)
+                    check_primary(resize_primary)
+                key('alt+End', 'alt+c')
+                tail = f'-tail-{previous}\n+tail-{current}\n'.encode()
+                wait_for('copied last change', lambda: clipboard() == tail)
+                key('alt+Home')
             key('alt+c')
             expected = f'-result-{previous}\n+result-{current}\n'.encode()
             wait_for(f'copied {previous} to {current} in session order', lambda: clipboard() == expected)
@@ -123,6 +145,8 @@ input()
             entry = wait_for('comparison returned to the query', focused_query)
             assert accessible_text(entry) == 'result-'
             assert query_cursor() == cursor, (cursor, query_cursor())
+            if resize_primary is not None:
+                check_primary(resize_primary)
             assert not receipt.exists()
 
         def select_folder(folder):
@@ -153,20 +177,39 @@ input()
         key('alt+b')
         wait_for('pinned older run', lambda: baseline.get_name() == 'Clear baseline')
         select_folder('beam Project')
-        compare('manual', 'wrong-folder')
+        reverse = None
         if mode == 'block':
-            # Cross the sheet breakpoint with the query active and then
-            # behind a comparison. The diff copy replaces the first "res".
+            # Moving a caret-only query to another sheet must leave a
+            # different application's PRIMARY selection alone.
+            key('End', 'Left', 'Left')
+            wait_for('unselected query', lambda: query_cursor() == (5, []))
+            subprocess.run(['xclip', '-selection', 'primary', '-i'], input=b'external',
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=5)
+            check_primary(b'external')
+            resize_query(b'external')
+
+            # Some GTK versions serve an empty string for a backward
+            # selection. Preserve that provider and test the bytes via Ctrl+C.
+            key('shift+Left', 'shift+Left')
+            wait_for('backward query selection', lambda: query_cursor()[1] == [(3, 5)])
+            reverse = clipboard('primary')
+            assert reverse in (b'ul', b''), reverse
+            resize_query(reverse)
+        compare('manual', 'wrong-folder', resize_primary=reverse)
+        if mode == 'block':
+            key('ctrl+c')
+            wait_for('backward selection copied', lambda: clipboard() == b'ul')
+            key('shift+Left', 'ctrl+c')
+            wait_for('selection extended left', lambda: clipboard() == b'sul')
+
             key('Home', 'shift+Right', 'shift+Right', 'shift+Right')
             partial = (3, [(0, 3)])
             wait_for('selected query prefix', lambda: query_cursor() == partial)
-            for width, height in sizes:
-                entry = resize(window, focused_query, width, height)
-                assert accessible_text(entry) == 'result-'
-                assert query_cursor() == partial, query_cursor()
+            check_primary(b'res')
+            resize_query(b'res')
             key('ctrl+c')
             wait_for('query selection after resize', lambda: clipboard() == b'res')
-            compare('manual', 'wrong-folder', resize_dialog=True)
+            compare('manual', 'wrong-folder', resize_primary=b'res')
             key('ctrl+c')
             wait_for('query selection after comparison resize', lambda: clipboard() == b'res')
             print('Anvil kept the query selection while resizing search and comparison dialogs.')
