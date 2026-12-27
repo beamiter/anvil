@@ -1480,7 +1480,14 @@ impl Chrome {
             },
         );
         block_shelf.append(&block_tools);
-        center.append(&block_shelf);
+        // GtkPaned can hand the center a single pixel before both sidebars
+        // collapse. Give the padded toolbar its minimum allocation even
+        // during that frame, or GTK 4.14 passes negative sizes to its tools.
+        let shelf = gtk::Viewport::builder()
+            .child(&block_shelf)
+            .vexpand(false)
+            .build();
+        center.append(&shelf);
 
         let inspector = gtk::Box::new(gtk::Orientation::Vertical, 0);
         inspector.add_css_class("workspace-inspector");
