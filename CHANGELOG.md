@@ -5,6 +5,14 @@ versioning for tagged releases while it remains experimental.
 
 ## Unreleased
 
+- Copy a distinct list of file paths from Quick Select with
+  `Ctrl+Shift+Enter`. The list drops recognized line and column numbers.
+- Select cross-block results with `F3` and `Shift+F3` while typing in the
+  search field. Press `Enter` to jump to the selection.
+- Prepare command history in the background and share command strings
+  across palette rows. Literal matches show context even on long lines.
+- Keep Live preview watching previously loaded local files during a
+  same-page reload so it can recover when a build replaces them.
 - Type `@=git status` in the command palette to find an exact, case-sensitive
   phrase in history commands. Select a result to insert it for editing.
 - Filter Quick Select by explicit column numbers with `col:3` or `列号：2-8`.

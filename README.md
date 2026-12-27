@@ -31,11 +31,18 @@ restoration as the only copy of work in progress.
 按 `Ctrl+Shift+P` 打开命令面板，输入 `@git` 模糊查找历史。记得原文时可输入
 `@=git status`，这会按时间从新到旧列出包含这段文字的命令，例如
 `git status --short`。查找区分大小写，只匹配命令正文。按 `Enter` 将整条命令
-填入当前终端，确认后再按一次执行。
+填入当前终端，确认后再按一次执行。命令超出显示上限且命中位置靠后时，结果会
+同时显示命令开头和匹配片段，省略处用 `…` 标出。
 
 按 `Ctrl+Shift+Space` 打开快速提取，输入 `目录：src 行号：8 列号：2-4`，
 可筛出 `src/lib.rs:8:2` 等带明确行列号的位置。按 `Enter` 复制原文，
-按 `Shift+Enter` 将所有匹配项复制为 JSON 数组。
+按 `Shift+Enter` 将所有匹配项复制为 JSON 数组。要整理受影响的文件清单，按
+`Ctrl+Shift+Enter` 或点 **Copy paths**，去掉行列号后按首次出现的顺序去重，
+每行一个路径。保留 Windows 盘符和 UNC 路径，跳过已识别的网址、`sandbox:`
+链接和 `host:/path` 形式的远端引用。
+
+按 `Ctrl+Shift+G` 跨块搜索。在搜索框里用 `F3` 和 `Shift+F3` 循环选择下一条
+或上一条结果，按 `Enter` 再跳转。
 
 ### 动态壁纸
 
@@ -79,6 +86,7 @@ Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取�
 刷新后保留缩放比例。
 
 开启 **Live** 时，保存文件后预览会保留查找词并重新计数，尽量保持当前阅读位置。
+构建工具替换网页或已加载的样式表时，即使文件短暂消失，恢复后也能继续自动刷新。
 按 `Enter` 继续定位。`Ctrl+Shift+R` 切换自动刷新，`Ctrl+R` 手动刷新，
 `Ctrl+O` 在系统浏览器中打开原文件。
 
@@ -530,7 +538,10 @@ before regex compilation, whose heap budget is capped independently. A pane-owne
 one-query cache reuses prepared expressions, including invalid regex results,
 across continuation slices and refreshes. `All`/`Cmd` browse rows use command
 metadata without spending the budget on unneeded output. Result
-status includes the current position; `↑/↓` wraps, `Home/End` selects either
+status includes the current position. With the query focused, `F3` selects
+the next result and `Shift+F3` selects the previous one. Both wrap around
+and keep the caret in the query. They wait for a complete, current result
+list before moving. `↑/↓` wraps, `Home/End` selects either
 edge, and `PageUp/PageDown` moves ten rows while keeping the row visible and
 the query focused. `Enter` jumps and closes; `Shift+Enter` keeps the palette
 open and advances only after a successful live-terminal jump. Snapshot-only
@@ -826,6 +837,9 @@ in the command itself, type `@=git status`. This also finds
 `git status --short`. Results appear newest first. Spaces after the
 prefix are skipped, while spaces within or at the end of the search
 text count. Directory names and exit codes are excluded from this search.
+Commands up to 4 KiB appear in full. For a match far down a longer line,
+the result shows the start of the command and the matching passage,
+with an ellipsis marking omitted text.
 Press `Enter` on a history result to insert the full command for editing.
 Press `Enter` again in the terminal to run it.
 
@@ -896,6 +910,16 @@ to copy all filtered values
 as a JSON array of strings in display order. Even a single match keeps
 its brackets, for example `["./src/main.rs:7:2"]`. Empty results and
 invalid filters leave the clipboard unchanged.
+
+Press `Ctrl+Shift+Enter` or choose **Copy paths** to copy one file path
+per line from the filtered results. Anvil removes recognized line and
+column numbers and `#L` anchors, then keeps the first occurrence of each
+distinct spelling. For example, `src/lib.rs:8:2` and `src/lib.rs:10`
+produce one line, `src/lib.rs`. Paths keep their original case and spaces.
+Windows drive letters and UNC paths are preserved. Quick Select skips
+recognized URLs, `sandbox:` links and `host:/path` references. It does
+not look up files or hosts. With no eligible paths the clipboard stays
+unchanged.
 
 Use `name:main.rs` or `文件名：main.rs` to match the complete filename,
 ignoring case. For example, this finds `src/Main.RS:7:2` and keeps the
