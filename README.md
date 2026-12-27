@@ -28,6 +28,13 @@ restoration as the only copy of work in progress.
 
 ### 查找历史命令和报错位置
 
+按 `Ctrl+Shift+L` 筛选标签页。只剩一个匹配项时，按 `Enter` 切换到该标签页的
+活动终端。查询为空、没有匹配或有多个匹配时，光标留在筛选框内。
+在窄窗口中，按 `Esc` 收起侧栏并返回终端。再次打开时，筛选内容仍会保留。
+
+在 **Files** 侧栏点放大镜，输入文件名，或用 `path:src/main.rs`、`路径：资料 夹/说明`
+筛选相对于当前根目录的路径。筛选只检查已加载的项目，未展开的目录需要先展开。
+
 按 `Ctrl+Shift+P` 打开命令面板，输入 `@git` 模糊查找历史。记得原文时可输入
 `@=git status`，这会按时间从新到旧列出包含这段文字的命令，例如
 `git status --short`。查找区分大小写，只匹配命令正文。按 `Enter` 将整条命令
@@ -43,6 +50,9 @@ restoration as the only copy of work in progress.
 
 按 `Ctrl+Shift+G` 跨块搜索。在搜索框里用 `F3` 和 `Shift+F3` 循环选择下一条
 或上一条结果，按 `Enter` 再跳转。
+
+在 **Compare command output** 窗口中，用 `F3` 或 `Shift+F3` 在改动段之间循环跳转。
+标题栏显示当前位置，点击复制按钮仍会复制整份可见比较报告。
 
 ### 动态壁纸
 
@@ -357,6 +367,12 @@ workflow file (which can quote part of that file); support-bundle mode redacts
 both while retaining the counts. Paths shown by Doctor are bounded and render
 terminal controls, newlines, and bidirectional formatting as inert text.
 
+The **command history** check inspects the configured directory, history
+file and lock without reading commands, creating files or changing permissions.
+A new installation can have no history file yet. An unusable path, an unsafe
+link or unexpected permissions produce a warning. On Linux, the recommended
+mode for the history file and its lock is `0600`.
+
 When configuration, startup commands, session restore, or an integration causes
 a bad launch, use:
 
@@ -639,6 +655,11 @@ nearest earlier retained command having the same recorded text and folder.
 Both stable IDs, start times, commands, folders, and exit statuses stay visible.
 The bounded worker reports added/removed lines and makes retained-output or
 comparison limits explicit. Images and terminal layout are outside text comparison.
+The view highlights the first change. Use the header arrows, `F3` or
+`Shift+F3` to move between groups of consecutive added or removed lines.
+The position counts only changes in the displayed report. Navigation keeps
+any text selection intact. **Copy displayed comparison** includes the full
+displayed report and its context.
 
 Session export now starts with the current visual selection when one exists;
 its range menu still offers all completed records, explicit IDs, and time ranges.
@@ -813,6 +834,18 @@ are currently active.
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Increase / decrease / reset font scale |
 | `Ctrl+Alt+-` / `Ctrl+Alt+=` | Decrease / increase window opacity |
 | `Ctrl+Up/Down` | Scroll terminal output |
+
+Press `Ctrl+Shift+L` to filter tabs by title. When a nonempty query leaves
+one visible tab, press `Enter` to focus that tab's active terminal. With
+zero or several matches, the filter keeps focus. The query stays in place
+until you edit or clear it. In a compact window, press `Esc` in the filter
+to close the drawer and return to the terminal.
+
+In the **Files** sidebar, choose **Filter files** and enter part of a name.
+To search the displayed path relative to the current root, use
+`path:src/main.rs` or `路径：资料 夹/说明`. Matching ignores case and keeps
+parent directories visible. The filter uses loaded rows only and respects
+the hidden-file setting. Expand a directory first to load its children.
 
 Press `Ctrl+Alt+P` twice to switch to the previous tab and back. Each tab
 keeps its selected split. Reordering tabs, changing splits and previewing a

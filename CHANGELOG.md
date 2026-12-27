@@ -5,6 +5,14 @@ versioning for tagged releases while it remains experimental.
 
 ## Unreleased
 
+- Press `Enter` in Filter Tabs to focus the sole match for a nonempty query.
+  In compact windows, `Esc` dismisses the drawer from the filter.
+- Filter loaded Files rows by relative path with `path:src/main.rs` or
+  `路径：资料/说明`. Plain queries still search filenames.
+- Use `F3` and `Shift+F3` to navigate highlighted changes in **Compare
+  command output** without losing your text selection.
+- `--doctor` warns about unsafe history files, lock files and invalid
+  history paths. Support diagnostics omit shell paths and loader warnings.
 - Copy a distinct list of file paths from Quick Select with
   `Ctrl+Shift+Enter`. The list drops recognized line and column numbers.
 - Select cross-block results with `F3` and `Shift+F3` while typing in the
