@@ -395,6 +395,12 @@ enum Column {
 }
 
 const MAX_JUMP_BYTES: usize = 32;
+const MAX_FIND_CHARS: i32 = 256;
+const FIND_LIMIT_HINT: &str = "Use up to 256 characters on a single line.";
+
+fn invalid_find_query(query: &str) -> bool {
+    query.contains(['\r', '\n']) || query.chars().count() > MAX_FIND_CHARS as usize
+}
 
 fn parse_jump(input: &str) -> Option<(usize, Column)> {
     fn number(value: &str) -> Option<usize> {
@@ -781,7 +787,7 @@ impl PreviewPanel {
         source_tools.append(&line);
         source_tools.append(&jump);
         let find = gtk4::ToggleButton::with_label("Find");
-        find.set_tooltip_text(Some("Find in file (Ctrl+F)"));
+        find.set_tooltip_text(Some("Find in file (Ctrl+F uses selected source text)"));
         source_tools.append(&find);
         source_tools.set_visible(false);
 
@@ -789,7 +795,9 @@ impl PreviewPanel {
             .placeholder_text("Find in file…")
             .tooltip_text("Search literal text (Enter: next, Shift+Enter: prev, Esc: close)")
             .width_chars(1)
-            .max_length(256)
+            .truncate_multiline(false)
+            // Keep one extra character to reject an overlong pasted prefix.
+            .max_length(MAX_FIND_CHARS + 1)
             .hexpand(true)
             .build();
         let find_previous = gtk4::Button::with_label("Prev");
@@ -1131,7 +1139,7 @@ impl PreviewPanel {
                 {
                     panel.markdown_toggle.set_active(false);
                     let entry = if matches!(key, Key::f | Key::F) {
-                        panel.find.set_active(true);
+                        panel.open_find();
                         &panel.find_query
                     } else {
                         &panel.line
@@ -1800,10 +1808,50 @@ impl PreviewPanel {
         Some(buffer.text(&start, &end, true))
     }
 
+    fn open_find(&self) {
+        // Capture the source selection before focusing Find transfers the
+        // primary selection to the entry. Ignore selections in inactive views.
+        self.find_input.cancel_preedit();
+        let buffer = self.text.buffer();
+        let selection = buffer
+            .selection_bounds()
+            .filter(|_| self.text.is_mapped() && self.text.is_focus());
+        let Some((start, end)) = selection else {
+            self.find.set_active(true);
+            return;
+        };
+        self.cancel_scroll();
+        // Update the query before opening the bar so it doesn't render
+        // thousands of tags from a previous search only to remove them.
+        if start.line() != end.line() || end.line_offset() - start.line_offset() > MAX_FIND_CHARS {
+            self.find_query.set_text("");
+            self.find.set_active(true);
+            self.find_count.set_text(FIND_LIMIT_HINT);
+            self.find_count.set_visible(true);
+            return;
+        }
+        let query = buffer.text(&start, &end, true);
+        if self.find_query.text() != query {
+            self.find_query.set_text(&query);
+        }
+        let hit = Occurrence {
+            line: start.line() as usize + 1,
+            start: start.line_index() as usize,
+            end: end.line_index() as usize,
+        };
+        let selected = self.matches.borrow_mut().select(hit);
+        self.find.set_active(true);
+        if selected {
+            self.reveal_match(hit);
+        } else {
+            self.update_active_match();
+        }
+    }
+
     fn update_matches(&self) {
         let query = self.find_query.text();
         let mut matches = self.matches.borrow_mut();
-        if query.is_empty() || !self.source_tools.is_visible() {
+        if query.is_empty() || invalid_find_query(&query) || !self.source_tools.is_visible() {
             matches.update_with_options("", "", true, false);
         } else {
             let source = self.cached_source.borrow();
@@ -1851,11 +1899,13 @@ impl PreviewPanel {
                 self.tag_occurrence(&buffer, &self.active_match_tag, hit);
             }
         }
-        let has_query = !self.find_query.text().is_empty();
+        let query = self.find_query.text();
         self.find_previous.set_sensitive(!matches.is_empty());
         self.find_next.set_sensitive(!matches.is_empty());
-        self.find_count.set_visible(has_query);
-        if has_query {
+        self.find_count.set_visible(!query.is_empty());
+        if invalid_find_query(&query) {
+            self.find_count.set_text(FIND_LIMIT_HINT);
+        } else if !query.is_empty() {
             self.find_count.set_text(&matches.status());
         }
     }
@@ -1869,14 +1919,18 @@ impl PreviewPanel {
             .borrow_mut()
             .step(self.selected_line(), previous);
         if let Some(hit) = hit {
-            self.jump_to(hit.line, Column::LineOnly, false);
-            self.update_active_match();
-            self.scroll_to_line(
-                (hit.line - 1) as i32,
-                ScrollTarget::DisplayByte(hit.start),
-                None,
-            );
+            self.reveal_match(hit);
         }
+    }
+
+    fn reveal_match(&self, hit: Occurrence) {
+        self.jump_to(hit.line, Column::LineOnly, false);
+        self.update_active_match();
+        self.scroll_to_line(
+            (hit.line - 1) as i32,
+            ScrollTarget::DisplayByte(hit.start),
+            None,
+        );
     }
 
     fn invalidate_remote_source(&self) {
@@ -2729,6 +2783,72 @@ mod tests {
             assert!(candidate(value).is_none(), "{value}");
         }
     }
+
+    fn exercise_find_selection(
+        panel: &PreviewPanel,
+        press: &impl Fn(Key, ModifierType) -> bool,
+        compose: &impl Fn(&gtk4::Entry) -> gtk4::IMContext,
+    ) {
+        let buffer = panel.text.buffer();
+        let ctrl = ModifierType::CONTROL_MASK;
+        let plain = ModifierType::empty();
+        let at = |line, offset| buffer.iter_at_line_offset(line - 1, offset).unwrap();
+        let find = |start, end| {
+            assert!(panel.text.grab_focus());
+            buffer.select_range(&end, &start);
+            assert!(press(Key::f, ctrl));
+        };
+
+        panel.match_case.set_active(false);
+        panel.whole_word.set_active(true);
+        find(at(1397, 7), at(1397, 10));
+        assert_eq!(panel.find_query.text(), "cat");
+        assert_eq!(panel.find_query.selection_bounds(), Some((0, 3)));
+        assert_eq!(panel.find_count.text(), "Match 2 of 3");
+        assert_eq!(panel.selected_line(), Some(1397));
+        assert!(at(1397, 7).has_tag(&panel.active_match_tag));
+        assert!(press(Key::F3, plain));
+        assert_eq!(panel.find_count.text(), "Match 3 of 3");
+        assert!(at(1397, 11).has_tag(&panel.active_match_tag));
+
+        // A repeat in the query field and a source with no selection both
+        // preserve the current match. A new selection repositions the same query.
+        assert!(press(Key::f, ctrl));
+        find(at(1397, 0), at(1397, 0));
+        assert_eq!(panel.find_count.text(), "Match 3 of 3");
+        let pending = compose(&panel.find_query);
+        find(at(1397, 3), at(1397, 6));
+        assert!(pending.preedit_string().0.is_empty());
+        assert_eq!(panel.find_query.text(), "cat");
+        assert_eq!(panel.find_count.text(), "Match 1 of 3");
+        find(at(1397, 15), at(1397, 18)); // part of "catalog"
+        assert_eq!(panel.find_count.text(), "3 matches");
+        assert!(!at(1397, 3).has_tag(&panel.active_match_tag));
+
+        panel.whole_word.set_active(false);
+        find(at(1396, 0), at(1396, 256));
+        assert_eq!(panel.find_query.text(), "é".repeat(256));
+        assert_eq!(panel.find_count.text(), "Match 1 of 1");
+        for (start, end) in [(at(1396, 0), at(1396, 257)), (at(1396, 255), at(1397, 0))] {
+            panel.find_query.set_text("cat");
+            find(start, end);
+            assert!(panel.find_query.text().is_empty());
+            assert!(panel.find_count.is_visible());
+            assert_eq!(panel.find_count.text(), FIND_LIMIT_HINT);
+            assert!(!panel.find_next.is_sensitive() && !panel.find_previous.is_sensitive());
+            assert!(press(Key::F3, plain));
+            assert_eq!(panel.selected_line(), Some(1396));
+        }
+        for invalid in ["é".repeat(258), "cat\nCAT".to_string()] {
+            panel.find_query.set_text(&invalid);
+            assert_eq!(panel.find_count.text(), FIND_LIMIT_HINT);
+            assert!(panel.matches.borrow().is_empty());
+        }
+        panel.find_query.set_text("cat");
+        assert_eq!(panel.find_count.text(), "4 matches");
+        assert!(press(Key::Escape, plain));
+    }
+
     #[test]
     #[ignore = "requires a GTK display"]
     fn mapped_preview_jumps_reloads_and_retires_the_page() {
@@ -2751,6 +2871,8 @@ mod tests {
         let path = fixture.join("source.rs");
         let source = (1..=1600)
             .map(|line| match line {
+                1396 => format!("{}\n", "é".repeat(257)),
+                1397 => "中🙂 cat cat CAT catalog\n".to_owned(),
                 1398 => format!("中🙂\t\u{1b}{}Z\n", "x".repeat(600)),
                 1399 => "row 1399\u{2028}a\u{2029}inline\n".to_owned(),
                 1600 => format!("row 1600 {} ROW 1600\n", "x".repeat(220)),
@@ -2910,6 +3032,7 @@ mod tests {
         for (key, mods) in [
             (Key::F3, plain),
             (Key::F3, shift),
+            (Key::f, ctrl),
             (Key::g, ctrl),
             (Key::r, ctrl),
             (Key::Return, plain),
@@ -2980,6 +3103,7 @@ mod tests {
         assert_eq!(panel.selected_line(), Some(160));
         assert!(press(Key::Escape, plain));
         assert!(!panel.find.is_active() && panel.text.is_focus());
+        exercise_find_selection(&panel, &press, &compose);
 
         let jump = |input: &str| {
             panel.line.set_text(input);

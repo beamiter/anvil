@@ -27,10 +27,17 @@ character on line 42, even when the line wraps. Both numbers start at 1.
 Columns count Unicode scalar values in the source. Each tab, combining mark
 and escaped control counts as one. On an empty line, enter just the line number.
 
-**Ctrl+F** opens **Find** and marks each literal occurrence, including multiple matches
-on one line. **Prev** and **Next** wrap through the matches and reveal the active
-occurrence horizontally. **Match case** is on by default. The preview indexes
-the first 4,096 matches and adds a plus sign to the count when more exist.
+Select text on one source line and press **Ctrl+F** to search for it. If the
+selection is an indexed match, **Find** starts at that occurrence, even when
+the same text appears several times on the line. **F3** then moves to the next
+match. Without a selection, **Ctrl+F** keeps the current query. A selection
+spanning lines or exceeding 256 characters clears the query and shows a hint.
+
+**Find** accepts one line of up to 256 characters and matches literal text.
+**Match case** is on by default. Your case and whole-word settings also apply
+to selected text. The preview indexes the first 4,096 matches and adds a plus
+sign to the count when more exist. **Prev** and **Next** wrap through the
+matches and scroll the active occurrence into view.
 
 While Find is open, **F3** advances and **Shift+F3** goes back.
 In the search field, **Enter** and **Shift+Enter** do the same. **Esc** closes

@@ -103,6 +103,13 @@ impl SourceMatches {
         self.current.map(|index| self.hits[index])
     }
 
+    /// A selection excluded by whole-word matching or the retained result
+    /// limit must not activate a different occurrence of the same text.
+    pub fn select(&mut self, hit: Occurrence) -> bool {
+        self.current = self.hits.binary_search(&hit).ok();
+        self.current.is_some()
+    }
+
     pub fn clear_active(&mut self) {
         self.current = None;
     }
@@ -294,6 +301,17 @@ mod tests {
         assert_eq!(matches.hits(None).len(), 2);
         assert_eq!(matches.hits(None)[0].start, 0);
         assert_eq!(matches.hits(None)[1].start, 17);
+        assert!(matches.select(Occurrence {
+            line: 1,
+            start: 17,
+            end: 20
+        }));
+        assert!(!matches.select(Occurrence {
+            line: 1,
+            start: 4,
+            end: 7
+        }));
+        assert_eq!(matches.active(), None);
     }
 
     #[test]
@@ -303,6 +321,12 @@ mod tests {
         assert_eq!(matches.hits(None).len(), MATCH_LIMIT);
         assert_eq!(matches.status(), format!("{MATCH_LIMIT}+ matches"));
         assert_eq!(matches.step(None, true).unwrap().end, MATCH_LIMIT);
+        assert!(!matches.select(Occurrence {
+            line: 1,
+            start: MATCH_LIMIT,
+            end: MATCH_LIMIT + 1,
+        }));
+        assert_eq!(matches.active(), None);
         matches.update("a", "", true);
         assert!(matches.is_empty());
         assert_eq!(matches.step(None, false), None);
