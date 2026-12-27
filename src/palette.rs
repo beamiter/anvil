@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::command_history;
+use crate::exit_code::ExitCodes;
 use crate::keybindings::{Action, KeybindingMap};
 use crate::workflows::Workflow;
 
@@ -39,8 +40,8 @@ pub(crate) enum PaletteMode {
     FailedHistory,
     /// Case-sensitive command text restricted to those same saved failures.
     LiteralFailedHistory,
-    /// The exact exit code of the latest saved run, including interruptions.
-    ExitHistory { code: i32, literal: bool },
+    /// Reported statuses of the latest saved run, including interruptions.
+    ExitHistory { codes: ExitCodes, literal: bool },
     /// Never reinterpret an incomplete or invalid code as a broader search.
     InvalidExitHistory,
     /// `?` prefix: AI natural-language → shell command. The remaining text
@@ -146,7 +147,7 @@ impl Query {
             return None;
         }
         let (value, text) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-        let Some(code) = crate::exit_code::parse_exit_code(value) else {
+        let Some(codes) = ExitCodes::parse(value) else {
             return Some(Self {
                 mode: PaletteMode::InvalidExitHistory,
                 text: String::new(),
@@ -156,7 +157,7 @@ impl Query {
         let literal = text.strip_prefix('=');
         Some(Self {
             mode: PaletteMode::ExitHistory {
-                code,
+                codes,
                 literal: literal.is_some(),
             },
             text: literal.map(str::trim_start).unwrap_or(text).to_string(),
@@ -380,7 +381,7 @@ impl HistoryItem {
         let saved = self.saved.as_ref()?;
         match mode {
             PaletteMode::FailedHistory | PaletteMode::LiteralFailedHistory => saved.failed,
-            PaletteMode::ExitHistory { code, .. } => saved.exit_code == code,
+            PaletteMode::ExitHistory { codes, .. } => codes.contains(saved.exit_code),
             _ => false,
         }
         .then_some(saved.rank)
@@ -550,7 +551,7 @@ pub(crate) fn gather(
     workflows: &[Workflow],
     limit: usize,
 ) -> Vec<Entry> {
-    if query.mode == PaletteMode::InvalidExitHistory {
+    if limit == 0 || query.mode == PaletteMode::InvalidExitHistory {
         return Vec::new();
     }
     let saved_only = query.mode.saved_only();
@@ -560,7 +561,7 @@ pub(crate) fn gather(
             | PaletteMode::LiteralFailedHistory
             | PaletteMode::ExitHistory { literal: true, .. }
     ) {
-        if query.text.is_empty() || limit == 0 {
+        if query.text.is_empty() {
             return Vec::new();
         }
         let finder = memchr::memmem::Finder::new(query.text.as_bytes());
@@ -759,18 +760,24 @@ pub(crate) fn gather(
             ) else {
                 continue;
             };
-            hits.push((score + recency, item));
+            hits.push((score + recency, index));
             if !saved_only && query.text.is_empty() && hits.len() == remaining {
                 break; // Only regular history follows the merged snapshot order.
             }
         }
         if saved_only || !query.text.is_empty() {
-            hits.sort_by_key(|(score, ..)| std::cmp::Reverse(*score));
+            // Partition first so only visible rows need sorting. The snapshot
+            // index breaks equal scores in the same order as the stable sort.
+            let order = |&(score, index): &(i64, usize)| (std::cmp::Reverse(score), index);
+            if hits.len() > remaining {
+                hits.select_nth_unstable_by_key(remaining, order);
+                hits.truncate(remaining);
+            }
+            hits.sort_unstable_by_key(order);
         }
         out.extend(
             hits.into_iter()
-                .take(remaining)
-                .map(|(score, item)| history_entry(item, score, 0, query.mode)),
+                .map(|(score, index)| history_entry(&history[index], score, 0, query.mode)),
         );
     }
     out
@@ -797,7 +804,12 @@ fn history_entry(item: &HistoryItem, score: i64, match_start: usize, mode: Palet
     }
     let sublabel = item.sublabel(mode);
     // Success usually has no badge. Make a requested zero explicit too.
-    let sublabel = if matches!(mode, PaletteMode::ExitHistory { code: 0, .. }) {
+    let sublabel = if matches!(mode, PaletteMode::ExitHistory { .. })
+        && item
+            .saved
+            .as_ref()
+            .is_some_and(|saved| saved.exit_code == 0)
+    {
         if sublabel.is_empty() {
             "exit 0".to_string()
         } else {
@@ -855,12 +867,19 @@ fn fuzzy_score<'a>(
 
 fn history_sublabel(item: &command_history::CommandHistoryRecord) -> String {
     let cwd = shorten_path(item.cwd.as_deref().unwrap_or_default());
-    let text = if item.exit_code != 0 {
-        format!("{cwd}  · exit {}", item.exit_code)
+    // Reserve the badge before clipping a long folder. In a list of exit
+    // codes the reader needs to distinguish which outcome each row reports.
+    let suffix = if item.exit_code != 0 {
+        format!("  · exit {}", item.exit_code)
     } else {
-        cwd
+        String::new()
     };
-    crate::review_input::safe_inline_display(&text, MAX_PALETTE_METADATA_DISPLAY_BYTES)
+    let mut text = crate::review_input::safe_inline_display(
+        &cwd,
+        MAX_PALETTE_METADATA_DISPLAY_BYTES - suffix.len(),
+    );
+    text.push_str(&suffix);
+    text
 }
 
 fn shorten_path(p: &str) -> String {
@@ -1185,7 +1204,7 @@ mod tests {
             assert_eq!(
                 query.mode,
                 PaletteMode::ExitHistory {
-                    code: 101,
+                    codes: ExitCodes::parse("101").unwrap(),
                     literal: true
                 }
             );
@@ -1196,7 +1215,7 @@ mod tests {
             assert_eq!(
                 query.mode,
                 PaletteMode::ExitHistory {
-                    code: 1,
+                    codes: ExitCodes::parse("1").unwrap(),
                     literal: false
                 }
             );
@@ -1212,7 +1231,8 @@ mod tests {
         );
         let kb = KeybindingMap::from_defaults();
         for malformed in [
-            "", " 0", "256", "-1", "+1", "0000", "１", "1..3", "1cargo", "1=cargo",
+            "", " 0", "256", "-1", "+1", "0000", "１", "1..3", "1cargo", "1=cargo", "0,1-", "2-1",
+            "1, 2", "1、999",
         ] {
             let raw = format!("@exit:{malformed}");
             let query = Query::parse(&raw, PaletteMode::Commands);
@@ -1662,6 +1682,17 @@ mod tests {
                 Some(expected)
             );
         }
+        let mixed = by_code("@退出码：0、101,130-137");
+        assert_eq!(
+            mixed
+                .iter()
+                .map(|row| row.label.as_str())
+                .collect::<Vec<_>>(),
+            ["部署", "cargo test", "interrupted", "fixed"]
+        );
+        assert_eq!(mixed[3].sublabel.as_deref(), Some("exit 0"));
+        assert!(mixed[1].sublabel.as_deref().unwrap().ends_with("exit 101"));
+        assert_eq!(by_code("@exit:0-2,101 =cargo test").len(), 1);
         assert_eq!(by_code("@exit:000")[0].sublabel.as_deref(), Some("exit 0"));
         for raw in [
             "@exit:2",
@@ -1697,7 +1728,12 @@ mod tests {
                 item
             })
             .collect::<Vec<_>>();
-        for raw in ["@exit:255", "@exit:255 =run"] {
+        for raw in [
+            "@exit:255",
+            "@exit:255 =run",
+            "@exit:127-255,0",
+            "@exit:0,255 =run",
+        ] {
             let query = Query::parse(raw, PaletteMode::All);
             assert!(gather(&query, &kb, &history, &[], 0).is_empty());
             let results = gather(&query, &kb, &history, &[], 2);
@@ -1706,6 +1742,19 @@ mod tests {
                 ["run last", "run second"]
             );
         }
+    }
+
+    #[test]
+    fn long_history_folders_leave_room_for_the_matching_exit_code() {
+        let record = command_history::CommandHistoryRecord {
+            command: "cargo test".into(),
+            cwd: Some("/项目".repeat(1024)),
+            exit_code: 101,
+            end_time_ms: None,
+        };
+        let label = history_sublabel(&record);
+        assert!(label.len() <= MAX_PALETTE_METADATA_DISPLAY_BYTES);
+        assert!(label.ends_with("…  · exit 101"));
     }
 
     #[test]
@@ -1996,6 +2045,44 @@ mod tests {
             }
             for limit in [0, 1, 2, full.len() - 1] {
                 assert_eq!(result(limit), full[..limit], "{text:?} limit {limit}");
+            }
+        }
+    }
+
+    #[test]
+    fn limited_fuzzy_and_status_results_preserve_the_full_snapshot_order() {
+        let kb = KeybindingMap::from_defaults();
+        let history: Vec<_> = (0..HISTORY_SNAPSHOT_LIMIT)
+            .map(|i| {
+                let rank = (i * 997) % HISTORY_SNAPSHOT_LIMIT;
+                let command = if i % 3 == 0 {
+                    format!("cargo run {i}")
+                } else {
+                    format!("run cargo test {i}")
+                };
+                HistoryItem::from_record((
+                    rank,
+                    command_history::CommandHistoryRecord {
+                        command,
+                        cwd: None,
+                        exit_code: (i % 4) as i32,
+                        end_time_ms: None,
+                    },
+                ))
+                .unwrap()
+            })
+            .collect();
+        for raw in ["@cargo", "@exit:0-1,3", "@exit:1-2 cargo", "@!cargo"] {
+            let query = Query::parse(raw, PaletteMode::All);
+            let labels = |limit| {
+                gather(&query, &kb, &history, &[], limit)
+                    .into_iter()
+                    .map(|row| row.label)
+                    .collect::<Vec<_>>()
+            };
+            let full = labels(usize::MAX);
+            for limit in [1, 2, 50, full.len() - 1] {
+                assert_eq!(labels(limit), full[..limit], "{raw} limit {limit}");
             }
         }
     }

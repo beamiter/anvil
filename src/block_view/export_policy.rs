@@ -1,5 +1,6 @@
 //! Conservative export-only text filtering. Never changes persisted history.
 //! This is a heuristic, not a guarantee that all secrets can be detected.
+use crate::exit_code::ExitCodes;
 use std::collections::HashSet;
 
 pub(super) const MAX_EXPORT_RECORDS: usize = 4096;
@@ -13,6 +14,11 @@ pub(crate) enum ExportSelection {
     /// An exact reported status, including success and interruptions.
     ExitCode {
         code: i32,
+    },
+    /// Canonical ascending codes for a list or inclusive range.
+    ExitCodes {
+        #[serde(serialize_with = "serialize_codes")]
+        codes: ExitCodes,
     },
     /// IDs are frozen at dialog open. Keep large sets out of the review prefix.
     Bookmarked {
@@ -28,7 +34,26 @@ pub(crate) enum ExportSelection {
         end_ms: u64,
     },
 }
+fn serialize_codes<S: serde::Serializer>(
+    codes: &ExitCodes,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(codes.iter())
+}
+
 impl ExportSelection {
+    pub(crate) fn by_exit(text: &str) -> Result<Self, &'static str> {
+        let codes = ExitCodes::parse(text).ok_or(
+            "Enter an exit code or list from 0 to 255 without spaces (e.g. 1,101,126-127, max 64 characters).",
+        )?;
+        // Keep the established single-code schema, even for equivalent lists.
+        let mut values = codes.iter();
+        match (values.next(), values.next()) {
+            (Some(code), None) => Ok(Self::ExitCode { code }),
+            _ => Ok(Self::ExitCodes { codes }),
+        }
+    }
+
     /// Build the membership index once. An empty index means a predicate
     /// range only. Explicit selections must contain at least one unique ID.
     pub(super) fn validated_ids(&self) -> Result<HashSet<u64>, &'static str> {

@@ -352,7 +352,7 @@ impl Component for PaletteModel {
                     gtk::SearchEntry {
                         set_hexpand: true,
                         set_margin_all: 12,
-                        set_tooltip_text: Some("@ searches history. @! finds saved failures. @exit:101 filters by the latest saved exit code. Try @=git status, @!=git status or @exit:101 =cargo test for case-sensitive command text."),
+                        set_tooltip_text: Some("@ searches history. @! finds saved failures. @exit:1,101,126-127 filters by the latest saved exit code. Try @=git status, @!=git status or @exit:101 =cargo test for case-sensitive command text."),
                         connect_search_changed[sender, generation = model.opening.active.clone()] => move |_| {
                             if let Some(generation) = generation.get() {
                                 sender.input(PaletteMsg::Search(generation));
@@ -970,11 +970,11 @@ impl PaletteModel {
                     "No failed commands in saved history"
                 }
                 PaletteMode::FailedHistory => "No matching failed commands in saved history",
-                PaletteMode::InvalidExitHistory => "Enter an exit code from 0 to 255, for example @exit:101",
+                PaletteMode::InvalidExitHistory => "Use exit codes from 0 to 255 without spaces, e.g. @exit:1,101,126-127 (max 64 characters)",
                 PaletteMode::ExitHistory { literal: true, .. } if query.text.is_empty() => {
                     "Enter case-sensitive command text after ="
                 }
-                PaletteMode::ExitHistory { .. } => "No matching commands with this exit code in saved history",
+                PaletteMode::ExitHistory { .. } => "No saved commands match the requested exit codes",
                 _ => {
                     "No matches — try > commands, @ history, @! failures, @= exact text, @!= exact text in failures, : workflows, or ? AI"
                 }

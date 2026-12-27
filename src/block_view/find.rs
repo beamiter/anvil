@@ -44,13 +44,15 @@ fn outcome_matches_filters(
     raw_exit_code: Option<i32>,
     filters: &BlockFilters,
 ) -> bool {
-    let outcome =
-        jterm_core::block_contract::classify_completed(Some(resolved_command), raw_exit_code);
-    if filters
-        .exit_code
-        .is_some_and(|exit_code| outcome.reported_exit_code() != Some(exit_code))
-    {
-        return false;
+    if let Some(codes) = &filters.exit_codes {
+        let outcome =
+            jterm_core::block_contract::classify_completed(Some(resolved_command), raw_exit_code);
+        if !outcome
+            .reported_exit_code()
+            .is_some_and(|code| codes.contains(code))
+        {
+            return false;
+        }
     }
     // An interrupted or suspended command (130/141/143/148) keeps its code for
     // the exit-code filter above, but is not a failure: Ctrl+Z on an agent TUI
@@ -1160,7 +1162,7 @@ fn duration_matches(duration: Option<u64>, filters: &BlockFilters) -> bool {
 }
 
 fn has_command_lifecycle_filters(filters: &BlockFilters) -> bool {
-    filters.exit_code.is_some()
+    filters.exit_codes.is_some()
         || filters.min_duration_ms.is_some()
         || filters.max_duration_ms.is_some()
         || filters.failed_only
@@ -4952,7 +4954,7 @@ mod tests {
             ..Default::default()
         };
         let exact = BlockFilters {
-            exit_code: Some(7),
+            exit_codes: crate::exit_code::ExitCodes::parse("7"),
             ..Default::default()
         };
         let slow_background = BlockFilters {
@@ -5041,7 +5043,7 @@ mod tests {
             ..Default::default()
         };
         let exact = BlockFilters {
-            exit_code: Some(7),
+            exit_codes: crate::exit_code::ExitCodes::parse("7"),
             ..Default::default()
         };
         let failed = BlockFilters {
@@ -5330,7 +5332,7 @@ mod tests {
         // Both foreground commands are now bookmarked. Their status must
         // still be checked before the first row consumes the one-hit cap.
         let exact = BlockFilters {
-            exit_code: Some(9),
+            exit_codes: crate::exit_code::ExitCodes::parse("9"),
             ..failed_slow
         };
         let hits = metadata_filter_hits_with_bookmarks(
@@ -5342,6 +5344,16 @@ mod tests {
         );
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].block_id, 2);
+
+        let multiple = BlockFilters {
+            exit_codes: crate::exit_code::ExitCodes::parse("0,8-10"),
+            ..failed_slow
+        };
+        let all_marked = HashSet::from([1, 2, 3]);
+        assert_eq!(
+            matching_record_ids_with_bookmarks(records(), "needle", &multiple, &all_marked),
+            [2]
+        );
 
         let bookmarked_background = BlockFilters {
             bookmarked_only: true,
@@ -7006,7 +7018,7 @@ mod tests {
     #[test]
     fn outcome_filters_ignore_raw_status_on_background_output() {
         let exact = BlockFilters {
-            exit_code: Some(7),
+            exit_codes: crate::exit_code::ExitCodes::parse("7"),
             ..Default::default()
         };
         let failed = BlockFilters {
@@ -7027,7 +7039,7 @@ mod tests {
             ..Default::default()
         };
         let exact = BlockFilters {
-            exit_code: Some(148),
+            exit_codes: crate::exit_code::ExitCodes::parse("148"),
             ..Default::default()
         };
         for code in [130, 141, 143, 148] {
@@ -7041,7 +7053,7 @@ mod tests {
     #[test]
     fn command_without_a_reported_status_matches_neither_exit_filter() {
         let exact_success = BlockFilters {
-            exit_code: Some(0),
+            exit_codes: crate::exit_code::ExitCodes::parse("0"),
             ..Default::default()
         };
         let failed = BlockFilters {

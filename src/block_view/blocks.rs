@@ -720,7 +720,7 @@ pub(crate) fn block_clipboard_text(cmd: &str, output: &str, output_only: bool) -
 /// Filters for searching/filtering blocks
 #[derive(Clone, Default)]
 pub struct BlockFilters {
-    pub exit_code: Option<i32>,
+    pub exit_codes: Option<crate::exit_code::ExitCodes>,
     pub min_duration_ms: Option<u64>,
     pub max_duration_ms: Option<u64>,
     pub failed_only: bool,

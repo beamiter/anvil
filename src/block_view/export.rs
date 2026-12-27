@@ -439,6 +439,9 @@ impl SessionExportSnapshot {
             // The backend strips raw status from background records. An
             // unknown status is never success, even on legacy records.
             ExportSelection::ExitCode { code } => record.exit_code() == Some(*code),
+            ExportSelection::ExitCodes { codes } => {
+                record.exit_code().is_some_and(|code| codes.contains(code))
+            }
             ExportSelection::Ids { .. } | ExportSelection::Bookmarked { .. } => {
                 selected_ids.contains(&record.id())
             }
@@ -473,10 +476,12 @@ impl SessionExportSnapshot {
                     ))
                 }
                 ExportSelection::ExitCode { code } => {
-                    return Err(io::Error::other(format!(
-                    "No retained commands reported exit code {code}. Choose another code or range."
-                )))
+                    let message = format!("No retained commands reported exit code {code}. Choose another code or range.");
+                    return Err(io::Error::other(message));
                 }
+                ExportSelection::ExitCodes { .. } => return Err(io::Error::other(
+                    "No retained commands matched these exit codes. Choose another code or range.",
+                )),
                 _ => {}
             }
         }
@@ -1083,6 +1088,39 @@ mod tests {
             }
         }
         assert!(capture(1, ExportContent::Full).is_err());
+
+        let capture_list = |input| {
+            SessionExportSnapshot::capture_selected(
+                &BackendRecords::Metadata(store.borrow()),
+                &ExportSelection::by_exit(input).unwrap(),
+                Some(ExportContent::CommandSummary),
+            )
+        };
+        assert!(capture_list("1,126-127").is_err());
+        assert!(matches!(
+            ExportSelection::by_exit("101,101-101"),
+            Ok(ExportSelection::ExitCode { code: 101 })
+        ));
+        let report = capture_list("130、100-101,101,0")
+            .unwrap()
+            .prepare(ExportPrivacy::Redacted, SessionExportFormat::Json)
+            .unwrap();
+        let data: serde_json::Value =
+            serde_json::from_str(report.clipboard_text().unwrap()).unwrap();
+        assert_eq!(
+            data["export_metadata"]["selection"],
+            serde_json::json!({"kind":"exit_codes","codes":[0,100,101,130]})
+        );
+        assert_eq!(
+            data["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["id"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            [8, 2, 4, 7]
+        );
+
         // Even contradictory imported status values cannot expand the UI domain.
         for code in [-1, 256] {
             let mut record = metadata_record(100);

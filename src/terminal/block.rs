@@ -134,7 +134,7 @@ fn preview_session_export(
         &selection_label,
         "Failed commands",
         &bookmark_label,
-        "Exact exit code",
+        "Exit codes",
     ]);
     if visual_selection.is_some() {
         mode.set_selected(3);
@@ -161,12 +161,13 @@ fn preview_session_export(
         .max_length(TIMESTAMP_LIMIT + 1)
         .build();
     let exit_code = gtk::Entry::builder()
-        .placeholder_text("Exit code (0–255)")
+        .placeholder_text("Exit codes (0–255), e.g. 1,101,126-127")
         .truncate_multiline(false)
-        .input_purpose(gtk::InputPurpose::Digits)
-        .max_length(4)
+        .max_length((crate::exit_code::EXIT_FILTER_LIMIT + 1) as i32)
         .build();
-    exit_code.update_property(&[gtk::accessible::Property::Label("Exit code (0–255)")]);
+    exit_code.update_property(&[gtk::accessible::Property::Label(
+        "Exit codes (0–255), e.g. 1,101,126-127",
+    )]);
     content.append(&ids);
     content.append(&start);
     content.append(&end);
@@ -207,7 +208,7 @@ fn preview_session_export(
                 3 => "Keep the IDs selected when this window opened. Missing IDs stop the export.",
                 4 => "Include all retained failures in this pane, including repeats. Skip interruptions, suspended jobs and unknown results.",
                 5 => "Keep this pane’s bookmarks from when this window opened. Reopen Export to include later changes.",
-                6 => "Include every command that reported this code, even after a successful retry. Skip background output and unknown results.",
+                6 => "Include all attempts matching any listed code or inclusive range. Skip background output and unknown results.",
                 _ => "Choose an export range.",
             });
             status.set_text("");
@@ -345,9 +346,7 @@ fn preview_session_export(
             5 => bookmarks.clone()
                 .map(|ids| ExportSelection::Bookmarked { ids })
                 .ok_or("More than 4096 bookmarks. Choose fewer blocks and reopen Export."),
-            6 => crate::exit_code::parse_exit_code(&exit_code.text())
-                .map(|code| ExportSelection::ExitCode { code })
-                .ok_or("Enter an exit code from 0 to 255 using one to three digits."),
+            6 => ExportSelection::by_exit(&exit_code.text()),
             _ => Err("Choose an export range."),
         };
         let selection = match selection {
@@ -1840,7 +1839,9 @@ mod tests {
             if range == 6 {
                 let code = &entries[3];
                 let prepare = button(&window, "Prepare redacted/original preview");
-                for input in ["", "-1", "256", "001234", "1 ", "1\n0", "130"] {
+                for input in [
+                    "", "-1", "256", "001234", "1 ", "1\n0", "1,2-", "1,256", "1,3-2", "130",
+                ] {
                     code.set_text(input);
                     prepare.emit_clicked();
                     assert!(mode.is_sensitive() && prepare.is_sensitive());

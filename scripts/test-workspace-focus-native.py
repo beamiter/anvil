@@ -281,13 +281,18 @@ def run(binary, root, mode):
                      lambda: subprocess.check_output(['xclip', '-selection', 'clipboard', '-o'],
                                                      timeout=5) == interrupted.encode())
 
+            xdotool('key', '--clearmodifiers', 'ctrl+a')
+            xdotool('type', '--clearmodifiers', '@exit:1,129-131 =review-marker')
+            wait_for('an exit code list and range include both saved outcomes but skip the retry',
+                     lambda: visible_commands() == {recalled, interrupted})
+
             # Race the delayed search update. Neither action may use the old row.
             clipboard('invalid exit marker')
             xdotool('key', '--clearmodifiers', 'ctrl+a')
             xdotool('type', '--clearmodifiers', '--delay', '0', '@exit:1300')
             xdotool('key', '--clearmodifiers', 'ctrl+shift+c', 'Return')
             wait_for('a fourth digit invalidates the exit code and retires the match',
-                     lambda: showing('Enter an exit code from 0 to 255, for example @exit:101')
+                     lambda: showing('Use exit codes from 0 to 255 without spaces, e.g. @exit:1,101,126-127 (max 64 characters)')
                      and not showing(interrupted) and accessible_text(palette_entry()) == '@exit:1300')
             assert subprocess.check_output(['xclip', '-selection', 'clipboard', '-o'],
                                            timeout=5) == b'invalid exit marker'

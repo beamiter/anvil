@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use crate::block_view::{CrossBlockHit, RecordNavigationResult, TermView};
 use crate::dialogs::{close_sheet, forward_opening_key};
+use crate::exit_code::{ExitCodes, EXIT_FILTER_LIMIT};
 
 use super::record_snapshot;
 
@@ -37,7 +38,7 @@ pub(super) struct Memory {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Metadata {
-    // Keep the bounded text, including a fourth character from a clipped
+    // Keep the bounded text, including an overflow character from a clipped
     // paste. Reopening a rejected filter must not silently widen the search.
     exit: String,
     failed_only: bool,
@@ -47,15 +48,13 @@ struct Metadata {
 }
 
 const EXIT_ERROR: &str =
-    "Enter an exit code from 0 to 255 using up to three digits, or clear Exit.";
+    "Use codes from 0 to 255 without spaces (e.g. 1,101,126-127, max 64 characters), or clear Exit.";
 
-fn exit_filter(text: &str) -> Result<Option<i32>, &'static str> {
+fn exit_filter(text: &str) -> Result<Option<ExitCodes>, &'static str> {
     if text.is_empty() {
         return Ok(None);
     }
-    crate::exit_code::parse_exit_code(text)
-        .map(Some)
-        .ok_or(EXIT_ERROR)
+    ExitCodes::parse(text).map(Some).ok_or(EXIT_ERROR)
 }
 
 impl Metadata {
@@ -64,7 +63,7 @@ impl Metadata {
             return Err(error);
         }
         Ok(crate::block_view::BlockFilters {
-            exit_code: exit_filter(&self.exit)?,
+            exit_codes: exit_filter(&self.exit)?,
             failed_only: self.failed_only,
             slow_only: self.slow_only,
             bookmarked_only: self.bookmarked_only,
@@ -914,23 +913,20 @@ pub(super) fn toggle(
     let filter_entry = search_entry();
     let exit_label = gtk::Label::new(Some("Exit"));
     let exit_entry = gtk::Entry::builder()
-        .width_chars(4)
-        .max_width_chars(4)
-        // The fourth character lets us detect overlong pastes, even if
-        // their first three digits would be a valid exit code.
-        .max_length(4)
+        .width_chars(9)
+        .max_width_chars(12)
+        .max_length((EXIT_FILTER_LIMIT + 1) as i32)
         .truncate_multiline(false)
         .placeholder_text("Any")
-        .input_purpose(gtk::InputPurpose::Digits)
         .tooltip_text(
-            "Exact command exit code (0–255). Leave blank for any. Enter returns to search.",
+            "Exit codes (0–255), e.g. 1,101,126-127. Leave blank for any. Enter returns to search.",
         )
         .build();
     exit_label.set_mnemonic_widget(Some(&exit_entry));
     exit_entry.update_property(&[
         gtk::accessible::Property::Label("Exit code"),
         gtk::accessible::Property::Description(
-            "Exact command status from 0 to 255. Leave blank for any.",
+            "One or more codes from 0 to 255, e.g. 1,101,126-127. Leave blank for any.",
         ),
     ]);
     exit_entry.set_text(&remembered.metadata.exit);
@@ -2447,11 +2443,13 @@ mod tests {
 
         // An overlong paste beginning with valid zeroes cannot expose
         // the matching command, even through a manual refresh.
-        clipboard.set_text("000012345");
+        let overlong = format!("{}012,3", "0,".repeat(31));
+        clipboard.set_text(&overlong);
         exit.select_region(0, -1);
         editor.emit_paste_clipboard();
         wait("invalid pasted exit", || {
-            exit.text() == "0000" && has_status(super::EXIT_ERROR)
+            exit.text_length() as usize == super::EXIT_FILTER_LIMIT + 1
+                && has_status(super::EXIT_ERROR)
         });
         assert!(selected_result(dialog.upcast_ref()).is_none());
         assert!(!copy.is_sensitive());
@@ -2461,19 +2459,19 @@ mod tests {
         });
         assert!(!copy.is_sensitive());
         copy.emit_clicked();
-        assert_eq!(copied(), "000012345");
+        assert_eq!(copied(), overlong);
         send("ctrl+shift+u");
         wait("reset clears query and Exit", || {
             exit.text().is_empty() && query.text().is_empty()
         });
         query.set_text("echo");
         assert!(exit.grab_focus());
-        exit.set_text("0");
+        exit.set_text("0,126-127");
         send("Return");
         wait("Exit returns to query without a jump", || {
             query.is_focus() && copy.is_sensitive()
         });
-        assert_eq!(exit.text(), "0");
+        assert_eq!(exit.text(), "0,126-127");
         assert!(crate::block_view::organism_settings_test_pty_bytes(&view).is_empty());
         drop(editor);
         drop(exit);
@@ -2489,9 +2487,9 @@ mod tests {
                 && Rc::strong_count(&view) == baseline
         });
         assert_eq!(memory.borrow().query, "echo");
-        assert_eq!(memory.borrow().metadata.exit, "0");
+        assert_eq!(memory.borrow().metadata.exit, "0,126-127");
         copy.emit_clicked();
-        assert_eq!(copied(), "000012345");
+        assert_eq!(copied(), overlong);
         drop(copy);
         let early = open().downgrade();
         assert!(std::process::Command::new("xdotool")
@@ -2507,7 +2505,7 @@ mod tests {
         });
         assert_eq!(memory.borrow().query, "echo");
         let dialog = open();
-        assert_eq!(exit_field(&dialog).text(), "0");
+        assert_eq!(exit_field(&dialog).text(), "0,126-127");
         let second = dialog.downgrade();
         // Host destruction can skip the closed signal. Retire the poll and
         // the debounced initial scan even if the new sheet never draws.
@@ -2983,20 +2981,26 @@ mod tests {
     #[test]
     fn exact_exit_composes_without_turning_invalid_input_into_a_broader_search() {
         let mut metadata = super::Metadata::default();
-        assert_eq!(metadata.filters("").unwrap().exit_code, None);
+        assert_eq!(metadata.filters("").unwrap().exit_codes, None);
         for text in ["000", "1", "130", "255"] {
             metadata.exit = text.to_owned();
             assert_eq!(
-                metadata.filters("echo").unwrap().exit_code,
-                text.parse().ok()
+                metadata
+                    .filters("echo")
+                    .unwrap()
+                    .exit_codes
+                    .unwrap()
+                    .iter()
+                    .collect::<Vec<_>>(),
+                [text.parse::<i32>().unwrap()]
             );
         }
         metadata.failed_only = true;
         metadata.bookmarked_only = true;
         let filters = metadata.filters("").unwrap();
-        assert_eq!(filters.exit_code, Some(255));
+        assert_eq!(filters.exit_codes, super::ExitCodes::parse("255"));
         assert!(filters.failed_only && filters.bookmarked_only);
-        for text in [" ", "+1", "0 ", "０", "256", "0000", "1\n2"] {
+        for text in [" ", "+1", "0 ", "０", "256", "0000", "1\n2", "1,3-2", "0,"] {
             metadata.exit = text.to_owned();
             assert_eq!(metadata.filters("").err(), Some(super::EXIT_ERROR));
             assert_eq!(metadata.filters("echo").err(), Some(super::EXIT_ERROR));
