@@ -154,16 +154,41 @@ def run(binary, root, mode):
         alternate_path.write_text(json.dumps({'command': alternate, 'exit_code': 2}) + '\n')
         alternate_path.chmod(0o600)
 
+        def clipboard(text):
+            subprocess.run(['xclip', '-selection', 'clipboard', '-i'], input=text.encode(),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=5)
+
         def check_history_reload(expected, forbidden, updated_config):
             xdotool('key', '--clearmodifiers', 'F9')
             wait_for('palette opened before history reload', palette_entry)
             xdotool('type', '--clearmodifiers', '@!')
             wait_for('current history state ' + expected, lambda: showing(expected))
             assert not any(showing(value) for value in forbidden)
+            if expected == recalled:
+                xdotool('key', '--clearmodifiers', 'ctrl+shift+c')
+                wait_for('palette copies the full failed command to the system clipboard',
+                         lambda: subprocess.run(['xclip', '-selection', 'clipboard', '-o'],
+                                                capture_output=True, timeout=5).stdout == recalled.encode())
+                assert accessible_text(palette_entry()) == '@!'
+                assert not (root / 'first.input').exists()
+
+                # A held shortcut that opens History must never copy the
+                # first result on auto-repeat, even across a live rebind.
+                config.write_text(original_config + 'copy = false\nopen_history_palette = "Ctrl+Shift+C"\n')
+                wait_for('history copy button drops the reassigned shortcut',
+                         lambda: showing('Copy command', Atspi.Role.PUSH_BUTTON))
+                clipboard('preserve clipboard')
+                xdotool('key', '--clearmodifiers', 'ctrl+shift+c')
+                assert accessible_text(palette_entry()) == '@!'
+                assert subprocess.check_output(['xclip', '-selection', 'clipboard', '-o'],
+                                               timeout=5) == b'preserve clipboard'
             config.write_text(updated_config)
             wait_for('history reload retires the previous dialog',
                      lambda: not palette_entry() and screen('first', Atspi.StateType.FOCUSED))
             assert not (root / 'first.input').exists()
+            if expected == recalled:
+                assert recalled not in accessible_text(screen('first', Atspi.StateType.FOCUSED))
+                print('Anvil copied the history command without closing the palette or typing into the PTY.')
 
         check_history_reload(recalled, [alternate, successful, interrupted],
                              original_config.replace('command_history_enabled = true', 'command_history_enabled = false'))
@@ -405,10 +430,6 @@ def run(binary, root, mode):
                  lambda: recalled_receipt.is_file() and recalled_receipt.read_text() == recalled + ' for review')
         assert Path(f'/proc/{first}/fd/0').readlink() == tty
         print('Anvil History filtered saved failures and recalled the command into the original PTY for review.')
-
-        def clipboard(text):
-            subprocess.run(['xclip', '-selection', 'clipboard', '-i'], input=text.encode(),
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=5)
 
         xdotool('key', '--clearmodifiers', 'F8')
         wait_for('Agent Tasks takes ownership again', lambda: not screen('first'))

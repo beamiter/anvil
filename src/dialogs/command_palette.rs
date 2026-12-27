@@ -16,6 +16,33 @@ use crate::keybindings::{Action, KeybindingMap};
 use crate::palette::{self as palette_data, Accept, Entry, PaletteMode, Query};
 use crate::workflows::Workflow;
 
+fn history_copy_shortcut(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
+    use gtk::gdk::{Key, ModifierType};
+    matches!(key, Key::c | Key::C)
+        && state & gtk::accelerator_get_default_mod_mask()
+            == ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK
+}
+
+fn history_copy_enabled(bindings: &KeybindingMap) -> bool {
+    use gtk::gdk::{Key, ModifierType};
+    // A remapped shortcut may have opened the palette. Its auto-repeat
+    // must never place the newly selected history item on the clipboard.
+    let chord = crate::keybindings::chord_from_gdk(
+        Key::C,
+        ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK,
+    );
+    chord.and_then(|chord| bindings.lookup(&chord)) == Some(Action::Copy)
+}
+
+fn reset_copy_hint(button: &gtk::Button, bindings: &KeybindingMap) {
+    button.remove_css_class("dialog-copied-feedback");
+    button.set_label(if history_copy_enabled(bindings) {
+        "Ctrl+Shift+C  Copy"
+    } else {
+        "Copy command"
+    });
+}
+
 // During its first two ticks AdwDialog can own keyboard focus before
 // the sheet's children are mapped. GTK visits mapped capture controllers
 // but skips the unmapped target. Forward the original event to the focused
@@ -171,8 +198,8 @@ impl FactoryComponent for PaletteRow {
     fn init_model(entry: Self::Init, _index: &DynamicIndex, _sender: FactorySender<Self>) -> Self {
         let row_class = match &entry.entry.accept {
             Accept::Action(_) => "palette-row-action",
-            Accept::TypeCommand(_) => "palette-row-history",
-            Accept::AskAi(_) => "palette-row-ai",
+            Accept::TypeCommand(command) if !command.is_empty() => "palette-row-history",
+            Accept::TypeCommand(_) | Accept::AskAi(_) => "palette-row-ai",
             Accept::RunWorkflow(_) => "palette-row-workflow",
         };
         Self {
@@ -208,6 +235,7 @@ pub(crate) enum PaletteMsg {
     /// when this dialog is still presented; a closed palette will consume the
     /// same cache the next time it opens.
     WorkflowsChanged,
+    KeybindingsChanged,
     /// The configured history source changed or was disabled.
     HistoryPathChanged,
     /// A bounded command-history snapshot produced for one particular dialog
@@ -220,6 +248,12 @@ pub(crate) enum PaletteMsg {
     Activate(u64, Accept),
     Move(u64, i32),
     AcceptSelected(u64),
+    CopySelected {
+        generation: u64,
+        revision: u64,
+        shortcut: bool,
+    },
+    SheetReady(u64),
     Close(u64),
     Closed(u64),
 }
@@ -340,6 +374,26 @@ impl HistoryLoadState {
     }
 }
 
+// libadwaita 1.5 schedules a sheet open on the second tick of *every*
+// map, even when reusing an already visible child. An earlier force_close
+// can emit closed and then leave an orphaned sheet covering the terminal.
+#[derive(Default)]
+enum Sheet {
+    #[default]
+    Ready,
+    Mapping,
+    Closing(Option<PaletteOutput>),
+}
+
+impl Sheet {
+    fn cancel_action(sheet: &Cell<Self>) {
+        sheet.set(match sheet.take() {
+            Self::Closing(_) => Self::Closing(None),
+            other => other,
+        });
+    }
+}
+
 pub(crate) struct PaletteModel {
     safe_mode: bool,
     parent: gtk::Window,
@@ -348,9 +402,12 @@ pub(crate) struct PaletteModel {
     mode: PaletteMode,
     history_snapshot: Vec<palette_data::HistoryItem>,
     opening: PaletteOpeningGeneration,
+    sheet: Rc<Cell<Sheet>>,
     filter_input: crate::find_input::FindInput,
     workflow_target: Option<u64>,
     history_load: HistoryLoadState,
+    // A queued copy must still refer to the same selection and filter.
+    copy_revision: Rc<Cell<u64>>,
     query: String,
     rows: FactoryVecDeque<PaletteRow>,
 }
@@ -368,7 +425,11 @@ impl Component for PaletteModel {
             set_title: "Palette",
             set_content_width: 560,
             set_content_height: 520,
-            connect_closed[sender, generation = model.opening.active.clone()] => move |_| {
+            connect_closed[sender, generation = model.opening.active.clone(), sheet = model.sheet.clone(), revision = model.copy_revision.clone()] => move |_| {
+                // Native close can leave the sheet mapped and focused while
+                // a queued copy is already ahead of the Closed message.
+                revision.set(revision.get().wrapping_add(1));
+                sheet.set(Sheet::Ready);
                 if let Some(generation) = generation.get() {
                     sender.input(PaletteMsg::Closed(generation));
                 }
@@ -449,9 +510,25 @@ impl Component for PaletteModel {
                             add_css_class: "dialog-count",
                         },
 
+                        #[name(prefix_hint)]
                         gtk::Label {
                             set_label: "> cmd  @ hist  : flow  ? AI",
                             set_xalign: 1.0,
+                        },
+
+                        #[name(copy_command)]
+                        gtk::Button {
+                            set_visible: false,
+                            set_focus_on_click: false,
+                            set_focusable: false,
+                            set_tooltip_text: Some("Copy the full command without inserting it"),
+                            connect_clicked[sender, generation = model.opening.active.clone(), revision = model.copy_revision.clone()] => move |_| {
+                                if let Some(generation) = generation.get() {
+                                    sender.input(PaletteMsg::CopySelected {
+                                        generation, revision: revision.get(), shortcut: false,
+                                    });
+                                }
+                            },
                         },
                     },
                 },
@@ -460,8 +537,11 @@ impl Component for PaletteModel {
             add_controller = gtk::EventControllerKey {
                 set_name: Some("anvil-palette-keyboard"),
                 set_propagation_phase: gtk::PropagationPhase::Capture,
-                connect_key_pressed[sender, generation = model.opening.active.clone(), keybindings = model.keybindings.clone(), filter_input = model.filter_input.clone()] => move |controller, key, _, state| {
+                connect_key_pressed[sender, generation = model.opening.active.clone(), keybindings = model.keybindings.clone(), filter_input = model.filter_input.clone(), revision = model.copy_revision.clone(), sheet = model.sheet.clone()] => move |controller, key, _, state| {
                     let Some(generation) = generation.get() else {
+                        if key == gtk::gdk::Key::Escape {
+                            Sheet::cancel_action(&sheet);
+                        }
                         return gtk::glib::Propagation::Proceed;
                     };
                     // Return, Escape and navigation belong to the input method
@@ -483,6 +563,9 @@ impl Component for PaletteModel {
                     let message = match key {
                         Key::Escape => Some(PaletteMsg::Close(generation)),
                         _ if close_shortcut => Some(PaletteMsg::Close(generation)),
+                        _ if history_copy_shortcut(key, state) && history_copy_enabled(&keybindings.borrow()) => Some(PaletteMsg::CopySelected {
+                            generation, revision: revision.get(), shortcut: true,
+                        }),
                         Key::Return | Key::KP_Enter => Some(PaletteMsg::AcceptSelected(generation)),
                         Key::Down | Key::KP_Down => Some(PaletteMsg::Move(generation, 1)),
                         Key::Up | Key::KP_Up => Some(PaletteMsg::Move(generation, -1)),
@@ -531,9 +614,11 @@ impl Component for PaletteModel {
             mode: PaletteMode::All,
             history_snapshot: Vec::new(),
             opening: PaletteOpeningGeneration::default(),
+            sheet: Rc::default(),
             filter_input: crate::find_input::FindInput::default(),
             workflow_target: None,
             history_load: HistoryLoadState::default(),
+            copy_revision: Rc::default(),
             query: String::new(),
             rows,
         };
@@ -541,6 +626,31 @@ impl Component for PaletteModel {
         crate::enter_ownership::install_widget(&root);
         let widgets = view_output!();
         model.filter_input.bind(&widgets.filter_entry);
+        let revision = model.copy_revision.clone();
+        let copy = widgets.copy_command.clone();
+        let bindings = model.keybindings.clone();
+        let sheet = model.sheet.clone();
+        let invalidate = move || {
+            Sheet::cancel_action(&sheet);
+            revision.set(revision.get().wrapping_add(1));
+            if copy.has_css_class("dialog-copied-feedback") {
+                reset_copy_hint(&copy, &bindings.borrow());
+            }
+        };
+        widgets.filter_entry.connect_changed({
+            let invalidate = invalidate.clone();
+            move |_| invalidate()
+        });
+        widgets.list_box.connect_row_selected({
+            let copy = widgets.copy_command.clone();
+            let prefixes = widgets.prefix_hint.clone();
+            move |_, row| {
+                invalidate();
+                let history = row.is_some_and(|row| row.has_css_class("palette-row-history"));
+                copy.set_visible(history);
+                prefixes.set_visible(!history);
+            }
+        });
         ComponentParts { model, widgets }
     }
 
@@ -555,6 +665,7 @@ impl Component for PaletteModel {
             PaletteMsg::Search(generation)
             | PaletteMsg::Activate(generation, _)
             | PaletteMsg::Move(generation, _)
+            | PaletteMsg::CopySelected { generation, .. }
             | PaletteMsg::AcceptSelected(generation)
             | PaletteMsg::Close(generation)
             | PaletteMsg::Closed(generation) => Some(*generation),
@@ -575,10 +686,11 @@ impl Component for PaletteModel {
                 // the user reopens during that interval, before more keys arrive.
                 if self.opening.active().is_some() {
                     self.close_opening(widgets);
-                    root.force_close();
+                    self.close_sheet(root, &sender, None);
                     return;
                 }
                 let generation = self.opening.open();
+                reset_copy_hint(&widgets.copy_command, &self.keybindings.borrow());
                 self.workflow_target = workflow_target;
                 self.mode = mode;
                 // History is pane/path specific. Do not briefly expose a stale
@@ -598,6 +710,20 @@ impl Component for PaletteModel {
                 self.select_first(widgets);
                 let already_mapped = root.is_mapped();
                 root.present(Some(&self.parent));
+                if !already_mapped || !matches!(self.sheet.take(), Sheet::Ready) {
+                    // Register after present, so the native opening tick runs
+                    // first. Reopening supersedes any previous delayed action.
+                    self.sheet.set(Sheet::Mapping);
+                    let sender = sender.clone();
+                    let first = Cell::new(true);
+                    root.add_tick_callback(move |_, _| {
+                        if first.replace(false) {
+                            return gtk::glib::ControlFlow::Continue;
+                        }
+                        sender.input(PaletteMsg::SheetReady(generation));
+                        gtk::glib::ControlFlow::Break
+                    });
+                }
                 // During an interrupted close the sheet is already mapped.
                 // Leave focus inside GtkText in that case. Calling set_focus
                 // would immediately move it to the non-editing wrapper.
@@ -621,7 +747,21 @@ impl Component for PaletteModel {
                     self.spawn_admitted_history_load(request, &sender, widgets);
                 }
             }
+            PaletteMsg::SheetReady(generation) => {
+                // Logical close invalidates the active generation immediately.
+                // Only complete a native close for that same, unreopened sheet.
+                if self.opening.sequence == generation {
+                    if let Sheet::Closing(output) = self.sheet.take() {
+                        self.close_sheet(root, &sender, output);
+                    }
+                }
+            }
             PaletteMsg::Search(_) => self.refresh_filter(widgets),
+            PaletteMsg::KeybindingsChanged => {
+                self.copy_revision
+                    .set(self.copy_revision.get().wrapping_add(1));
+                reset_copy_hint(&widgets.copy_command, &self.keybindings.borrow());
+            }
             PaletteMsg::HistoryPathChanged => {
                 // Invalidate signals and queued loads before touching GTK.
                 // A running read still owns its slot until completion, but
@@ -632,10 +772,13 @@ impl Component for PaletteModel {
                 self.query.clear();
                 widgets.filter_entry.set_text("");
                 if was_open {
-                    root.force_close();
+                    self.close_sheet(root, &sender, None);
+                } else {
+                    Sheet::cancel_action(&self.sheet);
                 }
             }
             PaletteMsg::WorkflowsChanged => {
+                Sheet::cancel_action(&self.sheet);
                 if root.parent().is_some() && query_uses_workflows(&self.query, self.mode) {
                     self.rebuild_preserving_selection(widgets);
                 }
@@ -712,6 +855,22 @@ impl Component for PaletteModel {
                     scroll_row_into_view(&widgets.list_scroll, &widgets.list_box, &row);
                 }
             }
+            PaletteMsg::CopySelected {
+                revision, shortcut, ..
+            } => {
+                if revision == self.copy_revision.get()
+                    && (!shortcut || history_copy_enabled(&self.keybindings.borrow()))
+                    && !self.filter_input.resume_preedit()
+                {
+                    // A delayed edit may select a different first match. Show
+                    // it first and let the user explicitly copy that result.
+                    if self.query == widgets.filter_entry.text().as_str() {
+                        self.copy_history_command(widgets, root);
+                    } else {
+                        self.refresh_filter(widgets);
+                    }
+                }
+            }
             PaletteMsg::AcceptSelected(_) => {
                 // Return can also come from a row that took focus while the
                 // editor still owns an unfinished candidate.
@@ -727,7 +886,7 @@ impl Component for PaletteModel {
             }
             PaletteMsg::Close(_) => {
                 self.close_opening(widgets);
-                root.force_close();
+                self.close_sheet(root, &sender, None);
             }
             PaletteMsg::Closed(_) => {
                 self.close_opening(widgets);
@@ -746,6 +905,52 @@ fn preserved_selection_index<'a>(
 }
 
 impl PaletteModel {
+    fn copy_history_command(&self, widgets: &PaletteModelWidgets, root: &adw::Dialog) {
+        let button = &widgets.copy_command;
+        if !root.is_mapped()
+            || !button.is_mapped()
+            || widgets.history_status.is_visible()
+            || !gtk::prelude::RootExt::focus(&self.parent)
+                .is_some_and(|focus| focus.is_ancestor(root))
+        {
+            return;
+        }
+        let Some(selected) = widgets
+            .list_box
+            .selected_row()
+            .filter(|row| row.is_mapped())
+        else {
+            return;
+        };
+        let Some(row) = self.rows.get(selected.index() as usize) else {
+            return;
+        };
+        let Some(command) =
+            palette_data::HistoryItem::command_for_copy(&self.history_snapshot, &row.accept)
+        else {
+            return;
+        };
+        button.clipboard().set_text(command);
+        button.announce(
+            "Command copied",
+            gtk::AccessibleAnnouncementPriority::Medium,
+        );
+        if !button.has_css_class("dialog-copied-feedback") {
+            let normal = button.label().unwrap_or_default();
+            button.set_label("Copied");
+            button.add_css_class("dialog-copied-feedback");
+            let button = button.downgrade();
+            let revision = self.copy_revision.clone();
+            let copied = revision.get();
+            gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(1500), move || {
+                if let Some(button) = button.upgrade().filter(|_| revision.get() == copied) {
+                    button.set_label(&normal);
+                    button.remove_css_class("dialog-copied-feedback");
+                }
+            });
+        }
+    }
+
     fn spawn_admitted_history_load(
         &mut self,
         request: HistoryLoadRequest,
@@ -877,6 +1082,22 @@ impl PaletteModel {
         widgets.history_status.set_visible(false);
     }
 
+    fn close_sheet(
+        &self,
+        root: &adw::Dialog,
+        sender: &ComponentSender<Self>,
+        output: Option<PaletteOutput>,
+    ) {
+        if !matches!(self.sheet.take(), Sheet::Ready) {
+            self.sheet.set(Sheet::Closing(output));
+            return;
+        }
+        root.force_close();
+        if let Some(output) = output {
+            let _ = sender.output(output);
+        }
+    }
+
     fn accept(
         &mut self,
         accept: Accept,
@@ -921,8 +1142,7 @@ impl PaletteModel {
             crate::enter_ownership::claim_held();
         }
         self.close_opening(widgets);
-        root.force_close();
-        let _ = sender.output(output);
+        self.close_sheet(root, sender, Some(output));
     }
 }
 
@@ -1193,9 +1413,11 @@ mod tests {
     #[ignore = "requires a private GTK display"]
     fn composition_and_pending_filters_cannot_activate_stale_results() {
         use super::*;
+        use gtk::gdk::{Key, ModifierType as Mods};
         use std::time::{Duration, Instant};
 
-        let wait = |ready: &dyn Fn() -> bool| {
+        #[track_caller]
+        fn wait(ready: &dyn Fn() -> bool) {
             let stop = Instant::now() + Duration::from_secs(5);
             while !ready() {
                 assert!(Instant::now() < stop, "palette did not settle");
@@ -1203,7 +1425,7 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(2));
                 }
             }
-        };
+        }
         adw::init().unwrap();
         let parent = adw::Window::builder()
             .default_width(800)
@@ -1211,11 +1433,12 @@ mod tests {
             .build();
         parent.present();
         let outputs = Rc::new(RefCell::new(Vec::new()));
+        let bindings = Rc::new(RefCell::new(KeybindingMap::from_defaults()));
         let palette = PaletteModel::builder()
             .launch(PaletteInit {
                 safe_mode: false,
                 parent: parent.clone().upcast(),
-                keybindings: Rc::new(RefCell::new(KeybindingMap::from_defaults())),
+                keybindings: bindings.clone(),
                 workflows: Rc::new(RefCell::new(Vec::new())),
             })
             .connect_receiver({
@@ -1230,6 +1453,7 @@ mod tests {
         });
         let filter = palette.widgets().filter_entry.clone();
         let list = palette.widgets().list_box.clone();
+        let copy = palette.widgets().copy_command.clone();
         let text = filter.delegate().and_downcast::<gtk::Text>().unwrap();
         wait(&|| text.is_mapped() && text.is_focus() && list.selected_row().is_some());
         let controllers = palette.widget().observe_controllers();
@@ -1241,6 +1465,19 @@ mod tests {
                     .filter(|c| c.name().as_deref() == Some("anvil-palette-keyboard"))
             })
             .unwrap();
+        let press = |key: Key, mods: Mods| {
+            controller.emit_by_name::<bool>("key-pressed", &[&key, &0u32, &mods])
+        };
+        let clipboard = || {
+            gtk::glib::MainContext::default()
+                .block_on(parent.clipboard().read_text_future())
+                .unwrap()
+                .unwrap()
+        };
+        let copy_mods = Mods::CONTROL_MASK | Mods::SHIFT_MASK;
+        parent.clipboard().set_text("untouched");
+        assert!(!copy.is_visible());
+        assert!(press(Key::C, copy_mods));
         text.emit_by_name::<()>("preedit-changed", &[&"zhong"]);
         for key in [
             gtk::gdk::Key::Return,
@@ -1288,15 +1525,21 @@ mod tests {
             outputs.borrow().as_slice(),
             [PaletteOutput::QuickSelect(Some(42))]
         ));
+        assert_eq!(clipboard(), "untouched");
 
         // Reopen on another pane. An empty literal query must not recall
         // anything. Enter after a new query can only insert the matching text.
         wait(&|| palette.widget().parent().is_none());
+        let long = format!("printf '<&>' {} --完整", "界".repeat(4096));
         palette.emit(PaletteMsg::Toggle {
             workflow_target: Some(43),
             mode: PaletteMode::History,
             history_path: None,
-            live_history: vec!["git  status".into(), "git status --short".into()],
+            live_history: vec![
+                "git  status".into(),
+                "git status --short".into(),
+                long.clone(),
+            ],
         });
         wait(&|| text.is_mapped() && text.is_focus());
         filter.set_text("@!");
@@ -1317,6 +1560,43 @@ mod tests {
         });
         filter.set_text("@=git status");
         wait(&|| list.selected_row().is_some() && list.row_at_index(1).is_none());
+        assert!(copy.is_visible());
+        // A copy in the delay between editing and search-changed can use
+        // neither the old selection nor the unseen replacement.
+        filter.set_text("@=--完整");
+        assert!(press(Key::C, copy_mods));
+        wait(&|| {
+            list.selected_row()
+                .and_downcast::<adw::ActionRow>()
+                .is_some_and(|row| row.title().contains(" … ") && row.title().ends_with("--完整"))
+        });
+        assert_eq!(clipboard(), "untouched");
+        text.emit_by_name::<()>("preedit-changed", &[&"zhong"]);
+        assert!(!press(Key::C, copy_mods));
+        assert!(list.selected_row().unwrap().grab_focus());
+        copy.emit_clicked();
+        wait(&|| text.is_focus());
+        assert_eq!(clipboard(), "untouched");
+        text.emit_by_name::<()>("preedit-changed", &[&""]);
+        filter.select_region(4, 6);
+        assert!(!press(Key::c, Mods::CONTROL_MASK));
+        text.emit_copy_clipboard();
+        assert_eq!(clipboard(), "完整");
+        assert!(!press(Key::C, copy_mods | Mods::ALT_MASK));
+        assert!(press(Key::C, copy_mods | Mods::LOCK_MASK));
+        wait(&|| copy.label().as_deref() == Some("Copied"));
+        assert_eq!(clipboard(), long);
+        assert!(text.is_focus());
+        assert_eq!(filter.selection_bounds(), Some((4, 6)));
+        assert_eq!(filter.text(), "@=--完整");
+        assert_eq!(outputs.borrow().len(), 1);
+        filter.set_text("@=git status");
+        wait(&|| {
+            list.selected_row()
+                .and_downcast::<adw::ActionRow>()
+                .is_some_and(|row| row.title() == "git status --short")
+        });
+        assert!(copy.label().unwrap().contains("Ctrl+Shift+C"));
         assert!(controller.emit_by_name::<bool>(
             "key-pressed",
             &[
@@ -1368,15 +1648,59 @@ mod tests {
                     && list.row_at_index(1).is_none()
             });
         };
+        // Close from the native header after opening ticks complete, but
+        // before a queued copy can run. Focus can linger in the old sheet.
+        open_failures(43);
+        wait(&|| {
+            let model = palette.model();
+            let state = model.sheet.take();
+            let ready = matches!(state, Sheet::Ready);
+            model.sheet.set(state);
+            ready
+        });
+        assert!(press(Key::C, copy_mods));
+        palette.widget().force_close();
+        wait(&|| palette.widget().parent().is_none());
+        assert_eq!(clipboard(), long);
         open_failures(44);
         let stale = list.selected_row().unwrap();
         palette.emit(PaletteMsg::HistoryPathChanged);
+        assert!(press(Key::c, copy_mods));
         wait(&|| palette.widget().parent().is_none());
         assert!(filter.text().is_empty() && list.row_at_index(0).is_none());
+        assert_eq!(clipboard(), long);
+        assert!(!press(Key::C, copy_mods));
         palette.emit(PaletteMsg::HistoryPathChanged);
         open_failures(45);
         std::fs::remove_file(path).unwrap();
         stale.emit_by_name::<()>("activated", &[]);
+        // A repeated palette-opening key must not copy anything. A hot
+        // remap must also invalidate a keyboard copy still in the queue.
+        assert!(press(Key::C, copy_mods));
+        for action in [
+            "open_history_palette",
+            "open_palette",
+            "open_workflows",
+            "toggle_command_palette",
+        ] {
+            let table = format!("copy = false\n{action} = \"Ctrl+Shift+C\"")
+                .parse::<toml::Table>()
+                .unwrap();
+            *bindings.borrow_mut() = KeybindingMap::from_user_overrides(&table).unwrap();
+            assert!(!history_copy_enabled(&bindings.borrow()));
+        }
+        *bindings.borrow_mut() =
+            KeybindingMap::from_user_overrides(&"copy = false".parse::<toml::Table>().unwrap())
+                .unwrap();
+        palette.emit(PaletteMsg::KeybindingsChanged);
+        wait(&|| copy.label().as_deref() == Some("Copy command"));
+        assert!(!press(Key::C, copy_mods));
+        assert_eq!(clipboard(), long);
+        copy.emit_clicked();
+        wait(&|| copy.label().as_deref() == Some("Copied"));
+        assert_eq!(clipboard(), "cargo test --release");
+        assert!(text.is_focus());
+        assert_eq!(outputs.borrow().len(), 2);
         assert!(controller.emit_by_name::<bool>(
             "key-pressed",
             &[
@@ -1390,6 +1714,33 @@ mod tests {
             outputs.borrow().as_slice(),
             [_, _, PaletteOutput::TypeCommand(command, Some(45))] if command == "cargo test --release"
         ));
+        wait(&|| palette.widget().parent().is_none());
+
+        // Race the initial native sheet ticks on a reused dialog. A source
+        // revocation before the native close must discard any pending action.
+        for revoke in [true, false] {
+            palette.emit(PaletteMsg::Toggle {
+                workflow_target: Some(46),
+                mode: PaletteMode::Commands,
+                history_path: None,
+                live_history: Vec::new(),
+            });
+            wait(&|| palette.model().opening.active().is_some());
+            filter.set_text("快速提取");
+            assert!(press(Key::Return, Mods::empty()));
+            if revoke {
+                palette.emit(PaletteMsg::HistoryPathChanged);
+            }
+            wait(&|| palette.widget().parent().is_none());
+            if revoke {
+                assert_eq!(outputs.borrow().len(), 3);
+            } else {
+                assert!(matches!(
+                    outputs.borrow().as_slice(),
+                    [_, _, _, PaletteOutput::QuickSelect(Some(46))]
+                ));
+            }
+        }
         parent.close();
     }
 

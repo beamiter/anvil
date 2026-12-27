@@ -162,6 +162,8 @@ impl AppModel {
         }
 
         *self.kbmap.borrow_mut() = new_kb;
+        self.command_palette
+            .emit(dialogs::command_palette::PaletteMsg::KeybindingsChanged);
         self.shell
             .set_command_palette_shortcut(&self.kbmap.borrow());
         self.themes = Rc::new(themes);

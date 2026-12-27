@@ -272,6 +272,18 @@ pub(crate) struct HistoryItem {
 }
 
 impl HistoryItem {
+    /// Only an insertion backed by this opening's actual snapshot is a
+    /// copy target. An empty AI prompt also uses TypeCommand as a no-op.
+    pub(crate) fn command_for_copy<'a>(snapshot: &[Self], accept: &'a Accept) -> Option<&'a str> {
+        let Accept::TypeCommand(command) = accept else {
+            return None;
+        };
+        snapshot
+            .iter()
+            .any(|item| Arc::ptr_eq(&item.command, command))
+            .then_some(command)
+    }
+
     fn new(command: &str) -> Option<Self> {
         Some(Self {
             command: crate::review_input::validate(command).ok()?.into(),
@@ -1612,6 +1624,20 @@ mod tests {
         };
         assert_eq!(value.as_ref(), command);
         assert!(Arc::ptr_eq(value, &history[0].command));
+        assert_eq!(
+            HistoryItem::command_for_copy(&history, &hits[0].accept),
+            Some(command.as_str())
+        );
+        let reopened = history_snapshot(None, &[command]);
+        assert!(HistoryItem::command_for_copy(&reopened, &hits[0].accept).is_none());
+        for other in [
+            Accept::TypeCommand("".into()),
+            Accept::Action(Action::Copy),
+            Accept::AskAi("suggest commands".into()),
+            Accept::RunWorkflow("deploy".into()),
+        ] {
+            assert!(HistoryItem::command_for_copy(&history, &other).is_none());
+        }
     }
 
     #[test]
