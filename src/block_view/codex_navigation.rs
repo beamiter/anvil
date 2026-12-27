@@ -1,6 +1,6 @@
 //! The search bar, history loader and question controls share a single
 //! scroll destination. User scrolling always wins over a queued jump.
-use super::{gtk, Destination, Hit, MessageFind, RenderedEntry};
+use super::{gtk, Destination, Hit, Hits, MessageFind, RenderedEntry};
 use gtk::prelude::*;
 use gtk::{glib, pango};
 use std::cell::Cell;
@@ -33,6 +33,7 @@ pub(super) struct Navigation {
     following: Cell<bool>,
     pub(super) reading_search: Cell<bool>,
     applying: Cell<bool>,
+    locating: Cell<bool>,
     generation: Cell<u64>,
 }
 
@@ -86,6 +87,7 @@ impl Navigation {
             following: Cell::new(true),
             reading_search: Cell::new(false),
             applying: Cell::new(false),
+            locating: Cell::new(false),
             generation: Cell::new(0),
         }
     }
@@ -109,6 +111,7 @@ impl Navigation {
     }
 
     fn invalidate(&self) -> u64 {
+        self.locating.set(false);
         let generation = self.generation.get().wrapping_add(1);
         self.generation.set(generation);
         generation
@@ -202,6 +205,7 @@ impl MessageFind {
         });
         let weak = Rc::downgrade(self);
         let last_page = Cell::new(adjustment.page_size());
+        let last_width = Cell::new(self.scroll.width());
         adjustment.connect_changed(move |adj| {
             let Some(find) = weak.upgrade() else { return };
             // GtkViewport emits changed during allocation. Mutating the
@@ -210,23 +214,22 @@ impl MessageFind {
             // when the new geometry actually leaves a gap below the reader.
             let nav = &find.navigation;
             let shrank = last_page.replace(adj.page_size()) > adj.page_size();
+            let width = find.scroll.width();
+            let reflowed = last_width.replace(width) != width;
             if nav.following.get()
                 && !nav.applying.get()
                 && find.query.borrow().is_none()
                 && adj.value() + adj.page_size() < adj.upper()
             {
                 find.queue_scroll(Destination::Bottom);
-            } else if shrank && !nav.applying.get() && !nav.reading_search.get() {
-                // An approval card can shrink the viewport past the current
-                // hit. Keep it visible unless the reader has scrolled away.
-                if let (Some((id, _)), Some(query)) =
-                    (find.active.borrow().as_ref(), find.query.borrow().as_ref())
-                {
-                    find.queue_scroll(Destination::Match {
-                        id: *id,
-                        query: query.clone(),
-                    });
-                }
+            } else if (shrank || reflowed)
+                && !nav.applying.get()
+                && !nav.reading_search.get()
+                && find.active.borrow().is_some()
+            {
+                // Both an approval card and a width change can move a
+                // wrapped hit out of view. Respect a reader's manual scroll.
+                find.queue_scroll(Destination::ActiveMatch);
             }
             find.refresh_navigation();
         });
@@ -433,7 +436,10 @@ impl MessageFind {
             if incoming {
                 nav.unread(true);
             }
-            if self.active.borrow().is_none() || nav.reading_search.get() {
+            // A stream can replace a label after Locate and before the
+            // next allocation. Restoring the old viewport would undo the
+            // user's explicit jump. A user scroll invalidates either one.
+            if !nav.locating.get() && (self.active.borrow().is_none() || nav.reading_search.get()) {
                 if let Some(anchor) = anchor {
                     self.queue_scroll(anchor);
                 }
@@ -442,10 +448,24 @@ impl MessageFind {
         self.refresh_navigation();
     }
 
+    fn scroll_to_match(&self, hit: &Hit, adj: &gtk::Adjustment) {
+        let Some(bounds) = hit.label.compute_bounds(&self.document) else {
+            return;
+        };
+        let line = hit.label.layout().index_to_pos(hit.range.start as i32);
+        let y = f64::from(bounds.y())
+            + f64::from(hit.label.layout_offsets().1)
+            + f64::from(line.y()) / f64::from(pango::SCALE);
+        adj.set_value(y - adj.page_size() / 3.0);
+    }
+
     pub(super) fn queue_scroll(self: &Rc<Self>, destination: Destination) {
         // The first tick precedes allocation. A later query, user scroll or
         // thread switch supersedes this jump even if the old label is alive.
         let request = self.navigation.invalidate();
+        self.navigation
+            .locating
+            .set(matches!(destination, Destination::LocateMatch { .. }));
         let weak = Rc::downgrade(self);
         let allocated = Cell::new(false);
         self.scroll.add_tick_callback(move |scroll, _| {
@@ -460,6 +480,7 @@ impl MessageFind {
                 return glib::ControlFlow::Continue;
             }
             let adj = scroll.vadjustment();
+            nav.locating.set(false);
             nav.applying.set(true);
             match &destination {
                 Destination::Bottom => {
@@ -479,25 +500,22 @@ impl MessageFind {
                         .and_then(|row| find.top(row));
                     adj.set_value(y.map_or(*fallback, |top| top + offset));
                 }
-                Destination::Match { id, query } => {
-                    // Closing find removes highlights. A streamed reply may
-                    // also replace its labels before this frame is allocated.
+                Destination::ActiveMatch => {
+                    if let Some((_, hit)) = find.active.borrow().as_ref() {
+                        find.scroll_to_match(hit, &adj);
+                    }
+                }
+                Destination::LocateMatch { id, query, ordinal } => {
+                    // Closing find retires the index. Streaming may replace
+                    // the label, so re-resolve the exact occurrence by ID.
                     let hit = find
                         .rows
                         .borrow()
                         .iter()
                         .find(|row| row.id == *id)
-                        .and_then(|row| row.hit.clone().or_else(|| Hit::in_row(row, query)));
-                    if let Some((hit, bounds)) = hit.and_then(|hit| {
-                        hit.label
-                            .compute_bounds(&find.document)
-                            .map(|bounds| (hit, bounds))
-                    }) {
-                        let line = hit.label.layout().index_to_pos(hit.range.start as i32);
-                        let y = bounds.y() as f64
-                            + hit.label.layout_offsets().1 as f64
-                            + line.y() as f64 / pango::SCALE as f64;
-                        adj.set_value(y - adj.page_size() / 3.0);
+                        .and_then(|row| Hits::in_row(row, query).at(query, *ordinal));
+                    if let Some(hit) = hit {
+                        find.scroll_to_match(&hit, &adj);
                     }
                 }
             }
@@ -546,6 +564,188 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn repeated_hits_follow_wrapped_code_streaming_and_explicit_location() {
+        use gtk::gdk::{Key, ModifierType as Mods};
+        gtk::init().unwrap();
+        let outer = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        let document = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let scroll = gtk::ScrolledWindow::builder()
+            .child(&document)
+            .vexpand(true)
+            .build();
+        let editor = gtk::TextView::new();
+        editor.buffer().set_text("untouched draft");
+        outer.append(&header);
+        outer.append(&scroll);
+        outer.append(&editor);
+        let window = gtk::Window::builder()
+            .child(&outer)
+            .default_width(830)
+            .default_height(370)
+            .build();
+        let expanded = Rc::new(RefCell::new(HashSet::new()));
+        let preview: NativePreview = Rc::new(|_, _| panic!("search cannot open files"));
+        let find = MessageFind::install(
+            &header,
+            &outer,
+            &scroll,
+            &document,
+            &editor,
+            &gtk::Stack::new(),
+            expanded.clone(),
+        );
+        let keys = window.observe_controllers();
+        let keys = (0..keys.n_items())
+            .filter_map(|i| keys.item(i).and_downcast::<gtk::EventControllerKey>())
+            .find(|c| c.name().as_deref() == Some("codex-message-find"))
+            .unwrap();
+        let key = |k: Key, mods: Mods| {
+            assert!(keys.emit_by_name::<bool>("key-pressed", &[&k, &0u32, &mods]));
+        };
+        let apply = |entries: &[Entry]| {
+            update_entries(
+                &find,
+                &document,
+                entries,
+                false,
+                &expanded,
+                &preview,
+                std::path::Path::new("/tmp"),
+            );
+        };
+        let row = |id, kind: &str, text: &str| Entry {
+            id,
+            kind: kind.into(),
+            text: text.into(),
+            details: String::new(),
+            item_type: String::new(),
+            paths: vec![],
+            status: String::new(),
+        };
+        let code = format!("**Nee**dle 与 needle\n\n~~~rust\nlet needle = 0;\n{}let NEEDLE = 1;\n{}~~~\n\n> needle",
+            "// long enough to wrap on the narrower display but not on the wider one. \n".repeat(36),
+            "// padding\n".repeat(12));
+        let mut entries = vec![
+            row(1, "user", "问题"),
+            row(2, "assistant", &code),
+            Entry {
+                item_type: "fileChange".into(),
+                details: "needle.rs\n- needle\n+ needle".into(),
+                ..row(3, "activity", "needle.rs")
+            },
+            row(4, "user", "新提问"),
+            row(5, "assistant", "last needle"),
+        ];
+        let visible = |hit: &Hit| {
+            let viewport = scroll.child().unwrap();
+            let bounds = hit.label.compute_bounds(&viewport).unwrap();
+            let line = hit.label.layout().index_to_pos(hit.range.start as i32);
+            let top = bounds.y() as f64
+                + f64::from(hit.label.layout_offsets().1)
+                + f64::from(line.y()) / f64::from(pango::SCALE);
+            let bottom = top + f64::from(line.height()) / f64::from(pango::SCALE);
+            assert!(
+                top >= -1.0 && bottom <= f64::from(viewport.height()) + 1.0,
+                "hit {} at {top}..{bottom} outside viewport of height {}",
+                hit.ordinal,
+                viewport.height()
+            );
+        };
+        let assert_active = |id, ordinal| {
+            settle(&scroll);
+            let active = find.active.borrow();
+            let (current, hit) = active.as_ref().unwrap();
+            assert_eq!((*current, hit.ordinal), (id, ordinal));
+            assert!(hit.label.text()[hit.range.clone()].eq_ignore_ascii_case("needle"));
+            let areas = hit
+                .label
+                .layout()
+                .attributes()
+                .unwrap()
+                .attributes()
+                .into_iter()
+                .filter(|a| a.type_() == pango::AttrType::Background)
+                .map(|a| a.start_index() as usize..a.end_index() as usize)
+                .collect::<Vec<_>>();
+            assert_eq!(areas, [hit.range.clone()]);
+            visible(hit);
+            assert!(find.entry.focus_child().is_some());
+        };
+        window.present();
+        apply(&entries);
+        settle(&scroll);
+        key(Key::f, Mods::CONTROL_MASK);
+        find.entry.set_text("#1");
+        assert_eq!(find.count.text(), "1 / 3 条");
+        find.entry.set_text("#1 needle");
+        assert_eq!(find.count.text(), "1 / 8 处");
+        find.entry.set_text("needle");
+        assert_eq!(find.count.text(), "1 / 9 处");
+        assert_active(2, 0);
+        key(Key::Return, Mods::empty());
+        assert_active(2, 1);
+        key(Key::Down, Mods::ALT_MASK);
+        assert_active(3, 0);
+        assert!(find.rows.borrow()[2].fold.as_ref().unwrap().0.is_expanded());
+        key(Key::F3, Mods::empty());
+        assert_active(3, 1);
+        key(Key::Up, Mods::ALT_MASK);
+        assert_active(2, 0);
+        assert!(!find.rows.borrow()[2].fold.as_ref().unwrap().0.is_expanded());
+        key(Key::End, Mods::ALT_MASK);
+        assert_active(5, 0);
+        key(Key::Home, Mods::ALT_MASK);
+        assert_active(2, 0);
+        key(Key::F3, Mods::SHIFT_MASK);
+        assert_active(5, 0);
+        find.scope.set_selected(2);
+        key(Key::Return, Mods::SHIFT_MASK);
+        assert_active(2, 4);
+        key(Key::F3, Mods::SHIFT_MASK);
+        assert_active(2, 3);
+        assert_eq!(find.count.text(), "4 / 6 处");
+        window.set_default_size(570, 370);
+        assert_active(2, 3);
+        entries[1].text.push_str("\n\nnew needle");
+        entries.insert(0, row(99, "assistant", "earlier needle"));
+        apply(&entries);
+        assert_active(2, 3);
+        assert_eq!(find.count.text(), "5 / 8 处");
+        find.scope.set_selected(0);
+        assert_active(2, 3);
+
+        // Choose a later occurrence and leave find before a frame can move.
+        // Streaming a new link recreates the label in that same frame.
+        key(Key::Home, Mods::ALT_MASK);
+        assert_active(99, 0);
+        key(Key::Down, Mods::ALT_MASK);
+        for _ in 0..3 {
+            key(Key::F3, Mods::empty());
+        }
+        key(Key::Return, Mods::ALT_MASK);
+        assert!(find.active.borrow().is_none() && !find.toggle.is_active());
+        entries[2].text.push_str("\n\n[look](src/lib.rs:3)");
+        entries[2].paths.push("src/lib.rs:3".into());
+        apply(&entries);
+        settle(&scroll);
+        let query = super::super::literal("needle").unwrap().unwrap();
+        let hit = Hits::in_row(&find.rows.borrow()[2], &query)
+            .at(&query, 3)
+            .unwrap();
+        visible(&hit);
+        assert!(editor.has_focus() && !find.navigation.following.get());
+        assert!(expanded.borrow().is_empty());
+        let buf = editor.buffer();
+        assert_eq!(
+            buf.text(&buf.start_iter(), &buf.end_iter(), false),
+            "untouched draft"
+        );
+        window.close();
     }
 
     #[test]

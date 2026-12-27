@@ -11,64 +11,115 @@ use std::rc::Rc;
 
 #[path = "codex_navigation.rs"]
 mod navigation;
+#[path = "codex_occurrences.rs"]
+mod occurrences;
 #[path = "codex_turn_find.rs"]
 mod turn_find;
+use occurrences::{cursor, Spans, Step};
 use turn_find::Turn;
 
 #[derive(Clone, PartialEq)]
-pub(super) struct Hit {
+struct Hit {
     label: gtk::Label,
     range: std::ops::Range<usize>,
+    ordinal: usize,
 }
 
-impl Hit {
-    fn in_row(row: &RenderedEntry, query: &Regex) -> Option<Self> {
-        row.body_label
-            .as_ref()
-            .and_then(|body| Self::in_label(body, query))
-            .or_else(|| {
-                row.caption
-                    .as_ref()
-                    .and_then(|cap| Self::in_label(cap, query))
-            })
-            .or_else(|| {
-                row.body_box
-                    .as_ref()
-                    .and_then(|md| Self::in_markdown(md, query))
-            })
+#[derive(Clone)]
+pub(super) struct Query {
+    turn: Turn,
+    pattern: Regex,
+    browse: bool,
+}
+
+struct IndexedLabel {
+    label: gtk::Label,
+    start: usize,
+    spans: Spans,
+}
+
+#[derive(Default)]
+pub(super) struct Hits {
+    labels: Vec<IndexedLabel>,
+}
+
+impl Hits {
+    fn len(&self) -> usize {
+        self.labels
+            .last()
+            .map_or(0, |last| last.start + last.spans.len())
     }
 
-    fn in_label(label: &gtk::Label, query: &Regex) -> Option<Self> {
-        let range = query.find(label.text().as_str())?.range();
-        Some(Self {
-            label: label.clone(),
+    fn at(&self, query: &Query, ordinal: usize) -> Option<Hit> {
+        let next = self.labels.partition_point(|label| label.start <= ordinal);
+        let item = self.labels.get(next.checked_sub(1)?)?;
+        let range = item
+            .spans
+            .at(ordinal - item.start, &query.pattern, || item.label.text())?;
+        Some(Hit {
+            label: item.label.clone(),
             range,
+            ordinal,
         })
+    }
+
+    fn in_row(row: &RenderedEntry, query: &Query) -> Self {
+        let mut hits = Self::default();
+        // Individual activities repeat the caption in full at the top of
+        // their details. Prefer that non-ellipsized copy. A grouped activity
+        // has a separate summary title, which remains searchable.
+        if let Some(cap) = &row.caption {
+            if !row
+                .details
+                .strip_prefix(&row.text)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('\n'))
+            {
+                hits.add(cap, query);
+            }
+        }
+        if let Some(body) = &row.body_label {
+            hits.add(body, query);
+        }
+        if let Some(md) = &row.body_box {
+            hits.markdown(md, query);
+        }
+        hits
+    }
+
+    fn add(&mut self, label: &gtk::Label, query: &Query) {
+        if query.browse && !self.labels.is_empty() {
+            return;
+        }
+        if let Some(spans) = Spans::index(label.text().as_str(), &query.pattern, query.browse) {
+            self.labels.push(IndexedLabel {
+                label: label.clone(),
+                start: self.len(),
+                spans,
+            });
+        }
     }
 
     // Only Markdown body labels are selectable. Skip language badges,
     // Copy buttons and file actions; match visible text across inline spans.
-    fn in_markdown(parent: &gtk::Box, query: &Regex) -> Option<Self> {
+    fn markdown(&mut self, parent: &gtk::Box, query: &Query) {
         let mut child = parent.first_child();
         while let Some(widget) = child {
+            if query.browse && !self.labels.is_empty() {
+                break;
+            }
             child = widget.next_sibling();
-            let hit = if let Some(label) = widget.downcast_ref::<gtk::Label>() {
-                label
-                    .is_selectable()
-                    .then(|| Self::in_label(label, query))
-                    .flatten()
-            } else {
-                widget
-                    .downcast_ref::<gtk::Box>()
-                    .and_then(|b| Self::in_markdown(b, query))
-            };
-            if hit.is_some() {
-                return hit;
+            if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+                if label.is_selectable() {
+                    self.add(label, query);
+                }
+            } else if let Some(inner) = widget.downcast_ref::<gtk::Box>() {
+                self.markdown(inner, query);
             }
         }
-        None
     }
+}
 
+impl Hit {
     fn highlight(&self) {
         // Pango's extra label attributes keep the Markdown markup and GTK
         // text selection intact. Regex offsets are UTF-8 bytes, as in Pango.
@@ -110,7 +161,7 @@ impl RenderedEntry {
     }
 }
 
-fn literal(text: &str) -> Result<Option<Regex>, ()> {
+fn literal(text: &str) -> Result<Option<Query>, ()> {
     let text = text.trim();
     if text.is_empty() {
         return Ok(None);
@@ -119,15 +170,11 @@ fn literal(text: &str) -> Result<Option<Regex>, ()> {
         return Err(());
     }
     let (turn, term) = Turn::parse(text);
-    turn.pattern(term).map(Some).ok_or(())
-}
-
-fn cursor(ids: &[u64], selected: Option<u64>, step: i32) -> Option<usize> {
-    if ids.is_empty() {
-        return None;
-    }
-    let index = ids.iter().position(|&id| Some(id) == selected).unwrap_or(0);
-    Some((index as i32 + step).rem_euclid(ids.len() as i32) as usize)
+    Ok(Some(Query {
+        turn,
+        pattern: turn.pattern(term).ok_or(())?,
+        browse: term.is_empty(),
+    }))
 }
 
 const SCOPES: [&str; 5] = ["全部", "提问", "回复", "操作", "变更"];
@@ -146,8 +193,17 @@ fn in_scope(scope: u32, kind: &str, id: u64, item_type: &str) -> bool {
 #[derive(Clone)]
 pub(super) enum Destination {
     Bottom,
-    Position { id: u64, offset: f64, fallback: f64 },
-    Match { id: u64, query: Regex },
+    Position {
+        id: u64,
+        offset: f64,
+        fallback: f64,
+    },
+    ActiveMatch,
+    LocateMatch {
+        id: u64,
+        query: Query,
+        ordinal: usize,
+    },
 }
 
 pub(super) struct MessageFind {
@@ -164,8 +220,9 @@ pub(super) struct MessageFind {
     next: gtk::Button,
     document: gtk::Box,
     scroll: gtk::ScrolledWindow,
-    query: RefCell<Option<Regex>>,
+    query: RefCell<Option<Query>>,
     active: RefCell<Option<(u64, Hit)>>,
+    revision: Cell<u64>,
     restore: RefCell<Option<Destination>>,
     navigation: navigation::Navigation,
 }
@@ -190,7 +247,7 @@ impl MessageFind {
         entry.set_width_chars(8);
         entry.set_placeholder_text(Some("查找消息 · #3 或 #last 路径"));
         entry.set_tooltip_text(Some(
-            "用 #3 限定第 3 问，用 #last 限定最新一问，空格后可加关键词。Alt+Enter 定位原文。",
+            "用 #3 限定第 3 问，用 #last 限定最新一问，空格后可加关键词。\nEnter 或 F3 逐处定位，Shift 反向。Alt+↑/↓ 切换消息，Alt+Home/End 跳到首尾，Alt+Enter 定位原文。",
         ));
         entry.update_property(&[gtk::accessible::Property::Label("查找消息内容")]);
         let scope = gtk::DropDown::from_strings(&SCOPES);
@@ -206,8 +263,11 @@ impl MessageFind {
             button.set_focus_on_click(false);
             button
         };
-        let previous = button("go-up-symbolic", "上一条（Shift+Enter）");
-        let next = button("go-down-symbolic", "下一条（Enter）");
+        let previous = button(
+            "go-up-symbolic",
+            "上一处（Shift+Enter），上一条消息用 Alt+↑",
+        );
+        let next = button("go-down-symbolic", "下一处（Enter），下一条消息用 Alt+↓");
         let locate = gtk::Button::with_label("定位原文");
         locate.set_tooltip_text(Some("退出查找，停在当前命中处阅读（Alt+Enter）"));
         locate.set_focus_on_click(false);
@@ -238,12 +298,13 @@ impl MessageFind {
             scroll: scroll.clone(),
             query: RefCell::new(None),
             active: RefCell::new(None),
+            revision: Cell::new(0),
             restore: RefCell::new(None),
             navigation,
         });
         find.connect_navigation(&toggle);
-        find.select(0, false);
-        for (button, step) in [(&find.previous, -1), (&find.next, 1)] {
+        find.select(Step::Keep, false);
+        for (button, step) in [(&find.previous, Step::Previous), (&find.next, Step::Next)] {
             let weak = Rc::downgrade(&find);
             button.connect_clicked(move |_| {
                 if let Some(find) = weak.upgrade() {
@@ -280,7 +341,7 @@ impl MessageFind {
             });
             find.scope_focus.set(Some(pending));
         });
-        // A stream or a prepended page may replace the selected question
+        // A stream or a prepended page may replace the selected occurrence
         // between pointer down and up. Never follow its replacement.
         let pressed = Rc::new(Cell::new(None));
         let press = gtk::GestureClick::new();
@@ -289,7 +350,7 @@ impl MessageFind {
         let armed = pressed.clone();
         press.connect_pressed(move |gesture, _, _, _| {
             if let Some(find) = weak.upgrade() {
-                armed.set(find.active.borrow().as_ref().map(|(id, _)| *id));
+                armed.set(Some(find.revision.get()));
             }
             gesture.set_state(gtk::EventSequenceState::Denied);
         });
@@ -297,12 +358,10 @@ impl MessageFind {
         let weak = Rc::downgrade(&find);
         find.locate.connect_clicked(move |_| {
             if let Some(find) = weak.upgrade() {
-                if pressed.take().is_some_and(|id| {
-                    find.active
-                        .borrow()
-                        .as_ref()
-                        .is_none_or(|(now, _)| *now != id)
-                }) {
+                if pressed
+                    .take()
+                    .is_some_and(|revision| find.revision.get() != revision)
+                {
                     return;
                 }
                 find.locate_result();
@@ -379,17 +438,28 @@ impl MessageFind {
             } else if key == Key::Escape && mods.is_empty() {
                 // Close on key-up so holding Escape cannot interrupt a turn.
                 held.set(true);
-            } else if mods == ModifierType::ALT_MASK
-                && matches!(key, Key::Return | Key::KP_Enter)
-                && find.entry.focus_child().is_some()
-            {
-                find.locate_result();
+            } else if mods == ModifierType::ALT_MASK && find.entry.focus_child().is_some() {
+                match key {
+                    Key::Return | Key::KP_Enter => find.locate_result(),
+                    Key::Up => find.select(Step::PreviousMessage, true),
+                    Key::Down => find.select(Step::NextMessage, true),
+                    Key::Home => find.select(Step::First, true),
+                    Key::End => find.select(Step::Last, true),
+                    _ => return glib::Propagation::Proceed,
+                }
             } else if (mods.is_empty() || mods == ModifierType::SHIFT_MASK)
                 && (key == Key::F3
                     || (matches!(key, Key::Return | Key::KP_Enter)
                         && find.entry.focus_child().is_some()))
             {
-                find.select(if mods.is_empty() { 1 } else { -1 }, true);
+                find.select(
+                    if mods.is_empty() {
+                        Step::Next
+                    } else {
+                        Step::Previous
+                    },
+                    true,
+                );
             } else {
                 return glib::Propagation::Proceed;
             }
@@ -411,12 +481,13 @@ impl MessageFind {
     }
 
     pub(super) fn index(&self, row: &mut RenderedEntry) {
-        row.hit = self
+        row.hits = self
             .query
             .borrow()
             .as_ref()
             .filter(|_| in_scope(self.scope.selected(), &row.kind, row.id, &row.item_type))
-            .and_then(|query| Hit::in_row(row, query));
+            .map(|query| Hits::in_row(row, query))
+            .unwrap_or_default();
     }
 
     fn locate_result(self: &Rc<Self>) {
@@ -432,12 +503,19 @@ impl MessageFind {
         let rows = self.rows.borrow();
         if !rows
             .iter()
-            .any(|row| row.id == id && row.hit.as_ref() == Some(&hit))
+            .any(|row| row.id == id && row.hits.at(&query, hit.ordinal).as_ref() == Some(&hit))
         {
             return;
         }
         drop(rows);
-        self.locate_message(id, Destination::Match { id, query });
+        self.locate_message(
+            id,
+            Destination::LocateMatch {
+                id,
+                query,
+                ordinal: hit.ordinal,
+            },
+        );
     }
 
     pub(super) fn on_reader_navigation(&self, leave: impl Fn() + 'static) {
@@ -481,20 +559,22 @@ impl MessageFind {
     }
 
     fn search(self: &Rc<Self>, text: &str) {
-        let query = literal(text);
-        let invalid = query.is_err();
-        self.query.replace(query.ok().flatten());
+        let query = literal(text).ok().flatten();
+        let same_term = self
+            .query
+            .borrow()
+            .as_ref()
+            .zip(query.as_ref())
+            .is_some_and(|(old, new)| old.pattern.as_str() == new.pattern.as_str());
+        self.query.replace(query);
         for row in self.rows.borrow_mut().iter_mut() {
             self.index(row);
         }
-        self.select(0, true);
+        self.select(if same_term { Step::Keep } else { Step::NewTerm }, true);
         self.reconcile_navigation(false, None);
-        if invalid {
-            self.count.set_text("查找内容过长");
-        }
     }
 
-    fn select(self: &Rc<Self>, step: i32, navigate: bool) {
+    fn select(self: &Rc<Self>, step: Step, navigate: bool) {
         if navigate {
             self.navigation.reading_search.set(false);
         }
@@ -502,40 +582,65 @@ impl MessageFind {
         let rows = self.rows.borrow();
         // Rows are indexed independently as they stream. Resolve the turn
         // against the current order after the complete update is available.
-        let (turn, _) = Turn::parse(&self.entry.text());
-        let bounds = turn.bounds(&rows, |row| row.question.is_some());
-        let ids: Vec<_> = rows[bounds]
-            .iter()
-            .filter(|row| turn == Turn::All || row.id != 0)
-            .filter(|row| row.hit.is_some())
-            .map(|row| row.id)
-            .collect();
+        let query = self.query.borrow();
         let mut active = self.active.borrow_mut();
-        let old_id = active.as_ref().map(|(id, _)| *id);
-        let index = cursor(&ids, old_id, step);
-        self.previous.set_sensitive(ids.len() > 1);
-        self.next.set_sensitive(ids.len() > 1);
-        if let Some(index) = index {
+        let old = active.as_ref().map(|(id, hit)| (*id, hit.ordinal));
+        let old_id = old.map(|(id, _)| id);
+        let selection = query.as_ref().and_then(|query| {
+            let turn = query.turn;
+            let bounds = turn.bounds(&rows, |row| row.question.is_some());
+            let scoped = &rows[bounds];
+            let counts = scoped.iter().map(|row| {
+                let included = turn == Turn::All || row.id != 0;
+                (row.id, if included { row.hits.len() } else { 0 })
+            });
+            let cursor = cursor(counts, old, step)?;
+            let row = &scoped[cursor.row];
+            let hit = row.hits.at(query, cursor.ordinal)?;
+            Some((row, hit, cursor))
+        });
+        let multiple = selection
+            .as_ref()
+            .is_some_and(|(_, _, cursor)| cursor.total > 1);
+        self.previous.set_sensitive(multiple);
+        self.next.set_sensitive(multiple);
+        self.locate
+            .set_sensitive(selection.as_ref().is_some_and(|(row, _, _)| row.id != 0));
+        let (chosen, next) = if let Some((row, hit, cursor)) = selection {
+            let unit = if query.as_ref().is_some_and(|q| q.browse) {
+                "条"
+            } else {
+                "处"
+            };
             self.count
-                .set_text(&format!("{} / {} 条", index + 1, ids.len()));
+                .set_text(&format!("{} / {} {unit}", cursor.index + 1, cursor.total));
+            (Some(row), Some((row.id, hit)))
         } else {
-            self.count.set_text(if self.query.borrow().is_some() {
+            self.count.set_text(if query.is_some() {
                 "未找到消息"
+            } else if !self.entry.text().trim().is_empty() {
+                "查找内容过长"
             } else {
                 ""
             });
-        }
-        let chosen = index.and_then(|i| rows.iter().find(|row| row.id == ids[i]));
-        self.locate
-            .set_sensitive(chosen.is_some_and(|row| row.id != 0));
-        let next = chosen.and_then(|row| row.hit.clone().map(|hit| (row.id, hit)));
-        if !navigate && *active == next {
+            (None, None)
+        };
+        if *active != next {
+            self.revision.set(self.revision.get().wrapping_add(1));
+        } else if !navigate {
+            return;
+        } else if let Some(row) = chosen {
+            // F3 on the only hit also returns from manual reading.
+            row.reveal(true, &self.expanded);
+            self.queue_scroll(Destination::ActiveMatch);
             return;
         }
         if let Some((id, previous)) = active.take() {
             previous.clear_highlight();
-            if let Some(row) = rows.iter().find(|row| row.id == id) {
-                row.reveal(false, &self.expanded);
+            if chosen.is_none_or(|row| row.id != id) {
+                if let Some(row) = rows.iter().find(|row| row.id == id) {
+                    row.reveal(false, &self.expanded);
+                }
             }
         }
         if let (Some(row), Some((_, hit))) = (chosen, &next) {
@@ -547,14 +652,12 @@ impl MessageFind {
             row.reveal(true, &self.expanded);
             hit.highlight();
             if reveal {
-                if let Some(query) = self.query.borrow().clone() {
-                    self.queue_scroll(Destination::Match { id: row.id, query });
-                }
+                self.queue_scroll(Destination::ActiveMatch);
             }
         } else if reveal {
             // An empty scope can be followed immediately by another scope,
             // before GTK has restored the pre-search viewport.
-            let restore = if self.query.borrow().is_none() {
+            let restore = if query.is_none() {
                 self.restore.take()
             } else {
                 self.restore.borrow().clone()
@@ -591,7 +694,7 @@ impl MessageFind {
 
     pub(super) fn reconcile(self: &Rc<Self>, incoming: bool, anchor: Option<Destination>) {
         if self.query.borrow().is_some() {
-            self.select(0, false);
+            self.select(Step::Keep, false);
         }
         self.reconcile_navigation(incoming, anchor);
     }
@@ -604,21 +707,11 @@ mod tests {
 
     #[test]
     fn conversation_query_is_literal_unicode_and_bounded() {
-        let query = literal(" É.[界] ").unwrap().unwrap();
+        let query = literal(" É.[界] ").unwrap().unwrap().pattern;
         assert_eq!(query.find("前é.[界]后").unwrap().as_str(), "é.[界]");
         assert!(!query.is_match("Éx界"));
         assert!(literal("  ").unwrap().is_none());
         assert!(literal(&"界".repeat(1400)).is_err());
-    }
-
-    #[test]
-    fn navigation_wraps_and_preserves_identity_when_history_changes() {
-        assert_eq!(cursor(&[], None, 1), None);
-        assert_eq!(cursor(&[3, 7], None, 0), Some(0));
-        assert_eq!(cursor(&[3, 7], Some(3), -1), Some(1));
-        assert_eq!(cursor(&[3, 7], Some(7), 1), Some(0));
-        assert_eq!(cursor(&[12, 3, 7, 9], Some(7), 0), Some(2));
-        assert_eq!(cursor(&[12, 3, 9], Some(7), 0), Some(0));
     }
 
     #[test]
@@ -721,7 +814,7 @@ mod tests {
             tail.paths.push(path);
             assert!(apply(&entries));
         }
-        assert_eq!(find.count.text(), "1 / 80 条");
+        assert_eq!(find.count.text(), "1 / 80 处");
         assert_eq!(find.rows.borrow()[0].root, first);
         assert_eq!(find.active.borrow().as_ref().unwrap().1.label, hit);
         assert_eq!(hit.selection_bounds(), Some((0, 5)));
@@ -826,33 +919,42 @@ mod tests {
                 .is_some_and(|attrs| attrs.attributes().iter().any(|attr| attr.type_() == style))
         };
         find.entry.set_text("Hello 界");
-        assert_eq!(find.count.text(), "1 / 2 条");
+        assert_eq!(find.count.text(), "1 / 3 处");
         let rich = find.active.borrow().as_ref().unwrap().1.label.clone();
         rich.select_region(0, 3);
+        assert!(has_style(&rich, pango::AttrType::Background));
+        find.next.emit_clicked();
+        assert_eq!(find.count.text(), "2 / 3 处");
+        assert_eq!(find.active.borrow().as_ref().unwrap().1.label, rich);
+        assert_eq!(
+            find.active.borrow().as_ref().unwrap().1.range.start,
+            "Hello 界 · ".len()
+        );
+        assert_eq!(rich.selection_bounds(), Some((0, 3)));
         assert!(has_style(&rich, pango::AttrType::Background));
         find.next.emit_clicked();
         assert!(!has_style(&rich, pango::AttrType::Background));
         assert!(has_style(&rich, pango::AttrType::Weight));
         assert_eq!(rich.selection_bounds(), Some((0, 3)));
         assert!(open(1) && open(2));
-        assert_eq!(find.count.text(), "2 / 2 条");
+        assert_eq!(find.count.text(), "3 / 3 处");
         assert_eq!(*expanded.borrow(), HashSet::from([3]));
         append(4, "user", "hello 界", "");
         find.reconcile(true, None);
-        assert_eq!(find.count.text(), "2 / 3 条");
+        assert_eq!(find.count.text(), "3 / 4 处");
         let selected = || find.active.borrow().as_ref().map(|(id, _)| *id);
         find.scope.set_selected(3);
-        assert_eq!(find.count.text(), "1 / 1 条");
+        assert_eq!(find.count.text(), "1 / 1 处");
         assert_eq!(selected(), Some(2));
         find.scope.set_selected(0);
-        assert_eq!(find.count.text(), "2 / 3 条");
+        assert_eq!(find.count.text(), "3 / 4 处");
         find.scope.set_selected(1);
         assert_eq!(selected(), Some(4));
         assert!(!open(1) && open(2));
         find.scope.set_selected(2);
         assert_eq!(selected(), Some(1));
         find.scope.set_selected(0);
-        find.next.emit_clicked();
+        find.select(Step::NextMessage, true);
         assert_eq!(selected(), Some(2));
         {
             let mut rows = find.rows.borrow_mut();
@@ -861,7 +963,7 @@ mod tests {
         }
         find.reconcile(true, None);
         assert!(!open(1) && open(2));
-        assert_eq!(find.count.text(), "1 / 2 条");
+        assert_eq!(find.count.text(), "1 / 3 处");
         find.entry.set_text("unsent draft");
         assert_eq!(find.count.text(), "未找到消息");
         assert!(!find.next.is_sensitive() && !find.previous.is_sensitive());

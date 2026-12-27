@@ -198,6 +198,7 @@ tests=(
     block_view::blocks::tests::unmapped_refit_skips_output_row_scan
     block_view::blocks::tests::a_finished_codex_card_keeps_the_history_inserted_above_its_viewport
     block_view::codex_ide_ui::find::navigation::tests::question_navigation_preserves_the_reader_across_streams_and_history
+    block_view::codex_ide_ui::find::navigation::tests::repeated_hits_follow_wrapped_code_streaming_and_explicit_location
     block_view::codex_ide_ui::find::tests::streaming_paths_preserve_history_widgets_selection_and_search
     block_view::codex_ide_ui::find::tests::loaded_messages_track_streams_without_changing_manual_folds_or_drafts
     block_view::codex_ide_ui::files::tests::file_menu_filters_revalidates_and_acts_only_on_current_references
