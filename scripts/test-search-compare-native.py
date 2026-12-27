@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise output comparisons from live Block, Chat and Unified searches under Xvfb."""
 import argparse
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import runpy
@@ -12,6 +13,37 @@ from native_jsh import application, send, shared_screen, window_for, xdotool
 
 workspace_test = Path(__file__).with_name('test-workspace-focus-native.py')
 native_environment = runpy.run_path(str(workspace_test))['native_environment']
+
+
+@contextmanager
+def comparison_app(binary, config):
+    # The GUI can start a detached host that outlives --no-restore. Own a
+    # private one, keeping the Unix socket path short even with a long TMPDIR.
+    root = config.parent
+    env = native_environment(root)
+    with tempfile.TemporaryDirectory(prefix='anvil-host-', dir='/tmp') as state:
+        env['JTERM_WORKSPACE_STATE_DIR'] = state
+        socket = Path(state) / 'run/host.sock'
+        host = subprocess.Popen([binary, '--jterm-session-host'], cwd=root, env=env,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        try:
+            def ready():
+                if host.poll() is not None:
+                    raise RuntimeError(f'Private session host exited with status {host.returncode}')
+                return socket.is_socket()
+
+            wait_for('private session host', ready)
+            with application(binary, config, env, root / 'anvil.log', restore=False) as process:
+                yield process
+            if host.poll() is not None:
+                raise RuntimeError('Private session host exited during the test')
+        finally:
+            host.terminate()
+            try:
+                host.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                host.kill()
+                host.wait()
 
 
 def resize(window, find_control, width, height):
@@ -45,7 +77,8 @@ for i, (folder, value) in enumerate((
     cmd = input(prompt)
     print(f'\x1b]133;C;id=run-{i};cmdline_url={cmd};cwd_url=%2Fwork%2F{folder}%20Project\x07context')
     print('result-' + value)
-    print('middle')
+    for n in range(1, 10):
+        print(f'检查 {n} · 成功 🦀')
     print(r'++ extra\path-' + value)
     print('separator')
     print('tail-' + value)
@@ -63,7 +96,7 @@ input()
         'eva_companion_enabled = false\njsh_update_check = "never"\n'
     )
     config.chmod(0o600)
-    with application(binary, config, native_environment(root), root / 'anvil.log', restore=False) as process:
+    with comparison_app(binary, config) as process:
         pid = process.pid
         window = window_for(pid)
         xdotool('windowsize', '--sync', window, '1200', '720')
@@ -87,6 +120,11 @@ input()
                                     capture_output=True, timeout=5)
             return result.stdout if result.returncode == 0 else None
 
+        def seed_clipboard(value, selection='clipboard'):
+            subprocess.run(['xclip', '-selection', selection, '-i'], input=value,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=5)
+            wait_for(f'initial X11 {selection}', lambda: clipboard(selection) == value)
+
         def check_primary(expected):
             wait_for(f'X11 PRIMARY {expected!r}', lambda: clipboard('primary') == expected)
 
@@ -109,10 +147,13 @@ input()
         status = wait_for('all five search hits', lambda: accessible_text(entry) == 'result-'
                           and shown(Atspi.Role.STATUS_BAR, '1 of 5 matches'))
 
-        def query_cursor():
-            text = entry.get_text_iface()
+        def text_cursor(node):
+            text = node.get_text_iface()
             selections = [Atspi.Text.get_selection(text, i) for i in range(Atspi.Text.get_n_selections(text))]
             return Atspi.Text.get_caret_offset(text), [(s.start_offset, s.end_offset) for s in selections]
+
+        def query_cursor():
+            return text_cursor(entry)
 
         sizes = ((400, 640), (1200, 720))
 
@@ -143,11 +184,46 @@ input()
                 key(shortcut)
                 wait_for(f'exact clipboard after {shortcut}', lambda: clipboard() == expected.encode())
 
-        def compare(previous, current, resize_primary=None):
+        def check_fold_selection():
+            report = wait_for('focused comparison text', lambda: next((
+                node for node in application_nodes(pid) if node.get_role() == Atspi.Role.TEXT
+                and node.get_state_set().contains(Atspi.StateType.FOCUSED)
+                and '@@ -' in accessible_text(node)), None))
+            # GTK offsets count characters. Preserve whichever end AT-SPI
+            # gives the caret when selecting the last shared line.
+            sample = '检查 9 · 成功 🦀'
+            original = accessible_text(report)
+            start = original.index(sample)
+            if not Atspi.Text.add_selection(report.get_text_iface(), start, start + len(sample)):
+                raise AssertionError('Could not select report text')
+            relative_caret = text_cursor(report)[0] - start
+            assert relative_caret in (0, len(sample)), relative_caret
+
+            def check_range(offset):
+                expected = (offset + relative_caret, [(offset, offset + len(sample))])
+                assert text_cursor(report) == expected, (expected, text_cursor(report))
+                check_primary(sample.encode())
+                seed_clipboard(b'not the selection')
+                key('ctrl+c')
+                wait_for('copied selected report text', lambda: clipboard() == sample.encode())
+
+            check_range(start)
+            key('alt+f')
+            wait_for('folded context', lambda: 'unchanged lines folded' in accessible_text(report))
+            folded_start = accessible_text(report).index(sample)
+            assert folded_start < start
+            check_range(folded_start)
+            key('alt+f')
+            wait_for('expanded context', lambda: accessible_text(report) == original)
+            check_range(start)
+
+        def compare(previous, current, resize_primary=None, check_fold=False):
             nonlocal entry
             cursor = query_cursor()
             key('alt+r')
             wait_for('comparison ready', copy_change)
+            if check_fold:
+                check_fold_selection()
             if resize_primary is not None:
                 for width, height in sizes:
                     resize(window, copy_change, width, height)
@@ -181,7 +257,7 @@ input()
         key('ctrl+End')
         wait_for('latest hit', lambda: status.get_name() == '5 of 5 matches')
         assert query_cursor() == (len('result-'), []), query_cursor()
-        compare('nearest', 'current')
+        compare('nearest', 'current', check_fold=mode == 'block')
         key('alt+b')
         baseline = wait_for('pinned current run', lambda: shown(Atspi.Role.PUSH_BUTTON, 'Clear baseline'))
         key('alt+r')
@@ -205,9 +281,7 @@ input()
             # different application's PRIMARY selection alone.
             key('End', 'Left', 'Left')
             wait_for('unselected query', lambda: query_cursor() == (5, []))
-            subprocess.run(['xclip', '-selection', 'primary', '-i'], input=b'external',
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=5)
-            check_primary(b'external')
+            seed_clipboard(b'external', 'primary')
             resize_query(b'external')
 
             # Some GTK versions serve an empty string for a backward
