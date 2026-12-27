@@ -15,8 +15,10 @@ use std::time::Duration;
 use vte4::prelude::TerminalExt;
 
 use crate::block_view::{
+    export::{ExportSelection, SessionExportJob},
+    export_policy::SearchResults,
     FindNavigationResult, FindProgress, FindScope, FindSearchResult, RecordNavigationResult,
-    TermView,
+    SessionExportFormat, TermView,
 };
 use crate::search::SearchStatus;
 
@@ -74,25 +76,55 @@ thread_local! {
     static PREVIEW_TEST_HOOK: RefCell<Option<PreviewTestHook>> = const { RefCell::new(None) };
 }
 
-/// Configure once, then preview an immutable worker-prepared snapshot. Closing
-/// either stage never starts the filesystem publisher.
-fn preview_session_export(
+enum ExportReview {
+    Session(SessionExportFormat),
+    Search(SearchResults),
+}
+
+fn export_format_name(format: SessionExportFormat) -> &'static str {
+    match format {
+        SessionExportFormat::Json => "JSON",
+        SessionExportFormat::Markdown => "Markdown",
+    }
+}
+
+/// The search sheet may outlive the pane. It must not retain either the
+/// terminal or an open review, or retarget an existing export.
+fn search_export_handler(
     view: &Rc<TermView>,
-    slot: &Rc<RefCell<Option<crate::block_view::export::SessionExportJob>>>,
+    slot: &Rc<RefCell<Option<SessionExportJob>>>,
     dialogs: &Rc<RefCell<Option<gtk::Window>>>,
     sender: &relm4::Sender<VteOutput>,
-    format: crate::block_view::SessionExportFormat,
-) {
-    use crate::block_view::export::{
-        ExportContent, ExportPrivacy, ExportSelection, PreparedExport,
-    };
-    if slot.borrow().is_some() {
-        return;
+) -> impl Fn(SearchResults) -> Result<(), &'static str> + 'static {
+    let view = Rc::downgrade(view);
+    let slot = Rc::downgrade(slot);
+    let dialogs = Rc::downgrade(dialogs);
+    let sender = sender.clone();
+    move |results| {
+        let (Some(view), Some(slot), Some(dialogs)) =
+            (view.upgrade(), slot.upgrade(), dialogs.upgrade())
+        else {
+            return Err("The source pane is no longer available.");
+        };
+        preview_session_export(
+            &view,
+            &slot,
+            &dialogs,
+            &sender,
+            ExportReview::Search(results),
+        )
     }
-    if let Some(window) = dialogs.borrow().as_ref() {
-        window.present();
-        return;
-    }
+}
+
+type ReadExportOptions =
+    Box<dyn Fn() -> Result<(SessionExportFormat, ExportSelection), &'static str>>;
+
+fn session_export_options(
+    view: &TermView,
+    options: &gtk::Box,
+    status: &gtk::Label,
+    format: SessionExportFormat,
+) -> ReadExportOptions {
     let visual_selection = view.explicit_export_selection();
     let bookmarks = view.bookmarked_export_ids();
     let bookmark_label = match &bookmarks {
@@ -104,30 +136,6 @@ fn preview_session_export(
         Some(ExportSelection::Ids { ids }) => format!("Current selection ({} blocks)", ids.len()),
         _ => "Current selection (none)".to_string(),
     };
-    let format_name = match format {
-        crate::block_view::SessionExportFormat::Json => "JSON",
-        crate::block_view::SessionExportFormat::Markdown => "Markdown",
-    };
-    let window = gtk::Window::builder()
-        .title(format!("Review {format_name} session export"))
-        .default_width(700)
-        .default_height(520)
-        .build();
-    if let Some(parent) = view.widget().root().and_downcast::<gtk::Window>() {
-        window.set_transient_for(Some(&parent));
-        window.set_destroy_with_parent(true);
-    }
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    content.set_margin_top(16);
-    content.set_margin_bottom(16);
-    content.set_margin_start(16);
-    content.set_margin_end(16);
-    let options = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    const FULL_HELP: &str =
-        "Review up to 64 KiB before saving. Retained output may already be truncated or unavailable.";
-    let explanation = gtk::Label::new(Some(FULL_HELP));
-    explanation.set_wrap(true);
-    options.append(&explanation);
     let mode = gtk::DropDown::from_strings(&[
         "All completed records",
         "Block IDs",
@@ -224,41 +232,6 @@ fn preview_session_export(
         folder_options.append(entry);
     }
     options.append(&folder_options);
-    let summary = gtk::CheckButton::with_label("Command summary only");
-    summary.set_tooltip_text(Some("Keep IDs, commands, capture flags and exit status. Leave out output, prompts and directory fields."));
-    summary.connect_toggled(move |summary| {
-        explanation.set_text(if summary.is_active() {
-            "Review up to 64 KiB of command summaries. Output, prompts and directory fields are excluded. Commands can still contain secrets and paths."
-        } else {
-            FULL_HELP
-        });
-    });
-    options.append(&summary);
-    let original =
-        gtk::CheckButton::with_label("Export ORIGINAL text, including secrets and private paths");
-    if let Some(label) = original.last_child().and_downcast::<gtk::Label>() {
-        label.set_wrap(true);
-    }
-    options.append(&original);
-    // Let the range controls scroll on small displays without pushing
-    // warnings, validation errors or actions below the review window.
-    let viewport = gtk::Viewport::builder()
-        .scroll_to_focus(true)
-        .child(&options)
-        .build();
-    let settings = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .min_content_height(88)
-        .propagate_natural_height(true)
-        .child(&viewport)
-        .build();
-    content.append(&settings);
-    let warning = gtk::Label::new(Some(crate::block_view::export_policy::WARNING));
-    warning.set_wrap(true);
-    content.append(&warning);
-    let status = gtk::Label::new(None);
-    status.set_wrap(true);
-    content.append(&status);
     // Show only the fields that constrain the selected range.
     let show_range = {
         let exit_code = exit_code.clone();
@@ -292,123 +265,7 @@ fn preview_session_export(
     };
     show_range(&mode);
     mode.connect_selected_notify(show_range);
-    let text = gtk::TextView::new();
-    text.set_editable(false);
-    text.set_monospace(true);
-    text.set_wrap_mode(gtk::WrapMode::WordChar);
-    let scroll = gtk::ScrolledWindow::builder()
-        .vexpand(true)
-        .min_content_height(96)
-        .child(&text)
-        .build();
-    content.append(&scroll);
-    // Freeze the options or retire the snapshot at activation. A delayed
-    // keyboard click could otherwise allow another action to overtake Cancel.
-    let preview = crate::immediate_button::with_label("Prepare redacted/original preview");
-    let save = crate::immediate_button::with_label("Save reviewed export");
-    save.set_sensitive(false);
-    let copy = crate::immediate_button::with_label("_Copy redacted export");
-    copy.set_use_underline(true);
-    copy.set_sensitive(false);
-    copy.set_tooltip_text(Some(
-        "Copy the complete redacted document to the system clipboard (Alt+C). Review for secrets first. No file is written.",
-    ));
-    let cancel = crate::immediate_button::with_label("Cancel (write nothing)");
-    // Stack the actions when the review is too narrow for both labels.
-    let actions = gtk::FlowBox::builder()
-        .min_children_per_line(1)
-        .max_children_per_line(2)
-        .selection_mode(gtk::SelectionMode::None)
-        .row_spacing(4)
-        .column_spacing(4)
-        .build();
-    for button in [&copy, &save] {
-        button.set_hexpand(true);
-        // Keep Tab on the buttons, skipping the unlabeled layout rows.
-        actions.append(
-            &gtk::FlowBoxChild::builder()
-                .focusable(false)
-                .child(button)
-                .build(),
-        );
-    }
-    content.append(&preview);
-    content.append(&actions);
-    content.append(&cancel);
-    window.set_child(Some(&content));
-    let prepared = Rc::new(RefCell::new(None::<PreparedExport>));
-    let weak_window = window.downgrade();
-    cancel.connect_clicked(move |_| {
-        if let Some(window) = weak_window.upgrade() {
-            window.close();
-        }
-    });
-    let weak_dialogs = Rc::downgrade(dialogs);
-    let cancelled_preview = prepared.clone();
-    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let cancel_worker = cancelled.clone();
-    window.connect_close_request(move |_| {
-        cancel_worker.store(true, std::sync::atomic::Ordering::Release);
-        cancelled_preview.borrow_mut().take();
-        if let Some(dialogs) = weak_dialogs.upgrade() {
-            dialogs.borrow_mut().take();
-        }
-        gtk::glib::Propagation::Proceed
-    });
-    let weak_view = Rc::downgrade(view);
-    let weak_slot = Rc::downgrade(slot);
-    let weak_window = window.downgrade();
-    {
-        let prepared = prepared.clone();
-        let status = status.clone();
-        let weak_view = weak_view.clone();
-        let weak_slot = weak_slot.clone();
-        copy.connect_clicked(move |button| {
-            if !button.is_mapped() || !button.is_sensitive() || weak_view.upgrade().is_none()
-                || weak_slot.upgrade().is_none_or(|slot| slot.borrow().is_some())
-            {
-                return;
-            }
-            // End the borrow before GTK notifies clipboard observers. A
-            // reentrant Save or Cancel must still be able to retire the job.
-            let payload = prepared.borrow().as_ref()
-                .and_then(|result| result.clipboard_text().ok())
-                .map(str::to_owned);
-            if let Some(payload) = payload {
-                button.clipboard().set_text(&payload);
-                let message = format!("Copied the redacted {format_name} export. Check for missed secrets before sharing.");
-                status.set_text(&message);
-                button.announce(&message, gtk::AccessibleAnnouncementPriority::Medium);
-            }
-        });
-    }
-    let output = sender.clone();
-    let saved = prepared.clone();
-    save.connect_clicked(move |button| {
-        let (Some(view), Some(slot), Some(window)) = (
-            weak_view.upgrade(),
-            weak_slot.upgrade(),
-            weak_window.upgrade(),
-        ) else {
-            return;
-        };
-        if slot.borrow().is_some() || !window.is_visible() {
-            return;
-        }
-        let result = saved.borrow_mut().take();
-        if let Some(result) = result {
-            button.set_sensitive(false);
-            window.close();
-            start_snapshot_export(&view, &slot, &output, format, result.snapshot);
-        }
-    });
-    let weak_view = Rc::downgrade(view);
-    let weak_slot = Rc::downgrade(slot);
-    let weak_window = window.downgrade();
-    preview.connect_clicked(move |button| {
-        if !button.is_sensitive() || cancelled.load(std::sync::atomic::Ordering::Acquire) {
-            return;
-        }
+    Box::new(move || {
         let selection = match mode.selected() {
             0 => Ok(ExportSelection::All),
             1 if i32::from(ids.text_length()) > ID_LIST_LIMIT => {
@@ -441,9 +298,270 @@ fn preview_session_export(
             8 => ExportSelection::by_exit_and_duration(&exit_code.text(), &duration.text()),
             9 => ExportSelection::by_directory(&folder.text(), &folder_exit.text(), &folder_duration.text()),
             _ => Err("Choose an export range."),
+        }?;
+        Ok((format, selection))
+    })
+}
+
+// A search handoff supplies a frozen set of block IDs. Never offer an
+// alternate range or read the pane's current selection in this review.
+fn search_export_options(options: &gtk::Box, results: SearchResults) -> ReadExportOptions {
+    let rows = results.row_count();
+    let blocks = results.block_count();
+    let mut message = format!(
+        "{rows} displayed {} · {blocks} distinct {}",
+        if rows == 1 { "row" } else { "rows" },
+        if blocks == 1 { "block" } else { "blocks" },
+    );
+    if results.at_limit() {
+        message.push_str(&format!(
+            "\nOnly blocks from the first {rows} displayed rows are included."
+        ));
+    }
+    message.push_str(
+        "\nFull exports include entire retained blocks, including context outside the matches.",
+    );
+    let scope = gtk::Label::new(Some(&message));
+    scope.set_wrap(true);
+    options.append(&scope);
+    let label = gtk::Label::with_mnemonic("_Format");
+    label.set_xalign(0.0);
+    let format = gtk::DropDown::from_strings(&["JSON", "Markdown"]);
+    format.update_property(&[gtk::accessible::Property::Label("Format")]);
+    label.set_mnemonic_widget(Some(&format));
+    options.append(&label);
+    options.append(&format);
+    Box::new(move || {
+        let format = match format.selected() {
+            0 => SessionExportFormat::Json,
+            1 => SessionExportFormat::Markdown,
+            _ => return Err("Choose JSON or Markdown."),
         };
-        let selection = match selection {
-            Ok(selection) => selection,
+        Ok((
+            format,
+            ExportSelection::SearchResults {
+                results: results.clone(),
+            },
+        ))
+    })
+}
+
+/// Configure once, then preview an immutable worker-prepared snapshot. Closing
+/// either stage never starts the filesystem publisher.
+fn preview_session_export(
+    view: &Rc<TermView>,
+    slot: &Rc<RefCell<Option<SessionExportJob>>>,
+    dialogs: &Rc<RefCell<Option<gtk::Window>>>,
+    sender: &relm4::Sender<VteOutput>,
+    review: ExportReview,
+) -> Result<(), &'static str> {
+    use crate::block_view::export::{ExportContent, ExportPrivacy, PreparedExport};
+    if slot.borrow().is_some() {
+        return Err("A session export is already running. Wait for it to finish.");
+    }
+    let current = dialogs.borrow().clone();
+    if let Some(window) = current {
+        if matches!(review, ExportReview::Search(_)) {
+            return Err("An export review is already open. Save or cancel it first.");
+        }
+        window.present();
+        return Ok(());
+    }
+    let title = match &review {
+        ExportReview::Session(format) => {
+            format!("Review {} session export", export_format_name(*format))
+        }
+        ExportReview::Search(_) => "Review search results".to_string(),
+    };
+    let window = gtk::Window::builder()
+        .title(title)
+        .default_width(700)
+        .default_height(520)
+        .build();
+    if let Some(parent) = view.widget().root().and_downcast::<gtk::Window>() {
+        window.set_transient_for(Some(&parent));
+        window.set_destroy_with_parent(true);
+    }
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    content.set_margin_top(16);
+    content.set_margin_bottom(16);
+    content.set_margin_start(16);
+    content.set_margin_end(16);
+    let options = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    const FULL_HELP: &str =
+        "Review up to 64 KiB before saving. Retained output may already be truncated or unavailable.";
+    let explanation = gtk::Label::new(Some(FULL_HELP));
+    explanation.set_wrap(true);
+    options.append(&explanation);
+    let status = gtk::Label::new(None);
+    status.set_wrap(true);
+    let range = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    let read_options = match review {
+        ExportReview::Session(format) => session_export_options(view, &range, &status, format),
+        ExportReview::Search(results) => search_export_options(&range, results),
+    };
+    options.append(&range);
+    let summary = gtk::CheckButton::with_label("Command summary only");
+    summary.set_tooltip_text(Some("Keep IDs, commands, capture flags and exit status. Leave out output, prompts and directory fields."));
+    summary.connect_toggled(move |summary| {
+        explanation.set_text(if summary.is_active() {
+            "Review up to 64 KiB of command summaries. Output, prompts and directory fields are excluded. Commands can still contain secrets and paths."
+        } else {
+            FULL_HELP
+        });
+    });
+    options.append(&summary);
+    let original =
+        gtk::CheckButton::with_label("Export ORIGINAL text, including secrets and private paths");
+    if let Some(label) = original.last_child().and_downcast::<gtk::Label>() {
+        label.set_wrap(true);
+    }
+    options.append(&original);
+    // Let the range controls scroll on small displays without pushing
+    // warnings, validation errors or actions below the review window.
+    let viewport = gtk::Viewport::builder()
+        .scroll_to_focus(true)
+        .child(&options)
+        .build();
+    let settings = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .min_content_height(88)
+        .propagate_natural_height(true)
+        .child(&viewport)
+        .build();
+    content.append(&settings);
+    let warning = gtk::Label::new(Some(crate::block_view::export_policy::WARNING));
+    warning.set_wrap(true);
+    content.append(&warning);
+    content.append(&status);
+    let text = gtk::TextView::new();
+    text.set_editable(false);
+    text.set_accepts_tab(false);
+    text.set_monospace(true);
+    text.set_wrap_mode(gtk::WrapMode::WordChar);
+    let scroll = gtk::ScrolledWindow::builder()
+        .vexpand(true)
+        .min_content_height(96)
+        .child(&text)
+        .build();
+    content.append(&scroll);
+    // Freeze the options or retire the snapshot at activation. A delayed
+    // keyboard click could otherwise allow another action to overtake Cancel.
+    let preview = crate::immediate_button::with_label("Prepare redacted/original preview");
+    let save = crate::immediate_button::with_label("Save reviewed export");
+    save.set_sensitive(false);
+    let copy = crate::immediate_button::with_label("_Copy redacted export");
+    copy.set_use_underline(true);
+    copy.set_sensitive(false);
+    copy.set_tooltip_text(Some(
+        "Copy the complete redacted document to the system clipboard (Alt+C). Review for secrets first. No file is written.",
+    ));
+    let cancel = crate::immediate_button::with_label("Cancel (write nothing)");
+    // Stack the actions when the review is too narrow for both labels.
+    let actions = gtk::FlowBox::builder()
+        .min_children_per_line(1)
+        .max_children_per_line(2)
+        .selection_mode(gtk::SelectionMode::None)
+        .row_spacing(4)
+        .column_spacing(4)
+        .build();
+    for button in [&copy, &save] {
+        button.set_hexpand(true);
+        // Skip disabled layout rows too. Otherwise Tab can get stuck
+        // before Save when an Original review has no clipboard action.
+        let child = gtk::FlowBoxChild::builder()
+            .focusable(false)
+            .child(button)
+            .build();
+        button
+            .bind_property("sensitive", &child, "sensitive")
+            .sync_create()
+            .build();
+        actions.append(&child);
+    }
+    content.append(&preview);
+    content.append(&actions);
+    content.append(&cancel);
+    window.set_child(Some(&content));
+    let prepared = Rc::new(RefCell::new(None::<(SessionExportFormat, PreparedExport)>));
+    let weak_window = window.downgrade();
+    cancel.connect_clicked(move |_| {
+        if let Some(window) = weak_window.upgrade() {
+            window.close();
+        }
+    });
+    let weak_dialogs = Rc::downgrade(dialogs);
+    let cancelled_preview = prepared.clone();
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_worker = cancelled.clone();
+    window.connect_close_request(move |window| {
+        cancel_worker.store(true, std::sync::atomic::Ordering::Release);
+        cancelled_preview.borrow_mut().take();
+        if let Some(dialogs) = weak_dialogs.upgrade() {
+            let mut current = dialogs.borrow_mut();
+            if current.as_ref() == Some(window) {
+                current.take();
+            }
+        }
+        gtk::glib::Propagation::Proceed
+    });
+    let weak_view = Rc::downgrade(view);
+    let weak_slot = Rc::downgrade(slot);
+    let weak_window = window.downgrade();
+    {
+        let prepared = prepared.clone();
+        let status = status.clone();
+        let weak_view = weak_view.clone();
+        let weak_slot = weak_slot.clone();
+        copy.connect_clicked(move |button| {
+            if !button.is_mapped() || !button.is_sensitive() || weak_view.upgrade().is_none()
+                || weak_slot.upgrade().is_none_or(|slot| slot.borrow().is_some())
+            {
+                return;
+            }
+            // End the borrow before GTK notifies clipboard observers. A
+            // reentrant Save or Cancel must still be able to retire the job.
+            let payload = prepared.borrow().as_ref()
+                .and_then(|(format, result)| {
+                    Some((export_format_name(*format), result.clipboard_text().ok()?.to_owned()))
+                });
+            if let Some((format_name, payload)) = payload {
+                button.clipboard().set_text(&payload);
+                let message = format!("Copied the redacted {format_name} export. Check for missed secrets before sharing.");
+                status.set_text(&message);
+                button.announce(&message, gtk::AccessibleAnnouncementPriority::Medium);
+            }
+        });
+    }
+    let output = sender.clone();
+    let saved = prepared.clone();
+    save.connect_clicked(move |button| {
+        let (Some(view), Some(slot), Some(window)) = (
+            weak_view.upgrade(),
+            weak_slot.upgrade(),
+            weak_window.upgrade(),
+        ) else {
+            return;
+        };
+        if slot.borrow().is_some() || !window.is_visible() {
+            return;
+        }
+        let result = saved.borrow_mut().take();
+        if let Some((format, result)) = result {
+            button.set_sensitive(false);
+            window.close();
+            start_snapshot_export(&view, &slot, &output, format, result.snapshot);
+        }
+    });
+    let weak_view = Rc::downgrade(view);
+    let weak_slot = Rc::downgrade(slot);
+    let weak_window = window.downgrade();
+    preview.connect_clicked(move |button| {
+        if !button.is_sensitive() || cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let (format, selection) = match read_options() {
+            Ok(options) => options,
             Err(message) => {
                 status.set_text(message);
                 return;
@@ -477,15 +595,7 @@ fn preview_session_export(
         // focus-out and keyboard navigation continues from the document.
         text.grab_focus();
         // Save and Copy share this frozen scope until the review closes.
-        mode.set_sensitive(false);
-        ids.set_sensitive(false);
-        start.set_sensitive(false);
-        end.set_sensitive(false);
-        exit_code.set_sensitive(false);
-        duration.set_sensitive(false);
-        folder.set_sensitive(false);
-        folder_exit.set_sensitive(false);
-        folder_duration.set_sensitive(false);
+        range.set_sensitive(false);
         summary.set_sensitive(false);
         original.set_sensitive(false);
         button.set_sensitive(false);
@@ -529,7 +639,7 @@ fn preview_session_export(
                 Ok(Ok(result)) => {
                     let copy_error = result.clipboard_text().err();
                     text.buffer().set_text(&result.display_text());
-                    *prepared.borrow_mut() = Some(result);
+                    *prepared.borrow_mut() = Some((format, result));
                     let message = if privacy == ExportPrivacy::Original {
                         "ORIGINAL unfiltered text. Review before saving."
                     } else {
@@ -571,12 +681,13 @@ fn preview_session_export(
         }
         gtk::glib::ControlFlow::Continue
     });
+    Ok(())
 }
 
 #[cfg(test)]
 fn start_session_export(
     view: &Rc<TermView>,
-    slot: &Rc<RefCell<Option<crate::block_view::export::SessionExportJob>>>,
+    slot: &Rc<RefCell<Option<SessionExportJob>>>,
     sender: &relm4::Sender<VteOutput>,
     format: crate::block_view::SessionExportFormat,
 ) {
@@ -595,7 +706,7 @@ fn start_session_export(
 }
 fn start_snapshot_export(
     view: &Rc<TermView>,
-    slot: &Rc<RefCell<Option<crate::block_view::export::SessionExportJob>>>,
+    slot: &Rc<RefCell<Option<SessionExportJob>>>,
     sender: &relm4::Sender<VteOutput>,
     format: crate::block_view::SessionExportFormat,
     snapshot: crate::block_view::export::SessionExportSnapshot,
@@ -744,7 +855,7 @@ pub struct BlockTerminal {
     /// The read-only snapshot view opened by record navigation. One slot per
     /// pane, so a second navigation replaces the open view instead of stacking.
     record_snapshot_dialog: Rc<RefCell<Option<relm4::adw::Dialog>>>,
-    session_export: Rc<RefCell<Option<crate::block_view::export::SessionExportJob>>>,
+    session_export: Rc<RefCell<Option<SessionExportJob>>>,
     session_export_dialog: Rc<RefCell<Option<gtk::Window>>>,
     /// Last result belongs to the regex currently installed in this pane.
     /// Keeping it backend-side prevents navigation after a compile error from
@@ -1487,13 +1598,15 @@ impl Component for BlockTerminal {
                 } else {
                     crate::block_view::SessionExportFormat::Markdown
                 };
-                preview_session_export(
+                if let Err(message) = preview_session_export(
                     view,
                     &self.session_export,
                     &self.session_export_dialog,
                     sender.output_sender(),
-                    format,
-                );
+                    ExportReview::Session(format),
+                ) {
+                    let _ = sender.output(VteOutput::Notice(message.into()));
+                }
             }
             VteInput::SearchSet(query, use_regex, case_sensitive) => {
                 self.search_status = if let Some(status) =
@@ -1615,6 +1728,12 @@ impl Component for BlockTerminal {
                 snapshot_dialog,
                 self.cross_block_search_memory.clone(),
                 self.shortcuts.clone(),
+                search_export_handler(
+                    view,
+                    &self.session_export,
+                    &self.session_export_dialog,
+                    sender.output_sender(),
+                ),
             ),
             VteInput::AskAiAboutSelectedBlock => {
                 if let Some(context) = view.selected_block_context(80) {
@@ -1652,7 +1771,7 @@ mod tests {
     #[test]
     #[ignore = "requires GTK display; registered in test-gtk-display.sh"]
     fn session_export_preview_cancel_and_explicit_original_are_safe() {
-        use crate::block_view::export_policy::PreviewPermit;
+        use crate::block_view::export_policy::{PreviewPermit, SearchResults, SEARCH_RESULT_LIMIT};
         use gtk::prelude::*;
         use relm4::gtk;
         use std::{
@@ -1688,13 +1807,19 @@ mod tests {
                 .unwrap()
                 .child()
                 .unwrap();
-            let grouped = direct(&options)
-                .filter(|widget| widget.is::<gtk::Box>())
-                .flat_map(|group| direct(&group));
-            direct(&options)
-                .chain(grouped)
-                .chain(direct(&content).skip(1))
-                .collect()
+            fn collect_options(parent: &gtk::Widget, controls: &mut Vec<gtk::Widget>) {
+                for widget in direct(parent) {
+                    if widget.is::<gtk::Box>() {
+                        collect_options(&widget, controls);
+                    } else {
+                        controls.push(widget);
+                    }
+                }
+            }
+            let mut controls = Vec::new();
+            collect_options(&options, &mut controls);
+            controls.extend(direct(&content).skip(1));
+            controls
         }
         fn button(window: &gtk::Window, label: &str) -> gtk::Button {
             fn find(widget: &gtk::Widget, label: &str) -> Option<gtk::Button> {
@@ -1763,7 +1888,14 @@ mod tests {
         use crate::block_view::SessionExportFormat;
         const COPY_LABEL: &str = "_Copy redacted export";
         let open_format = |format| {
-            super::preview_session_export(&view, &slot, &dialogs, &sender, format);
+            super::preview_session_export(
+                &view,
+                &slot,
+                &dialogs,
+                &sender,
+                super::ExportReview::Session(format),
+            )
+            .unwrap();
             dialogs.borrow().as_ref().unwrap().clone()
         };
         let open = || open_format(SessionExportFormat::Json);
@@ -1794,6 +1926,7 @@ mod tests {
         assert!(!disabled_copy.is_sensitive());
         for action in [&disabled_copy, &stale_save] {
             assert!(!action.parent().unwrap().is_focusable());
+            assert!(!action.parent().unwrap().is_sensitive());
         }
         parent.clipboard().set_text("preserve");
         disabled_copy.emit_clicked();
@@ -2353,6 +2486,129 @@ mod tests {
             window.close();
             wait(|| dialogs.borrow().is_none());
             assert_eq!(files(), before_selection);
+            assert_eq!(view.export_session_json(), source_before);
+        }
+        // A handoff cannot reuse or redirect an existing review. Its weak
+        // references must not keep the pane or its export slots alive.
+        wait(|| !PreviewPermit::is_running());
+        let matches = SearchResults::from_rows([9001, 9001]).unwrap();
+        let disconnected =
+            super::search_export_handler(&view, &Rc::new(RefCell::new(None)), &dialogs, &sender);
+        assert!(disconnected(matches.clone()).is_err());
+        let handoff = super::search_export_handler(&view, &slot, &dialogs, &sender);
+        let normal = open();
+        assert!(handoff(matches.clone()).is_err());
+        assert_eq!(dialogs.borrow().as_ref(), Some(&normal));
+        normal.close();
+        wait(|| dialogs.borrow().is_none());
+
+        // A lost block fails the entire review. No partial or fallback export.
+        let before_search = files();
+        handoff(SearchResults::from_rows([9001, 9999]).unwrap()).unwrap();
+        let stale = dialogs.borrow().as_ref().unwrap().clone();
+        button(&stale, "Prepare redacted/original preview").emit_clicked();
+        assert!(children(&stale).iter().any(|child| child
+            .downcast_ref::<gtk::Label>()
+            .is_some_and(|label| label.text().contains("no longer retained"))));
+        assert!(!button(&stale, "Save reviewed export").is_sensitive());
+        assert!(!button(&stale, COPY_LABEL).is_sensitive());
+        assert!(visible_preview(&stale).is_empty());
+        stale.close();
+        wait(|| dialogs.borrow().is_none());
+
+        // At the cap, explain the bounded scope even for a single block.
+        assert!(SearchResults::from_rows([9002; SEARCH_RESULT_LIMIT + 1]).is_err());
+        handoff(SearchResults::from_rows([9002; SEARCH_RESULT_LIMIT]).unwrap()).unwrap();
+        let limited = dialogs.borrow().as_ref().unwrap().clone();
+        assert!(children(&limited).iter().any(|child| child
+            .downcast_ref::<gtk::Label>()
+            .is_some_and(|label| label.text().contains("first 500 displayed rows"))));
+        option(&limited, "Command summary only").set_active(true);
+        original(&limited).set_active(true);
+        button(&limited, "Prepare redacted/original preview").emit_clicked();
+        let save = button(&limited, "Save reviewed export");
+        wait(|| save.is_sensitive());
+        let preview = visible_preview(&limited);
+        let json: serde_json::Value = serde_json::from_str(&preview).unwrap();
+        assert_eq!(json["export_metadata"]["content"], "command_summary");
+        assert_eq!(
+            json["export_metadata"]["selection"],
+            serde_json::json!({
+                "kind": "search_results", "displayed_rows": SEARCH_RESULT_LIMIT,
+                "unique_blocks": 1, "at_limit": true
+            })
+        );
+        assert_eq!(json["records"].as_array().unwrap().len(), 1);
+        assert_eq!(json["records"][0]["id"], 9002);
+        assert!(!preview.contains("SECOND_RECORD_MARKER"));
+        let copy = button(&limited, COPY_LABEL);
+        assert!(!copy.is_sensitive());
+        assert!(!copy.parent().unwrap().is_sensitive());
+        assert!(save.parent().unwrap().is_sensitive());
+        button(&limited, "Cancel (write nothing)").emit_clicked();
+        wait(|| dialogs.borrow().is_none());
+        save.emit_clicked();
+        assert!(slot.borrow().is_none());
+        assert_eq!(files(), before_search);
+
+        // Format is the only dropdown. A late change must not affect the
+        // document, clipboard, filename or bytes saved after preparation.
+        crate::block_view::export::set_preview_selection_fixture(&view, &[9002]);
+        for (index, extension) in [(0, "json"), (1, "md")] {
+            wait(|| !PreviewPermit::is_running());
+            let before_save = files();
+            handoff(matches.clone()).unwrap();
+            let window = dialogs.borrow().as_ref().unwrap().clone();
+            assert_eq!(window.title().as_deref(), Some("Review search results"));
+            let controls = children(&window);
+            assert!(!controls.iter().any(|child| child.is::<gtk::Entry>()));
+            assert!(controls
+                .iter()
+                .any(
+                    |child| child.downcast_ref::<gtk::Label>().is_some_and(|label| label
+                        .text()
+                        .contains("2 displayed rows · 1 distinct block")
+                        && label.text().contains("context outside the matches"))
+                ));
+            let mut dropdowns = controls
+                .iter()
+                .filter_map(|child| child.downcast_ref::<gtk::DropDown>());
+            let format = dropdowns.next().unwrap();
+            assert!(dropdowns.next().is_none());
+            assert_eq!(format.model().unwrap().n_items(), 2);
+            assert_eq!(format.selected(), 0);
+            format.set_selected(index);
+            button(&window, "Prepare redacted/original preview").emit_clicked();
+            assert!(!format.is_sensitive());
+            format.set_selected(1 - index);
+            let save = button(&window, "Save reviewed export");
+            wait(|| save.is_sensitive());
+            assert!(handoff(SearchResults::from_rows([9002]).unwrap()).is_err());
+            assert_eq!(dialogs.borrow().as_ref(), Some(&window));
+            let preview = visible_preview(&window);
+            assert_content(&preview, false);
+            assert!(!preview.contains("SECOND_RECORD_MARKER"));
+            if index == 0 {
+                let json: serde_json::Value = serde_json::from_str(&preview).unwrap();
+                assert_eq!(json["records"].as_array().unwrap().len(), 1);
+                assert_eq!(json["records"][0]["id"], 9001);
+            } else {
+                assert!(preview.starts_with("# Terminal Session Export"));
+            }
+            button(&window, COPY_LABEL).emit_clicked();
+            assert_eq!(clipboard().as_str(), preview);
+            assert_eq!(files(), before_save);
+            save.emit_clicked();
+            assert!(slot.borrow().is_some());
+            assert!(handoff(matches.clone()).is_err());
+            wait(|| slot.borrow().is_none());
+            let after = files();
+            let created: Vec<_> = after.difference(&before_save).collect();
+            assert_eq!(created.len(), 1);
+            assert_eq!(created[0].extension().unwrap(), extension);
+            assert_eq!(std::fs::read_to_string(created[0]).unwrap(), preview);
+            assert!(matches!(view.explicit_export_selection(),
+                Some(super::ExportSelection::Ids { ids }) if ids == [9002]));
             assert_eq!(view.export_session_json(), source_before);
         }
         crate::block_view::export::set_preview_selection_fixture(&view, &[]);

@@ -8,6 +8,62 @@ use crate::{
 use std::collections::HashSet;
 
 pub(super) const MAX_EXPORT_RECORDS: usize = 4096;
+pub(crate) const SEARCH_RESULT_LIMIT: usize = 500;
+
+/// Freeze only the displayed matches, never the search text or excerpts.
+/// A block can have several hits, each of which consumes one displayed row.
+#[derive(Clone, Debug)]
+pub(crate) struct SearchResults {
+    ids: Vec<u64>,
+    displayed_rows: usize,
+}
+
+impl SearchResults {
+    pub(crate) fn from_rows(rows: impl IntoIterator<Item = u64>) -> Result<Self, &'static str> {
+        let mut seen = HashSet::new();
+        let mut ids = Vec::new();
+        let mut displayed_rows = 0;
+        for id in rows {
+            if displayed_rows == SEARCH_RESULT_LIMIT {
+                return Err("Too many search results. Narrow the search and try again.");
+            }
+            displayed_rows += 1;
+            if seen.insert(id) {
+                ids.push(id);
+            }
+        }
+        if ids.is_empty() {
+            return Err("No displayed search results to export.");
+        }
+        Ok(Self {
+            ids,
+            displayed_rows,
+        })
+    }
+
+    pub(crate) fn block_count(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub(crate) fn row_count(&self) -> usize {
+        self.displayed_rows
+    }
+
+    pub(crate) fn at_limit(&self) -> bool {
+        self.displayed_rows == SEARCH_RESULT_LIMIT
+    }
+}
+
+impl serde::Serialize for SearchResults {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut counts = serializer.serialize_struct("SearchResults", 3)?;
+        counts.serialize_field("displayed_rows", &self.row_count())?;
+        counts.serialize_field("unique_blocks", &self.block_count())?;
+        counts.serialize_field("at_limit", &self.at_limit())?;
+        counts.end()
+    }
+}
 
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -49,6 +105,10 @@ pub(crate) enum ExportSelection {
     Bookmarked {
         #[serde(skip)]
         ids: Vec<u64>,
+    },
+    SearchResults {
+        #[serde(flatten)]
+        results: SearchResults,
     },
     Ids {
         ids: Vec<u64>,
@@ -152,7 +212,11 @@ impl ExportSelection {
             Self::Bookmarked { ids } if ids.is_empty() => {
                 Err("No bookmarks when this window opened. Bookmark blocks and reopen Export.")
             }
-            Self::Ids { ids } | Self::Bookmarked { ids } => {
+            Self::Ids { ids }
+            | Self::Bookmarked { ids }
+            | Self::SearchResults {
+                results: SearchResults { ids, .. },
+            } => {
                 if ids.is_empty() || ids.len() > MAX_EXPORT_RECORDS {
                     return Err("Choose 1–4096 block IDs.");
                 }
@@ -290,6 +354,29 @@ impl Drop for PreviewPermit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_results_bound_rows_before_deduplication_and_only_serialize_counts() {
+        assert!(SearchResults::from_rows([]).is_err());
+        let results = SearchResults::from_rows([42, 7, 42, 9, 7]).unwrap();
+        assert_eq!(results.ids, [42, 7, 9]);
+        assert_eq!(results.row_count(), 5);
+        assert_eq!(results.block_count(), 3);
+        assert!(!results.at_limit());
+
+        let results = SearchResults::from_rows([42; SEARCH_RESULT_LIMIT]).unwrap();
+        assert!(results.at_limit());
+        let selection = ExportSelection::SearchResults { results };
+        assert_eq!(selection.validated_ids().unwrap(), HashSet::from([42]));
+        assert_eq!(
+            serde_json::to_value(selection).unwrap(),
+            serde_json::json!({
+                "kind": "search_results", "displayed_rows": 500, "unique_blocks": 1, "at_limit": true
+            })
+        );
+        assert!(SearchResults::from_rows([42; SEARCH_RESULT_LIMIT + 1]).is_err());
+    }
+
     #[test]
     fn fixtures_are_removed_without_losing_safe_lines() {
         let mut s = "safe error\nTOKEN=fixture-alpha\nAuthorization: Bearer fixture-beta\n/home/private-user/log\n-----BEGIN RSA PRIVATE KEY-----\nfixture-body\n-----END RSA PRIVATE KEY-----\nsafe tail".to_string();

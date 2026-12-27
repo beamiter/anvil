@@ -11,6 +11,9 @@ use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
+use crate::block_view::export_policy::{
+    SearchResults, SEARCH_RESULT_LIMIT as CROSS_BLOCK_SEARCH_LIMIT,
+};
 use crate::block_view::{CrossBlockHit, RecordNavigationResult, TermView};
 use crate::dialogs::{close_sheet, forward_opening_key};
 use crate::directory_filter::{DirectoryFilter, DIRECTORY_FILTER_ERROR, DIRECTORY_FILTER_LIMIT};
@@ -23,7 +26,6 @@ use super::record_snapshot;
 const CROSS_BLOCK_SEARCH_DEBOUNCE: Duration = Duration::from_millis(150);
 const CROSS_BLOCK_SEARCH_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 const CROSS_BLOCK_SEARCH_QUERY_LIMIT_BYTES: usize = 8 * 1024;
-const CROSS_BLOCK_SEARCH_LIMIT: usize = 500;
 const CROSS_BLOCK_SEARCH_PAGE_STEP: usize = 10;
 
 fn query_error(query: &str) -> Option<&'static str> {
@@ -182,6 +184,10 @@ fn copied_matches_status(count: usize) -> String {
         }
         _ => format!("Copied {count} displayed matches."),
     }
+}
+
+fn export_selection(hits: &[CrossBlockHit]) -> Result<SearchResults, &'static str> {
+    SearchResults::from_rows(hits.iter().map(|hit| hit.block_id))
 }
 
 fn is_selected_bookmark_key(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
@@ -877,6 +883,18 @@ fn filter_toggle(label: &str, tooltip: &str) -> gtk::ToggleButton {
     toggle
 }
 
+fn result_action(label: &str, hint: &str, shortcut: Option<&str>) -> gtk::Button {
+    let button = crate::immediate_button::with_label(label);
+    button.set_sensitive(false);
+    button.set_focus_on_click(false);
+    button.set_tooltip_text(Some(hint));
+    button.update_property(&[gtk::accessible::Property::Description(hint)]);
+    if let Some(shortcut) = shortcut {
+        button.update_property(&[gtk::accessible::Property::KeyShortcuts(shortcut)]);
+    }
+    button
+}
+
 fn metadata_entry(
     placeholder: &str,
     hint: &str,
@@ -940,6 +958,7 @@ pub(super) fn toggle(
     snapshot_slot: Rc<RefCell<Option<adw::Dialog>>>,
     memory_slot: Rc<RefCell<Memory>>,
     shortcuts: crate::WindowShortcuts,
+    on_export: impl Fn(SearchResults) -> Result<(), &'static str> + 'static,
 ) {
     let toggle_plan = {
         // Drop the immutable slot borrow before `force_close`: libadwaita may
@@ -955,7 +974,7 @@ pub(super) fn toggle(
 
     let dialog = adw::Dialog::builder()
         .title("Search Blocks (ripgrep)")
-        .content_width(720)
+        .content_width(800)
         .content_height(520)
         .build();
     dialog.add_css_class("workspace-dialog");
@@ -1081,25 +1100,24 @@ pub(super) fn toggle(
     matching_controls.append(&regex_toggle);
     matching_controls.append(&whole_word_toggle);
     matching_controls.append(&bookmarked_toggle);
-    let copy_button = crate::immediate_button::with_label("Copy match");
-    copy_button.set_sensitive(false);
-    copy_button.set_focus_on_click(false);
-    copy_button.set_tooltip_text(Some(
+    let copy_button = result_action(
+        "Copy match",
         "Copy the full matching line, including text outside the preview (up to 64 KiB). Ctrl+Shift+C when assigned to Copy and no query text is selected.",
-    ));
-    matching_controls.append(&copy_button);
-    let copy_matches_button = crate::immediate_button::with_label("Copy matches");
-    copy_matches_button.set_sensitive(false);
-    copy_matches_button.set_focus_on_click(false);
-    let copy_matches_hint = format!(
-        "Copy full lines in displayed order, including repeats and text outside previews (Alt+M if unassigned). Up to {CROSS_BLOCK_SEARCH_LIMIT} matches, 64 KiB total. Text is not redacted."
+        None,
     );
-    copy_matches_button.set_tooltip_text(Some(&copy_matches_hint));
-    copy_matches_button.update_property(&[
-        gtk::accessible::Property::Description(&copy_matches_hint),
-        gtk::accessible::Property::KeyShortcuts("Alt+M"),
-    ]);
+    matching_controls.append(&copy_button);
+    let copy_matches_button = result_action(
+        "Copy matches",
+        &format!("Copy full lines in displayed order, including repeats and text outside previews (Alt+M if unassigned). Up to {CROSS_BLOCK_SEARCH_LIMIT} matches, 64 KiB total. Text is not redacted."),
+        Some("Alt+M"),
+    );
     matching_controls.append(&copy_matches_button);
+    let export_button = result_action(
+        "Export results",
+        &format!("Review whole blocks from up to {CROSS_BLOCK_SEARCH_LIMIT} displayed rows (Alt+E if unassigned). Each block appears once with its retained output, including lines outside the matches."),
+        Some("Alt+E"),
+    );
+    matching_controls.append(&export_button);
     let matching_controls_scroll = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Automatic)
         .vscrollbar_policy(gtk::PolicyType::Never)
@@ -1183,20 +1201,22 @@ pub(super) fn toggle(
             result_lease.get() == Some((search_generation.get(), version))
         })
     };
-    // A partial scan may already have a selected row. Keep the button in
-    // sync with the same readiness checks used at activation, including
-    // refreshes that deliberately leave the old rows on screen.
-    let update_copy = {
+    // Metadata-only rows represent whole blocks but have no lines to copy.
+    // A partial scan or refresh can leave selected rows visible.
+    let update_actions = {
         let results_current = results_current.clone();
         let scan_incomplete = scan_incomplete.clone();
         let filter_entry = filter_entry.clone();
         let copy_button = copy_button.clone();
         let copy_matches_button = copy_matches_button.clone();
+        let export_button = export_button.clone();
         move |list: &gtk::ListBox| {
             let ready =
-                !filter_entry.text().is_empty() && !scan_incomplete.get() && results_current();
-            copy_button.set_sensitive(ready && list.selected_row().is_some());
-            copy_matches_button.set_sensitive(ready && list.row_at_index(0).is_some());
+                list.row_at_index(0).is_some() && !scan_incomplete.get() && results_current();
+            let text_matches = ready && !filter_entry.text().is_empty();
+            copy_button.set_sensitive(text_matches && list.selected_row().is_some());
+            copy_matches_button.set_sensitive(text_matches);
+            export_button.set_sensitive(ready);
         }
     };
     let bookmark_changed: BookmarkChangedCallback = Rc::new(RefCell::new(None));
@@ -1205,9 +1225,9 @@ pub(super) fn toggle(
         let scan_incomplete = scan_incomplete.clone();
         let status_label = status_label.clone();
         let filter_entry = filter_entry.clone();
-        let update_copy = update_copy.clone();
+        let update_actions = update_actions.clone();
         list_box.connect_row_selected(move |list, row| {
-            update_copy(list);
+            update_actions(list);
             status_label.set_text(&search_status_for_query(
                 hits.borrow().len(),
                 row.map(|row| row.index() as usize),
@@ -1236,7 +1256,7 @@ pub(super) fn toggle(
     };
     let rebuild = {
         let read_metadata = read_metadata.clone();
-        let update_copy = update_copy.clone();
+        let update_actions = update_actions.clone();
         let view = view.clone();
         let observed_version = observed_version.clone();
         let result_lease = result_lease.clone();
@@ -1265,8 +1285,8 @@ pub(super) fn toggle(
             let current = view.cross_block_search_version();
             observed_version.set(current);
             let version = current.for_results(bookmarked_toggle.is_active());
-            // Removing a selected row can synchronously update both copy
-            // actions while other rows still belong to the previous scan.
+            // Removing a selected row can synchronously update actions while
+            // other rows still belong to the previous scan.
             result_lease.set(None);
             let query = filter_entry.text().to_string();
             // The stale rows remain navigable during the refresh debounce.
@@ -1342,11 +1362,11 @@ pub(super) fn toggle(
                     if let Some(index) = selected {
                         select_result(&list_box, &scrolled, index);
                     }
-                    update_copy(&list_box);
+                    update_actions(&list_box);
 
                     if let Some(initial_resume) = resume {
                         let scrolled = scrolled.clone();
-                        let update_copy = update_copy.clone();
+                        let update_actions = update_actions.clone();
                         let mut awaiting_selection = selected.is_none();
                         let cursor = Rc::new(RefCell::new(Some(initial_resume)));
                         let view = view.clone();
@@ -1387,7 +1407,7 @@ pub(super) fn toggle(
                             let already = hits.borrow().len();
                             if already >= CROSS_BLOCK_SEARCH_LIMIT {
                                 scan_incomplete.set(false);
-                                update_copy(&list_box);
+                                update_actions(&list_box);
                                 status_label.set_text(&search_status_for_query(
                                     already,
                                     list_box.selected_row().map(|row| row.index() as usize),
@@ -1441,7 +1461,7 @@ pub(super) fn toggle(
                                             select_result(&list_box, &scrolled, index);
                                         }
                                     }
-                                    update_copy(&list_box);
+                                    update_actions(&list_box);
                                     status_label.set_text(&overlay_scan_status(
                                         total,
                                         list_box.selected_row().map(|row| row.index() as usize),
@@ -1481,7 +1501,7 @@ pub(super) fn toggle(
 
     let schedule_rebuild = {
         let read_metadata = read_metadata.clone();
-        let update_copy = update_copy.clone();
+        let update_actions = update_actions.clone();
         let pending_rebuild = pending_rebuild.clone();
         let pending_scan_continue = pending_scan_continue.clone();
         let pending_refresh_tick = pending_refresh_tick.clone();
@@ -1498,7 +1518,7 @@ pub(super) fn toggle(
             cancel_refresh_tick(pending_refresh_tick.as_ref());
             let generation = search_generation.get().wrapping_add(1);
             search_generation.set(generation);
-            update_copy(&list_box);
+            update_actions(&list_box);
             if let Some(source) = pending_rebuild.borrow_mut().take() {
                 source.remove();
             }
@@ -1668,7 +1688,7 @@ pub(super) fn toggle(
             observed_version.set(view.cross_block_search_version());
             let generation = search_generation.get().wrapping_add(1);
             search_generation.set(generation);
-            update_copy(&list_box);
+            update_actions(&list_box);
             if let Some(source) = pending_rebuild.borrow_mut().take() {
                 source.remove();
             }
@@ -1748,18 +1768,14 @@ pub(super) fn toggle(
     // current result lease again at activation, including while F5 leaves
     // the old rows visible. Never use the row's shortened display string.
     let closing = Rc::new(Cell::new(false));
-    let copy_lines = {
+    let action_ready = {
         let dialog = dialog.downgrade();
         let closing = closing.clone();
-        let view = Rc::downgrade(&view);
-        let list_box = list_box.downgrade();
-        let filter_entry = filter_entry.downgrade();
         let inputs = inputs.clone();
         let results_current = results_current.clone();
         let scan_incomplete = scan_incomplete.clone();
-        let hits = hits.clone();
         let status = status_label.clone();
-        move |button: &gtk::Button, all: bool| {
+        move |button: &gtk::Button, wait_message: &str| {
             if closing.get()
                 || !button.is_mapped()
                 || !button.is_sensitive()
@@ -1768,16 +1784,43 @@ pub(super) fn toggle(
                     .is_some_and(|dialog| dialog.is_mapped() && dialog.is_sensitive())
                 || inputs.iter().any(FindInput::resume_preedit)
             {
-                return;
-            }
-            if filter_entry
-                .upgrade()
-                .is_none_or(|entry| entry.text().is_empty())
-            {
-                return;
+                return false;
             }
             if scan_incomplete.get() || !results_current() {
-                set_announced_status(&status, "Wait for the search to finish before copying.");
+                set_announced_status(&status, wait_message);
+                return false;
+            }
+            true
+        }
+    };
+    export_button.connect_clicked({
+        let action_ready = action_ready.clone();
+        let hits = hits.clone();
+        let status = status_label.clone();
+        move |button| {
+            if !action_ready(button, "Wait for the search to finish before exporting.") {
+                return;
+            }
+            // The review may synchronously change focus, search or pane
+            // state. Release the row borrow and pass only the frozen IDs.
+            let selection = export_selection(&hits.borrow());
+            if let Err(message) = selection.and_then(&on_export) {
+                set_announced_status(&status, message);
+            }
+        }
+    });
+    let copy_lines = {
+        let view = Rc::downgrade(&view);
+        let list_box = list_box.downgrade();
+        let filter_entry = filter_entry.downgrade();
+        let hits = hits.clone();
+        let status = status_label.clone();
+        move |button: &gtk::Button, all: bool| {
+            if !action_ready(button, "Wait for the search to finish before copying.")
+                || filter_entry
+                    .upgrade()
+                    .is_none_or(|entry| entry.text().is_empty())
+            {
                 return;
             }
             let Some(view) = view.upgrade() else {
@@ -1968,11 +2011,13 @@ pub(super) fn toggle(
                 directory_entry.grab_focus();
                 return gtk::glib::Propagation::Stop;
             }
-            if is_unassigned_alt_key(key, Key::m, state, action) {
-                if copy_matches_button.is_sensitive() {
-                    copy_matches_button.emit_clicked();
+            for (letter, button) in [(Key::m, &copy_matches_button), (Key::e, &export_button)] {
+                if is_unassigned_alt_key(key, letter, state, action) {
+                    if button.is_sensitive() {
+                        button.emit_clicked();
+                    }
+                    return gtk::glib::Propagation::Stop;
                 }
-                return gtk::glib::Propagation::Stop;
             }
             let focus = filter_entry.root().and_then(|root| root.focus());
             let editing_filter = [&exit_entry, &duration_entry, &directory_entry]
@@ -2439,7 +2484,7 @@ mod tests {
     fn opening_edits_and_close_release_the_search_dialog() {
         use relm4::{adw, adw::prelude::*, gtk};
         use std::{
-            cell::RefCell,
+            cell::{Cell, RefCell},
             rc::Rc,
             time::{Duration, Instant},
         };
@@ -2491,13 +2536,32 @@ mod tests {
         let baseline = Rc::strong_count(&view);
         let slot = Rc::new(RefCell::new(None));
         let memory = Rc::new(RefCell::new(super::Memory::default()));
+        let reviews = Rc::new(RefCell::new(Vec::new()));
+        let reject_next = Rc::new(Cell::new(false));
+        let edit_during_review = Rc::new(Cell::new(None::<gtk::Text>));
+        const BUSY: &str = "Close the existing review first.";
         let open = || {
+            let reviews = reviews.clone();
+            let reject_next = reject_next.clone();
+            let edit_during_review = edit_during_review.clone();
             super::toggle(
                 view.clone(),
                 slot.clone(),
                 Default::default(),
                 memory.clone(),
                 crate::WindowShortcuts::for_test(),
+                move |results| {
+                    reviews
+                        .borrow_mut()
+                        .push((results.row_count(), results.block_count()));
+                    if reject_next.replace(false) {
+                        return Err(BUSY);
+                    }
+                    if let Some(query) = edit_during_review.take() {
+                        query.set_text("MARKER");
+                    }
+                    Ok(())
+                },
             );
             slot.borrow().clone().unwrap()
         };
@@ -2560,13 +2624,24 @@ mod tests {
             .and_downcast::<gtk::Button>()
             .unwrap()
         };
+        let has_status = |expected: &str| {
+            find(dialog.upcast_ref(), &|widget| {
+                widget
+                    .downcast_ref::<gtk::Label>()
+                    .is_some_and(|label| label.text() == expected)
+            })
+            .is_some()
+        };
         let copy = action("Copy match");
         let copy_matches = action("Copy matches");
+        let export = action("Export results");
         wait("a selected result after the scan completes", || {
             copy.is_mapped()
                 && copy.is_sensitive()
                 && copy_matches.is_mapped()
                 && copy_matches.is_sensitive()
+                && export.is_mapped()
+                && export.is_sensitive()
                 && selected_result(dialog.upcast_ref()).is_some()
         });
         let clipboard = window.clipboard();
@@ -2602,6 +2677,8 @@ mod tests {
         query.emit_by_name::<()>("preedit-changed", &[&"zhong"]);
         assert!(WidgetExt::activate(&copy));
         assert!(WidgetExt::activate(&copy_matches));
+        assert!(WidgetExt::activate(&export));
+        assert!(reviews.borrow().is_empty());
         assert_eq!(copied(), "keep");
         query.emit_by_name::<()>("preedit-changed", &[&""]);
         let refresh = find(dialog.upcast_ref(), &|widget| {
@@ -2617,19 +2694,58 @@ mod tests {
         assert!(!copy.is_sensitive() && !copy_matches.is_sensitive());
         copy.emit_clicked(); // stale rows remain visible during this refresh
         copy_matches.emit_clicked();
+        assert!(!export.is_sensitive());
+        // Stale activation is rejected even if sensitivity is restored.
+        export.set_sensitive(true);
+        export.emit_clicked();
+        assert!(reviews.borrow().is_empty());
+        assert!(has_status(
+            "Wait for the search to finish before exporting."
+        ));
         assert_eq!(copied(), "keep");
         query.set_text("");
+        assert!(!export.is_sensitive());
         wait("metadata browser", || {
-            selected_result(dialog.upcast_ref()).is_some()
+            export.is_sensitive() && selected_result(dialog.upcast_ref()).is_some()
         });
         assert!(!copy.is_sensitive() && !copy_matches.is_sensitive());
         copy.emit_clicked();
         copy_matches.emit_clicked();
+        assert!(WidgetExt::activate(&export));
+        assert_eq!(reviews.take(), [(2, 2)]);
         assert_eq!(copied(), "keep");
+
+        // A command and an output hit in one block produce a single
+        // reviewed block. Keep the query, its selection and the active row.
+        query.set_text("fixture");
+        assert!(!export.is_sensitive());
+        export.emit_clicked();
+        assert!(reviews.borrow().is_empty());
+        wait("two hits in one block", || export.is_sensitive());
+        let selected = selected_result(dialog.upcast_ref()).unwrap();
+        query.select_region(1, 4);
+        send("alt+e");
+        wait("export shortcut", || !reviews.borrow().is_empty());
+        assert_eq!(reviews.take(), [(2, 1)]);
+        assert_eq!(query.text(), "fixture");
+        assert_eq!(query.selection_bounds(), Some((1, 4)));
+        assert_eq!(selected_result(dialog.upcast_ref()).unwrap(), selected);
+        drop(selected);
+        reject_next.set(true);
+        export.emit_clicked();
+        assert!(has_status(BUSY) && export.is_sensitive());
+        assert_eq!(reviews.take(), [(2, 1)]);
+        assert_eq!(copied(), "keep");
+
+        // Re-entry clears the result vector before the callback returns.
+        edit_during_review.set(Some(query.clone()));
+        export.emit_clicked();
+        assert_eq!(reviews.take(), [(2, 1)]);
+        assert_eq!(query.text(), "MARKER");
+        assert!(!export.is_sensitive());
 
         // Both output lines are copied in result order. Alt+M leaves the
         // query selection intact for native copy and subsequent editing.
-        query.set_text("MARKER");
         wait("two matching outputs", || copy_matches.is_sensitive());
         query.select_region(0, 3);
         send("alt+m");
@@ -2652,12 +2768,15 @@ mod tests {
         wait("narrow match toolbar", || {
             toolbar.width() > 0 && toolbar.width() <= 420
         });
-        assert!(copy_matches.grab_focus());
-        wait("batch action visible", || {
-            copy_matches.compute_bounds(&toolbar).is_some_and(|bounds| {
-                bounds.x() >= -0.5 && bounds.x() + bounds.width() <= toolbar.width() as f32 + 0.5
-            })
-        });
+        for button in [&copy_matches, &export] {
+            assert!(button.grab_focus());
+            wait("batch action visible", || {
+                button.compute_bounds(&toolbar).is_some_and(|bounds| {
+                    bounds.x() >= -0.5
+                        && bounds.x() + bounds.width() <= toolbar.width() as f32 + 0.5
+                })
+            });
+        }
         drop(toolbar);
         selected_result(dialog.upcast_ref())
             .unwrap()
@@ -2666,6 +2785,9 @@ mod tests {
             .unwrap()
             .unselect_all();
         assert!(!copy.is_sensitive() && copy_matches.is_sensitive());
+        assert!(export.is_sensitive());
+        assert!(WidgetExt::activate(&export));
+        assert_eq!(reviews.take(), [(2, 2)]);
         assert!(WidgetExt::activate(&copy_matches));
         assert_eq!(copied(), both);
         assert!(query.grab_focus_without_selecting());
@@ -2684,14 +2806,6 @@ mod tests {
         wait("latest command result", || copy.is_sensitive());
         assert!(query.is_focus());
         assert!(crate::block_view::organism_settings_test_pty_bytes(&view).is_empty());
-        let has_status = |expected: &str| {
-            find(dialog.upcast_ref(), &|widget| {
-                widget
-                    .downcast_ref::<gtk::Label>()
-                    .is_some_and(|label| label.text() == expected)
-            })
-            .is_some()
-        };
         let exit = field(&dialog, "Any");
         let editor = exit.delegate().and_downcast::<gtk::Text>().unwrap();
         assert!(exit.grab_focus());
@@ -2701,6 +2815,9 @@ mod tests {
         wait("no successful command for exit 1", || {
             has_status("No matches.")
         });
+        assert!(!export.is_sensitive());
+        export.emit_clicked();
+        assert!(reviews.borrow().is_empty());
         exit.set_text("000");
         wait("exact success", || copy.is_sensitive());
         assert!(editor.is_focus());
@@ -2834,6 +2951,8 @@ mod tests {
         folder_text.emit_by_name::<()>("preedit-changed", &[&"zhong"]);
         copy.emit_clicked();
         copy_matches.emit_clicked();
+        export.emit_clicked();
+        assert!(reviews.borrow().is_empty());
         assert_eq!(copied(), pasted);
         folder_text.emit_by_name::<()>("preedit-changed", &[&""]);
         folder.select_region(0, 4);
@@ -2859,6 +2978,7 @@ mod tests {
         wait("invalid Folder after refresh", || {
             query.is_focus() && has_status(super::DIRECTORY_FILTER_ERROR)
         });
+        assert!(!export.is_sensitive());
         copy_matches.emit_clicked();
         assert_eq!(copied(), too_long);
         send("ctrl+shift+u");
@@ -2873,6 +2993,9 @@ mod tests {
             has_status("1 of 1 block")
         });
         assert!(!copy.is_sensitive() && !copy_matches.is_sensitive());
+        assert!(export.is_sensitive());
+        export.emit_clicked();
+        assert_eq!(reviews.take(), [(1, 1)]);
         query.set_text("echo");
         exit.set_text("0,126-127");
         duration.set_text("500ms..2s");
@@ -2906,9 +3029,12 @@ mod tests {
         assert_eq!(memory.borrow().metadata.directory, "Beam Project");
         copy.emit_clicked();
         copy_matches.emit_clicked();
+        export.emit_clicked();
+        assert!(reviews.borrow().is_empty());
         assert_eq!(copied(), too_long);
         drop(copy);
         drop(copy_matches);
+        drop(export);
         let early = open().downgrade();
         assert!(std::process::Command::new("xdotool")
             .args(["key", "--clearmodifiers", "Escape"])
@@ -3157,11 +3283,11 @@ mod tests {
     }
 
     #[test]
-    fn folder_and_copy_shortcuts_leave_other_bindings_and_modifiers_alone() {
+    fn local_alt_shortcuts_leave_other_bindings_and_modifiers_alone() {
         use crate::keybindings::Action;
         use relm4::gtk::gdk::{Key, ModifierType as Mods};
         let alt = Mods::ALT_MASK;
-        for (key, upper) in [(Key::m, Key::M), (Key::p, Key::P)] {
+        for (key, upper) in [(Key::m, Key::M), (Key::p, Key::P), (Key::e, Key::E)] {
             let press =
                 |input, state, action| super::is_unassigned_alt_key(input, key, state, action);
             assert!(press(key, alt, None));
@@ -3186,6 +3312,19 @@ mod tests {
             }
             assert!(!press(Key::d, alt, None));
         }
+    }
+
+    #[test]
+    fn export_selection_counts_displayed_rows_before_deduplicating_blocks() {
+        assert!(super::export_selection(&[]).is_err());
+        let mut rows = vec![hit(None, None, None); CROSS_BLOCK_SEARCH_LIMIT];
+        rows.last_mut().unwrap().block_id = 2;
+        let selection = super::export_selection(&rows).unwrap();
+        assert_eq!(selection.row_count(), CROSS_BLOCK_SEARCH_LIMIT);
+        assert_eq!(selection.block_count(), 2);
+        assert!(selection.at_limit());
+        rows.push(hit(None, None, None));
+        assert!(super::export_selection(&rows).is_err());
     }
 
     #[test]
