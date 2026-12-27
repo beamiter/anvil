@@ -8,6 +8,7 @@ use std::{
 };
 
 pub(crate) const MAX_BYTES: usize = 128 * 1024;
+pub(crate) const MAX_FILTER_CHARS: usize = 2048;
 const MAX_ITEMS: usize = 128;
 const MAX_VALUE: usize = 2048;
 
@@ -123,6 +124,7 @@ impl GridLine {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FilterError {
     Unavailable,
+    TooLong,
     Type,
     Source,
     Phrase,
@@ -690,6 +692,12 @@ impl QuickSelect {
         if self.error == Some(FilterError::Unavailable) {
             return;
         }
+        // Match GtkEntry's character limit before trimming or case folding.
+        // A truncated exclusion can otherwise turn into a valid wider query.
+        if query.len() > MAX_FILTER_CHARS && query.chars().nth(MAX_FILTER_CHARS).is_some() {
+            self.error = Some(FilterError::TooLong);
+            return;
+        }
         self.error = None;
         if query.trim().is_empty() {
             self.visible.extend(0..self.items.len());
@@ -888,6 +896,7 @@ impl QuickSelect {
     pub fn filter_error(&self) -> Option<&'static str> {
         match self.error? {
             FilterError::Unavailable => Some("Snapshot unavailable"),
+            FilterError::TooLong => Some("Filter too long"),
             FilterError::Line => Some("Invalid line"),
             FilterError::Column => Some("Invalid column"),
             FilterError::Port => Some("Invalid port"),
@@ -906,6 +915,9 @@ impl QuickSelect {
             FilterError::Unavailable => {
                 Some("Cannot read the displayed terminal. Press F5 to retry.")
             }
+            FilterError::TooLong => Some(
+                "Use at most 2,048 characters. Check the end of pasted filters for missing text.",
+            ),
             FilterError::Line => Some("Try line:7,12-20 or -行号：8-10"),
             FilterError::Column => Some("Try col:3,5-8 or -列号：2-4"),
             FilterError::Port => Some("Try port:443,3000-3100 or -端口：22 · Use 1–65535"),
@@ -1523,6 +1535,46 @@ fn classify(value: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlong_filters_never_copy_a_valid_prefix_of_the_query() {
+        let mut picker = QuickSelect::new();
+        picker.scan("https://private.example/ ./local.rs");
+        for id in 0..MAX_ITEMS {
+            picker.scan(&format!("https://example.org/{id}"));
+        }
+        assert_eq!(picker.len(), MAX_ITEMS);
+        let prefix = format!("{:width$}", "type:url", width = MAX_FILTER_CHARS);
+        for input in [
+            format!("{prefix}-host:private.example"),
+            format!("{prefix}-"),
+            " ".repeat(MAX_FILTER_CHARS + 1),
+            "界".repeat(MAX_FILTER_CHARS + 1),
+        ] {
+            picker.filter(&input);
+            assert_eq!(picker.status(), "Filter too long · Limited snapshot");
+            assert!(picker.filter_hint().unwrap().contains("2,048"));
+            assert_eq!(picker.len(), 0);
+            assert_eq!(picker.copy_row(0), None);
+            assert_eq!(picker.copy_at(0), None);
+            assert_eq!(picker.copy_hosts(), None);
+            assert_eq!(picker.copy_paths(), None);
+            assert_eq!(picker.copy_json(), None);
+            assert_eq!(picker.copy_all(), None);
+        }
+        // GtkEntry counts Unicode scalars, not UTF-8 bytes. A corrected
+        // filter exactly at the limit must work on the same snapshot.
+        let exclude = "-host:private.example";
+        picker.filter(&format!(
+            "{}{exclude}",
+            "\u{3000}".repeat(MAX_FILTER_CHARS - exclude.len())
+        ));
+        assert_eq!(picker.filter_error(), None);
+        assert_eq!(picker.len(), MAX_ITEMS - 1);
+        assert_eq!(picker.copy_hosts().as_deref(), Some("example.org"));
+        assert_eq!(picker.copy_paths().as_deref(), Some("./local.rs"));
+        assert!(!picker.copy_all().unwrap().contains("private.example"));
+    }
 
     #[test]
     fn source_filters_distinguish_older_output_and_keep_the_displayed_duplicate() {

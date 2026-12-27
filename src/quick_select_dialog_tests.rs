@@ -175,6 +175,15 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
         window.width() <= 340 && dialog.current_breakpoint().is_some() && copy.width() > 0
     });
     assert_visible(48);
+    let minimum = dialog
+        .child()
+        .unwrap()
+        .measure(gtk::Orientation::Horizontal, -1)
+        .0;
+    assert!(
+        minimum <= dialog.width_request(),
+        "compact content needs {minimum}px"
+    );
     for widget in [
         query.upcast_ref::<gtk::Widget>(),
         copy.upcast_ref(),
@@ -198,6 +207,46 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     for offset in start..value.text().len() {
         assert!(value.layout().index_to_pos(offset as i32).width() > 0);
     }
+
+    // Exercise GtkText's native paste path: the old 2048-character cutoff
+    // silently discarded the exclusion, enabling a copy of every URL.
+    query.set_text("");
+    assert!(query.grab_focus());
+    let paste = format!(
+        "{:width$}-host:node-39.example.test",
+        "type:url",
+        width = MAX_FILTER_CHARS
+    );
+    owner.clipboard().set_text(&paste);
+    text.emit_paste_clipboard();
+    wait_for("pasted filter", || query.text().starts_with("type:url"));
+    assert_eq!(query.text().chars().count(), MAX_FILTER_CHARS + 1);
+    assert!(widgets.iter().any(|w| w
+        .downcast_ref::<gtk::Label>()
+        .is_some_and(|label| label.is_visible() && label.text() == "Filter too long")));
+    for action in [
+        copy,
+        paths,
+        hosts,
+        button(&widgets, "Copy all"),
+        button(&widgets, "JSON"),
+    ] {
+        assert!(!action.is_sensitive());
+        action.emit_clicked();
+    }
+    query.emit_activate();
+    press(Key::Return, host_mods);
+    press(Key::Return, ModifierType::CONTROL_MASK);
+    assert!(owns_keyboard(&window));
+    let clipboard = gtk::glib::MainContext::default()
+        .block_on(owner.clipboard().read_text_future())
+        .unwrap()
+        .unwrap();
+    assert_eq!(clipboard, paste);
+    owner.clipboard().set_text("untouched");
+    query.delete_text(MAX_FILTER_CHARS as i32, -1);
+    assert!(copy.is_sensitive() && hosts.is_sensitive() && !paths.is_sensitive());
+    assert_eq!(list.selected_row().unwrap().index(), 0);
 
     query.set_text("-dir:");
     assert!(!copy.is_sensitive());
@@ -350,6 +399,12 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
             }
             if let Some(key) = key {
                 press(key, mods);
+            } else if label == "Copy hosts" {
+                // Keyboard activation belongs to the filter at keypress,
+                // even if a new query arrives before a button animation ends.
+                assert!(action.grab_focus());
+                assert!(gtk::prelude::WidgetExt::activate(action));
+                entry.set_text("host:ignored");
             } else {
                 action.emit_clicked();
             }

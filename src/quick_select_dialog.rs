@@ -1,4 +1,4 @@
-use crate::quick_select::QuickSelect;
+use crate::quick_select::{QuickSelect, MAX_FILTER_CHARS};
 use adw::prelude::*;
 use gtk::gdk::{Key, ModifierType};
 use relm4::{adw, gtk};
@@ -545,7 +545,9 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     body.set_margin_bottom(12);
     let query = gtk::Entry::builder()
         .placeholder_text("Filter, e.g. dir:src ext:rs")
-        .max_length(2048)
+        // Retain one extra character so an overlong paste is rejected
+        // instead of silently applying a potentially broader prefix.
+        .max_length((MAX_FILTER_CHARS + 1) as i32)
         .build();
     query.set_icon_from_icon_name(
         gtk::EntryIconPosition::Primary,
@@ -594,11 +596,11 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
         .wrap_mode(gtk::pango::WrapMode::WordChar)
         .build();
     status.add_css_class("dim-label");
-    let paths = gtk::Button::with_label("Copy paths");
+    let paths = crate::immediate_button::with_label("Copy paths");
     paths.set_tooltip_text(Some(
         "Copy unique file paths without line or column numbers, one per line (Ctrl+Shift+Enter)",
     ));
-    let hosts = gtk::Button::with_label("Copy hosts");
+    let hosts = crate::immediate_button::with_label("Copy hosts");
     hosts.set_tooltip_text(Some(
         "Copy unique lowercase hostnames and IPs, one per line, without credentials or ports (Ctrl+Alt+Enter)",
     ));
@@ -608,11 +610,11 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     summary.append(&status);
     summary.append(&paths);
     summary.append(&hosts);
-    let json = gtk::Button::with_label("Copy JSON");
+    let json = crate::immediate_button::with_label("Copy JSON");
     json.set_tooltip_text(Some("Copy filtered values as a JSON array (Shift+Enter)"));
-    let all = gtk::Button::with_label("Copy matches");
+    let all = crate::immediate_button::with_label("Copy matches");
     all.set_tooltip_text(Some("Copy all filtered results, one per line (Ctrl+Enter)"));
-    let copy = gtk::Button::with_label("Copy");
+    let copy = crate::immediate_button::with_label("Copy");
     copy.add_css_class("suggested-action");
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     actions.set_halign(gtk::Align::End);
@@ -632,6 +634,12 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
         Some(&gtk::Orientation::Vertical.to_value()),
     );
     compact.add_setter(&footer, "spacing", Some(&3i32.to_value()));
+    // Keep both button rows within the sheet's 250px minimum, including
+    // the space needed for a wrapped status beside Copy paths and Copy hosts.
+    for margin in ["margin-start", "margin-end"] {
+        compact.add_setter(&body, margin, Some(&6i32.to_value()));
+    }
+    compact.add_setter(&summary, "spacing", Some(&4i32.to_value()));
     compact.add_setter(&json, "label", Some(&"JSON".to_value()));
     compact.add_setter(&all, "label", Some(&"Copy all".to_value()));
     dialog.add_breakpoint(compact);
