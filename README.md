@@ -53,6 +53,10 @@ jwm-remote terminal serve --apps anvil --allow-lan
 行和列从 1 开始，制表符和宽字符各算一列。
 也可以在源码中选中一行内的文字，按 `Ctrl+F` 从选中位置开始查找，按 `F3`
 跳到下一处。查找内容最多 256 个字符。
+在查找框里，按 `Alt+A` 切换大小写匹配，按 `Alt+W` 切换全词匹配。
+当前命中仍符合条件时会保留位置。`Ctrl+Home` 和 `Ctrl+End` 分别跳到已索引的
+第一处和最后一处。最多索引 4,096 处。点击某行或用 `Ctrl+G` 定位后，
+`F3` 和 `Shift+F3` 会从新位置向前或向后查找。
 
 预览图片时可以拖动平移。按 `+`、`-`，或按住 `Ctrl` 滚动鼠标滚轮，即可以当前视野
 中心为基准缩放。按 `0` 让图片适应窗口。
@@ -77,11 +81,16 @@ jwm-remote terminal serve --apps anvil --allow-lan
 
 要按退出码排查，打开命令面板并输入 `@退出码：101 cargo`，或用
 `@exit:101 =cargo test` 在命令正文中区分大小写查找原文。历史面板
-（`Ctrl+Shift+H`）里可以省略 `@`。退出码接受 1 到 3 位半角数字，范围为 0–255。
+（`Ctrl+Shift+H`）里可以省略 `@`。每个退出码为 0–255，使用 1 到 3 位半角数字。
 
-例如，同一条命令先返回 101，重试后返回 0，历史只会在 `@exit:0` 下列出它。
+要同时排查多种错误，可输入 `@退出码：1、101、126-127 =cargo`。跨块搜索的 **Exit**
+和会话导出的 **Exit codes** 也接受 `1,101,126-127`。区间包含两端，重叠项只算一次。
+列表最多 64 个字符，使用 `,`、`，` 或 `、` 分隔，列表中不能有空格。
+输入不完整或区间颠倒时，请先修正再搜索或导出。
+
+例如，同一条命令先返回 101，重试后返回 0，历史只会按最近保存的 `0` 匹配。
 要看上次失败的输出，按 `Ctrl+Shift+G`，在 **Exit** 中填入 `101` 后按 `Enter`
-回到搜索框。要导出所有返回 101 的记录，在会话导出中选 **Exact exit code** 并输入
+回到搜索框。要导出所有返回 101 的记录，在会话导出中选 **Exit codes** 并输入
 `101`。后台输出和状态未知的命令都不会匹配。
 
 按 `Ctrl+Shift+Space` 打开快速提取，输入 `目录：src 行号：8 列号：2-4`，
@@ -90,6 +99,11 @@ jwm-remote terminal serve --apps anvil --allow-lan
 `Ctrl+Shift+Enter` 或点 **Copy paths**，去掉行列号后按首次出现的顺序去重，
 每行一个路径。保留 Windows 盘符和 UNC 路径，跳过已识别的网址、`sandbox:`
 链接和 `host:/path` 形式的远端引用。
+要提取 `src` 下的 Rust 文件并跳过生成目录，可输入
+`path:src/* -路径：src/generated/* ext:rs`。`path:*` 只保留可用 **Copy paths**
+复制的本地路径，匹配时忽略大小写和已识别的行列号。`*` 可跨目录，含空格时可写
+`路径：“项目 甲/src/*”`。直接按 `Enter` 仍会复制带行列号的原文。
+
 只需父目录时，按 `Alt+Enter` 或点 **Copy dirs**。`src/a.rs:7` 和
 `src/b.rs:9` 只会输出一行 `src`。没有明确目录的文件名会被跳过。
 在窄窗口里，路径、目录和主机按钮分别简写为 **Paths**、**Dirs** 和 **Hosts**。
@@ -129,6 +143,9 @@ jwm-remote terminal serve --apps anvil --allow-lan
 两次运行都有可靠计时时，对比窗口和完整报告会列出各自耗时及差值。
 即使两次输出相同，也能看出这次运行快了还是慢了。
 用 `F3` 或 `Shift+F3` 在改动段之间循环跳转。
+输出很长时，按 `Alt+F` 或点 **Fold unchanged lines** 可折叠连续未变行，
+保留每段首尾各三行并标出隐藏行数。再按一次展开。切换时保留当前改动，清除手动选区。
+复制整份对比时会采用当前显示方式。
 按 `Alt+C` 或点 **Copy change** 只复制当前改动段，保留增删标记和换行提示。
 要一起复制命令、目录及上下文，可点 **Copy displayed comparison**，窄窗口中显示为
 **Copy report**。
@@ -628,9 +645,10 @@ scan to all text, commands, or output, with `Ctrl+O` cycling the scope before
 the 500-hit cap is applied.
 
 **Failed**, **Exit**, **Slow**, **Bookmarked** and **Background** all apply
-before that cap. Type a code such as `101` in **Exit** and press `Enter` to
-return to the query. Clear the field to match any status. An exact code
-excludes background output and unknown outcomes. All selected filters must
+before that cap. Type a code or a list such as `1,101,126-127` in **Exit**
+and press `Enter` to return to the query. This matches any listed status
+and excludes background output and unknown outcomes. Clear the field to
+match any status. All selected filters must
 match, so clear **Failed** to find successful runs (`0`) or interruptions
 (`130`).
 
@@ -775,12 +793,19 @@ and folder headings stay out of the excerpt. Choose **Copy displayed
 comparison** (**Copy report** in a narrow window) for the full displayed
 report and its context.
 
+For long comparisons, press `Alt+F` or choose **Fold unchanged lines**.
+Each folded section shows the first and last three unchanged lines and a
+count of the hidden lines. The control appears when a section can be folded.
+Switching views keeps the active change and clears manual text selection.
+**Copy report** includes the fold markers and omits the hidden lines.
+Press `Alt+F` again to restore the full view.
+
 Session export starts with the current visual selection when one exists.
 The selected IDs are captured when the dialog opens, so later navigation cannot
 change the target. Missing or duplicate IDs stop the whole export. Choose
 **Failed commands** to include every retained failure in the pane, including
-repeated attempts. **Exact exit code** includes each command with the
-specified status, even after a later retry. Choose **Bookmarked blocks**
+repeated attempts. Choose **Exit codes** to include each command with any
+listed status, even after a later retry. Choose **Bookmarked blocks**
 to include the records starred in this pane when the dialog opened. They
 appear in session order. The menu also offers
 all completed records, explicit IDs and time ranges. Choose **Command summary
@@ -981,7 +1006,9 @@ scalar on line 42. Tabs and wide characters each count once. Tools that
 count bytes or display cells can report a different column.
 Select up to 256 characters on one source line and press `Ctrl+F` to find
 that text. If the selection is an indexed match, `F3` moves on from that
-occurrence even when the line contains several matches.
+occurrence even when the line contains several matches. In the Find field,
+use `Alt+A` for case sensitivity and `Alt+W` for whole words. `Ctrl+Home`
+and `Ctrl+End` jump to the first and last indexed matches.
 
 In an image preview, drag to pan and use `+`, `-` or `Ctrl`+scroll to zoom
 around the center of the visible region. Press `0` to fit the image.
@@ -1035,9 +1062,15 @@ command itself. Separate the code from the search text with a space. History
 `@退出码：101` works in both places. To search for the literal text `exit:101`,
 type `@=exit:101`.
 
-Enter one to three digits from `0` to `255`. For example, if a build exits with
-101 and the retry succeeds, only `@exit:0` lists it. Use **Exit** in cross-block
-search to find the earlier run in the current pane.
+Try `@exit:1,101,126-127 =cargo` to include any of those four codes. Codes
+use one to three ASCII digits from `0` to `255`. Ranges include both ends.
+Separate items with `,`, `，` or `、` without spaces. The list can contain up
+to 64 characters. Incomplete lists and reversed ranges show an error.
+
+If a build exits with 101 and the retry succeeds, its saved status is now
+`0`. Use **Exit** in cross-block search or **Exit codes** in session export
+to find the earlier attempt in the current pane. Both accept the same list
+without the `@exit:` prefix.
 
 Press `Ctrl+Shift+Space` to open **Quick Select**. You can also press
 `Ctrl+Shift+P`, search for `Quick Select` and press `Enter`. The picker freezes
@@ -1154,6 +1187,15 @@ to collect the distinct parent directories in the same order. For example,
 `src/a.rs:7`, `src/b.rs:9` and `tests/c.rs` produce two lines, `src` and
 `tests`. Anvil skips bare filenames and preserves explicit parents such as
 `.`, `..`, drive roots and UNC share roots without resolving them on disk.
+
+Use `path:src/* -path:src/generated/* ext:rs` to match Rust files below
+`src` outside its generated directory. `path:*` matches every local path
+eligible for **Copy paths**. Matching covers the entire path, ignoring
+case and recognized coordinates. An asterisk can span directories. Keep
+the original slash or backslash spelling and quote spaces, for example
+`路径：“项目 甲/src/*”`. An exclusion alone keeps non-file results. Empty
+patterns, unmatched quotes or `?` disable copying. Pressing `Enter` still
+copies the original text with coordinates.
 
 Use `name:main.rs` or `文件名：main.rs` to match the complete filename,
 ignoring case. For example, this finds `src/Main.RS:7:2` and keeps the

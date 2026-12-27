@@ -5,6 +5,15 @@ versioning for tagged releases while it remains experimental.
 
 ## Unreleased
 
+- Search saved history with `@exit:1,101,126-127` or `@退出码：1、101、126-127`.
+  Cross-block search and session export accept the same lists and inclusive ranges.
+- In Quick Select, use `path:src/* -path:src/generated/*` to restrict matches
+  to local files. Combine it with name, extension and position filters.
+- Fold long sections of unchanged command output with `Alt+F`. The comparison
+  keeps your current change and copies the displayed context.
+- In source preview Find, use `Alt+A` for case, `Alt+W` for whole words and
+  `Ctrl+Home` / `Ctrl+End` for the first and last indexed matches. Stepping
+  follows line and column jumps, and whole-word matches respect combining marks.
 - Select a single Block or Chat card and choose **Compare previous run** in
   Review. Anvil matches the previous command by text and working directory.
   Comparisons show the difference in runtime when both timings are reliable.
@@ -12,8 +21,8 @@ versioning for tagged releases while it remains experimental.
   extend the range with `Shift+Up` and open Review with `Enter` without
   sending those keystrokes to the shell.
 - Filter history by the latest saved exit code with `@exit:101 cargo` or
-  `@退出码：101 =cargo test`. Use **Exit** in cross-block search or **Exact
-  exit code** in session export to include every retained attempt.
+  `@退出码：101 =cargo test`. Use **Exit** in cross-block search or **Exit
+  codes** in session export to include every retained attempt.
 - Copy a complete redacted JSON or Markdown session report with `Alt+C`
   without saving a file. Redaction now covers URLs with embedded logins.
 - In cross-block search, **Copy match** copies the full line behind a result,
