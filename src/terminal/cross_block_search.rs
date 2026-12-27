@@ -19,7 +19,7 @@ use crate::dialogs::{close_sheet, forward_opening_key};
 use crate::directory_filter::{DirectoryFilter, DIRECTORY_FILTER_ERROR, DIRECTORY_FILTER_LIMIT};
 use crate::duration_filter::{DurationFilter, DURATION_FILTER_ERROR, DURATION_FILTER_LIMIT};
 use crate::exit_code::{ExitCodes, EXIT_FILTER_LIMIT};
-use crate::find_input::FindInput;
+use crate::find_input::{preserve_query_selection, FindInput};
 
 use super::record_snapshot;
 
@@ -1120,115 +1120,6 @@ impl OpeningQuery {
         }
         handled
     }
-}
-
-fn preserve_query_selection(
-    dialog: &adw::Dialog,
-    owner: &impl IsA<gtk::Widget>,
-    entry: &gtk::SearchEntry,
-) -> Option<impl Fn(&gtk::Text)> {
-    let editor = entry.delegate().and_downcast::<gtk::Text>()?;
-    // AdwDialog's compact breakpoints swap the floating sheet for a
-    // bottom sheet between the first two frames. Start in that mode so
-    // GTK cannot select the prefix as it reparents an already active
-    // GtkText. A window may be active before its first allocation.
-    if owner
-        .root()
-        .and_downcast::<gtk::Window>()
-        .is_some_and(|host| {
-            host.width() > 0 && host.height() > 0 && (host.width() <= 450 || host.height() <= 360)
-        })
-    {
-        dialog.set_presentation_mode(adw::DialogPresentationMode::BottomSheet);
-        let weak = dialog.downgrade();
-        // Switching presentation inside the map signal can detach the
-        // sheet while GTK is still realizing its children. Hand control
-        // back to Adwaita on the first frame after mapping instead.
-        editor.add_tick_callback(move |editor, _| {
-            if !editor.is_mapped() {
-                return gtk::glib::ControlFlow::Continue;
-            }
-            if let Some(dialog) = weak.upgrade() {
-                dialog.set_presentation_mode(adw::DialogPresentationMode::Auto);
-            }
-            gtk::glib::ControlFlow::Break
-        });
-    }
-    // When resizing a mapped sheet, unparenting can lose the selection
-    // even with a comparison on top. Preserve the original direction.
-    let selection = Rc::new(Cell::new(None));
-    let provider = Rc::new(RefCell::new(None));
-    editor.connect_unmap({
-        let selection = selection.clone();
-        let provider = provider.clone();
-        move |text| {
-            if text.is_focus() || text.selection_bounds().is_some() {
-                selection.set(Some((text.selection_bound(), text.position())));
-                *provider.borrow_mut() = text
-                    .selection_bounds()
-                    .and_then(|_| text.primary_clipboard().content())
-                    .map(|owner| owner.downgrade());
-            }
-        }
-    });
-    // The native focus grab may transiently select all before mapping.
-    // Restore an insertion point before GtkText publishes that selection
-    // over another application's PRIMARY.
-    let keep_caret = {
-        let selection = selection.clone();
-        move |text: &gtk::Text| {
-            let Some((anchor, caret)) = selection.get() else {
-                return;
-            };
-            if anchor == caret
-                && !text.is_mapped()
-                && text.is_focus()
-                && text.selection_bound() == 0
-                && text.position() > 0
-            {
-                text.set_position(caret);
-            }
-        }
-    };
-    editor.connect_cursor_position_notify(keep_caret.clone());
-    editor.connect_selection_bound_notify(keep_caret);
-    let restore = move |text: &gtk::Text| {
-        let Some((anchor, caret)) = selection.take() else {
-            return;
-        };
-        let previous = provider.take().and_then(|weak| weak.upgrade());
-        // GtkText can keep the old caret's blink tick across unmap.
-        // Before forwarding the first edit, let it recheck blinking
-        // while unmapped. Collapsing a new selection instead would
-        // also change the target of a pending clipboard paste.
-        if !text.is_mapped() && anchor == caret {
-            text.notify("has-focus");
-        }
-        let current = (text.selection_bound(), text.position());
-        if current == (anchor, caret) || (!text.is_focus() && anchor == caret) {
-            return;
-        }
-        let primary = text.primary_clipboard();
-        if anchor != caret
-            && (!primary.is_local()
-                || primary
-                    .content()
-                    .is_some_and(|p| Some(&p) != previous.as_ref()))
-        {
-            return;
-        }
-        text.select_region(anchor, caret);
-        // GTK detaches the owning GtkText provider on unrealize, collapsing
-        // its selection to the anchor. Only the focused editor reclaims it
-        // automatically. Reattach that live provider while a comparison owns focus.
-        if let Some(owner) = previous {
-            if current == (anchor, anchor) && primary.is_local() && primary.content().is_none() {
-                let _ = primary.set_content(Some(&owner));
-            }
-        }
-    };
-    editor.connect_map(restore.clone());
-    Some(restore)
 }
 
 fn search_entry() -> gtk::SearchEntry {
@@ -2501,19 +2392,8 @@ pub(super) fn toggle(
             if closing.get() {
                 return gtk::glib::Propagation::Stop;
             }
-            // During a sheet swap GTK can deliver edits before the next
-            // map. Restore once before the edit so an intentional Ctrl+A
-            // survives and mapping cannot rewind the new caret.
-            if let (Some(restore), Some(text)) = (&restore_query, &opening.editor) {
-                if !text.is_mapped()
-                    && text.is_focus()
-                    && controller
-                        .current_event()
-                        .and_then(|event| event.downcast::<gtk::gdk::KeyEvent>().ok())
-                        .is_some_and(|event| !event.is_modifier())
-                {
-                    restore(text);
-                }
+            if let Some(restore) = &restore_query {
+                restore(controller);
             }
             if inputs.iter().any(FindInput::composing) {
                 return forward_opening_key(controller).into();

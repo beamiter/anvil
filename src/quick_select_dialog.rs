@@ -764,6 +764,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     // Escape must reach GtkText before the dialog navigates or dismisses.
     let find_input = crate::find_input::FindInput::default();
     find_input.bind(&query);
+    let restore_query = crate::find_input::preserve_query_selection(&dialog, window, &query);
     let closing = Rc::new(Cell::new(false));
     let finish = {
         let closing = closing.clone();
@@ -890,7 +891,10 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     });
     let key_closing = closing.clone();
     let weak_keyboard = keyboard.downgrade();
-    keys.connect_key_pressed(move |_, key, _, state| {
+    keys.connect_key_pressed(move |controller, key, _, state| {
+        if let Some(restore) = &restore_query {
+            restore(controller);
+        }
         if key_closing.get() {
             return true.into();
         }
