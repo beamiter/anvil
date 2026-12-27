@@ -55,7 +55,10 @@ before copying.
 For Markdown, turn off **Rendered** to return to the source and its line actions.
 
 Images show pixel dimensions and offer **Fit image** and preset zoom levels from
-25% to 400%. At 100%, a source pixel maps to a display pixel.
+25% to 400%. At 100%, a source pixel maps to a display pixel. Drag to pan,
+then use `+`, `-` or `Ctrl`+scroll to zoom around the center of the visible
+region. Near an edge, the view stops at the image boundary. Press `0` to fit
+the image or double-click to switch between fit and actual size.
 
 The viewer shows bounded UTF-8 source text, including Markdown, TSX, HTML, and
 SVG, without executing code. There is no shell, editor,
@@ -96,7 +99,9 @@ A 32 MiB best-effort decoder allocation limit is configured, not a strict total
 memory guarantee; image/codec implementations (notably JPEG) may not enforce
 all allocation limits. Conversion and GTK textures allocate additional memory.
 One worker runs at a time; there is no hard CPU deadline, process RSS ceiling,
-or isolated decoder sandbox. Native GTK image display remains unverified locally.
+or isolated decoder sandbox. The GTK display test in
+`local_preview::tests::mapped_preview_jumps_reloads_and_retires_the_page`
+checks PNG loading, fit, zoom and the visible region after reload.
 
 ## Wrapped references and copying
 

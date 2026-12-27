@@ -433,6 +433,37 @@ fn syntax_tag(kind: TokenKind) -> gtk4::TextTag {
         .build()
 }
 
+// GtkViewport allocates the picture after a zoom, scale change or reload.
+// Keep the center as a fraction of the image, including at high DPI.
+fn keep_image_center(scroll: &gtk4::Adjustment) {
+    let bounds = |axis: &gtk4::Adjustment| (axis.upper(), axis.page_size());
+    let capture = move |axis: &gtk4::Adjustment| {
+        let (size, page) = bounds(axis);
+        let fraction = if size > page {
+            (axis.value() + page / 2.0) / size
+        } else {
+            0.5
+        };
+        ((size, page), fraction)
+    };
+    let anchor = Rc::new(Cell::new(capture(scroll)));
+    scroll.connect_value_changed({
+        let anchor = anchor.clone();
+        move |axis| {
+            // GTK can clamp the old offset before emitting "changed" on
+            // shrink. Only a pan within the same bounds moves our anchor.
+            if bounds(axis) == anchor.get().0 {
+                anchor.set(capture(axis));
+            }
+        }
+    });
+    scroll.connect_changed(move |axis| {
+        let (_, center) = anchor.get();
+        axis.set_value(center * axis.upper() - axis.page_size() / 2.0);
+        anchor.set(capture(axis));
+    });
+}
+
 fn flash_copied(button: &gtk4::Button, original: &'static str) {
     button.set_label("Copied ✓");
     button.add_css_class("local-preview-copied");
@@ -700,14 +731,14 @@ impl PreviewPanel {
         let outline_toggle = gtk4::ToggleButton::with_label("Outline");
         outline_toggle.set_tooltip_text(Some("Toggle document outline / symbols"));
         outline_toggle.set_visible(false);
-        let copy_path = gtk4::Button::with_label("Copy path");
-        let copy_text = gtk4::Button::with_label("Copy text");
+        let copy_path = crate::immediate_button::with_label("Copy path");
+        let copy_text = crate::immediate_button::with_label("Copy text");
         copy_text.set_visible(false);
-        let copy_line = gtk4::Button::with_label("Copy line");
+        let copy_line = crate::immediate_button::with_label("Copy line");
         copy_line.set_tooltip_text(Some("Copy the selected line without its line number"));
         copy_line.set_visible(false);
         copy_line.set_sensitive(false);
-        let copy_location = gtk4::Button::with_label("Copy location");
+        let copy_location = crate::immediate_button::with_label("Copy location");
         copy_location.set_tooltip_text(Some(
             "Copy the full local path and highlighted line number (path:line)",
         ));
@@ -1465,16 +1496,19 @@ impl PreviewPanel {
                 flash_copied(button, "Copy location");
             }
         });
+        for scroll in panel.image_axes() {
+            keep_image_center(&scroll);
+        }
         let weak = Rc::downgrade(&panel);
         panel.zoom.connect_selected_notify(move |_| {
             if let Some(panel) = weak.upgrade() {
-                panel.resize_image(true);
+                panel.resize_image();
             }
         });
         let weak = Rc::downgrade(&panel);
         panel.picture.connect_scale_factor_notify(move |_| {
             if let Some(panel) = weak.upgrade() {
-                panel.resize_image(false);
+                panel.resize_image();
             }
         });
         panel
@@ -1648,12 +1682,14 @@ impl PreviewPanel {
                         .hexpand(true)
                         .build();
                     lang_lbl.add_css_class("local-preview-md-code-lang");
-                    let copy_btn = gtk4::Button::with_label("Copy");
+                    let copy_btn = crate::immediate_button::with_label("Copy");
                     copy_btn.add_css_class("local-preview-md-copy");
                     let code_copy = code.clone();
                     copy_btn.connect_clicked(move |btn| {
-                        btn.clipboard().set_text(&code_copy);
-                        flash_copied(btn, "Copy");
+                        if btn.is_mapped() {
+                            btn.clipboard().set_text(&code_copy);
+                            flash_copied(btn, "Copy");
+                        }
                     });
                     header.append(&lang_lbl);
                     header.append(&copy_btn);
@@ -2179,7 +2215,7 @@ impl PreviewPanel {
                 );
                 self.texture.replace(Some(texture.upcast()));
                 self.zoom_bar.set_visible(true);
-                self.resize_image(previous.as_deref() != Some("image"));
+                self.resize_image();
                 self.show_status(&format!("{} × {} pixels", image.width, image.height));
             }
         }
@@ -2290,6 +2326,9 @@ impl PreviewPanel {
 
     fn retire(&self) {
         self.active.set(false);
+        self.loaded.set(false);
+        self.copy_path.set_sensitive(false);
+        self.copy_text.set_sensitive(false);
         self.update_line_actions();
         self.cancel_scroll();
     }
@@ -2346,7 +2385,14 @@ impl PreviewPanel {
         self.pending_scroll.replace(Some(callback));
     }
 
-    fn resize_image(&self, reset_scroll: bool) {
+    fn image_axes(&self) -> [gtk4::Adjustment; 2] {
+        [
+            self.image_scroll.hadjustment(),
+            self.image_scroll.vadjustment(),
+        ]
+    }
+
+    fn resize_image(&self) {
         let texture = self.texture.borrow();
         let Some(texture) = texture.as_ref() else {
             return;
@@ -2376,10 +2422,6 @@ impl PreviewPanel {
         }
         let paintable = snapshot.to_paintable(Some(&gtk4::graphene::Size::new(width, height)));
         self.picture.set_paintable(paintable.as_ref());
-        if reset_scroll {
-            self.image_scroll.hadjustment().set_value(0.0);
-            self.image_scroll.vadjustment().set_value(0.0);
-        }
     }
 }
 
@@ -2797,6 +2839,15 @@ mod tests {
         assert!(panel.copy_location.is_mapped() && bounds.width() > 0.0);
         assert!(bounds.x() >= 0.0 && bounds.x() + bounds.width() <= 280.0);
         check_copy(&panel.copy_line, Some("row 1400"));
+        panel.copy_line.clipboard().set_text("untouched");
+        assert!(gtk4::prelude::WidgetExt::activate(&panel.copy_line));
+        panel.jump_to(1401, Column::LineOnly, false);
+        let copied = gtk4::glib::MainContext::default()
+            .block_on(panel.copy_line.clipboard().read_text_future())
+            .unwrap()
+            .unwrap();
+        assert_eq!(copied.as_str(), "row 1400");
+        panel.jump_to(1400, Column::LineOnly, false);
         let resolved = format!("{}:1400", path.display());
         check_copy(&panel.copy_location, Some(&resolved));
 
@@ -3013,6 +3064,8 @@ mod tests {
         panel.line.set_text("1");
         panel.line.emit_activate();
         check_copy(&panel.copy_location, Some(&format!("{}:1", path.display())));
+        check_copy(&panel.copy_text, Some("shortened"));
+        check_copy(&panel.copy_path, path.to_str());
 
         let line_im = compose(&panel.line);
         state.present_source(&stack, ReadTarget::exact(reference.clone()), None);
@@ -3022,6 +3075,8 @@ mod tests {
         assert_eq!(exact.text.buffer().line_count(), 1);
         assert_eq!(exact.seek.get(), None);
         assert!(!panel.active.get());
+        check_copy(&panel.copy_path, None);
+        check_copy(&panel.copy_text, None);
         check_copy(&panel.copy_location, None);
         check_copy(&exact.copy_location, None);
         exact.jump_to(1, Column::LineOnly, false);
@@ -3099,6 +3154,41 @@ mod tests {
         wait("image zoom", &|| {
             let scroll = image.image_scroll.hadjustment();
             scroll.upper() > scroll.page_size() + 100.0
+        });
+        assert_eq!(window.width(), 280);
+        let axes = image.image_axes();
+        let check_center = |center: [f64; 2]| {
+            for (scroll, fraction) in axes.iter().zip(center) {
+                let expected = fraction * scroll.upper() - scroll.page_size() / 2.0;
+                assert!(
+                    (scroll.value() - expected).abs() <= 1.0,
+                    "expected {expected}, found {} at zoom {}",
+                    scroll.value(),
+                    image.zoom.selected()
+                );
+            }
+        };
+        check_center([0.5, 0.5]);
+        for (scroll, fraction) in axes.iter().zip([0.35, 0.65]) {
+            scroll.set_value(scroll.upper() * fraction - scroll.page_size() / 2.0);
+        }
+        let width = axes[0].upper();
+        image.zoom.set_selected(8);
+        wait("zoom around a panned region", &|| {
+            axes[0].upper() == width * 2.0
+        });
+        check_center([0.35, 0.65]);
+        image.reload.emit_clicked();
+        wait("image reload", &|| !image.loading.get());
+        check_center([0.35, 0.65]);
+        // A burst of zoom commands can arrive within a single frame.
+        image.zoom.set_selected(6);
+        image.zoom.set_selected(7);
+        wait("zoom back", &|| axes[0].upper() == width);
+        check_center([0.35, 0.65]);
+        image.zoom.set_selected(0);
+        wait("fit after zoom", &|| {
+            axes.iter().all(|axis| axis.value() == 0.0)
         });
         assert_eq!(window.width(), 280);
         state.close(&stack);
