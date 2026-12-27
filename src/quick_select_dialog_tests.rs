@@ -38,7 +38,10 @@ fn snapshot() -> Snapshot {
     let mut grid = String::new();
     let mut history = String::new();
     for index in 0..40 {
-        grid.push_str(&format!("https://example.test/row/{index}\n"));
+        grid.push_str(&format!(
+            "https://example.test:{}/row/{index}\n",
+            3000 + index
+        ));
         history.push_str(&format!(
             "./历史/中文项目/very-long-directory/diagnostics-{index}.rs:123456:9876\n"
         ));
@@ -195,6 +198,15 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     press(Key::KP_Enter, path_mods);
     press(Key::Return, ModifierType::SHIFT_MASK);
     assert!(owns_keyboard(&window));
+    query.set_text("端口：3000-3001 -port:3001");
+    assert_visible(39);
+    assert!(copy.is_sensitive());
+    assert!(!paths.is_sensitive());
+    query.set_text("-port:443,65536");
+    assert!(!copy.is_sensitive());
+    assert!(!button(&widgets, "JSON").is_sensitive());
+    assert!(!button(&widgets, "Copy all").is_sensitive());
+    assert!(!paths.is_sensitive());
     query.set_text("目录：中文* -dir:row 列号：9876");
     assert!(copy.is_sensitive());
     assert_visible(40);

@@ -535,6 +535,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
             "Combine filters with spaces\n\
               dir:src ext:rs -dir:generated\n\
               type:path name:main.* line:7-20 col:3\n\
+              port:443,3000-3100 -端口：3001\n\
               source:history 目录：“我的项目”",
         ),
     );

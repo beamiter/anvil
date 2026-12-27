@@ -24,6 +24,7 @@ pub(crate) struct Item {
     origin: Origin,
     // Path filtering and copying share one parse per frozen item.
     file: OnceCell<FileParts>,
+    port: OnceCell<Option<u16>>,
 }
 
 impl Item {
@@ -120,6 +121,7 @@ enum FilterError {
     Directory,
     Line,
     Column,
+    Port,
 }
 
 struct ExtensionGroup<'a> {
@@ -163,6 +165,39 @@ fn position(value: &str) -> Option<u32> {
         .filter(|&n| n > 0 && !value.starts_with('+'))
 }
 
+/// Only existing address and URL candidates can supply a network port.
+/// Inspect the original spelling, without resolving a host or inferring a
+/// scheme's default port.
+fn explicit_port(kind: &str, value: &str) -> Option<u16> {
+    let endpoint = match kind {
+        "Address" => value,
+        "URL" => {
+            let (scheme, rest) = value.split_once("://")?;
+            if scheme.eq_ignore_ascii_case("file") {
+                return None;
+            }
+            let authority = rest.split(['/', '?', '#']).next()?;
+            if authority.contains('\\') {
+                return None;
+            }
+            authority
+                .split_once('@')
+                .map_or(authority, |(_, host)| host)
+        }
+        _ => return None,
+    };
+    if endpoint.starts_with('[') {
+        let port = endpoint.parse::<std::net::SocketAddrV6>().ok()?.port();
+        return (port != 0).then_some(port);
+    }
+    // Split at the first colon so a bare IPv6 tail cannot become a port.
+    let (host, port) = endpoint.split_once(':')?;
+    if host.is_empty() || host.contains(['@', '[', ']']) {
+        return None;
+    }
+    u16::try_from(position(port)?).ok()
+}
+
 #[derive(Clone, Copy)]
 struct PositionRange {
     first: u32,
@@ -196,10 +231,10 @@ struct PositionGroup {
 }
 
 impl PositionGroup {
-    fn parse(list: &str, exclude: bool) -> Option<Self> {
+    fn parse(list: &str, exclude: bool, max: u32) -> Option<Self> {
         let ranges = list
             .split([',', '，', '、'])
-            .map(|part| PositionRange::parse(part, "-"))
+            .map(|part| PositionRange::parse(part, "-").filter(|range| range.last <= max))
             .collect::<Option<_>>()?;
         Some(Self { exclude, ranges })
     }
@@ -568,6 +603,7 @@ impl QuickSelect {
                     origin,
                     search,
                     file: OnceCell::new(),
+                    port: OnceCell::new(),
                     value,
                 });
             }
@@ -604,6 +640,7 @@ impl QuickSelect {
         let mut directories = Vec::new();
         let mut lines = Vec::new();
         let mut columns = Vec::new();
+        let mut ports = Vec::new();
         let mut rest = query.trim_start();
         while let Some(first) = rest.chars().next() {
             if matches!(first, '"' | '“' | '「' | '『') {
@@ -653,13 +690,14 @@ impl QuickSelect {
                 patterns.push(ComponentPattern::new(pattern, exclude));
                 continue;
             }
-            let coordinate = match field {
-                "line" | "行号" => Some((&mut lines, FilterError::Line)),
-                "col" | "列号" => Some((&mut columns, FilterError::Column)),
+            let numeric = match field {
+                "line" | "行号" => Some((&mut lines, FilterError::Line, u32::MAX)),
+                "col" | "列号" => Some((&mut columns, FilterError::Column, u32::MAX)),
+                "port" | "端口" => Some((&mut ports, FilterError::Port, u32::from(u16::MAX))),
                 _ => None,
             };
-            if let Some((groups, error)) = coordinate {
-                let Some(group) = PositionGroup::parse(list, exclude) else {
+            if let Some((groups, error, max)) = numeric {
+                let Some(group) = PositionGroup::parse(list, exclude, max) else {
                     self.error = Some(error);
                     return;
                 };
@@ -711,6 +749,15 @@ impl QuickSelect {
                 {
                     return None;
                 }
+                if !ports.is_empty() {
+                    let port = *item
+                        .port
+                        .get_or_init(|| explicit_port(item.kind, &item.value));
+                    let port = port.map(|number| PositionRange::single(number.into()));
+                    if !ports.iter().all(|group| group.matches(port)) {
+                        return None;
+                    }
+                }
                 // Quoted terms match only text that would reach the clipboard.
                 let value = item.search_value();
                 if !extensions.is_empty()
@@ -755,6 +802,7 @@ impl QuickSelect {
             FilterError::Unavailable => Some("Snapshot unavailable"),
             FilterError::Line => Some("Invalid line"),
             FilterError::Column => Some("Invalid column"),
+            FilterError::Port => Some("Invalid port"),
             FilterError::Filename => Some("Invalid filename"),
             FilterError::Directory => Some("Invalid directory"),
             FilterError::Type => Some("Invalid type"),
@@ -771,6 +819,7 @@ impl QuickSelect {
             }
             FilterError::Line => Some("Try line:7,12-20 or -行号：8-10"),
             FilterError::Column => Some("Try col:3,5-8 or -列号：2-4"),
+            FilterError::Port => Some("Try port:443,3000-3100 or -端口：22 · Use 1–65535"),
             FilterError::Filename => {
                 Some("Try name:main.rs or -文件名：*.test.* · Only * is a wildcard")
             }
@@ -1566,6 +1615,133 @@ mod tests {
         assert_eq!(picker.filter_error(), None);
         assert_eq!(picker.copy_row(0), None);
         assert_eq!(picker.copy_at(0).as_deref(), Some("./other.rs:8:2"));
+    }
+
+    #[test]
+    fn port_filters_preserve_explicit_endpoints_and_combine_with_other_fields() {
+        let mut picker = QuickSelect::new();
+        let values = [
+            "127.0.0.1:1",
+            "localhost:3000",
+            "[::1]:3100",
+            "HTTPS://me:3000@Host:00443/src/İ.rs?via=127.0.0.1:1#L7-L9",
+            "wss://[2001:db8::443]:3001?x=:3100",
+            "ssh://主机:65535",
+            "https://host/",
+            "./port:443",
+            "git+ssh://git@server:22/Repo.git",
+            "192.0.2.7:443",
+        ];
+        picker.scan(&values[..8].join(" "));
+        picker.scan_archive(&values[8..].join(" "), std::iter::empty());
+        assert_eq!(picker.copy_all(), Some(values.join("\n")));
+        for (query, ids) in [
+            ("PoRt:443", &[3, 9][..]),
+            ("端口：3000-3100", &[1, 2, 4]),
+            ("port:443,3000-3100 -端口：3001", &[1, 2, 3, 9]),
+            ("端口：65535、1，22", &[0, 5, 8]),
+            ("port:1-3001 port:3000-3100", &[1, 4]),
+            ("来源：历史 port:22,443 类型：地址", &[9]),
+            ("ext:rs line:8 dir:src port:0443", &[3]),
+            ("type:url port:3001", &[4]),
+            ("-port:1-65535", &[6, 7]),
+            ("「port:443」", &[7]),
+            ("port:443 -port:443", &[]),
+            ("port:3100 type:url", &[]),
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.filter_error(), None, "{query}");
+            let hits: Vec<_> = ids.iter().map(|&i| values[i]).collect();
+            assert_eq!(
+                picker.copy_json(),
+                (!hits.is_empty()).then(|| serde_json::to_string(&hits).unwrap()),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn ports_ignore_implicit_or_malformed_endpoints_and_unrelated_numbers() {
+        for value in [
+            "192.0.2.7",
+            "2001:db8::443",
+            "::1",
+            "localhost:0",
+            "127.0.0.1:0",
+            "[::1]:0",
+            "https://host/",
+            "http://host:0/",
+            "https://host:65536/",
+            "https://host:+443/",
+            "https://host:-443/",
+            "https://host:４４３/",
+            "https://host:443x/",
+            "https://host:8:443/",
+            "https://:443/",
+            "https://[::443]/",
+            "https://2001:db8::443/",
+            "https://[bad]:443/",
+            "https://[::1]:65536/",
+            "https://me:443@host",
+            "https://a@b@host:443",
+            "https://host/src/main.rs:443",
+            "https://host?next=localhost:443",
+            "https://host#redirect:443",
+            r"https://host\path:443/",
+            "file://server:443/src",
+            "src/main.rs:443:22",
+            "app.rs:443",
+            "./127.0.0.1:443",
+            "sandbox:/mnt/data/notes.txt#L443",
+            r"C:\code\app.cs(443,22)",
+        ] {
+            let mut picker = QuickSelect::new();
+            picker.scan(value);
+            assert_eq!(picker.copy_at(0).as_deref(), Some(value));
+            picker.filter("port:1-65535");
+            assert_eq!(picker.copy_all(), None, "{value}");
+        }
+        let mut picker = QuickSelect::new();
+        picker.scan("net/config.ini:443:192.0.2.7:8080");
+        picker.filter("port:443");
+        assert_eq!(picker.copy_all(), None);
+        picker.filter("port:8080");
+        assert_eq!(picker.copy_all().as_deref(), Some("192.0.2.7:8080"));
+    }
+
+    #[test]
+    fn invalid_port_ranges_block_all_copy_routes_including_exclusions() {
+        let mut picker = QuickSelect::new();
+        picker.scan("./notes.md localhost:443");
+        for query in [
+            "port:",
+            "-端口：",
+            "port:0",
+            "port:+1",
+            "port:-1",
+            "port:８０",
+            "port:65536",
+            "port:0-22",
+            "port:443-",
+            "port:443-80",
+            "-port:443,1-65536",
+            "-port:1-2-3",
+            "port:443,",
+            "端口：22、、443",
+            "type:path type:url -port:bad",
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.filter_error(), Some("Invalid port"), "{query}");
+            assert!(picker.filter_hint().unwrap().contains("65535"));
+            assert_eq!(picker.copy_at(0), None);
+            assert_eq!(picker.copy_row(1), None);
+            assert_eq!(picker.copy_all(), None);
+            assert_eq!(picker.copy_json(), None);
+            assert_eq!(picker.copy_paths(), None);
+        }
+        picker.filter("port:443");
+        assert_eq!(picker.filter_error(), None);
+        assert_eq!(picker.copy_all().as_deref(), Some("localhost:443"));
     }
 
     #[test]
