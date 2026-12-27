@@ -1347,6 +1347,7 @@ fn metadata_filter_hits<'a>(
     metadata_filter_hits_with_bookmarks(records, scope, max_hits, filters, &HashSet::new())
 }
 
+#[cfg(test)]
 fn metadata_filter_hits_with_bookmarks<'a>(
     records: impl IntoIterator<Item = BackendRecordRef<'a>>,
     scope: CrossBlockSearchScope,
@@ -1354,16 +1355,27 @@ fn metadata_filter_hits_with_bookmarks<'a>(
     filters: &BlockFilters,
     bookmarks: &HashSet<u64>,
 ) -> Vec<CrossBlockHit> {
-    metadata_filter_hits_with_budget(
+    // These small fixtures assert the complete set of eligible rows. A
+    // scheduler pause must not make a partial slice look like a filter miss.
+    // Deadline and resume tests supply explicit budgets to the scanner.
+    let mut budget = FindScanBudget {
+        time_limit: std::time::Duration::MAX,
+        ..FindScanBudget::for_cross_block()
+    };
+    let (hits, resume) = metadata_filter_hits_with_budget(
         records,
         scope,
         max_hits,
         filters,
         bookmarks,
-        &mut FindScanBudget::for_cross_block(),
+        &mut budget,
         None,
-    )
-    .0
+    );
+    assert!(
+        resume.is_none(),
+        "metadata fixture exceeded its byte budget"
+    );
+    hits
 }
 
 fn metadata_filter_hits_with_budget<'a>(
@@ -5314,6 +5326,22 @@ mod tests {
             [2],
             "the same AND filter applies to non-empty queries"
         );
+
+        // Both foreground commands are now bookmarked. Their status must
+        // still be checked before the first row consumes the one-hit cap.
+        let exact = BlockFilters {
+            exit_code: Some(9),
+            ..failed_slow
+        };
+        let hits = metadata_filter_hits_with_bookmarks(
+            records(),
+            CrossBlockSearchScope::Command,
+            1,
+            &exact,
+            &HashSet::from([1, 2, 3]),
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].block_id, 2);
 
         let bookmarked_background = BlockFilters {
             bookmarked_only: true,
