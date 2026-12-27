@@ -40,6 +40,18 @@ def page_windows():
                     yield window, view
 
 
+def key(window, keyval, modifiers=0):
+    from gi.repository import Gdk, Gtk
+    event = Gdk.Event.new(Gdk.EventType.KEY_PRESS)
+    event.window = window.get_window()
+    event.set_device(window.get_display().get_default_seat().get_keyboard())
+    event.keyval = keyval
+    event.state = Gdk.ModifierType(modifiers)
+    keymap = Gdk.Keymap.get_for_display(window.get_display())
+    event.hardware_keycode = keymap.get_entries_for_keyval(keyval).keys[0].keycode
+    Gtk.main_do_event(event)
+
+
 class HtmlPreview(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -219,6 +231,18 @@ class HtmlPreview(unittest.TestCase):
         self.assertEqual(controller.search.call_count, 2)
         controller.count_matches.assert_not_called()
 
+    def test_zoom_step_reset_and_bounds(self):
+        self.assertEqual(viewer.zoom_level(1, 1), 1.15)
+        self.assertEqual(viewer.zoom_level(1.15, -1), 1)
+        for step, limit in [(1, 3), (-1, .3)]:
+            level = 1
+            for _ in range(20):
+                level = viewer.zoom_level(level, step)
+                self.assertLessEqual(level, 3)
+                self.assertGreaterEqual(level, .3)
+            self.assertEqual(level, limit)
+            self.assertEqual(viewer.zoom_level(level, 0), 1)
+
     def preview_until(self, check_page):
         from gi.repository import GLib
         deadline = time.monotonic() + 15
@@ -252,6 +276,74 @@ class HtmlPreview(unittest.TestCase):
             raise errors[0]
 
     @unittest.skipUnless(os.environ.get("CODEX_TEST_WEBKIT") == "1", "needs WebKitGTK and a display")
+    def test_zoom_toolbar_and_shortcuts_share_level_across_live_reload(self):
+        self.page.write_text("<title>before</title>preview")
+        stage = 0
+
+        def check_page(window, view):
+            nonlocal stage
+            from gi.repository import Gdk, Gtk
+            header = window.get_titlebar()
+            children = header.get_children()
+            external = next(b for b in children if (b.get_tooltip_text() or "").startswith("Open original"))
+            group = next(child for child in children if isinstance(child, Gtk.Box))
+            smaller, reset, larger = group.get_children()
+            entry = next(c for c in descendants(window) if isinstance(c, Gtk.SearchEntry))
+            ctrl = Gdk.ModifierType.CONTROL_MASK
+
+            def check_level(percent):
+                self.assertEqual(round(view.get_zoom_level() * 100), percent)
+                self.assertEqual(reset.get_label(), f"{percent}%")
+                self.assertEqual(smaller.get_sensitive(), percent > 30)
+                self.assertEqual(larger.get_sensitive(), percent < 300)
+                self.assertTrue(entry.is_focus())
+
+            if stage == 0 and view.get_title() == "before":
+                key(window, Gdk.KEY_f, ctrl)
+                entry.set_text("preview")
+                check_level(100)
+                for k, percent in [
+                    (Gdk.KEY_equal, 115), (Gdk.KEY_minus, 100), (Gdk.KEY_plus, 115),
+                    (Gdk.KEY_KP_0, 100), (Gdk.KEY_KP_Add, 115), (Gdk.KEY_KP_Subtract, 100),
+                ]:
+                    key(window, k, ctrl)
+                    check_level(percent)
+                stage = 1
+            elif stage == 1:
+                if window.get_size().width > 640:
+                    window.resize(620, 540)
+                    return False
+                self.assertFalse(external.get_label())
+                self.assertIsNotNone(external.get_image())
+                self.assertTrue(all(b.get_mapped() for b in group.get_children()))
+                self.assertGreaterEqual(group.get_allocated_width(), group.get_preferred_width().minimum_width)
+                for _ in range(12):
+                    smaller.clicked()
+                check_level(30)
+                key(window, Gdk.KEY_minus, ctrl)
+                check_level(30)
+                for _ in range(20):
+                    larger.clicked()
+                check_level(300)
+                reset.clicked()
+                check_level(100)
+                larger.clicked()
+                check_level(115)
+                self.page.write_text("<title>after</title>preview updated")
+                stage = 2
+            elif stage == 2 and view.get_title() == "after" and not view.is_loading():
+                check_level(115)
+                self.assertEqual(entry.get_text(), "preview")
+                key(window, Gdk.KEY_0, ctrl)
+                check_level(100)
+                window.resize(1120, 760)
+                stage = 3
+            return stage == 3 and external.get_label() == "Open in browser"
+
+        self.preview_until(check_page)
+        self.assertEqual(stage, 3)
+
+    @unittest.skipUnless(os.environ.get("CODEX_TEST_WEBKIT") == "1", "needs WebKitGTK and a display")
     def test_find_navigates_rendered_text_and_preserves_scroll_on_save(self):
         def write_page(extra):
             self.page.write_text(
@@ -264,17 +356,6 @@ class HtmlPreview(unittest.TestCase):
 
         write_page("")
         steps = []
-
-        def key(window, keyval, modifiers=0):
-            from gi.repository import Gdk, Gtk
-            event = Gdk.Event.new(Gdk.EventType.KEY_PRESS)
-            event.window = window.get_window()
-            event.set_device(window.get_display().get_default_seat().get_keyboard())
-            event.keyval = keyval
-            event.state = Gdk.ModifierType(modifiers)
-            keymap = Gdk.Keymap.get_for_display(window.get_display())
-            event.hardware_keycode = keymap.get_entries_for_keyval(keyval).keys[0].keycode
-            Gtk.main_do_event(event)
 
         def check_page(window, view):
             from gi.repository import Gdk, Gtk, WebKit2

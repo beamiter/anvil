@@ -10,6 +10,7 @@ import sys
 from urllib.parse import quote, unquote, urlsplit
 
 ORIGIN = "preview://local/"
+MIN_ZOOM, MAX_ZOOM = .3, 3.0
 FORMATS = {
     ".html": "text/html", ".htm": "text/html", ".xhtml": "application/xhtml+xml",
     ".css": "text/css", ".js": "text/javascript", ".mjs": "text/javascript",
@@ -269,6 +270,50 @@ class PageFind:
             self.report("1 match" if count == 1 else f"{count} matches")
 
 
+def zoom_level(current, direction):
+    """Keep the original 15% steps, with an exact reset and bounded ends."""
+    if not direction:
+        return 1.0
+    level = current * 1.15 if direction > 0 else current / 1.15
+    return max(MIN_ZOOM, min(MAX_ZOOM, round(level, 6)))
+
+
+def install_zoom(header, view, gtk):
+    group = gtk.Box()
+    group.get_style_context().add_class("linked")
+    smaller = gtk.Button.new_from_icon_name("zoom-out-symbolic", gtk.IconSize.BUTTON)
+    reset = gtk.Button(label="100%")
+    larger = gtk.Button.new_from_icon_name("zoom-in-symbolic", gtk.IconSize.BUTTON)
+
+    def zoom(direction):
+        view.set_zoom_level(zoom_level(view.get_zoom_level(), direction))
+
+    for button, step, label in [
+        (smaller, -1, "Zoom out (Ctrl+−)"),
+        (reset, 0, "Reset zoom to 100% (Ctrl+0)"),
+        (larger, 1, "Zoom in (Ctrl++)"),
+    ]:
+        button.set_focus_on_click(False)
+        button.set_tooltip_text(label)
+        button.get_accessible().set_name(label)
+        button.connect("clicked", lambda _, direction=step: zoom(direction))
+        group.add(button)
+    header.pack_end(group)
+
+    def sync(*_):
+        # WebKit may store the requested level at single precision.
+        level = round(view.get_zoom_level(), 6)
+        smaller.set_sensitive(level > MIN_ZOOM)
+        larger.set_sensitive(level < MAX_ZOOM)
+        reset.set_label(f"{level:.0%}")
+        reset.get_child().set_width_chars(5)
+        reset.get_accessible().set_name(f"Zoom {level:.0%}, reset to 100% (Ctrl+0)")
+
+    view.connect("notify::zoom-level", sync)
+    sync()
+    return zoom
+
+
 def browser(path):
     # Some desktops associate text/html with an editor. Ask for the default
     # web browser explicitly and pass the original file as one encoded URI.
@@ -475,12 +520,17 @@ def preview(path):
 
     add_button("edit-find-symbolic", "Find in page (Ctrl+F)", open_find)
     external = add_button("web-browser-symbolic", "Open original file in browser (Ctrl+O)", open_browser, True)
-    external.set_label("Open in browser")
     external.set_always_show_image(True)
+    zoom = install_zoom(header, view, Gtk)
 
-    def update_history(*_):
-        back.set_sensitive(view.can_go_back())
-        forward.set_sensitive(view.can_go_forward())
+    def update_header(width):
+        # Keep zoom and active history controls usable in a narrow window.
+        label = "Open in browser" if width >= 840 else ""
+        if external.get_label() != label:
+            external.set_label(label)
+        for button, available in [(back, view.can_go_back()), (forward, view.can_go_forward())]:
+            button.set_sensitive(available)
+            button.set_visible(available or width >= 700)
 
     def loading(_view, event):
         nonlocal revision, saved
@@ -542,10 +592,12 @@ def preview(path):
                 view.reload_bypass_cache()
             elif k == Gdk.KEY_o:
                 open_browser()
-            elif k in (Gdk.KEY_plus, Gdk.KEY_equal, Gdk.KEY_minus, Gdk.KEY_0):
-                factor = 1 / 1.15 if k == Gdk.KEY_minus else 1.15
-                zoom = 1 if k == Gdk.KEY_0 else view.get_zoom_level() * factor
-                view.set_zoom_level(min(3, max(.3, zoom)))
+            elif k in (Gdk.KEY_plus, Gdk.KEY_equal, Gdk.KEY_KP_Add, Gdk.KEY_KP_Equal):
+                zoom(1)
+            elif k in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract):
+                zoom(-1)
+            elif k in (Gdk.KEY_0, Gdk.KEY_KP_0):
+                zoom(0)
             else:
                 return False
         else:
@@ -557,8 +609,9 @@ def preview(path):
     view.connect("decide-policy", decide)
     view.connect("permission-request", lambda _, permission: permission.deny() or True)
     view.connect("run-file-chooser", lambda _, request: request.cancel() or True)
-    update_history()
-    view.get_back_forward_list().connect("changed", update_history)
+    update_header(window.get_default_size().width)
+    window.connect("configure-event", lambda _, event: update_header(event.width))
+    view.get_back_forward_list().connect("changed", lambda *_: update_header(window.get_size().width))
     view.connect("load-changed", loading)
     view.connect("web-process-terminated", lambda *_: header.set_subtitle("Page stopped — reload or open in browser"))
     window.connect("key-press-event", key)
