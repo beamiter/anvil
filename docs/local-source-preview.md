@@ -28,7 +28,7 @@ Columns count Unicode scalar values in the source. Each tab, combining mark
 and escaped control counts as one. On an empty line, enter just the line number.
 
 To highlight several lines, enter `12-16` with **Ctrl+G**. Both ends are
-included. The first line becomes the starting point for Find and **Copy line**.
+included. The first line becomes the starting point for Find.
 A reversed range or a missing end line clears the highlight. Anvil checks
 both ends again on reload.
 
@@ -60,7 +60,10 @@ unfinished input.
 Use **Copy path** for the displayed path or **Copy text** for the full source.
 Two actions follow the highlighted line, including when you step through matches.
 
-- **Copy line** copies the line's text without the line break.
+- **Copy line** or **Alt+L** copies the full line without its line break.
+  With several lines selected, **Copy lines** copies all of them, including
+  the first and last lines in full. Indentation, blank lines and visible
+  escapes are preserved. Internal newlines use LF. No extra newline is added.
 - **Copy location** or **Alt+C** copies the absolute local path and highlighted
   line, such as `/work/src/main.rs:42`. A **Ctrl+G** jump to a specific column
   or an active **Find** match includes the source column, as in
@@ -80,8 +83,8 @@ line 17 still copies through line 16. A manual selection takes priority over a
 previous range. A selection within one highlighted line keeps its column.
 Jumping to a new position or stepping through Find clears the old selection.
 
-**Copy line** requires a valid highlight in source view. A manual selection
-also enables location copying without a highlight. Submitting an invalid
+Both actions use the same line range. A manual selection in source view
+also works without a highlight. Submitting an invalid
 position clears the highlight. **Reload** reads the resolved filename and
 keeps the previous preview available during a read or after an error. If the
 new file no longer contains the selected line or column, choose a new position

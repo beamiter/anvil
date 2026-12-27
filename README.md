@@ -54,6 +54,8 @@ jwm-remote terminal serve --apps anvil --allow-lan
 
 要分享一段源码的位置，拖选多行，或按 `Ctrl+G` 输入 `12-16` 高亮第 12 到 16 行。
 按 `Alt+C` 或点 **Copy range** 即可复制 `/work/app/src/main.rs:12-16`。
+按 `Alt+L` 或点 **Copy lines** 可复制这几行的完整源码，保留缩进和中间的换行。
+只选中一行中的几个字时，`Alt+L` 复制整行，`Ctrl+C` 只复制选中的文字。
 选区在下一行行首结束时，该行不计入范围。终端里的范围引用也可以打开预览。
 确认读取后，Anvil 先按完整文件名查找，仅在文件不存在时尝试去掉范围后缀。
 
@@ -136,6 +138,11 @@ jwm-remote terminal serve --apps anvil --allow-lan
 行号范围，**Copy paths** 只复制 `src/lib.rs`。当前目录的文件请写成
 `./lib.rs:12-16`，以便和主机端口范围区分。路径含空格时，给整个引用加引号。
 
+要把不同工具报出的源码位置整理成清单，按 `Alt+L` 或点 **Copy locations**。
+`src/App.cs(8,3)` 和 `src/App.cs:8:3` 会合并为一行 `src/App.cs:8:3`，
+`README.md#L7-L10` 会转成 `./README.md:7-10`。清单按结果顺序去重，跳过网址、
+没有行号的文件，以及可能表示端口的 `app.rs:8`。要明确表示行号，请写 `./app.rs:8`。
+
 只需父目录时，按 `Alt+Enter` 或点 **Copy dirs**。`src/a.rs:7` 和
 `src/b.rs:9` 只会输出一行 `src`。没有明确目录的文件名会被跳过。
 在窄窗口里，路径、目录和主机按钮分别简写为 **Paths**、**Dirs** 和 **Hosts**。
@@ -159,6 +166,10 @@ jwm-remote terminal serve --apps anvil --allow-lan
 或按默认的 `Ctrl+Shift+C` 可复制完整命中行，包括预览中省略的文字。快捷键优先复制
 搜索框中选中的文字。命中行不做脱敏，分享前请检查。搜索尚未完成、命中行可能不完整
 或超过 64 KiB 时，剪贴板保持不变。
+
+要一次复制结果列表里的命中行，点 **Copy matches** 或按未被改绑的 `Alt+M`。
+最多复制 500 条，按显示顺序保留重复行。同一行有多处命中时只复制一次。
+整批连同换行最多 64 KiB。任何一条无法完整复制时，原剪贴板都不会改变。
 
 要汇总分散的记录，可在结果中点星标或按 `Ctrl+Shift+B`。
 打开 JSON 或 Markdown 会话导出，选择 **Bookmarked blocks**，
@@ -777,6 +788,12 @@ The search stays open. Pending or stale results, empty lines, lines over
 64 KiB, unsafe controls and potentially incomplete lines leave the clipboard
 unchanged.
 
+Choose **Copy matches** or press `Alt+M` if unassigned to copy all rows in
+the current results, up to 500. Each row contributes one full line, even
+when it contains several matches. Identical rows keep their places in the
+list. The combined text, including line separators, must fit in 64 KiB.
+If any line fails the checks above, the clipboard stays unchanged.
+
 Bookmarked search is pane-local and runtime-only in both Block and Unified modes.
 Use the visible star on any result or `Ctrl+Shift+B` on the selected result;
 `Bookmarked` composes with the other metadata filters before scope and the
@@ -1055,8 +1072,10 @@ scalar on line 42. Tabs and wide characters each count once. Tools that
 count bytes or display cells can report a different column.
 
 Select several lines or enter `12-16` with `Ctrl+G`. Press `Alt+C` or choose
-**Copy range** to copy a reference like `/work/src/app.rs:12-16`. In terminal
-output, opening that reference still requires local confirmation. Anvil tries
+**Copy range** to copy a reference like `/work/src/app.rs:12-16`. Press
+`Alt+L` or choose **Copy lines** for the full lines of source text, including
+indentation and internal line breaks. Use `Ctrl+C` for just the selection.
+Opening that reference from terminal output requires confirmation. Anvil tries
 the complete filename first, then the range if the literal file is missing.
 
 Select up to 256 characters on one source line and press `Ctrl+F` to find
@@ -1258,6 +1277,14 @@ Windows drive letters and UNC paths are preserved. Quick Select skips
 recognized URLs, `sandbox:` links and `host:/path` references. It does
 not look up files or hosts. With no eligible paths the clipboard stays
 unchanged.
+
+Press `Alt+L` or choose **Copy locations** to collect distinct positions in
+display order. For example, `src/App.cs(8,3)` and `src/App.cs:8:3` yield
+one line, `src/App.cs:8:3`. The action quotes an entire reference containing
+spaces and turns local anchors such as `README.md#L7-L10` into
+`./README.md:7-10`. It skips URLs, missing or ambiguous coordinates and
+bare names followed by one colon and a number, which can be hostnames with
+ports. Write `./app.rs:8` to make a local line number explicit.
 
 Press `Alt+Enter` or choose **Copy dirs** (**Dirs** in a narrow window)
 to collect the distinct parent directories in the same order. For example,

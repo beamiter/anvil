@@ -5,6 +5,10 @@ versioning for tagged releases while it remains experimental.
 
 ## Unreleased
 
+- Copy full matching lines from cross-block search with `Alt+M`. The copy
+  includes up to 500 displayed results and 64 KiB in total.
+- Press `Alt+L` in Quick Select to collect unique source positions across
+  compiler formats, or in source preview to copy complete lines.
 - Filter cross-block search by elapsed time with `Alt+D`. Use `2s` for a
   minimum or `500ms..2s` for a range. **Command duration** in session export
   uses the same bounds and skips records without reliable foreground timing.
