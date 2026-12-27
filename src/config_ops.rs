@@ -30,6 +30,27 @@ impl AppModel {
         }
     }
 
+    /// Update existing consumers even if a provider cannot be reopened.
+    pub(crate) fn sync_command_history_access(&self, path_changed: bool) {
+        if path_changed {
+            self.command_palette
+                .emit(dialogs::command_palette::PaletteMsg::HistoryPathChanged);
+        }
+        let config = self.config.borrow();
+        // Reflect accepted changes in order, including a switch toggled
+        // while an external reload was already queued.
+        self.settings
+            .emit(dialogs::settings::SettingsMsg::SyncCommandHistory(
+                config.command_history_enabled,
+            ));
+        self.ai_panel
+            .emit(dialogs::ai_panel::AiPanelMsg::SetHistoryAccess {
+                history_path: config.active_command_history_path().map(str::to_owned),
+                share_command_context: crate::agent_task_ui::prompt_policy(&config)
+                    .share_command_context,
+            });
+    }
+
     pub(crate) fn reload_config(&mut self, sender: &ComponentSender<AppModel>) {
         self.reload_config_with_intent(sender, ReloadIntent::Monitor);
     }
@@ -82,7 +103,10 @@ impl AppModel {
         let sidebar_view = new_config.sidebar_view;
         let sidebar_visible = new_config.sidebar_visible;
         let old_remote_hosts = self.config.borrow().remote_hosts.clone();
+        let history_changed = self.config.borrow().active_command_history_path()
+            != new_config.active_command_history_path();
         *self.config.borrow_mut() = new_config.clone();
+        self.sync_command_history_access(history_changed);
         *self.config_revision.borrow_mut() = Some(revision);
         self.shell_argv = new_shell_argv;
         self.reconcile_file_tree_remote_hosts(&old_remote_hosts, sender);

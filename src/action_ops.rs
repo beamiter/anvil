@@ -291,7 +291,11 @@ impl AppModel {
 
     fn toggle_palette(&mut self, mode: palette::PaletteMode, sender: &ComponentSender<Self>) {
         self.refresh_workflows_async(sender);
-        let history = self.config.borrow().command_history_path.clone();
+        let history = self
+            .config
+            .borrow()
+            .active_command_history_path()
+            .map(std::path::PathBuf::from);
         let live_history = self
             .active_terminal()
             .map(TermCtl::command_history)
@@ -300,7 +304,7 @@ impl AppModel {
             .emit(dialogs::command_palette::PaletteMsg::Toggle {
                 workflow_target: self.active_pane_id(),
                 mode,
-                history_path: history.map(std::path::PathBuf::from),
+                history_path: history,
                 live_history,
             });
     }

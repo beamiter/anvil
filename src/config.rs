@@ -826,6 +826,8 @@ pub struct Config {
     /// and optional AI context. Unlike `block_history_path`, this never stores
     /// command output.
     pub(crate) command_history_enabled: bool,
+    // Retain the validated preference while disabled so enabling it again
+    // cannot redirect commands to a different file. Consumers use the accessor.
     pub(crate) command_history_path: Option<String>,
     pub(crate) command_history_max_entries: u32,
     pub(crate) block_history_path: Option<String>,
@@ -916,6 +918,13 @@ pub struct Config {
 }
 
 impl Config {
+    /// The only path that disk history readers and writers may use.
+    pub(crate) fn active_command_history_path(&self) -> Option<&str> {
+        self.command_history_path
+            .as_deref()
+            .filter(|_| self.command_history_enabled)
+    }
+
     /// Normalize the workspace presentation without overwriting the user's
     /// saved navigation visibility. A hidden sidebar must stay hidden across
     /// startup and a later unrelated configuration save.
@@ -1268,7 +1277,7 @@ fn safe_history_path(value: Option<String>, setting: &str) -> Option<String> {
                 .map(PathBuf::from);
             let expanded = expand_configured_path_with(&path, home.as_deref());
             if expanded.is_none() {
-                log::warn!("{setting} is not a safe absolute or ~/ path; using its safe default");
+                log::warn!("{setting} is not a safe absolute or ~/ path. History storage at this path is disabled.");
             }
             expanded
         }
@@ -2172,15 +2181,11 @@ fn resolve_file_config(fc: FileConfig) -> (Config, Vec<Theme>, KeybindingMap) {
         .unwrap_or(1)
         .min(10_000);
     let command_history_enabled = fc.command_history_enabled.unwrap_or(true);
-    let command_history_path = if command_history_enabled {
-        let requested = std::env::var("ANVIL_COMMAND_HISTORY_PATH")
-            .ok()
-            .or(fc.command_history_path)
-            .unwrap_or_else(default_command_history_path);
-        safe_history_path(Some(requested), "command_history_path")
-    } else {
-        None
-    };
+    let requested = std::env::var("ANVIL_COMMAND_HISTORY_PATH")
+        .ok()
+        .or(fc.command_history_path)
+        .unwrap_or_else(default_command_history_path);
+    let command_history_path = safe_history_path(Some(requested), "command_history_path");
     let command_history_max_entries = fc
         .command_history_max_entries
         .unwrap_or(10_000)
@@ -3531,6 +3536,24 @@ mod tests {
         let restored = parse_remote_hosts(&table);
         assert!(restored[0].docker);
         assert_eq!(restored[0].deploy_artifact.as_deref(), Some("/opt/jsh"));
+    }
+
+    #[test]
+    fn toggling_history_never_uses_a_disabled_path_or_falls_back_from_an_invalid_one() {
+        let mut config = Config::safe_defaults();
+        config.command_history_path = Some("/tmp/custom-history.jsonl".into());
+        assert_eq!(config.active_command_history_path(), None);
+        config.command_history_enabled = true;
+        assert_eq!(
+            config.active_command_history_path(),
+            Some("/tmp/custom-history.jsonl")
+        );
+        config.command_history_enabled = false;
+        assert_eq!(config.active_command_history_path(), None);
+        config.command_history_path =
+            safe_history_path(Some("relative".into()), "command_history_path");
+        config.command_history_enabled = true;
+        assert_eq!(config.active_command_history_path(), None);
     }
 
     #[test]

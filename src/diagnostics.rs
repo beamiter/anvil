@@ -422,7 +422,7 @@ fn collect() -> DiagnosticReport {
         ),
     }
 
-    match &config.command_history_path {
+    match config.active_command_history_path() {
         Some(path) => {
             let (status, detail) = history_diagnostic(Path::new(path), diagnostics_redacted());
             report.push("command history", status, detail);

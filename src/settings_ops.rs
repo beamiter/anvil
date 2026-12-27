@@ -202,14 +202,20 @@ impl AppModel {
             return;
         }
         let mut config = self.config.borrow_mut();
+        let changed = config.command_history_enabled != enabled;
         config.command_history_enabled = enabled;
-        if enabled && config.command_history_path.is_none() {
-            config.command_history_path = Some(config::default_command_history_path());
-        }
+        let unavailable = enabled && config.active_command_history_path().is_none();
         drop(config);
+        if changed {
+            self.sync_command_history_access(true);
+        }
         self.sync_terminal_configs();
         self.persist_config();
-        self.show_toast("Command history preference updated.");
+        self.show_toast(if unavailable {
+            "Command history needs a valid path. Check the configuration with --doctor."
+        } else {
+            "Command history preference updated."
+        });
     }
 
     /// Every accepted ASCII setting transition confirms the authoritative pair
@@ -273,6 +279,7 @@ impl AppModel {
             return;
         }
         self.config.borrow_mut().ai_enabled = enabled;
+        self.sync_command_history_access(false);
         self.sync_terminal_configs();
         if !enabled {
             self.set_ai_panel_visible(false, false);

@@ -84,6 +84,15 @@ struct RequestPayload {
     restore_pending_as_draft: bool,
 }
 
+/// Authorization can return after the user has switched chats or
+/// revoked consent. A pending question can lose access, never gain it.
+struct PendingQuestion {
+    chat_id: u64,
+    payload: RequestPayload,
+    clear_composer: bool,
+    include_recent: bool,
+}
+
 #[derive(Clone)]
 struct PendingHandoffDraft {
     body: String,
@@ -143,6 +152,10 @@ pub(crate) enum AiPanelMsg {
     SharedHistory,
     SharedMutation(jterm_core::agent_workspace::WorkspaceCommand),
     OpenShared(jterm_core::agent_workspace::ConversationId),
+    SetHistoryAccess {
+        history_path: Option<String>,
+        share_command_context: bool,
+    },
     SetStream(bool),
     SetRedactSecrets(bool),
     Ask,
@@ -169,7 +182,7 @@ pub(crate) enum AiPanelMsg {
     Delete,
     DeleteConfirmed(DeleteConfirmation),
     ClearContext,
-    IncludeRecent(bool),
+    IncludeRecent(u64, bool),
     CopyFocused,
     PasteFocused,
     Close,
@@ -199,7 +212,7 @@ pub(crate) struct AiPanelModel {
     share_command_context: bool,
     store: ChatStore,
     shared: crate::workspace_chats::SharedChats,
-    pending_shared: HashMap<u64, (RequestPayload, bool)>,
+    pending_shared: HashMap<u64, PendingQuestion>,
     pending_new_context: HashMap<u64, RequestPayload>,
     pending_new_drafts: HashMap<u64, PendingHandoffDraft>,
     handoff_input_epoch: Rc<Cell<u64>>,
@@ -212,6 +225,7 @@ pub(crate) struct AiPanelModel {
     retry_payloads: HashMap<u64, RequestPayload>,
     conversation_systems: HashMap<u64, String>,
     include_recent: HashMap<u64, bool>,
+    recent_owner: Rc<Cell<Option<u64>>>,
     search: String,
     draft_generation: u64,
     delete_epoch: Rc<()>,
@@ -520,6 +534,7 @@ impl Component for AiPanelModel {
             retry_payloads: HashMap::new(),
             conversation_systems: HashMap::new(),
             include_recent: HashMap::new(),
+            recent_owner: Rc::new(Cell::new(None)),
             search: String::new(),
             draft_generation: 0,
             delete_epoch: Rc::new(()),
@@ -585,8 +600,11 @@ impl Component for AiPanelModel {
         }
         {
             let sender = sender.clone();
+            let owner = model.recent_owner.clone();
             widgets.include_recent.connect_toggled(move |button| {
-                sender.input(AiPanelMsg::IncludeRecent(button.is_active()));
+                if let Some(id) = owner.get() {
+                    sender.input(AiPanelMsg::IncludeRecent(id, button.is_active()));
+                }
             });
         }
 
@@ -619,11 +637,10 @@ impl Component for AiPanelModel {
             } => {
                 self.shared.retire_navigation();
                 self.navigation_focus = None;
-                self.history_path = history_path;
+                self.set_history_access(history_path, share_command_context);
                 self.client = Some(client);
                 self.set_stream(stream);
                 self.set_redact_secrets(redact_secrets);
-                self.share_command_context = share_command_context;
                 widgets.page_stack.set_visible_child_name(CHAT_PAGE);
                 if let Some((context, intent)) = initial_context {
                     let prompt = ai::seeded_block_question(intent, context.exit_code);
@@ -645,6 +662,14 @@ impl Component for AiPanelModel {
                 }
                 self.render_all(widgets, &sender);
                 widgets.composer.grab_focus();
+            }
+            AiPanelMsg::SetHistoryAccess {
+                history_path,
+                share_command_context,
+            } => {
+                self.set_history_access(history_path, share_command_context);
+                // Leave the draft, selection and scroll position untouched.
+                self.render_recent_access(widgets);
             }
             AiPanelMsg::SetStream(enabled) => self.set_stream(enabled),
             AiPanelMsg::SetRedactSecrets(enabled) => {
@@ -785,13 +810,13 @@ impl Component for AiPanelModel {
                             chat_id,
                             receipt,
                         } => {
-                            let Some((payload, clear)) = self.pending_shared.remove(&request)
-                            else {
+                            let Some(mut question) = self.pending_shared.remove(&request) else {
                                 self.shared.reject_receipt(chat_id, receipt);
                                 continue;
                             };
                             let active = self.store.active_id();
-                            if self.store.active_id() != chat_id && !self.store.select_chat(chat_id)
+                            if question.chat_id != chat_id
+                                || (active != chat_id && !self.store.select_chat(chat_id))
                             {
                                 self.shared.reject_receipt(chat_id, receipt);
                                 continue;
@@ -801,12 +826,12 @@ impl Component for AiPanelModel {
                             } else {
                                 self.store.active_draft().to_string()
                             };
-                            let clear = clear && draft.trim() == payload.user_text.trim();
+                            question.clear_composer &=
+                                draft.trim() == question.payload.user_text.trim();
                             if !self.start_request_authorized(
                                 widgets,
                                 &sender,
-                                payload,
-                                clear,
+                                question,
                                 receipt.clone(),
                             ) {
                                 self.shared.reject_receipt(chat_id, receipt);
@@ -1144,14 +1169,7 @@ impl Component for AiPanelModel {
                 }
                 Err(_) => {}
             },
-            AiPanelMsg::IncludeRecent(enabled) => {
-                // Without consent the box is insensitive, so a toggle here can
-                // only come from a programmatic change; remembering it would
-                // arm sharing for the moment consent is later granted.
-                if !self.rendering && self.share_command_context {
-                    self.include_recent.insert(self.store.active_id(), enabled);
-                }
-            }
+            AiPanelMsg::IncludeRecent(id, enabled) => self.set_recent_preference(id, enabled),
             AiPanelMsg::CopyFocused => copy_focused_selection(widgets),
             AiPanelMsg::PasteFocused => {
                 paste_focused_text(widgets, self.store.active_archived());
@@ -1321,8 +1339,8 @@ impl AiPanelModel {
             clear_composer,
         ) {
             Ok(request) => {
-                self.pending_shared
-                    .insert(request, (payload, clear_composer));
+                let question = self.pending_question(chat_id, payload, clear_composer);
+                self.pending_shared.insert(request, question);
                 widgets
                     .status
                     .set_label("Saving the draft and preparing this conversation…");
@@ -1339,10 +1357,15 @@ impl AiPanelModel {
         &mut self,
         widgets: &mut AiPanelModelWidgets,
         sender: &ComponentSender<Self>,
-        mut payload: RequestPayload,
-        clear_composer: bool,
+        question: PendingQuestion,
         receipt: jterm_core::agent_workspace::SubmissionReceipt,
     ) -> bool {
+        let PendingQuestion {
+            mut payload,
+            clear_composer,
+            include_recent,
+            ..
+        } = question;
         if payload.user_text.trim().is_empty() {
             widgets.status.set_label("Message is empty.");
             return false;
@@ -1395,18 +1418,10 @@ impl AiPanelModel {
         }
 
         let mut request_history = start.history;
-        let recent = if may_attach_recent_context(
-            self.share_command_context,
-            widgets.include_recent.is_active(),
-            payload.context.is_some(),
-        ) {
-            self.recent_context()
-        } else {
-            None
-        };
         let (new_system, api_user) = if let Some(context) = start.effective_context.as_ref() {
             ai::build_block_chat_prompt(&payload.user_text, context)
         } else {
+            let recent = include_recent.then(|| self.recent_context()).flatten();
             ai::build_session_prompt(&payload.user_text, recent.as_deref())
         };
         if let Some(last) = request_history
@@ -1574,6 +1589,90 @@ impl AiPanelModel {
         }
     }
 
+    fn pending_question(
+        &self,
+        chat_id: u64,
+        payload: RequestPayload,
+        clear_composer: bool,
+    ) -> PendingQuestion {
+        let include_recent = may_attach_recent_context(
+            self.recent_available(),
+            self.include_recent.get(&chat_id).copied().unwrap_or(false),
+            payload.context.is_some(),
+        );
+        PendingQuestion {
+            chat_id,
+            payload,
+            clear_composer,
+            include_recent,
+        }
+    }
+
+    fn set_history_access(&mut self, path: Option<String>, share: bool) {
+        if self.history_path != path || self.share_command_context != share {
+            for question in self.pending_shared.values_mut() {
+                question.include_recent = false;
+            }
+        }
+        self.history_path = path;
+        self.share_command_context = share;
+    }
+
+    fn set_recent_preference(&mut self, id: u64, enabled: bool) {
+        if enabled && !self.recent_available() {
+            return;
+        }
+        self.include_recent.insert(id, enabled);
+        if !enabled {
+            for question in self.pending_shared.values_mut().filter(|q| q.chat_id == id) {
+                question.include_recent = false;
+            }
+        }
+    }
+
+    fn recent_available(&self) -> bool {
+        self.share_command_context && self.history_path.is_some()
+    }
+
+    fn render_recent_access(&mut self, widgets: &AiPanelModelWidgets) {
+        let available = self.recent_available();
+        // Consent is the outer gate: without it the box is off, unclickable,
+        // and relabelled, so the panel never shows an armed control that the
+        // request path would then refuse to honour.
+        let opted_in = *self
+            .include_recent
+            .entry(self.store.active_id())
+            .or_insert(true);
+        // Ignore programmatic toggles and tag real toggles with the chat
+        // that owned the checkbox when GTK emitted the signal.
+        self.recent_owner.set(None);
+        widgets.include_recent.set_active(available && opted_in);
+        self.recent_owner
+            .set(available.then_some(self.store.active_id()));
+        widgets.include_recent.set_sensitive(available);
+        widgets.include_recent.set_label(Some(if available {
+            INCLUDE_RECENT_LABEL
+        } else {
+            INCLUDE_RECENT_WITHHELD_LABEL
+        }));
+        // set_label may replace GTK's internal label; restore its portrait
+        // wrapping after every consent render, not just component creation.
+        if let Some(label) = widgets.include_recent.child().and_downcast::<gtk::Label>() {
+            label.set_wrap(true);
+            label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+            label.set_xalign(0.0);
+        }
+        widgets
+            .include_recent
+            .set_tooltip_text(Some(if available {
+                INCLUDE_RECENT_TOOLTIP
+            } else if self.share_command_context {
+                "Enable the command history index and configure a valid path to include recent commands."
+            } else {
+                INCLUDE_RECENT_WITHHELD_TOOLTIP
+            }));
+    }
+
     fn render_all(&mut self, widgets: &mut AiPanelModelWidgets, sender: &ComponentSender<Self>) {
         self.rendering = true;
         self.handoff_rendering.set(true);
@@ -1585,40 +1684,7 @@ impl AiPanelModel {
             } else {
                 "Archive"
             });
-        // Consent is the outer gate: without it the box is off, unclickable,
-        // and relabelled, so the panel never shows an armed control that the
-        // request path would then refuse to honour.
-        let opted_in = *self
-            .include_recent
-            .entry(self.store.active_id())
-            .or_insert(true);
-        widgets
-            .include_recent
-            .set_active(self.share_command_context && opted_in);
-        widgets
-            .include_recent
-            .set_sensitive(self.share_command_context);
-        widgets
-            .include_recent
-            .set_label(Some(if self.share_command_context {
-                INCLUDE_RECENT_LABEL
-            } else {
-                INCLUDE_RECENT_WITHHELD_LABEL
-            }));
-        // set_label may replace GTK's internal label; restore its portrait
-        // wrapping after every consent render, not just component creation.
-        if let Some(label) = widgets.include_recent.child().and_downcast::<gtk::Label>() {
-            label.set_wrap(true);
-            label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-            label.set_xalign(0.0);
-        }
-        widgets
-            .include_recent
-            .set_tooltip_text(Some(if self.share_command_context {
-                INCLUDE_RECENT_TOOLTIP
-            } else {
-                INCLUDE_RECENT_WITHHELD_TOOLTIP
-            }));
+        self.render_recent_access(widgets);
         widgets
             .composer
             .buffer()
@@ -1986,6 +2052,7 @@ mod tests {
             retry_payloads: HashMap::new(),
             conversation_systems: HashMap::new(),
             include_recent: HashMap::new(),
+            recent_owner: Rc::new(Cell::new(None)),
             search: String::new(),
             draft_generation: 0,
             delete_epoch: Rc::new(()),
@@ -2139,6 +2206,51 @@ mod tests {
         assert!(!may_attach_recent_context(true, true, true));
     }
 
+    #[test]
+    fn pending_questions_can_only_lose_recent_context_before_authorization() {
+        let mut panel = panel_model(Some("/a".into()), true);
+        let ask = |panel: &AiPanelModel, id| {
+            panel.pending_question(
+                id,
+                RequestPayload {
+                    user_text: "why did it fail?".into(),
+                    context: None,
+                    restore_pending_as_draft: true,
+                },
+                true,
+            )
+        };
+        panel.set_recent_preference(4, false);
+        panel.set_recent_preference(7, true);
+        panel.pending_shared.insert(1, ask(&panel, 4));
+        panel.pending_shared.insert(2, ask(&panel, 7));
+        panel.set_recent_preference(4, true);
+        // Another chat's checkbox, or re-rendering the same access policy,
+        // cannot grant access to a question submitted with the box off.
+        panel.set_history_access(Some("/a".into()), true);
+        assert!(!panel.pending_shared[&1].include_recent);
+        assert!(panel.pending_shared[&2].include_recent);
+        panel.set_recent_preference(7, false);
+        panel.set_recent_preference(7, true);
+        assert!(!panel.pending_shared[&2].include_recent);
+        for (path, share) in [
+            (Some("/b"), true),
+            (None, true),
+            (Some("/a"), false),
+            (Some("/b"), false),
+        ] {
+            panel.pending_shared.insert(3, ask(&panel, 7));
+            assert!(panel.pending_shared[&3].include_recent);
+            panel.set_history_access(path.map(str::to_owned), share);
+            let available = share && path.is_some();
+            assert_eq!(panel.recent_available(), available);
+            panel.pending_shared.insert(4, ask(&panel, 7));
+            assert_eq!(panel.pending_shared[&4].include_recent, available);
+            panel.set_history_access(Some("/a".into()), true);
+            assert!(panel.pending_shared.values().all(|q| !q.include_recent));
+        }
+    }
+
     /// The file itself must not be opened without consent. Reading it and
     /// then discarding the text would still be a local read of terminal
     /// evidence, and the checkbox default (on) makes that the common path.
@@ -2166,11 +2278,19 @@ mod tests {
         let withheld = panel_model(Some(encoded.clone()), false);
         assert_eq!(withheld.recent_context(), None);
 
-        let consented = panel_model(Some(encoded), true);
+        let mut consented = panel_model(Some(encoded), true);
         let shared = consented
             .recent_context()
             .expect("the same file is readable once consent is granted");
         assert!(shared.contains("ssh deploy@internal.example"), "{shared}");
+        assert!(consented.recent_available());
+        consented.set_history_access(None, true);
+        assert!(!consented.recent_available());
+        assert_eq!(consented.recent_context(), None);
+        assert!(
+            path.exists(),
+            "disabling history must not erase the user's file"
+        );
 
         std::fs::remove_dir_all(&root).unwrap();
     }

@@ -613,7 +613,11 @@ impl AppModel {
             }
         };
         self.ai_panel.emit(dialogs::ai_panel::AiPanelMsg::Open {
-            history_path: self.config.borrow().command_history_path.clone(),
+            history_path: self
+                .config
+                .borrow()
+                .active_command_history_path()
+                .map(str::to_owned),
             client,
             stream: self.config.borrow().ai_stream,
             redact_secrets: self.config.borrow().ai_redact_secrets,

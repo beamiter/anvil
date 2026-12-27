@@ -7821,9 +7821,7 @@ impl ReaderCtx {
         let (history_path, history_limit) = {
             let cfg = self.config_for_cb.borrow();
             (
-                cfg.command_history_enabled
-                    .then(|| cfg.command_history_path.clone())
-                    .flatten(),
+                cfg.active_command_history_path().map(str::to_owned),
                 cfg.command_history_max_entries as usize,
             )
         };

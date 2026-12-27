@@ -2514,7 +2514,11 @@ impl SimpleComponent for AppModel {
         if initial_ai_panel_visible {
             if let Ok(client) = ai::client_from_config(&model.config.borrow()) {
                 model.ai_panel.emit(dialogs::ai_panel::AiPanelMsg::Open {
-                    history_path: model.config.borrow().command_history_path.clone(),
+                    history_path: model
+                        .config
+                        .borrow()
+                        .active_command_history_path()
+                        .map(str::to_owned),
                     client,
                     stream: model.config.borrow().ai_stream,
                     redact_secrets: model.config.borrow().ai_redact_secrets,

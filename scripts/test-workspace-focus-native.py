@@ -36,11 +36,15 @@ def run(binary, root, mode):
     shell.chmod(0o700)
     recalled = 'echo palette-retained-review-marker'
     history = root / 'history.jsonl'
-    history.write_text(json.dumps({'command': recalled, 'exit_code': 0}) + '\n')
+    successful = 'echo successful-review-marker'
+    interrupted = 'echo interrupted-review-marker'
+    history.write_text(''.join(json.dumps({'command': command, 'exit_code': code}) + '\n'
+                               for command, code in [(recalled, 1), (successful, 0), (interrupted, 130)]))
     history.chmod(0o600)
     config = root / 'anvil.toml'
     config.write_text(
         f'shell = {json.dumps(str(shell))}\nterminal_mode = {json.dumps(mode)}\n'
+        'command_history_enabled = true\n'
         f'command_history_path = {json.dumps(str(history))}\n'
         'sidebar_visible = true\nsidebar_view = "tabs"\n'
         'agent_workspace_enabled = false\nagent_tasks_enabled = true\n'
@@ -48,6 +52,7 @@ def run(binary, root, mode):
         '[keybindings]\ntoggle_command_palette = "F9"\ntoggle_tasks_panel = "F8"\n'
     )
     config.chmod(0o600)
+    original_config = config.read_text()
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(('JSH_', 'JTERM_SHARED_'))
            and key not in ('ANVIL_SHELL', 'ANVIL_HISTORY_PATH', 'ANVIL_COMMAND_HISTORY_PATH', 'BASH_ENV')}
@@ -141,6 +146,31 @@ def run(binary, root, mode):
                  lambda: screen('first', Atspi.StateType.FOCUSED))
         assert not (root / 'first.input').exists()
         print('Anvil command center showed F9 and restored terminal focus after the same chord closed it.')
+
+        # Switch the real, monitored file while the old results are still
+        # mapped. A disabled index must never fall back to the previous path.
+        alternate_path = root / 'alternate.jsonl'
+        alternate = 'echo failed alternate-command'
+        alternate_path.write_text(json.dumps({'command': alternate, 'exit_code': 2}) + '\n')
+        alternate_path.chmod(0o600)
+
+        def check_history_reload(expected, forbidden, updated_config):
+            xdotool('key', '--clearmodifiers', 'F9')
+            wait_for('palette opened before history reload', palette_entry)
+            xdotool('type', '--clearmodifiers', '@!')
+            wait_for('current history state ' + expected, lambda: showing(expected))
+            assert not any(showing(value) for value in forbidden)
+            config.write_text(updated_config)
+            wait_for('history reload retires the previous dialog',
+                     lambda: not palette_entry() and screen('first', Atspi.StateType.FOCUSED))
+            assert not (root / 'first.input').exists()
+
+        check_history_reload(recalled, [alternate, successful, interrupted],
+                             original_config.replace('command_history_enabled = true', 'command_history_enabled = false'))
+        check_history_reload('No failed commands in saved history', [recalled, alternate],
+                             original_config.replace(str(history), str(alternate_path)))
+        check_history_reload(alternate, [recalled], original_config)
+        print('Anvil retired stale history results on disable, replacement and restore.')
 
         xdotool('key', '--clearmodifiers', 'ctrl+shift+t')
         wait_for('second tab is active', lambda: screen('second', Atspi.StateType.FOCUSED))
@@ -359,7 +389,11 @@ def run(binary, root, mode):
         wait_for('cancelling History keeps Agent Tasks visible',
                  lambda: not showing(recalled) and not screen('first'))
         xdotool('key', '--clearmodifiers', 'ctrl+shift+h')
-        wait_for('retained command after reopening History', lambda: showing(recalled))
+        wait_for('retained commands after reopening History',
+                 lambda: showing(recalled) and showing(successful) and showing(interrupted))
+        xdotool('type', '--clearmodifiers', '@!review')
+        wait_for('only the failed command survives filtering',
+                 lambda: showing(recalled) and not showing(successful) and not showing(interrupted))
         xdotool('key', '--clearmodifiers', 'Return')
         wait_for('history recall reveals and focuses the original terminal',
                  lambda: screen('first', Atspi.StateType.FOCUSED) and not showing(recalled))
@@ -370,7 +404,7 @@ def run(binary, root, mode):
         wait_for('the recalled text is editable and submits only on a deliberate second Enter',
                  lambda: recalled_receipt.is_file() and recalled_receipt.read_text() == recalled + ' for review')
         assert Path(f'/proc/{first}/fd/0').readlink() == tty
-        print('Anvil History recalled the saved command into the original visible PTY for review.')
+        print('Anvil History filtered saved failures and recalled the command into the original PTY for review.')
 
         def clipboard(text):
             subprocess.run(['xclip', '-selection', 'clipboard', '-i'], input=text.encode(),

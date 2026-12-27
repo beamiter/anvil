@@ -1997,6 +1997,7 @@ fn font_desc_for_choice(font_names: &[String], selected: u32, size: f64, base: &
 #[derive(Debug)]
 pub(crate) enum SettingsMsg {
     Toggle(Box<SettingsValues>, Vec<String>, adw::ApplicationWindow),
+    SyncCommandHistory(bool),
     SyncAsciiOrganism {
         enabled: bool,
         motion: u32,
@@ -2312,7 +2313,7 @@ impl Component for SettingsModel {
                         set_sensitive: !model.values.safe_mode,
                         connect_active_notify[sender] => move |row| {
                             sender.input(SettingsMsg::CommandHistory(row.is_active()));
-                        },
+                        } @command_history_handler,
                     },
 
                     adw::SwitchRow {
@@ -2687,12 +2688,7 @@ impl Component for SettingsModel {
                 widgets
                     .workspace_wallpaper_row
                     .set_sensitive(!self.values.safe_mode);
-                widgets
-                    .command_history_row
-                    .set_active(self.values.command_history);
-                widgets
-                    .command_history_row
-                    .set_sensitive(!self.values.safe_mode);
+                self.reflect_command_history(widgets);
                 reflect_ascii_organism_controls(
                     &self.organism_syncing,
                     &widgets.ascii_organism_row,
@@ -2843,6 +2839,10 @@ impl Component for SettingsModel {
             SettingsMsg::CommandHistory(enabled) => {
                 self.values.command_history = enabled;
                 let _ = sender.output(SettingsOutput::CommandHistory(enabled));
+            }
+            SettingsMsg::SyncCommandHistory(enabled) => {
+                self.values.command_history = enabled;
+                self.reflect_command_history(widgets);
             }
             SettingsMsg::SyncAsciiOrganism { enabled, motion } => {
                 self.values.ascii_organism_enabled = enabled;
@@ -3048,6 +3048,16 @@ impl Component for SettingsModel {
 }
 
 impl SettingsModel {
+    fn reflect_command_history(&self, widgets: &SettingsModelWidgets) {
+        // GTK notifies synchronously. Block only our own callback while
+        // reflecting the accepted value, before it can queue a user edit.
+        let row = &widgets.command_history_row;
+        row.block_signal(&widgets.command_history_handler);
+        row.set_active(self.values.command_history);
+        row.unblock_signal(&widgets.command_history_handler);
+        row.set_sensitive(!self.values.safe_mode);
+    }
+
     /// Drop the red outline left by the previous failed submit, so an error is
     /// only ever pointing at the field the user is being told about now.
     fn clear_remote_errors(&self) {
@@ -3527,6 +3537,57 @@ mod tests {
     #[test]
     fn settings_messages_keep_large_reflection_payloads_boxed() {
         assert!(std::mem::size_of::<SettingsMsg>() <= 64);
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GTK display"]
+    fn command_history_sync_never_replays_user_changes() {
+        adw::init().unwrap();
+        let parent = adw::ApplicationWindow::builder()
+            .default_width(840)
+            .default_height(700)
+            .build();
+        parent.present();
+        let mut values = model(Vec::new(), None).values;
+        let edits = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let settings = SettingsModel::builder()
+            .launch(SettingsInit {
+                theme_names: vec!["Default".into()],
+                font_names: vec!["Monospace".into()],
+                values: values.clone(),
+            })
+            .connect_receiver({
+                let edits = edits.clone();
+                move |_, output| {
+                    if let SettingsOutput::CommandHistory(enabled) = output {
+                        edits.borrow_mut().push(enabled);
+                    }
+                }
+            });
+        let row = settings.widgets().command_history_row.clone();
+        let drain = || while gtk::glib::MainContext::default().iteration(false) {};
+        values.command_history = false;
+        settings.emit(SettingsMsg::Toggle(
+            Box::new(values),
+            vec!["Monospace".into()],
+            parent.clone(),
+        ));
+        drain();
+        assert!(!row.is_active());
+        for enabled in [true, false, true] {
+            settings.emit(SettingsMsg::SyncCommandHistory(enabled));
+            drain();
+            assert_eq!(row.is_active(), enabled);
+            assert_eq!(settings.model().values.command_history, enabled);
+            assert!(settings.widget().parent().is_some());
+            assert!(edits.borrow().is_empty());
+        }
+        row.set_active(false);
+        row.set_active(true);
+        drain();
+        assert_eq!(&*edits.borrow(), &[false, true]);
+        settings.widget().force_close();
+        parent.close();
     }
 
     #[test]
