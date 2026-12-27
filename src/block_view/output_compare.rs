@@ -432,38 +432,74 @@ fn capture_pair<'a>(
     ])
 }
 
-fn previous_run_ids(
-    records: &std::collections::VecDeque<super::CompletedCommandRecord>,
+// Scan backwards from the chosen run, not from the newest one. IDs may
+// be out of order after a restore. Compare raw values before any display
+// shortening, and never use a missing snapshot to skip to an older match.
+fn matching_run_ids<'a>(
+    records: impl DoubleEndedIterator<Item = BackendRecordRef<'a>>,
     id: u64,
 ) -> Result<[u64; 2], &'static str> {
-    let position = records
-        .iter()
-        .position(|record| record.id == id)
-        .ok_or("That command is no longer retained. Choose it again in Browse.")?;
-    let current = &records[position];
-    if current.is_background
-        || current.cmd.trim().is_empty()
-        || current.cmd == super::UNAVAILABLE_COMMAND_PLACEHOLDER
-        || current.command_source == super::CommandTextSource::ScreenAfterTruncation
+    let truncated = |record| match record {
+        BackendRecordRef::Block(block) => block.command_truncated,
+        BackendRecordRef::Metadata { record, .. } => {
+            record.command_source == super::CommandTextSource::ScreenAfterTruncation
+        }
+    };
+    let mut earlier = records.rev();
+    let current = earlier
+        .find(|record| record.id() == id)
+        .ok_or("That command is no longer retained. Choose it again.")?;
+    let command = current.command();
+    if command.trim().is_empty()
+        || matches!(
+            command,
+            super::UNAVAILABLE_COMMAND_PLACEHOLDER | super::TRUNCATED_COMMAND_PLACEHOLDER
+        )
+        || truncated(current)
     {
         return Err(
             "Complete recorded command text is required to identify an earlier matching run.",
         );
     }
-    let cwd = current.cwd.as_deref().filter(|cwd| !cwd.is_empty())
+    let cwd = current.cwd().filter(|cwd| !cwd.is_empty())
         .ok_or("The command's folder is unavailable, so an earlier run cannot be matched to the same folder.")?;
-    let previous = records
-        .iter()
-        .take(position)
-        .rev()
+    let previous = earlier
         .find(|record| {
-            !record.is_background
-                && record.cmd == current.cmd
-                && record.cwd.as_deref() == Some(cwd)
-                && record.command_source != super::CommandTextSource::ScreenAfterTruncation
+            record.cwd() == Some(cwd) && record.command() == command && !truncated(*record)
         })
         .ok_or("No earlier retained run has the same command text and folder.")?;
-    Ok([previous.id, current.id])
+    if previous.id() == id {
+        return Err("The selected command identity is not unique. Choose another command.");
+    }
+    Ok([previous.id(), id])
+}
+
+fn previous_run_ids(
+    records: &std::collections::VecDeque<super::CompletedCommandRecord>,
+    id: u64,
+) -> Result<[u64; 2], &'static str> {
+    // The Unified toolbar checks availability without consulting the output cache.
+    matching_run_ids(
+        records.iter().map(|record| BackendRecordRef::Metadata {
+            record,
+            snapshot: None,
+        }),
+        id,
+    )
+}
+
+pub(super) fn card_comparison_ids(
+    records: &std::collections::VecDeque<super::BlockData>,
+    selected: &HashSet<u64>,
+) -> Result<HashSet<u64>, &'static str> {
+    match selected.len() {
+        1 => matching_run_ids(
+            records.iter().map(BackendRecordRef::Block),
+            *selected.iter().next().unwrap(),
+        ).map(HashSet::from),
+        2 => Ok(selected.clone()),
+        _ => Err("Select one completed command to compare with its previous run, or select two to compare their output."),
+    }
 }
 
 pub(super) fn has_comparable_previous_run(
@@ -673,19 +709,19 @@ impl TermView {
         if self.fullscreen.get() || self.bstate.get() == BlockState::AltScreen {
             return Err("The full-screen application owns this terminal.");
         }
-        let ids = self.selected_block_ids.borrow().clone();
-        show(
-            self.root.upcast_ref(),
-            self.render_backend.records().iter(),
-            &ids,
-        )
+        let records = self.render_backend.records();
+        let cards = records
+            .block_data()
+            .ok_or("This terminal has no command cards to compare.")?;
+        let ids = card_comparison_ids(cards, &self.selected_block_ids.borrow())?;
+        show(self.root.upcast_ref(), records.iter(), &ids)
     }
 
     /// Match raw command and folder identity, then choose the nearest earlier
     /// retained run. The result always labels both selected stable identities.
     pub(super) fn compare_previous_unified_run(&self) -> Result<(), &'static str> {
         if self.unified_navigation.is_none() {
-            return Err("Choose two completed cards and open Review to compare output.");
+            return Err("Choose one or two completed cards and open Review to compare output.");
         }
         if self.fullscreen.get() || self.bstate.get() == BlockState::AltScreen {
             return Err("The full-screen application owns this terminal.");
@@ -1102,6 +1138,76 @@ mod tests {
             &HashSet::from([2])
         )
         .is_err());
+    }
+
+    #[test]
+    fn one_card_compares_the_nearest_earlier_complete_match_in_the_same_raw_folder() {
+        let command = "printf '你好 🦀'\n";
+        let mut records = std::collections::VecDeque::from([
+            record(91, command, "too early"),
+            record(30, command, "failed"),
+            record(61, command, "different folder"),
+            record(4, &format!("{command} "), "extra space"),
+            record(9, command, "shortened command"),
+            record(2, command, "succeeded"),
+            record(1, command, "later"),
+        ]);
+        records[1].exit_code = Some(101);
+        records[2].cwd = Some("/workspace/project/".into());
+        records[4].command_truncated = true;
+
+        let selected = HashSet::from([2]);
+        let pair = card_comparison_ids(&records, &selected).unwrap();
+        assert_eq!(pair, HashSet::from([30, 2]));
+        let [before, after] =
+            capture_pair(records.iter().map(BackendRecordRef::Block), &pair).unwrap();
+        assert_eq!(
+            (before.output.as_str(), after.output.as_str()),
+            ("failed", "succeeded")
+        );
+        assert_eq!(selected, HashSet::from([2]));
+        assert!(card_comparison_ids(&records, &HashSet::from([91])).is_err());
+        assert!(card_comparison_ids(&records, &HashSet::from([9])).is_err());
+        assert!(card_comparison_ids(&records, &HashSet::from([55])).is_err());
+
+        // A deliberate two-card comparison can cross directories and commands.
+        let manual = HashSet::from([61, 4]);
+        assert_eq!(card_comparison_ids(&records, &manual), Ok(manual));
+        assert!(card_comparison_ids(&records, &HashSet::new()).is_err());
+        assert!(card_comparison_ids(&records, &HashSet::from([91, 2, 1])).is_err());
+    }
+
+    #[test]
+    fn previous_card_never_guesses_missing_command_or_folder_identity() {
+        for command in [
+            "",
+            "  ",
+            super::super::UNAVAILABLE_COMMAND_PLACEHOLDER,
+            super::super::TRUNCATED_COMMAND_PLACEHOLDER,
+        ] {
+            let records = std::collections::VecDeque::from([
+                record(3, command, "before"),
+                record(7, command, "after"),
+            ]);
+            assert!(card_comparison_ids(&records, &HashSet::from([7])).is_err());
+        }
+        let mut records = std::collections::VecDeque::from([
+            record(3, "build", "before"),
+            record(7, "build", "after"),
+        ]);
+        for cwd in [None, Some(String::new())] {
+            records[0].cwd = cwd.clone();
+            records[1].cwd = cwd;
+            assert!(card_comparison_ids(&records, &HashSet::from([7])).is_err());
+        }
+        // Equal-looking previews must not override different raw identities.
+        let prefix = "界".repeat(MAX_METADATA_BYTES);
+        records[0].cwd = Some(format!("/{prefix}/a"));
+        records[1].cwd = Some(format!("/{prefix}/b"));
+        assert!(card_comparison_ids(&records, &HashSet::from([7])).is_err());
+        records[0].cwd = records[1].cwd.clone();
+        records[0].id = 7;
+        assert!(card_comparison_ids(&records, &HashSet::from([7])).is_err());
     }
 
     #[test]

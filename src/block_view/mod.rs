@@ -2682,9 +2682,13 @@ fn sync_finished_block_selection(
         block.selection_hint.set_visible(is_active);
         block.review_shelf.set_visible(is_active);
         if is_active {
-            block
-                .review_btn
-                .set_label(&format!("Review {} selected blocks", selected.len()));
+            if selected.len() == 1 {
+                block.review_btn.set_label("Review selected block");
+            } else {
+                block
+                    .review_btn
+                    .set_label(&format!("Review {} selected blocks", selected.len()));
+            }
         }
         if is_active {
             block.widget().add_css_class("block-selection-active");
@@ -31088,6 +31092,7 @@ started_at_ms=1700000000000;cmdline_url=echo%20stamped\x07",
         first.duration_ms = Some(1250);
         first.output = "old result\nshared result\n".into();
         let mut second = test_block(2, "printf second", Some(1));
+        second.cwd = Some("/workspace/项目".into());
         second.output = "new result\nshared result\n".into();
         let records = Rc::new(RefCell::new(VecDeque::from([first, second])));
         let cards = Rc::new(RefCell::new(
@@ -31203,36 +31208,40 @@ started_at_ms=1700000000000;cmdline_url=echo%20stamped\x07",
         );
         let compare = find_named_button(dialog.upcast_ref(), "Compare selected output")
             .expect("production comparison action");
-        assert!(compare.is_sensitive());
-        compare.emit_clicked();
-        pump();
-        let comparison = window.visible_dialog().expect("comparison dialog opened");
-        assert_ne!(comparison, dialog);
-        let copy_comparison =
-            find_named_button(comparison.upcast_ref(), "Copy displayed comparison")
-                .expect("production comparison copy action");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !copy_comparison.is_sensitive() {
-            assert!(
-                Instant::now() < deadline,
-                "comparison worker did not finish"
-            );
+        let copy_comparison = |dialog: &relm4::adw::Dialog, button: &gtk::Button| {
+            assert!(button.is_sensitive());
+            button.emit_clicked();
             pump();
-        }
-        copy_comparison.emit_clicked();
-        let compared = gtk::glib::MainContext::default()
-            .block_on(copy_comparison.clipboard().read_text_future())
-            .unwrap()
-            .unwrap();
+            let comparison = window.visible_dialog().expect("comparison dialog opened");
+            assert_ne!(&comparison, dialog);
+            let copy = find_named_button(comparison.upcast_ref(), "Copy displayed comparison")
+                .or_else(|| find_named_button(comparison.upcast_ref(), "Copy report"))
+                .expect("production comparison copy action");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !copy.is_sensitive() {
+                assert!(
+                    Instant::now() < deadline,
+                    "comparison worker did not finish"
+                );
+                pump();
+            }
+            copy.emit_clicked();
+            let report = gtk::glib::MainContext::default()
+                .block_on(copy.clipboard().read_text_future())
+                .unwrap()
+                .unwrap();
+            comparison.force_close();
+            pump();
+            assert_eq!(window.visible_dialog(), Some(dialog.clone()));
+            report
+        };
+        let compared = copy_comparison(&dialog, &compare);
         assert!(compared.contains("Before · Block #30"));
         assert!(compared.contains("After · Block #2"));
         assert!(compared.contains("-old result\n+new result\n"));
         assert!(compared.contains("Retained text only"));
         assert_eq!(*selected.borrow(), HashSet::from([30, 2]));
         assert!(harness.pty.drain_test_slave(PTY_REPLY_WAIT).is_empty());
-        comparison.force_close();
-        pump();
-        assert_eq!(window.visible_dialog(), Some(dialog.clone()));
         // Optional real GTK snapshot for the delivery artifact.
         if let Ok(directory) = std::env::var("ANVIL_REVIEW_SCREENSHOT_DIR") {
             std::fs::create_dir_all(&directory).unwrap();
@@ -31415,6 +31424,42 @@ started_at_ms=1700000000000;cmdline_url=echo%20stamped\x07",
             dialog.force_close();
         }
         records.borrow_mut()[0].command_truncated = false;
+        // With one selected card, resolve the earlier run when opening
+        // Review. Neither a new completion nor eviction may retarget it.
+        selected.borrow_mut().clear();
+        selected.borrow_mut().insert(2);
+        let (dialog, _) = open();
+        let previous = find_named_button(dialog.upcast_ref(), "Compare previous run").unwrap();
+        assert!(!previous.is_sensitive());
+        assert!(previous.tooltip_text().unwrap().contains("No earlier"));
+        dialog.force_close();
+
+        let same_command = |id| {
+            let mut record = test_block(id, "printf second", Some(101));
+            record.cwd = Some("/workspace/项目".into());
+            record
+        };
+        records.borrow_mut().push_front(same_command(8));
+        records.borrow_mut().push_front(same_command(77));
+        let (dialog, _) = open();
+        let previous = find_named_button(dialog.upcast_ref(), "Compare previous run").unwrap();
+        assert!(previous.is_sensitive());
+        records.borrow_mut().push_back(same_command(3));
+        let report = copy_comparison(&dialog, &previous);
+        assert!(report.contains("Before · Block #8"));
+        assert!(report.contains("After · Block #2"));
+        assert!(report.contains("-output-8"));
+        assert!(report.contains("+new result"));
+        records.borrow_mut().retain(|record| record.id != 8);
+        previous.emit_clicked();
+        assert!(!previous.is_sensitive(), "must not fall back to block #77");
+        assert_eq!(window.visible_dialog(), Some(dialog.clone()));
+        assert_eq!(*selected.borrow(), HashSet::from([2]));
+        assert!(harness.pty.drain_test_slave(PTY_REPLY_WAIT).is_empty());
+        dialog.force_close();
+        records
+            .borrow_mut()
+            .retain(|record| matches!(record.id, 2 | 90));
         // Unsafe text stays visible as escaped text in the actual native buffer;
         // native selection/clipboard never receives invisible original controls.
         selected.borrow_mut().clear();

@@ -162,6 +162,69 @@ fn review_is_current(snapshot: &[ReviewRecord], current: &VecDeque<BlockData>) -
         })
 }
 
+fn comparison_button(
+    records: &Rc<RefCell<VecDeque<BlockData>>>,
+    selected: &HashSet<u64>,
+    snapshot: &[ReviewRecord],
+    status: &gtk::Label,
+) -> gtk::Button {
+    use super::output_compare::{card_comparison_ids, show};
+
+    let single = selected.len() == 1;
+    let button = gtk::Button::with_label(if single {
+        "Compare previous run"
+    } else {
+        "Compare selected output"
+    });
+    // Resolve while opening Review. If the previous run disappears while
+    // the dialog is open, a different run must never take its place.
+    let pair = if snapshot.len() != selected.len() {
+        Err("A selected command is no longer retained. Review the selection again.")
+    } else {
+        card_comparison_ids(&records.borrow(), selected)
+    };
+    let pair = match pair {
+        Ok(ids) => ids,
+        Err(message) => {
+            button.set_sensitive(false);
+            button.set_tooltip_text(Some(message));
+            button.update_property(&[gtk::accessible::Property::Description(message)]);
+            return button;
+        }
+    };
+    button.set_tooltip_text(Some(if single {
+        "Compare output with the previous run of this command in the same folder"
+    } else {
+        "Compare the two selected commands in terminal order"
+    }));
+    let records = Rc::downgrade(records);
+    let snapshot = snapshot.to_vec();
+    let selected = selected.clone();
+    let status = status.clone();
+    button.connect_clicked(move |button| {
+        if !button.is_sensitive() || !button.is_mapped() {
+            return;
+        }
+        let Some(records) = records.upgrade() else { return };
+        let current = records.borrow();
+        if card_comparison_ids(&current, &selected).as_ref() != Ok(&pair)
+            || !snapshot.iter().all(|reviewed| current.iter().any(|record| {
+                record.id == reviewed.id && ReviewRecord::from_record(record) == *reviewed
+            }))
+        {
+            status.set_text("A command in this comparison was removed or changed. Close and review the selection again.");
+            button.set_sensitive(false);
+            return;
+        }
+        if let Err(message) = show(
+            button.upcast_ref(), current.iter().map(BackendRecordRef::Block), &pair,
+        ) {
+            status.set_text(message);
+        }
+    });
+    button
+}
+
 /// Wiring is shared by new, restored, and undo-restored cards. Weak collection
 /// and widget references ensure opening a review cannot retain evicted VTEs.
 pub(super) struct ReviewContext {
@@ -255,7 +318,11 @@ pub(super) fn install_with_context(
             body.set_margin_end(16);
             body.set_margin_top(16);
             body.set_margin_bottom(16);
-            let heading = gtk::Label::new(Some(&format!("{} blocks · terminal order", snapshot.len())));
+            let heading = gtk::Label::new(Some(&if snapshot.len() == 1 {
+                "1 block".to_string()
+            } else {
+                format!("{} blocks · terminal order", snapshot.len())
+            }));
             heading.add_css_class("title-3");
             heading.set_selectable(false);
             heading.set_xalign(0.0);
@@ -355,31 +422,7 @@ pub(super) fn install_with_context(
                 button.clipboard().set_text(&copy_command);
                 copy_status.set_text("Commands copied. Nothing was inserted or run.");
             });
-            let compare = gtk::Button::with_label("Compare selected output");
-            compare.set_sensitive(snapshot.len() == 2 && ids.len() == 2);
-            compare.set_tooltip_text(Some("Compare exactly two completed commands in terminal order"));
-            let compare_records = Rc::downgrade(&records);
-            let compare_snapshot = snapshot.clone();
-            let compare_ids = ids.clone();
-            let compare_status = status.clone();
-            compare.connect_clicked(move |button| {
-                let Some(records) = compare_records.upgrade() else { return; };
-                let current = records.borrow();
-                let valid = compare_snapshot.len() == compare_ids.len()
-                    && compare_snapshot.iter().all(|reviewed| current.iter().any(|record| {
-                        record.id == reviewed.id && ReviewRecord::from_record(record) == *reviewed
-                    }));
-                if !valid {
-                    compare_status.set_text("A reviewed block was removed or changed. Close and review the selection again.");
-                    button.set_sensitive(false);
-                    return;
-                }
-                if let Err(message) = super::output_compare::show(
-                    button.upcast_ref(), current.iter().map(BackendRecordRef::Block), &compare_ids,
-                ) {
-                    compare_status.set_text(message);
-                }
-            });
+            let compare = comparison_button(&records, &ids, &snapshot, &status);
             footer.append(&compare);
             footer.append(&copy);
             footer.append(&insert);
