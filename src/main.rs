@@ -51,6 +51,7 @@ mod desktop_sessions;
 mod diagnostics;
 mod dialogs;
 mod enter_ownership;
+mod exit_code;
 mod file_drop;
 mod file_tree;
 mod file_tree_ops;
