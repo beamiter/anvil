@@ -83,7 +83,9 @@ fn preview_session_export(
     sender: &relm4::Sender<VteOutput>,
     format: crate::block_view::SessionExportFormat,
 ) {
-    use crate::block_view::export::{ExportContent, ExportPrivacy, ExportSelection};
+    use crate::block_view::export::{
+        ExportContent, ExportPrivacy, ExportSelection, PreparedExport,
+    };
     if slot.borrow().is_some() {
         return;
     }
@@ -102,8 +104,12 @@ fn preview_session_export(
         Some(ExportSelection::Ids { ids }) => format!("Current selection ({} blocks)", ids.len()),
         _ => "Current selection (none)".to_string(),
     };
+    let format_name = match format {
+        crate::block_view::SessionExportFormat::Json => "JSON",
+        crate::block_view::SessionExportFormat::Markdown => "Markdown",
+    };
     let window = gtk::Window::builder()
-        .title("Review session export")
+        .title(format!("Review {format_name} session export"))
         .default_width(700)
         .default_height(520)
         .build();
@@ -212,14 +218,23 @@ fn preview_session_export(
     let preview = crate::immediate_button::with_label("Prepare redacted/original preview");
     let save = crate::immediate_button::with_label("Save reviewed export");
     save.set_sensitive(false);
+    let copy = crate::immediate_button::with_label("_Copy redacted export");
+    copy.set_use_underline(true);
+    copy.set_sensitive(false);
+    copy.set_tooltip_text(Some(
+        "Copy the complete redacted document to the system clipboard (Alt+C). Review for secrets first. No file is written.",
+    ));
     let cancel = crate::immediate_button::with_label("Cancel (write nothing)");
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    for button in [&copy, &save] {
+        button.set_hexpand(true);
+        actions.append(button);
+    }
     content.append(&preview);
-    content.append(&save);
+    content.append(&actions);
     content.append(&cancel);
     window.set_child(Some(&content));
-    let prepared = Rc::new(RefCell::new(
-        None::<crate::block_view::export::SessionExportSnapshot>,
-    ));
+    let prepared = Rc::new(RefCell::new(None::<PreparedExport>));
     let weak_window = window.downgrade();
     cancel.connect_clicked(move |_| {
         if let Some(window) = weak_window.upgrade() {
@@ -241,6 +256,30 @@ fn preview_session_export(
     let weak_view = Rc::downgrade(view);
     let weak_slot = Rc::downgrade(slot);
     let weak_window = window.downgrade();
+    {
+        let prepared = prepared.clone();
+        let status = status.clone();
+        let weak_view = weak_view.clone();
+        let weak_slot = weak_slot.clone();
+        copy.connect_clicked(move |button| {
+            if !button.is_mapped() || !button.is_sensitive() || weak_view.upgrade().is_none()
+                || weak_slot.upgrade().is_none_or(|slot| slot.borrow().is_some())
+            {
+                return;
+            }
+            // End the borrow before GTK notifies clipboard observers. A
+            // reentrant Save or Cancel must still be able to retire the job.
+            let payload = prepared.borrow().as_ref()
+                .and_then(|result| result.clipboard_text().ok())
+                .map(str::to_owned);
+            if let Some(payload) = payload {
+                button.clipboard().set_text(&payload);
+                let message = format!("Copied the redacted {format_name} export. Check for missed secrets before sharing.");
+                status.set_text(&message);
+                button.announce(&message, gtk::AccessibleAnnouncementPriority::Medium);
+            }
+        });
+    }
     let output = sender.clone();
     let saved = prepared.clone();
     save.connect_clicked(move |button| {
@@ -254,11 +293,11 @@ fn preview_session_export(
         if slot.borrow().is_some() || !window.is_visible() {
             return;
         }
-        let snapshot = saved.borrow_mut().take();
-        if let Some(snapshot) = snapshot {
+        let result = saved.borrow_mut().take();
+        if let Some(result) = result {
             button.set_sensitive(false);
             window.close();
-            start_snapshot_export(&view, &slot, &output, format, snapshot);
+            start_snapshot_export(&view, &slot, &output, format, result.snapshot);
         }
     });
     let weak_view = Rc::downgrade(view);
@@ -327,7 +366,7 @@ fn preview_session_export(
         } else {
             ExportPrivacy::Redacted
         };
-        // Only Save or Cancel may proceed once the reviewed scope is locked.
+        // Save and Copy share this frozen scope until the review closes.
         mode.set_sensitive(false);
         ids.set_sensitive(false);
         start.set_sensitive(false);
@@ -361,6 +400,7 @@ fn preview_session_export(
         let text = text.clone();
         let status = status.clone();
         let save = save.clone();
+        let copy = copy.clone();
         let prepared = prepared.clone();
         gtk::glib::timeout_add_local(Duration::from_millis(50), move || {
             let Some(window) = weak_window.upgrade() else {
@@ -372,15 +412,23 @@ fn preview_session_export(
             }
             match rx.try_recv() {
                 Ok(Ok(result)) => {
-                    text.buffer().set_text(&result.preview);
-                    *prepared.borrow_mut() = Some(result.snapshot);
+                    let copy_error = result.clipboard_text().err();
+                    text.buffer().set_text(&result.display_text());
+                    *prepared.borrow_mut() = Some(result);
                     let message = if privacy == ExportPrivacy::Original {
                         "ORIGINAL unfiltered text. Review before saving."
                     } else {
                         "Redacted text. Check for missed secrets before saving."
                     };
                     let noun = if count == 1 { "record" } else { "records" };
-                    status.set_text(&format!("{count} {noun} · {message}"));
+                    let mut review = format!("{count} {noun} · {message}");
+                    if let Some(reason) = copy_error {
+                        review.push(' ');
+                        review.push_str(reason);
+                        copy.set_tooltip_text(Some(reason));
+                    }
+                    status.set_text(&review);
+                    copy.set_sensitive(copy_error.is_none());
                     save.set_sensitive(true);
                 }
                 Ok(Err(error)) => status.set_text(&error.to_string()),
@@ -1522,11 +1570,20 @@ mod tests {
             result
         }
         fn button(window: &gtk::Window, label: &str) -> gtk::Button {
-            children(window)
-                .into_iter()
-                .filter_map(|w| w.downcast::<gtk::Button>().ok())
-                .find(|b| b.label().as_deref() == Some(label))
-                .unwrap()
+            fn find(widget: &gtk::Widget, label: &str) -> Option<gtk::Button> {
+                if let Some(button) = widget.downcast_ref::<gtk::Button>() {
+                    return (button.label().as_deref() == Some(label)).then(|| button.clone());
+                }
+                let mut child = widget.first_child();
+                while let Some(widget) = child {
+                    if let Some(button) = find(&widget, label) {
+                        return Some(button);
+                    }
+                    child = widget.next_sibling();
+                }
+                None
+            }
+            find(window.upcast_ref(), label).unwrap_or_else(|| panic!("missing {label}"))
         }
         fn option(window: &gtk::Window, label: &str) -> gtk::CheckButton {
             children(window)
@@ -1576,15 +1633,18 @@ mod tests {
         let slot = Rc::new(RefCell::new(None));
         let dialogs = Rc::new(RefCell::new(None));
         let (sender, _received) = relm4::channel();
-        let open = || {
-            super::preview_session_export(
-                &view,
-                &slot,
-                &dialogs,
-                &sender,
-                crate::block_view::SessionExportFormat::Json,
-            );
+        use crate::block_view::SessionExportFormat;
+        const COPY_LABEL: &str = "_Copy redacted export";
+        let open_format = |format| {
+            super::preview_session_export(&view, &slot, &dialogs, &sender, format);
             dialogs.borrow().as_ref().unwrap().clone()
+        };
+        let open = || open_format(SessionExportFormat::Json);
+        let clipboard = || {
+            gtk::glib::MainContext::default()
+                .block_on(parent.clipboard().read_text_future())
+                .unwrap()
+                .unwrap()
         };
         let directory = gtk::glib::user_data_dir().join("anvil/exports");
         let files = || {
@@ -1603,6 +1663,11 @@ mod tests {
         assert!(!original(&window).is_active());
         let stale_save = button(&window, "Save reviewed export");
         assert!(!stale_save.is_sensitive());
+        let disabled_copy = button(&window, COPY_LABEL);
+        assert!(!disabled_copy.is_sensitive());
+        parent.clipboard().set_text("preserve");
+        disabled_copy.emit_clicked();
+        assert_eq!(clipboard().as_str(), "preserve");
         window.close();
         wait(|| dialogs.borrow().is_none());
         stale_save.emit_clicked();
@@ -1649,20 +1714,43 @@ mod tests {
         assert!(slot.borrow().is_none());
         assert_eq!(view.export_session_json(), source_before);
 
-        // Cancel a completed, visibly redacted nonempty preview, then deliberately
-        // emit a stale Save signal to test invalidation rather than visibility alone.
+        // A complete redacted document can be copied without publishing a file.
+        // Cancel must invalidate both actions, including late clicked signals.
         let window = open();
         button(&window, "Prepare redacted/original preview").emit_clicked();
         let stale_save = button(&window, "Save reviewed export");
         wait(|| stale_save.is_sensitive());
-        assert_content(&visible_preview(&window), false);
+        let preview = visible_preview(&window);
+        assert_content(&preview, false);
+        let copy = button(&window, COPY_LABEL);
+        wait(|| copy.is_mapped() && copy.is_sensitive());
+        assert!(gtk::prelude::WidgetExt::activate(&copy));
+        assert_eq!(clipboard().as_str(), preview);
+        assert!(window.is_visible() && stale_save.is_sensitive());
+        assert_eq!(files(), before);
+        parent.clipboard().set_text("preserve");
         let cancel = button(&window, "Cancel (write nothing)");
         assert!(gtk::prelude::WidgetExt::activate(&cancel));
+        copy.emit_clicked();
+        assert_eq!(clipboard().as_str(), "preserve");
         stale_save.emit_clicked();
         assert!(slot.borrow().is_none());
         wait(|| dialogs.borrow().is_none());
         assert_eq!(files(), before);
         assert_eq!(view.export_session_json(), source_before);
+
+        let window = open_format(SessionExportFormat::Markdown);
+        button(&window, "Prepare redacted/original preview").emit_clicked();
+        let copy = button(&window, COPY_LABEL);
+        wait(|| copy.is_mapped() && copy.is_sensitive());
+        let preview = visible_preview(&window);
+        assert!(preview.starts_with("# Terminal Session Export"));
+        assert_content(&preview, false);
+        assert!(copy.mnemonic_activate(false));
+        assert_eq!(clipboard().as_str(), preview);
+        window.close();
+        wait(|| dialogs.borrow().is_none());
+        assert_eq!(files(), before);
 
         // An empty bookmark set must never silently expand to all records,
         // even when a bookmark is added before Prepare.
@@ -1808,9 +1896,23 @@ mod tests {
             ] {
                 assert!(!preview.contains(excluded));
             }
+            let copy = button(&window, COPY_LABEL);
+            assert_eq!(copy.is_sensitive(), !unfiltered);
+            parent.clipboard().set_text("preserve");
+            // Altering a locked control cannot authorize copying Original.
+            original(&window).set_active(!unfiltered);
+            copy.set_sensitive(true);
+            copy.emit_clicked();
+            assert_eq!(
+                clipboard().as_str(),
+                if unfiltered { "preserve" } else { &preview }
+            );
             assert_eq!(files(), before_save);
             save.emit_clicked();
             wait(|| slot.borrow().is_none());
+            parent.clipboard().set_text("saved");
+            copy.emit_clicked();
+            assert_eq!(clipboard().as_str(), "saved");
             let after = files();
             let created: Vec<_> = after.difference(&before_save).collect();
             assert_eq!(created.len(), 1);

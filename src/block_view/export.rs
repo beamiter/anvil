@@ -356,8 +356,44 @@ impl ExportMetadata {
 pub(crate) struct SessionExportSnapshot(Vec<OwnedRecord>, Option<ExportMetadata>);
 pub(crate) struct PreparedExport {
     pub(crate) snapshot: SessionExportSnapshot,
-    pub(crate) preview: String,
+    preview: String,
+    truncated: bool,
 }
+
+impl PreparedExport {
+    /// GTK text cannot contain an embedded NUL. Keep the saved document
+    /// intact and make this substitution explicit in the review window.
+    pub(crate) fn display_text(&self) -> std::borrow::Cow<'_, str> {
+        if self.preview.contains('\0') {
+            self.preview.replace('\0', "␀").into()
+        } else {
+            self.preview.as_str().into()
+        }
+    }
+
+    /// One-click sharing only exposes a complete, redacted document. Use
+    /// the worker's immutable bytes, never the live controls or text buffer.
+    pub(crate) fn clipboard_text(&self) -> Result<&str, &'static str> {
+        if self.preview.contains('\0') {
+            return Err("NUL bytes appear as ␀ in the preview. Copy is unavailable.");
+        }
+        if self.truncated {
+            return Err("Preview exceeds 64 KiB. Choose a smaller range to copy.");
+        }
+        if self
+            .snapshot
+            .1
+            .as_ref()
+            .is_none_or(|m| m.privacy != ExportPrivacy::Redacted)
+        {
+            return Err("Copy requires a redacted export.");
+        }
+        Ok(&self.preview)
+    }
+}
+
+const PREVIEW_LIMIT: usize = 64 * 1024;
+
 struct PreviewWriter {
     bytes: Vec<u8>,
     truncated: bool,
@@ -366,7 +402,7 @@ impl Write for PreviewWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let keep = bytes
             .len()
-            .min((64 * 1024usize).saturating_sub(self.bytes.len()));
+            .min(PREVIEW_LIMIT.saturating_sub(self.bytes.len()));
         self.bytes.extend_from_slice(&bytes[..keep]);
         self.truncated |= keep < bytes.len();
         Ok(bytes.len())
@@ -580,6 +616,7 @@ impl SessionExportSnapshot {
         Ok(PreparedExport {
             snapshot: self,
             preview,
+            truncated: writer.truncated,
         })
     }
 
@@ -866,6 +903,7 @@ mod tests {
                 .unwrap();
             let text = String::from_utf8(bytes).unwrap();
             assert_eq!(text, prepared.preview);
+            assert_eq!(prepared.clipboard_text().unwrap(), text);
             for secret in [
                 "fixture-secret-command",
                 "fixture-secret-output",
@@ -1325,6 +1363,7 @@ mod tests {
             .unwrap();
             assert!(prepared.preview.contains("cargo test"));
             assert!(prepared.preview.contains("PREVIEW TRUNCATED"));
+            assert!(prepared.clipboard_text().is_err());
             let mut saved = Vec::new();
             prepared
                 .snapshot
@@ -1345,6 +1384,54 @@ mod tests {
                 assert_eq!(json["records"][0]["id"], u64::MAX);
             }
         }
+    }
+
+    #[test]
+    fn copy_accepts_only_complete_redacted_documents_through_the_exact_byte_limit() {
+        use super::{
+            ExportContent, ExportPrivacy, ExportSelection, SessionExportSnapshot, PREVIEW_LIMIT,
+        };
+        let prepare = |cmd: &str, privacy, format| {
+            let mut store = UnifiedZoneStore::new();
+            let mut record = metadata_record(10);
+            record.cmd = cmd.into();
+            store.records.push_back(record);
+            let store = RefCell::new(store);
+            let records = BackendRecords::Metadata(store.borrow());
+            SessionExportSnapshot::capture_selected(
+                &records,
+                &ExportSelection::All,
+                Some(ExportContent::CommandSummary),
+            )
+            .unwrap()
+            .prepare(privacy, format)
+            .unwrap()
+        };
+        let redacted = ExportPrivacy::Redacted;
+        for format in [SessionExportFormat::Markdown, SessionExportFormat::Json] {
+            let base = prepare("x", redacted, format);
+            let mut cmd = "x".repeat(PREVIEW_LIMIT + 1 - base.preview.len());
+            let exact = prepare(&cmd, redacted, format);
+            assert_eq!(exact.clipboard_text().unwrap().len(), PREVIEW_LIMIT);
+            cmd.push('x');
+            assert!(prepare(&cmd, redacted, format).clipboard_text().is_err());
+            let inert = prepare("echo [PREVIEW TRUNCATED]", redacted, format);
+            assert!(inert
+                .clipboard_text()
+                .unwrap()
+                .contains("[PREVIEW TRUNCATED]"));
+            let url = "curl https://alice:sample@host/a";
+            let clean = prepare(url, redacted, format);
+            assert!(!clean.clipboard_text().unwrap().contains("alice"));
+            let original = prepare(url, ExportPrivacy::Original, format);
+            assert!(original.preview.contains(url));
+            assert!(original.clipboard_text().is_err());
+        }
+        let nul = prepare("a\0b", redacted, SessionExportFormat::Markdown);
+        assert!(nul.display_text().contains("a␀b"));
+        assert!(nul.clipboard_text().is_err());
+        let json = prepare("a\0b", redacted, SessionExportFormat::Json);
+        assert!(json.clipboard_text().unwrap().contains(r"a\u0000b"));
     }
 
     #[test]

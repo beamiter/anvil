@@ -54,11 +54,29 @@ with **Command summary only** still leaves out all output. No data is uploaded.
 Saved files stay under Anvil's local
 exports directory with the existing atomic, owner-only (0600) publication flow.
 
+## Copy a reviewed report
+
+After **Prepare**, review the document and press `Alt+C` or choose
+**Copy redacted export**. This copies the entire redacted JSON or Markdown
+document to the system clipboard. It works with both full exports and command
+summaries. The window stays open and no file is created. You can still save
+the same report. Closing the window leaves the clipboard unchanged.
+
+The button is disabled for Original text and for documents larger than the
+64 KiB preview. Choose a smaller range or a command summary to reduce the size.
+A raw NUL byte in Markdown appears as `␀` in the preview and disables copying.
+JSON escapes NUL bytes. These limits apply to the copy action only.
+Clipboard managers may retain copied content. Review for sensitive data first.
+
 ## Redaction limitations
 
 This conservative heuristic suppresses entire lines containing common credential
 labels (token, secret, password, authorization, API key), bearer and common token
-prefixes, and common home-directory paths. Private-key PEM sections are suppressed
+prefixes, common home-directory paths and URLs with embedded login information
+such as `https://user:pass@host/` or `//user@host/`. Ordinary mentions such as
+`/hello/@name` are kept. A second `//` can look like a new URL, so a path
+containing `//team@work` can also cause the line to be hidden.
+Private-key PEM sections are suppressed
 through their END marker or end of that text field. All directory fields are
 masked. Block prompt, command, markup and output, and Unified command and retained
 output, pass through this export-only filter. Short sensitive lines use asterisks

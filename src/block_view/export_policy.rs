@@ -61,6 +61,22 @@ pub(crate) enum ExportPrivacy {
     Original,
 }
 pub(crate) const WARNING: &str = "Heuristic redaction can miss secrets or remove useful context. Review before sharing. Original exports contain unfiltered text. No upload occurs.";
+
+// URL userinfo can be a password or an unlabeled access token. Inspect the
+// authority only, so ordinary @mentions in paths or query strings survive.
+// Each authority ends by the next slash, even on long runs of nested URLs.
+fn has_url_userinfo(line: &str) -> bool {
+    if !line.contains('@') {
+        return false;
+    }
+    line.match_indices("//").any(|(offset, _)| {
+        line[offset + 2..]
+            .bytes()
+            .take_while(|byte| !byte.is_ascii_whitespace() && !matches!(byte, b'/' | b'?' | b'#'))
+            .any(|byte| byte == b'@')
+    })
+}
+
 /// Omit complete suspicious lines rather than risk retaining quoted/multiline
 /// values. PEM bodies stay suppressed through END (or EOF). All directory
 /// fields are separately replaced; home-directory lines are suppressed too.
@@ -73,6 +89,7 @@ pub(crate) fn redact(text: &mut String) -> usize {
         let begin = lower.contains("-----begin ") && lower.contains("private key-----");
         let sensitive = pem
             || begin
+            || has_url_userinfo(line)
             || [
                 "token",
                 "secret",
@@ -164,6 +181,23 @@ mod tests {
         }
         assert!(s.contains("safe error") && s.ends_with("safe tail"));
     }
+    #[test]
+    fn redacts_url_logins_but_keeps_mentions_outside_the_authority() {
+        let safe = "curl https://example.test/@user?q=x@y#p@z";
+        let mut text = format!(
+            "{safe}\nHTTPS://a:p%40ss@host:443/\ngit+ssh://name@host/a\n\
+             curl https://example.test/ https://opaque@host\n\
+             db://user:p@ss@[::1]/db\nhttps://host/?redirect=https://a:b@host\n\
+             //user:pass@site/share\n{safe}"
+        );
+        assert_eq!(redact(&mut text), 6);
+        let marker = "[REDACTED LINE]\n";
+        assert_eq!(text, format!("{safe}\n{}{safe}", marker.repeat(6)));
+        let mut short = "x://p@h".to_owned();
+        assert_eq!(redact(&mut short), 1);
+        assert_eq!(short, "*******");
+    }
+
     #[test]
     fn short_secret_lines_never_expand_the_snapshot() {
         let mut text = "sk-\n".repeat(100_000);
