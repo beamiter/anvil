@@ -124,6 +124,29 @@ def run(binary, root, mode):
 
         wait_for('first tab has its own terminal transcript', lambda: screen('first', Atspi.StateType.FOCUSED))
 
+        if mode == 'unified':
+            def block_search():
+                return next((node for node in application_nodes(pid)
+                             if node.get_role() == Atspi.Role.ENTRY
+                             and node.get_state_set().contains(Atspi.StateType.FOCUSED)
+                             and node.get_text_iface() is not None
+                             and node.get_attributes().get('placeholder-text', '').startswith('Browse blocks')), None)
+
+            # Send input with the opening chord, before waiting for the sheet to map.
+            xdotool('key', '--clearmodifiers', '--delay', '2', 'ctrl+shift+g', 'x', 'y', 'z')
+            wait_for('cross-block search captures the first keys during opening',
+                     lambda: (field := block_search()) and accessible_text(field) == 'xyz')
+            xdotool('key', '--clearmodifiers', 'Home', 'a', 'End', 'b')
+            wait_for('Home and End edit a nonempty query',
+                     lambda: (field := block_search()) and accessible_text(field) == 'axyzb')
+            xdotool('key', '--clearmodifiers', 'Left', 'ctrl+Home', 'ctrl+End', 'c')
+            wait_for('Jumping through results leaves the caret alone',
+                     lambda: (field := block_search()) and accessible_text(field) == 'axyzcb')
+            xdotool('key', '--clearmodifiers', 'Escape')
+            wait_for('the query closes onto its original terminal', lambda: screen('first', Atspi.StateType.FOCUSED))
+            assert not (root / 'first.input').exists()
+            print('Anvil captured opening search text and kept caret navigation in the query.')
+
         def palette_entry():
             return next((node for node in application_nodes(pid)
                          if node.get_role() == Atspi.Role.ENTRY
@@ -146,6 +169,15 @@ def run(binary, root, mode):
                  lambda: screen('first', Atspi.StateType.FOCUSED))
         assert not (root / 'first.input').exists()
         print('Anvil command center showed F9 and restored terminal focus after the same chord closed it.')
+
+        if mode == 'unified':
+            # Verify the saved query after switching to a different dialog.
+            xdotool('key', '--clearmodifiers', 'ctrl+shift+g')
+            wait_for('the query is remembered for the pane',
+                     lambda: (field := block_search()) and accessible_text(field) == 'axyzcb')
+            xdotool('key', '--clearmodifiers', 'ctrl+shift+g')
+            wait_for('a fresh toggle returns terminal focus', lambda: screen('first', Atspi.StateType.FOCUSED))
+            print('Anvil reopened the saved query and closed it on the next toggle.')
 
         # Switch the real, monitored file while the old results are still
         # mapped. A disabled index must never fall back to the previous path.

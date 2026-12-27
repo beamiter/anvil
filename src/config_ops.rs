@@ -161,11 +161,11 @@ impl AppModel {
             }
         }
 
-        *self.kbmap.borrow_mut() = new_kb;
+        *self.shortcuts.map.borrow_mut() = new_kb;
         self.command_palette
             .emit(dialogs::command_palette::PaletteMsg::KeybindingsChanged);
         self.shell
-            .set_command_palette_shortcut(&self.kbmap.borrow());
+            .set_command_palette_shortcut(&self.shortcuts.map.borrow());
         self.themes = Rc::new(themes);
         self.apply_dynamic_css();
         self.sync_tab_strip();

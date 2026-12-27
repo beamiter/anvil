@@ -54,6 +54,8 @@ fi
 
 tests=(
     composition_belongs_to_one_entry_and_clears_on_commit_cancel_or_unmap
+    terminal::cross_block_search::tests::opening_edits_and_close_release_the_search_dialog
+    terminal::record_snapshot::tests::snapshot_dialog_releases_on_close_replacement_and_host_teardown
     terminal::cross_block_search::tests::f3_navigation_preserves_query_focus_and_follows_layout
     interrupted_paint_never_overwrites_a_new_query_or_replacement_document
     dialogs::command_palette::tests::composition_and_pending_filters_cannot_activate_stale_results

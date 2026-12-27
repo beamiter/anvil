@@ -565,6 +565,7 @@ fn report_record_navigation(
 }
 
 pub struct BlockTerminal {
+    shortcuts: crate::WindowShortcuts,
     view: Option<Rc<TermView>>,
     mode: crate::config::TerminalMode,
     /// Block PTY construction runs synchronously inside Relm4 component init.
@@ -1116,6 +1117,7 @@ impl Component for BlockTerminal {
         };
 
         let model = BlockTerminal {
+            shortcuts: init.shortcuts,
             view,
             mode: init.mode,
             launch_error,
@@ -1449,6 +1451,7 @@ impl Component for BlockTerminal {
                 self.cross_block_search_dialog.clone(),
                 snapshot_dialog,
                 self.cross_block_search_memory.clone(),
+                self.shortcuts.clone(),
             ),
             VteInput::AskAiAboutSelectedBlock => {
                 if let Some(context) = view.selected_block_context(80) {

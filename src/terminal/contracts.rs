@@ -45,6 +45,7 @@ impl InitialCommands {
 }
 
 pub struct TerminalInit {
+    pub(crate) shortcuts: crate::WindowShortcuts,
     pub config: Rc<RefCell<Config>>,
     /// Backend requested by the pane creator. Conventional VTE ignores this;
     /// the shared Block component passes it through to `TermView` so Unified

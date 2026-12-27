@@ -12,6 +12,7 @@ use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use crate::block_view::{CrossBlockHit, RecordNavigationResult, TermView};
+use crate::dialogs::{close_sheet, forward_opening_key};
 
 use super::record_snapshot;
 
@@ -212,6 +213,11 @@ fn enter_key_route(key: gtk::gdk::Key, confirmation_focused: bool) -> EnterKeyRo
     }
 }
 
+fn query_has_focus(focused: &gtk::Widget, query: &gtk::SearchEntry) -> bool {
+    let query = query.upcast_ref::<gtk::Widget>();
+    focused == query || focused.is_ancestor(query)
+}
+
 fn focus_confirms_result(
     focused: Option<&gtk::Widget>,
     query: &gtk::SearchEntry,
@@ -220,10 +226,8 @@ fn focus_confirms_result(
     let Some(focused) = focused else {
         return false;
     };
-    let query = query.upcast_ref::<gtk::Widget>();
     let results = results.upcast_ref::<gtk::Widget>();
-    focused == query
-        || focused.is_ancestor(query)
+    query_has_focus(focused, query)
         || focused == results
         || (focused.is::<gtk::ListBoxRow>() && focused.is_ancestor(results))
 }
@@ -555,10 +559,19 @@ fn select_result(list: &gtk::ListBox, scrolled: &gtk::ScrolledWindow, index: usi
     }
 }
 
-/// Only the search entry owns plain F3 and Shift+F3. These keys move a
-/// selection without activating it, even on auto-repeat. Ignore an unsettled
-/// result set instead of wrapping around a partial list or queuing a step.
-fn bind_f3_navigation(
+fn edge_move(key: gtk::gdk::Key) -> Option<SelectionMove> {
+    use gtk::gdk::Key;
+    match key {
+        Key::Home | Key::KP_Home => Some(SelectionMove::First),
+        Key::End | Key::KP_End => Some(SelectionMove::Last),
+        _ => None,
+    }
+}
+
+/// Keep the ordinary caret and selection bindings in a nonempty query.
+/// Ignore an unsettled result set instead of wrapping or jumping to a
+/// temporary last result while more rows are arriving.
+fn bind_query_navigation(
     query: &gtk::SearchEntry,
     results: &gtk::ListBox,
     scrolled: &gtk::ScrolledWindow,
@@ -571,12 +584,11 @@ fn bind_f3_navigation(
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let results = results.downgrade();
     let scrolled = scrolled.downgrade();
+    let entry = query.downgrade();
     keys.connect_key_pressed(move |_, key, _, state| {
-        if key != Key::F3
-            || input.composing()
+        if input.composing()
             || state.intersects(
-                ModifierType::CONTROL_MASK
-                    | ModifierType::ALT_MASK
+                ModifierType::ALT_MASK
                     | ModifierType::SUPER_MASK
                     | ModifierType::META_MASK
                     | ModifierType::HYPER_MASK,
@@ -584,14 +596,25 @@ fn bind_f3_navigation(
         {
             return Propagation::Proceed;
         }
-        if let (Some(list), Some(scroll), Some(total)) =
-            (results.upgrade(), scrolled.upgrade(), ready_count())
-        {
-            let direction = if state.contains(ModifierType::SHIFT_MASK) {
+        let ctrl = state.contains(ModifierType::CONTROL_MASK);
+        let shift = state.contains(ModifierType::SHIFT_MASK);
+        let direction = if key == Key::F3 && !ctrl {
+            if shift {
                 SelectionMove::Previous
             } else {
                 SelectionMove::Next
-            };
+            }
+        } else if let Some(edge) = edge_move(key) {
+            if shift || (!ctrl && !entry.upgrade().is_some_and(|q| q.text().is_empty())) {
+                return Propagation::Proceed;
+            }
+            edge
+        } else {
+            return Propagation::Proceed;
+        };
+        if let (Some(list), Some(scroll), Some(total)) =
+            (results.upgrade(), scrolled.upgrade(), ready_count())
+        {
             let current = list.selected_row().map(|row| row.index() as usize);
             if let Some(next) = selection_index(current, total, direction) {
                 select_result(&list, &scroll, next);
@@ -649,20 +672,24 @@ fn append_hit_row(
         .subtitle(&subtitle)
         .activatable(true)
         .build();
-    let bookmark_button = gtk::ToggleButton::builder()
-        .icon_name("user-bookmarks-symbolic")
-        .valign(gtk::Align::Center)
-        .build();
+    let bookmark_button = crate::immediate_button::toggle();
+    bookmark_button.set_icon_name("user-bookmarks-symbolic");
+    bookmark_button.set_valign(gtk::Align::Center);
     bookmark_button.add_css_class("flat");
     sync_bookmark_button(&bookmark_button, view.is_record_bookmarked(hit.block_id));
     let record_id = hit.block_id;
     let view_for_bookmark = view.clone();
-    let buttons_for_bookmark = row_bookmark_buttons.clone();
+    // The registry owns each toggle. A strong callback reference would
+    // retain every row's button and terminal even after closing the dialog.
+    let buttons_for_bookmark = Rc::downgrade(row_bookmark_buttons);
     let status_for_bookmark = status_label.clone();
     let entry_for_bookmark = filter_entry.clone();
     let bookmark_changed = bookmark_changed.clone();
     let bookmarked_filter = bookmarked_filter.clone();
     bookmark_button.connect_clicked(move |button| {
+        let Some(buttons_for_bookmark) = buttons_for_bookmark.upgrade() else {
+            return;
+        };
         let requested = button.is_active();
         let authoritative = match view_for_bookmark.set_record_bookmarked(record_id, requested) {
             Some(authoritative) => {
@@ -702,11 +729,48 @@ fn append_hit_row(
     list_box.append(&row);
 }
 
+fn header_buttons() -> (gtk::Button, gtk::Button) {
+    let refresh_button = crate::immediate_button::from_icon_name("view-refresh-symbolic");
+    refresh_button.set_tooltip_text(Some("Refresh block search results (F5)"));
+    refresh_button.update_property(&[
+        gtk::accessible::Property::Label("Refresh block search results"),
+        gtk::accessible::Property::KeyShortcuts("F5"),
+    ]);
+    let reset_button = crate::immediate_button::with_label("Reset");
+    reset_button.set_tooltip_text(Some("Reset query, matching options, scope, and filters"));
+    (refresh_button, reset_button)
+}
+
+fn filter_toggle(label: &str, tooltip: &str) -> gtk::ToggleButton {
+    let toggle = crate::immediate_button::toggle();
+    toggle.set_label(label);
+    toggle.set_tooltip_text(Some(tooltip));
+    toggle
+}
+
+fn search_entry() -> gtk::SearchEntry {
+    let filter_entry = gtk::SearchEntry::new();
+    filter_entry.set_placeholder_text(Some("Browse blocks or type to search…"));
+    filter_entry.set_tooltip_text(Some(
+        "Next/previous result (F3/Shift+F3), first/last result (Ctrl+Home/End)",
+    ));
+    filter_entry.update_property(&[gtk::accessible::Property::KeyShortcuts(
+        "F3 Shift+F3 Control+Home Control+End",
+    )]);
+    filter_entry.set_hexpand(true);
+    filter_entry.set_margin_start(12);
+    filter_entry.set_margin_end(12);
+    filter_entry.set_margin_top(8);
+    filter_entry.set_margin_bottom(8);
+    filter_entry
+}
+
 pub(super) fn toggle(
     view: Rc<TermView>,
     dialog_slot: Rc<RefCell<Option<adw::Dialog>>>,
     snapshot_slot: Rc<RefCell<Option<adw::Dialog>>>,
     memory_slot: Rc<RefCell<Memory>>,
+    shortcuts: crate::WindowShortcuts,
 ) {
     let toggle_plan = {
         // Drop the immutable slot borrow before `force_close`: libadwaita may
@@ -715,7 +779,7 @@ pub(super) fn toggle(
         dialog_toggle_plan(&claimed)
     };
     if let DialogTogglePlan::CloseExisting(dialog) = toggle_plan {
-        dialog.force_close();
+        close_sheet(&dialog);
         return;
     }
     let remembered = memory_slot.borrow().clone();
@@ -728,67 +792,39 @@ pub(super) fn toggle(
     dialog.add_css_class("workspace-dialog");
 
     let header_bar = adw::HeaderBar::new();
-    let regex_toggle = gtk::ToggleButton::builder()
-        .label(".*")
-        .tooltip_text("Treat the query as a regular expression")
-        .build();
-    let case_toggle = gtk::ToggleButton::builder()
-        .label("Aa")
-        .tooltip_text("Match case")
-        .build();
-    let whole_word_toggle = gtk::ToggleButton::builder()
-        .label("W")
-        .tooltip_text("Match whole words")
-        .build();
+    let regex_toggle = filter_toggle(".*", "Treat the query as a regular expression");
+    let case_toggle = filter_toggle("Aa", "Match case");
+    let whole_word_toggle = filter_toggle("W", "Match whole words");
     let scope_dropdown = gtk::DropDown::from_strings(&["All", "Cmd", "Out"]);
     scope_dropdown.set_tooltip_text(Some("Search all text, commands only, or output only"));
-    let refresh_button = gtk::Button::from_icon_name("view-refresh-symbolic");
-    refresh_button.set_tooltip_text(Some("Refresh block search results (F5)"));
-    refresh_button.update_property(&[
-        gtk::accessible::Property::Label("Refresh block search results"),
-        gtk::accessible::Property::KeyShortcuts("F5"),
-    ]);
-    let reset_button = gtk::Button::with_label("Reset");
-    reset_button.set_tooltip_text(Some("Reset query, matching options, scope, and filters"));
+    let (refresh_button, reset_button) = header_buttons();
     header_bar.pack_start(&refresh_button);
     header_bar.pack_start(&reset_button);
     // The outcome and duration predicates existed already with no surface that
     // could reach them, so "which failing build took over a second" was
     // unanswerable with the data sitting right there.
-    let failed_toggle = gtk::ToggleButton::builder()
-        .label("Failed")
-        .tooltip_text("Only genuinely failed blocks (not user-interrupted commands)")
-        .build();
-    let slow_toggle = gtk::ToggleButton::builder()
-        .label("Slow")
-        .tooltip_text("Only blocks that ran at least as long as the slow-block threshold")
-        .build();
-    let bookmarked_toggle = gtk::ToggleButton::builder()
-        .label("Bookmarked")
-        .tooltip_text("Only bookmarked completed blocks; combines with other filters")
-        .build();
+    let failed_toggle = filter_toggle(
+        "Failed",
+        "Only genuinely failed blocks (not user-interrupted commands)",
+    );
+    let slow_toggle = filter_toggle(
+        "Slow",
+        "Only blocks that ran at least as long as the slow-block threshold",
+    );
+    let bookmarked_toggle = filter_toggle(
+        "Bookmarked",
+        "Only bookmarked completed blocks; combines with other filters",
+    );
     bookmarked_toggle.update_property(&[
         gtk::accessible::Property::Label("Bookmarked"),
         gtk::accessible::Property::Description(
             "Only bookmarked completed blocks; combines with other filters",
         ),
     ]);
-    let background_toggle = gtk::ToggleButton::builder()
-        .label("Background")
-        .tooltip_text("Only commandless background-output blocks")
-        .build();
+    let background_toggle =
+        filter_toggle("Background", "Only commandless background-output blocks");
 
-    let filter_entry = gtk::SearchEntry::new();
-    filter_entry.set_placeholder_text(Some("Browse blocks or type to search…"));
-    filter_entry.set_tooltip_text(Some(
-        "Select next result (F3) or previous result (Shift+F3)",
-    ));
-    filter_entry.update_property(&[gtk::accessible::Property::KeyShortcuts("F3 Shift+F3")]);
-    filter_entry.set_hexpand(true);
-    filter_entry.set_margin_start(12);
-    filter_entry.set_margin_end(12);
-    filter_entry.set_margin_top(8);
-    filter_entry.set_margin_bottom(8);
+    let filter_entry = search_entry();
     case_toggle.set_active(remembered.options.case_sensitive);
     regex_toggle.set_active(remembered.options.regex);
     whole_word_toggle.set_active(remembered.options.whole_word);
@@ -1224,73 +1260,35 @@ pub(super) fn toggle(
     *bookmark_changed.borrow_mut() = Some(Rc::downgrade(&bookmark_changed_callback));
 
     {
-        let schedule_rebuild = schedule_rebuild.clone();
+        // The refresh source and dialog own the rebuild callback. It in turn
+        // owns the controls it reads, so their signals must borrow it weakly.
+        let schedule_rebuild = Rc::downgrade(&schedule_rebuild);
+        let invalidate = move || {
+            if let Some(schedule) = schedule_rebuild.upgrade() {
+                schedule(false);
+            }
+        };
         // Drop the old rows immediately. The rebuild already has its own debounce.
-        filter_entry.connect_changed(move |_| schedule_rebuild(false));
-    }
-    {
-        let schedule_rebuild = schedule_rebuild.clone();
+        let edited = invalidate.clone();
+        filter_entry.connect_changed(move |_| edited());
         let filter_entry = filter_entry.clone();
-        regex_toggle.connect_toggled(move |_| {
-            schedule_rebuild(false);
+        let option_changed = move || {
+            invalidate();
             filter_entry.grab_focus();
-        });
-    }
-    {
-        let schedule_rebuild = schedule_rebuild.clone();
-        let filter_entry = filter_entry.clone();
-        case_toggle.connect_toggled(move |_| {
-            schedule_rebuild(false);
-            filter_entry.grab_focus();
-        });
-    }
-    {
-        let schedule_rebuild = schedule_rebuild.clone();
-        let filter_entry = filter_entry.clone();
-        whole_word_toggle.connect_toggled(move |_| {
-            schedule_rebuild(false);
-            filter_entry.grab_focus();
-        });
-    }
-    {
-        let schedule_rebuild = schedule_rebuild.clone();
-        let filter_entry = filter_entry.clone();
-        scope_dropdown.connect_selected_notify(move |_| {
-            schedule_rebuild(false);
-            filter_entry.grab_focus();
-        });
-    }
-    {
-        let schedule_rebuild = schedule_rebuild.clone();
-        let filter_entry = filter_entry.clone();
-        failed_toggle.connect_toggled(move |_| {
-            schedule_rebuild(false);
-            filter_entry.grab_focus();
-        });
-    }
-    {
-        let schedule_rebuild = schedule_rebuild.clone();
-        let filter_entry = filter_entry.clone();
-        slow_toggle.connect_toggled(move |_| {
-            schedule_rebuild(false);
-            filter_entry.grab_focus();
-        });
-    }
-    {
-        let schedule_rebuild = schedule_rebuild.clone();
-        let filter_entry = filter_entry.clone();
-        bookmarked_toggle.connect_toggled(move |_| {
-            schedule_rebuild(false);
-            filter_entry.grab_focus();
-        });
-    }
-    {
-        let schedule_rebuild = schedule_rebuild.clone();
-        let filter_entry = filter_entry.clone();
-        background_toggle.connect_toggled(move |_| {
-            schedule_rebuild(false);
-            filter_entry.grab_focus();
-        });
+        };
+        for toggle in [
+            &regex_toggle,
+            &case_toggle,
+            &whole_word_toggle,
+            &failed_toggle,
+            &slow_toggle,
+            &bookmarked_toggle,
+            &background_toggle,
+        ] {
+            let changed = option_changed.clone();
+            toggle.connect_toggled(move |_| changed());
+        }
+        scope_dropdown.connect_selected_notify(move |_| option_changed());
     }
     {
         let filter_entry = filter_entry.clone();
@@ -1408,7 +1406,7 @@ pub(super) fn toggle(
             gtk::glib::ControlFlow::Continue
         })
     };
-    let refresh_source = Rc::new(RefCell::new(Some(refresh_source)));
+    let refresh_source = Rc::new(Cell::new(Some(refresh_source)));
 
     let results_current = {
         let view = Rc::downgrade(&view);
@@ -1428,7 +1426,7 @@ pub(super) fn toggle(
     };
     let find_input = crate::find_input::FindInput::default();
     find_input.bind(&filter_entry);
-    bind_f3_navigation(&filter_entry, &list_box, &scrolled, find_input.clone(), {
+    bind_query_navigation(&filter_entry, &list_box, &scrolled, find_input.clone(), {
         let results_current = results_current.clone();
         let hits = hits.clone();
         move || (!scan_incomplete.get() && results_current()).then(|| hits.borrow().len())
@@ -1482,19 +1480,29 @@ pub(super) fn toggle(
         })
     };
 
+    // Both the list and the keyboard controller belong to the dialog.
+    // Neither may keep its parent alive through a signal handler.
+    let close = {
+        let dialog = dialog.downgrade();
+        move || {
+            if let Some(dialog) = dialog.upgrade() {
+                close_sheet(&dialog);
+            }
+        }
+    };
     let apply_jump_outcome = {
         let view = view.clone();
-        let dialog = dialog.clone();
+        let close = close.clone();
         let status_label = status_label.clone();
         Rc::new(move |outcome: JumpOutcome| match outcome {
-            JumpOutcome::Close => dialog.force_close(),
+            JumpOutcome::Close => close(),
             // The budget can evict a snapshot between the search that found it
             // and this activation, so the palette closes only once the view is
             // actually up; otherwise it stays open to say what happened.
             JumpOutcome::ShowSnapshot(record_id) => {
                 match record_snapshot::present(&view, &snapshot_slot, record_id) {
                     Some(notice) => status_label.set_text(notice),
-                    None => dialog.force_close(),
+                    None => close(),
                 }
             }
             JumpOutcome::KeepOpen => {}
@@ -1515,7 +1523,6 @@ pub(super) fn toggle(
     let bookmark_key_latch = Rc::new(RefCell::new(BookmarkKeyLatch::default()));
     {
         let view = view.clone();
-        let dialog = dialog.clone();
         let list_box = list_box.clone();
         let scrolled = scrolled.clone();
         let hits = hits.clone();
@@ -1533,13 +1540,30 @@ pub(super) fn toggle(
         let row_bookmark_buttons = row_bookmark_buttons.clone();
         let bookmarked_toggle = bookmarked_toggle.clone();
         let bookmark_changed_callback = bookmark_changed_callback.clone();
-        key_controller.connect_key_pressed(move |_, key, _, state| {
+        let shortcuts = shortcuts.clone();
+        key_controller.connect_key_pressed(move |controller, key, code, state| {
             use gtk::gdk::{Key, ModifierType};
             if find_input.composing() {
-                return gtk::glib::Propagation::Proceed;
+                return forward_opening_key(controller).into();
+            }
+            // A modal owns its shortcuts. Only the pane search binding
+            // may toggle this sheet. Never dispatch unrelated window actions.
+            let toggle = crate::keybindings::chord_from_gdk(key, state)
+                .and_then(|chord| shortcuts.map.borrow().lookup(&chord))
+                == Some(crate::keybindings::Action::CrossBlockSearch);
+            let press = shortcuts.toggles.borrow_mut().press(code, toggle);
+            match press {
+                crate::WindowToggleKeyPress::DispatchToggle => {
+                    close();
+                    return gtk::glib::Propagation::Stop;
+                }
+                crate::WindowToggleKeyPress::SuppressHeldRepeat => {
+                    return gtk::glib::Propagation::Stop;
+                }
+                crate::WindowToggleKeyPress::Proceed => {}
             }
             if key == Key::Escape {
-                dialog.force_close();
+                close();
                 return gtk::glib::Propagation::Stop;
             }
             match bookmark_key_latch.borrow_mut().press(key, state) {
@@ -1648,13 +1672,23 @@ pub(super) fn toggle(
                 EnterKeyRoute::Other => {}
             }
             let movement = match key {
-                Key::Home | Key::KP_Home => SelectionMove::First,
                 Key::Up => SelectionMove::Previous,
                 Key::Down => SelectionMove::Next,
                 Key::Page_Up => SelectionMove::PagePrevious,
                 Key::Page_Down => SelectionMove::PageNext,
-                Key::End | Key::KP_End => SelectionMove::Last,
-                _ => return gtk::glib::Propagation::Proceed,
+                // A mapped entry distinguishes editing from result navigation
+                // in its own controller. During presentation GTK can skip the
+                // focused editor for the first few events, so forward them.
+                _ if focused
+                    .as_ref()
+                    .is_some_and(|w| query_has_focus(w, &filter_entry)) =>
+                {
+                    return forward_opening_key(controller).into();
+                }
+                _ => match edge_move(key) {
+                    Some(edge) => edge,
+                    None => return gtk::glib::Propagation::Proceed,
+                },
             };
             let current = list_box.selected_row().map(|row| row.index() as usize);
             if let Some(next) = selection_index(current, hits.borrow().len(), movement) {
@@ -1666,12 +1700,14 @@ pub(super) fn toggle(
     {
         let refresh_key_latch = refresh_key_latch.clone();
         let bookmark_key_latch = bookmark_key_latch.clone();
-        key_controller.connect_key_released(move |_, key, _, _| {
+        key_controller.connect_key_released(move |controller, key, code, _| {
+            shortcuts.toggles.borrow_mut().release(code);
             refresh_key_latch.borrow_mut().release(key);
             bookmark_key_latch.borrow_mut().release(key);
+            forward_opening_key(controller);
         });
     }
-    dialog.add_controller(key_controller);
+    dialog.add_controller(key_controller.clone());
     let refresh_focus = gtk::EventControllerFocus::new();
     {
         let refresh_key_latch = refresh_key_latch.clone();
@@ -1686,7 +1722,8 @@ pub(super) fn toggle(
     dialog.add_controller(refresh_focus);
 
     {
-        let dialog_slot = dialog_slot.clone();
+        let dialog_slot = Rc::downgrade(&dialog_slot);
+        let key_controller = key_controller.downgrade();
         let pending_rebuild = pending_rebuild.clone();
         let pending_scan_continue = pending_scan_continue.clone();
         let pending_refresh_tick = pending_refresh_tick.clone();
@@ -1701,21 +1738,36 @@ pub(super) fn toggle(
         let slow_toggle = slow_toggle.clone();
         let bookmarked_toggle = bookmarked_toggle.clone();
         let background_toggle = background_toggle.clone();
-        dialog.connect_closed(move |_| {
+        let retire = move |dialog: &adw::Dialog| {
+            // A host can disappear without AdwDialog::closed, or both
+            // notifications may arrive. The poll belongs to this dialog only.
+            let Some(source) = refresh_source.take() else {
+                return;
+            };
+            source.remove();
+            if let Some(controller) = key_controller.upgrade() {
+                dialog.remove_controller(&controller);
+            }
             // Remove an unfired frame callback so it cannot retain this closed
             // dialog indefinitely on a widget that no longer has a frame clock.
             // A tick that already scheduled its one-shot idle is invalidated by
             // the generation below and releases its captures on that next idle.
             cancel_refresh_tick(pending_refresh_tick.as_ref());
             search_generation.set(search_generation.get().wrapping_add(1));
-            if let Some(source) = refresh_source.borrow_mut().take() {
-                source.remove();
-            }
             if let Some(source) = pending_rebuild.borrow_mut().take() {
                 source.remove();
             }
             if let Some(source) = pending_scan_continue.borrow_mut().take() {
                 source.remove();
+            }
+            // Libadwaita can retain the unparented sheet after the dialog
+            // itself is gone. Detach its rows, signals, and terminal now.
+            dialog.set_child(None::<&gtk::Widget>);
+            let Some(dialog_slot) = dialog_slot.upgrade() else {
+                return;
+            };
+            if dialog_slot.borrow().as_ref() != Some(dialog) {
+                return;
             }
             *memory_slot.borrow_mut() = memory(
                 filter_entry.text().as_str(),
@@ -1731,6 +1783,13 @@ pub(super) fn toggle(
                 background_toggle.is_active(),
             );
             *dialog_slot.borrow_mut() = None;
+        };
+        let closed = retire.clone();
+        dialog.connect_closed(move |dialog| closed(dialog));
+        dialog.connect_root_notify(move |dialog| {
+            if dialog.root().is_none() {
+                retire(dialog);
+            }
         });
     }
 
@@ -1930,6 +1989,120 @@ mod tests {
     }
 
     #[test]
+    #[cfg(anvil_vte_oracle)]
+    #[ignore = "requires an isolated X11 display and xdotool"]
+    fn opening_edits_and_close_release_the_search_dialog() {
+        use relm4::{adw, adw::prelude::*, gtk};
+        use std::{
+            cell::RefCell,
+            rc::Rc,
+            time::{Duration, Instant},
+        };
+
+        fn wait(what: &str, done: impl Fn() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                if !gtk::glib::MainContext::default().iteration(false) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
+        fn selected_result(widget: &gtk::Widget) -> Option<gtk::ListBoxRow> {
+            if let Some(list) = widget.downcast_ref::<gtk::ListBox>() {
+                return list.selected_row();
+            }
+            let mut child = widget.first_child();
+            while let Some(widget) = child {
+                if let Some(row) = selected_result(&widget) {
+                    return Some(row);
+                }
+                child = widget.next_sibling();
+            }
+            None
+        }
+
+        crate::child_env::capture_inherited_environment().unwrap();
+        adw::init().unwrap();
+        let view = crate::block_view::organism_settings_test_view();
+        crate::block_view::export::seed_preview_fixture(&view);
+        let window = adw::Window::builder()
+            .default_width(720)
+            .default_height(520)
+            .content(&view.widget())
+            .build();
+        window.present();
+        wait("host focus", || window.is_active());
+        let baseline = Rc::strong_count(&view);
+        let slot = Rc::new(RefCell::new(None));
+        let memory = Rc::new(RefCell::new(super::Memory::default()));
+        let open = || {
+            super::toggle(
+                view.clone(),
+                slot.clone(),
+                Default::default(),
+                memory.clone(),
+                crate::WindowShortcuts::for_test(),
+            );
+            slot.borrow().clone().unwrap()
+        };
+        let dialog = open();
+        // Queue real events before GTK can run a single frame of the sheet.
+        assert!(std::process::Command::new("xdotool")
+            .args(["key", "--clearmodifiers", "--delay", "1", "x", "y", "z"])
+            .status()
+            .unwrap()
+            .success());
+        let query = dialog
+            .root()
+            .and_then(|r| r.focus())
+            .and_downcast::<gtk::Text>()
+            .unwrap();
+        wait("the full opening query", || query.text() == "xyz");
+        query.set_text("echo");
+        wait("a result with its bookmark button", || {
+            selected_result(dialog.upcast_ref()).is_some()
+        });
+        let row = selected_result(dialog.upcast_ref()).unwrap().downgrade();
+        drop(query);
+        let first = dialog.downgrade();
+        dialog.force_close();
+        drop(dialog);
+        wait("closed dialog and result release", || {
+            slot.borrow().is_none()
+                && first.upgrade().is_none()
+                && row.upgrade().is_none()
+                && Rc::strong_count(&view) == baseline
+        });
+        assert_eq!(memory.borrow().query, "echo");
+        let early = open().downgrade();
+        assert!(std::process::Command::new("xdotool")
+            .args(["key", "--clearmodifiers", "Escape"])
+            .status()
+            .unwrap()
+            .success());
+        wait("Escape during opening releases the sheet", || {
+            slot.borrow().is_none()
+                && window.visible_dialog().is_none()
+                && early.upgrade().is_none()
+                && Rc::strong_count(&view) == baseline
+        });
+        assert_eq!(memory.borrow().query, "echo");
+        let dialog = open();
+        let second = dialog.downgrade();
+        // Host destruction can skip the closed signal. Retire the poll and
+        // the debounced initial scan even if the new sheet never draws.
+        drop(dialog);
+        window.destroy();
+        drop(window);
+        wait("unrooted dialog and terminal release", || {
+            slot.borrow().is_none()
+                && second.upgrade().is_none()
+                && Rc::strong_count(&view) == baseline
+        });
+    }
+
+    #[test]
     #[ignore = "requires an isolated GTK display"]
     fn f3_navigation_preserves_query_focus_and_follows_layout() {
         use relm4::gtk::{self, gdk::Key, gdk::ModifierType as Mods, prelude::*};
@@ -1940,7 +2113,7 @@ mod tests {
         };
 
         relm4::adw::init().unwrap();
-        let query = gtk::SearchEntry::new();
+        let query = super::search_entry();
         let list = gtk::ListBox::new();
         list.add_css_class("boxed-list");
         list.set_margin_bottom(12);
@@ -1949,6 +2122,13 @@ mod tests {
             .child(&list)
             .build();
         let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        let (refresh, reset) = super::header_buttons();
+        let filter = super::filter_toggle("Failed", "Only failures");
+        buttons.append(&refresh);
+        buttons.append(&reset);
+        buttons.append(&filter);
+        body.append(&buttons);
         body.append(&query);
         body.append(&scroll);
         let window = gtk::Window::builder()
@@ -1959,7 +2139,7 @@ mod tests {
         let input = crate::find_input::FindInput::default();
         input.bind(&query);
         let ready = Rc::new(Cell::new(None));
-        let keys = super::bind_f3_navigation(&query, &list, &scroll, input, {
+        let keys = super::bind_query_navigation(&query, &list, &scroll, input, {
             let ready = ready.clone();
             move || ready.get()
         });
@@ -1970,9 +2150,48 @@ mod tests {
         });
         window.present();
         assert!(query.grab_focus());
+        let text = query.delegate().and_downcast::<gtk::Text>().unwrap();
+
+        // The editable must retain the first over-limit character so an
+        // oversized paste is rejected, never searched as its valid prefix.
+        let pasted = "x".repeat(CROSS_BLOCK_SEARCH_QUERY_LIMIT_BYTES - 2) + "界";
+        query.clipboard().set_text(&pasted);
+        text.emit_by_name::<()>("paste-clipboard", &[]);
+        let until = Instant::now() + Duration::from_secs(3);
+        while query.text().is_empty() {
+            assert!(Instant::now() < until, "paste did not reach the query");
+            if !gtk::glib::MainContext::default().iteration(false) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert_eq!(query.text().as_str(), pasted);
+        assert!(query_error(query.text().as_str()).is_some());
+
+        // Use native activation, not emit_clicked. The default animation
+        // would let another key or edit run before any of these callbacks.
+        let refreshed = Rc::new(Cell::new(false));
+        refresh.connect_clicked({
+            let refreshed = refreshed.clone();
+            move |_| refreshed.set(true)
+        });
+        reset.connect_clicked({
+            let query = query.clone();
+            move |_| query.set_text("")
+        });
+        filter.connect_toggled({
+            let ready = ready.clone();
+            move |_| ready.set(None)
+        });
+        ready.set(Some(1));
+        assert!(WidgetExt::activate(&filter));
+        assert!(filter.is_active());
+        assert_eq!(ready.get(), None);
+        assert!(WidgetExt::activate(&refresh));
+        assert!(refreshed.get());
+        assert!(WidgetExt::activate(&reset));
+        assert!(query.text().is_empty());
         query.set_text("编译 error");
         query.set_position(2);
-        let text = query.delegate().and_downcast::<gtk::Text>().unwrap();
         let press =
             |key: Key, mods: Mods| keys.emit_by_name::<bool>("key-pressed", &[&key, &0u32, &mods]);
         let selected = || list.selected_row().map(|row| row.index());
@@ -2013,6 +2232,7 @@ mod tests {
         list.select_row(list.row_at_index(0).as_ref());
         ready.set(None); // old rows visible during refresh
         assert!(press(Key::F3, Mods::SHIFT_MASK));
+        assert!(press(Key::End, Mods::CONTROL_MASK));
         assert_eq!(selected(), Some(0));
         ready.set(Some(40));
         // A key can arrive before the new rows have their first allocation.
@@ -2020,6 +2240,19 @@ mod tests {
         visible(39);
         assert!(scroll.vadjustment().value() > 0.0);
         assert!(press(Key::F3, Mods::LOCK_MASK));
+        visible(0);
+        assert!(press(Key::F3, Mods::empty()));
+        visible(1);
+        for key in [Key::Home, Key::End, Key::KP_Home, Key::KP_End] {
+            assert!(!press(key, Mods::empty()));
+            assert!(!press(key, Mods::SHIFT_MASK));
+            assert!(!press(key, Mods::CONTROL_MASK | Mods::SHIFT_MASK));
+            assert!(!press(key, Mods::CONTROL_MASK | Mods::ALT_MASK));
+        }
+        assert_eq!(selected(), Some(1));
+        assert!(press(Key::End, Mods::CONTROL_MASK));
+        visible(39);
+        assert!(press(Key::KP_Home, Mods::CONTROL_MASK | Mods::LOCK_MASK));
         visible(0);
         assert!(press(Key::F3, Mods::empty()));
         visible(1);
@@ -2036,10 +2269,16 @@ mod tests {
         text.emit_by_name::<()>("preedit-changed", &[&"zhong"]);
         assert!(!press(Key::F3, Mods::empty()));
         assert!(!press(Key::F3, Mods::SHIFT_MASK));
+        assert!(!press(Key::Home, Mods::CONTROL_MASK));
         assert_eq!(selected(), Some(1));
         text.emit_by_name::<()>("preedit-changed", &[&""]);
         assert!(press(Key::F3, Mods::SHIFT_MASK));
         visible(0);
+        query.set_text("");
+        assert!(press(Key::KP_End, Mods::empty()));
+        assert_eq!(selected(), Some(39));
+        assert!(press(Key::Home, Mods::empty()));
+        assert_eq!(selected(), Some(0));
         assert!(!activated.get());
         window.close();
     }

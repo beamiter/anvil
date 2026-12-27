@@ -1309,7 +1309,7 @@ impl AppModel {
         };
         let mut pane = create_pane(
             &self.config,
-            &self.kbmap,
+            &self.shortcuts,
             &self.organism_hub,
             &shell_argv,
             id,
@@ -1471,7 +1471,7 @@ impl AppModel {
                             self.startup_welcome_pending = false;
                             let pane = create_pane(
                                 &self.config,
-                                &self.kbmap,
+                                &self.shortcuts,
                                 &self.organism_hub,
                                 &shell_argv,
                                 tab_id,
@@ -1544,7 +1544,7 @@ impl AppModel {
                 self.startup_welcome_pending = false;
                 let pane = create_pane(
                     &self.config,
-                    &self.kbmap,
+                    &self.shortcuts,
                     &self.organism_hub,
                     &self.shell_argv,
                     tab_id,
@@ -2092,7 +2092,7 @@ impl AppModel {
         let config = vec![
             (
                 "Keybindings".to_string(),
-                self.kbmap.borrow().bindings.len().to_string(),
+                self.shortcuts.map.borrow().bindings.len().to_string(),
             ),
             (
                 "Remote hosts".to_string(),
@@ -2171,7 +2171,7 @@ impl AppModel {
         self.startup_welcome_pending = false;
         let pane = create_pane(
             &self.config,
-            &self.kbmap,
+            &self.shortcuts,
             &self.organism_hub,
             &argv,
             id,
@@ -2349,7 +2349,7 @@ impl AppModel {
         self.startup_welcome_pending = false;
         let pane = create_pane(
             &self.config,
-            &self.kbmap,
+            &self.shortcuts,
             &self.organism_hub,
             &argv,
             self.tabs[idx].id,
@@ -3075,7 +3075,7 @@ impl AppModel {
         self.startup_welcome_pending = false;
         let pane = create_pane(
             &self.config,
-            &self.kbmap,
+            &self.shortcuts,
             &self.organism_hub,
             &self.shell_argv,
             id,
@@ -3324,7 +3324,7 @@ impl AppModel {
         let pane_id = self.next_pane_id;
         self.next_pane_id += 1;
         let config = self.config.clone();
-        let keybindings = self.kbmap.clone();
+        let shortcuts = self.shortcuts.clone();
         let organism_hub = self.organism_hub.clone();
         let shell_argv = self.shell_argv.clone();
         self.startup_welcome_pending = false;
@@ -3332,7 +3332,7 @@ impl AppModel {
             || {
                 let pane = create_pane(
                     &config,
-                    &keybindings,
+                    &shortcuts,
                     &organism_hub,
                     &shell_argv,
                     tab_id,

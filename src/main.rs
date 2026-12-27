@@ -368,12 +368,33 @@ enum WindowToggleKeyPress {
     SuppressHeldRepeat,
 }
 
+/// A modal sheet can receive the physical release of the key that opened
+/// it without the event reaching the parent controller. Use the same live
+/// bindings and repeat guard in the window and its pane search dialogs.
+#[derive(Clone)]
+struct WindowShortcuts {
+    map: Rc<RefCell<KeybindingMap>>,
+    toggles: Rc<RefCell<WindowToggleKeyLatch>>,
+}
+
+impl WindowShortcuts {
+    fn new(map: Rc<RefCell<KeybindingMap>>) -> Self {
+        Self {
+            map,
+            toggles: Default::default(),
+        }
+    }
+
+    #[cfg(all(test, anvil_vte_oracle))]
+    fn for_test() -> Self {
+        Self::new(Rc::new(RefCell::new(KeybindingMap::from_defaults())))
+    }
+}
+
 /// Guard window toggles against held-key repetition. A single physical
 /// press can open Block Search or switch to the previous tab exactly once.
 ///
-/// `AdwDialog` is a widget presented inside this same window, so repeats from
-/// the opening press still cross the window controller before reaching the
-/// dialog. Remember the hardware keycode here, before the asynchronous
+/// Remember the hardware keycode here, before the asynchronous
 /// `AppMsg::Action` opens the dialog: subsequent press edges are repeats even
 /// if the user releases a modifier and changes their keysym/chord mid-hold.
 #[derive(Debug, Default)]
@@ -481,7 +502,7 @@ struct AppModel {
     window_active: bool,
     config_revision: RefCell<Option<config_store::ConfigRevision>>,
     themes: Rc<Vec<Theme>>,
-    kbmap: Rc<RefCell<KeybindingMap>>,
+    shortcuts: WindowShortcuts,
     shell_argv: Rc<Vec<String>>,
     tabs: Vec<Tab>,
     tab_navigation: tab_navigation::TabNavigation,
@@ -719,7 +740,7 @@ fn shared_explicit_command_admitted() -> bool {
 #[allow(clippy::too_many_arguments)]
 fn create_pane(
     config: &Rc<RefCell<Config>>,
-    keybindings: &Rc<RefCell<KeybindingMap>>,
+    shortcuts: &WindowShortcuts,
     organism_hub: &Rc<organism_ui::OrganismHub>,
     shell_argv: &Rc<Vec<String>>,
     tab_id: u64,
@@ -753,6 +774,7 @@ fn create_pane(
     probe.pty_fd.set(-1);
     let cwd_token = terminal::new_cwd_token();
     let init = VteInit {
+        shortcuts: shortcuts.clone(),
         config: config.clone(),
         mode,
         shell_argv: shell_argv.clone(),
@@ -839,7 +861,7 @@ fn create_pane(
                 let launcher = sender.clone();
                 let preferences = sender.clone();
                 view.set_menu_keybindings(
-                    keybindings.clone(),
+                    shortcuts.map.clone(),
                     allow_startup_welcome.then_some(&config.borrow()),
                     move |change| {
                         preferences.input(match change {
@@ -1926,7 +1948,7 @@ impl SimpleComponent for AppModel {
             window_active: root.is_active(),
             config_revision: RefCell::new(config_revision),
             themes: Rc::new(themes),
-            kbmap,
+            shortcuts: WindowShortcuts::new(kbmap),
             shell_argv,
             tabs: Vec::new(),
             tab_navigation: Default::default(),
@@ -2085,7 +2107,7 @@ impl SimpleComponent for AppModel {
         let task_feedback = &model.task_feedback;
         let block_history_notice = &model.block_history_notice;
         let widgets = view_output!();
-        let window_toggle_key_latch = Rc::new(RefCell::new(WindowToggleKeyLatch::default()));
+        let window_toggle_key_latch = model.shortcuts.toggles.clone();
 
         // Route both the title-bar button and the window manager's close action
         // through the same running-process confirmation. ForceQuit flips the
@@ -2179,7 +2201,7 @@ impl SimpleComponent for AppModel {
             }
         });
         {
-            let kb = model.kbmap.clone();
+            let kb = model.shortcuts.map.clone();
             let ksender = sender.clone();
             let window = root.clone();
             let ai_panel_root = model.ai_panel.widget().clone().upcast::<gtk::Widget>();

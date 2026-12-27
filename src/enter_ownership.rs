@@ -405,6 +405,7 @@ mod tests {
                 let stop = directory.join("stop");
                 let held = directory.join("held");
                 let init = VteInit {
+                    shortcuts: crate::WindowShortcuts::for_test(),
                     config: Rc::new(RefCell::new(Config::safe_defaults())),
                     mode: backend,
                     shell_argv: Rc::new(vec![

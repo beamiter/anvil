@@ -11,7 +11,7 @@ use relm4::gtk;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::block_view::TermView;
+use crate::block_view::{RecordSnapshotView, TermView};
 
 const DIALOG_TITLE: &str = "Output Snapshot";
 
@@ -30,12 +30,19 @@ pub(super) fn present(
     let Some(snapshot) = view.record_snapshot_view(record_id) else {
         return Some(UNAVAILABLE_NOTICE);
     };
-    // `force_close` emits `closed` synchronously, and that handler writes the
-    // slot. The borrow must end before the call, or it re-enters this cell
-    // inside a C signal trampoline, where the panic cannot unwind.
-    let open_dialog = { dialog_slot.borrow_mut().take() };
+    present_snapshot(&view.widget(), dialog_slot, &snapshot);
+    None
+}
+
+fn present_snapshot(
+    parent: &gtk::Widget,
+    dialog_slot: &Rc<RefCell<Option<adw::Dialog>>>,
+    snapshot: &RecordSnapshotView,
+) {
+    // End the borrow first. A fully open dialog may emit closed synchronously.
+    let open_dialog = dialog_slot.take();
     if let Some(open) = open_dialog {
-        open.force_close();
+        crate::dialogs::close_sheet(&open);
     }
 
     let dialog = adw::Dialog::builder()
@@ -102,27 +109,129 @@ pub(super) fn present(
     dialog.set_child(Some(&toolbar_view));
 
     let key_controller = gtk::EventControllerKey::new();
+    key_controller.set_name(Some("anvil-output-snapshot"));
     key_controller.set_propagation_phase(gtk::PropagationPhase::Capture);
-    {
-        let dialog = dialog.clone();
-        key_controller.connect_key_pressed(move |_, key, _, _| {
-            if key == gtk::gdk::Key::Escape {
-                dialog.force_close();
+    key_controller.connect_key_pressed(|controller, key, _, _| {
+        if key == gtk::gdk::Key::Escape {
+            if let Some(dialog) = controller.widget().and_downcast::<adw::Dialog>() {
+                crate::dialogs::close_sheet(&dialog);
                 return gtk::glib::Propagation::Stop;
             }
-            gtk::glib::Propagation::Proceed
-        });
-    }
+        }
+        gtk::glib::Propagation::Proceed
+    });
     dialog.add_controller(key_controller);
 
-    {
-        let dialog_slot = dialog_slot.clone();
-        dialog.connect_closed(move |_| {
-            *dialog_slot.borrow_mut() = None;
-        });
-    }
+    // Destroying the host can unroot a sheet without emitting closed. An
+    // earlier sheet can also finish closing after its replacement is visible.
+    let slot = Rc::downgrade(dialog_slot);
+    let release = move |dialog: &adw::Dialog| {
+        if let Some(slot) = slot.upgrade() {
+            if slot.borrow().as_ref() == Some(dialog) {
+                slot.take();
+            }
+        }
+    };
+    dialog.connect_closed(release.clone());
+    dialog.connect_root_notify(move |dialog| {
+        if dialog.root().is_none() {
+            release(dialog);
+        }
+    });
 
     *dialog_slot.borrow_mut() = Some(dialog.clone());
-    dialog.present(Some(&view.widget()));
-    None
+    dialog.present(Some(parent));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn snapshot_dialog_releases_on_close_replacement_and_host_teardown() {
+        #[track_caller]
+        fn wait(ready: impl Fn() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready() {
+                assert!(Instant::now() < deadline, "snapshot dialog did not settle");
+                if !gtk::glib::MainContext::default().iteration(false) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
+
+        adw::init().unwrap();
+        let host = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let window = adw::Window::builder()
+            .default_width(820)
+            .default_height(610)
+            .content(&host)
+            .build();
+        window.present();
+        wait(|| host.is_mapped());
+        let slot = Rc::new(RefCell::new(None));
+        let open = |slot: &Rc<RefCell<Option<adw::Dialog>>>| {
+            let snapshot = RecordSnapshotView {
+                cmd: "example".into(),
+                exit_code: Some(0),
+                duration_ms: None,
+                is_background: false,
+                output: "snapshot output".into(),
+                truncated: false,
+            };
+            present_snapshot(host.upcast_ref(), slot, &snapshot);
+            slot.borrow().as_ref().unwrap().clone()
+        };
+
+        // Replace the first sheet before it has had a frame to open.
+        let old = open(&slot);
+        let current = open(&slot);
+        wait(|| current.child().is_some_and(|child| child.is_mapped()));
+        // Simulate a late signal even with animations disabled.
+        old.emit_by_name::<()>("closed", &[]);
+        assert_eq!(slot.borrow().as_ref(), Some(&current));
+        let old_ref = old.downgrade();
+        drop(old);
+        wait(|| old_ref.upgrade().is_none());
+
+        let controllers = current.observe_controllers();
+        let keys = (0..controllers.n_items())
+            .find_map(|index| {
+                controllers
+                    .item(index)
+                    .and_downcast::<gtk::EventControllerKey>()
+                    .filter(|ctrl| ctrl.name().as_deref() == Some("anvil-output-snapshot"))
+            })
+            .unwrap();
+        assert!(keys.emit_by_name::<bool>(
+            "key-pressed",
+            &[
+                &gtk::gdk::Key::Escape,
+                &0u32,
+                &gtk::gdk::ModifierType::empty()
+            ]
+        ));
+        let closed_ref = current.downgrade();
+        drop((current, controllers, keys));
+        wait(|| slot.borrow().is_none() && closed_ref.upgrade().is_none());
+
+        // Dropping the pane must release its slot even if the host survives.
+        let owner = Rc::new(RefCell::new(None));
+        let owner_ref = Rc::downgrade(&owner);
+        let abandoned = open(&owner).downgrade();
+        drop(owner);
+        assert!(owner_ref.upgrade().is_none());
+
+        let last = open(&slot);
+        wait(|| last.child().is_some_and(|child| child.is_mapped()));
+        let last_ref = last.downgrade();
+        drop(last);
+        window.destroy();
+        drop(window);
+        wait(|| {
+            slot.borrow().is_none() && last_ref.upgrade().is_none() && abandoned.upgrade().is_none()
+        });
+    }
 }
