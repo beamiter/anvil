@@ -1,6 +1,6 @@
 //! Only called for the immutable target after explicit local-machine confirmation.
 use super::{local_preview_file as file, local_preview_image as image};
-use jterm_core::link::SourceLocation;
+use crate::local_reference::SourcePosition;
 use std::{io, path::Path};
 
 pub enum Content {
@@ -11,7 +11,7 @@ pub enum Content {
 pub struct LocatedContent {
     pub content: Content,
     pub path: std::path::PathBuf,
-    pub location: Option<SourceLocation>,
+    pub location: Option<SourcePosition>,
 }
 
 /// Pure disclosure; never probes either candidate before user confirmation.
@@ -23,9 +23,12 @@ pub fn confirmation_target(path: &Path) -> String {
         .and_then(|candidate| candidate.source_location)
     {
         Some(location) => {
-            let coordinates = match location.column {
-                Some(column) => format!("line {}, column {column} (reported)", location.line),
-                None => format!("line {}", location.line),
+            let coordinates = match location.position {
+                SourcePosition::Point(point) => match point.column {
+                    Some(column) => format!("line {}, column {column} (reported)", point.line),
+                    None => format!("line {}", point.line),
+                },
+                SourcePosition::Lines { first, last } => format!("lines {first}–{last}"),
             };
             format!(
                 "{exact}\n\nFallback when the literal file is missing\n{} ({coordinates})",
@@ -63,10 +66,7 @@ fn read_reference_with(
             Ok(LocatedContent {
                 content,
                 path: target,
-                location: Some(SourceLocation {
-                    line: location.line.get() as usize,
-                    column: location.column.map(|column| column.get() as usize),
-                }),
+                location: Some(location.position),
             })
         }
         Err(error) => Err(error),
@@ -102,6 +102,47 @@ mod tests {
         assert_eq!(
             confirmation_target(Path::new("/missing/plain.md")),
             "Literal local file\n/missing/plain.md"
+        );
+    }
+
+    #[test]
+    fn span_is_disclosed_and_only_applied_after_literal_not_found() {
+        let exact = Path::new("/work/项目/lib.rs:3-6");
+        let base = Path::new("/work/项目/lib.rs");
+        let note = confirmation_target(exact);
+        assert!(note.contains("/work/项目/lib.rs:3-6"));
+        assert!(note.contains("/work/项目/lib.rs (lines 3–6)"));
+        let text = || file::source_text(b"literal".to_vec()).map(Content::Text);
+        let literal = read_reference_with(exact, |path| {
+            assert_eq!(path, exact);
+            text()
+        })
+        .unwrap();
+        assert_eq!(literal.path, exact);
+        assert!(literal.location.is_none());
+        let mut calls = Vec::new();
+        let located = read_reference_with(exact, |path| {
+            calls.push(path.to_owned());
+            if path == exact {
+                Err(io::ErrorKind::NotFound.into())
+            } else {
+                text()
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, [exact, base]);
+        assert_eq!(located.path, base);
+        assert_eq!(
+            located.location,
+            Some(SourcePosition::Lines { first: 3, last: 6 })
+        );
+        let result = read_reference_with(exact, |path| {
+            assert_eq!(path, exact);
+            Err(io::ErrorKind::PermissionDenied.into())
+        });
+        assert_eq!(
+            result.err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
         );
     }
 
@@ -149,7 +190,13 @@ mod tests {
         std::fs::remove_file(&exact).unwrap();
         let result = read_reference(&exact).unwrap();
         assert_eq!(result.path, base);
-        assert_eq!(result.location.unwrap().line, 12);
+        assert_eq!(
+            result.location,
+            Some(SourcePosition::Point(jterm_core::link::SourceLocation {
+                line: 12,
+                column: Some(3)
+            }))
+        );
         assert!(matches!(result.content, Content::Text(s) if s.display == "BASE"));
         std::os::unix::fs::symlink(&base, &exact).unwrap();
         assert!(read_reference(&exact).is_err());

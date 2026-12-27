@@ -1,15 +1,20 @@
 //! Pure parsing of an already hit-tested local reference, with no filesystem IO.
 //! Hosts must try `exact_path` first; use `source_location` only after NotFound.
 //! This is not authorization, token detection, URI decoding, or shell expansion.
-use std::num::NonZeroU32;
+use jterm_core::link::SourceLocation;
 
 pub const MAX_REFERENCE_BYTES: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourcePosition {
+    Point(SourceLocation),
+    Lines { first: usize, last: usize },
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceLocationCandidate {
     pub path: String,
-    pub line: NonZeroU32,
-    pub column: Option<NonZeroU32>,
+    pub position: SourcePosition,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,8 +59,37 @@ pub fn parse_candidate(text: &str) -> Option<LocalReferenceCandidate> {
 
 fn source_location(text: &str) -> Option<SourceLocationCandidate> {
     let (prefix, last) = text.rsplit_once(':')?;
+    if let Some((first, last)) = last.split_once('-') {
+        // Only explicit paths can carry line spans. Do not reinterpret a
+        // host:port-range, a malformed column, or a URL fragment as a file.
+        let (_, leaf) = prefix.rsplit_once('/')?;
+        let compiler_position = leaf
+            .strip_suffix(')')
+            .and_then(|s| s.rsplit_once('('))
+            .is_some_and(|(_, coords)| coords.split(',').all(|n| positive_decimal(n).is_some()));
+        if matches!(leaf, "" | "." | "..") || leaf.contains([':', '#', '?']) || compiler_position {
+            return None;
+        }
+        let first = positive_decimal(first)?;
+        let last = positive_decimal(last)?;
+        return (first <= last).then(|| SourceLocationCandidate {
+            path: prefix.to_owned(),
+            position: SourcePosition::Lines { first, last },
+        });
+    }
     let last = positive_decimal(last)?;
     if prefix.is_empty() {
+        return None;
+    }
+    // Mixed range/column suffixes are ambiguous. Keep the literal
+    // filename, without guessing that a trailing number is a new line.
+    if prefix
+        .rsplit('/')
+        .next()?
+        .split(':')
+        .skip(1)
+        .any(|part| part.contains('-') && part.bytes().all(|b| b == b'-' || b.is_ascii_digit()))
+    {
         return None;
     }
     if let Some((path, line)) = prefix.rsplit_once(':') {
@@ -65,23 +99,30 @@ fn source_location(text: &str) -> Option<SourceLocationCandidate> {
             }
             return Some(SourceLocationCandidate {
                 path: path.to_owned(),
-                line: positive_decimal(line)?,
-                column: Some(last),
+                position: SourcePosition::Point(SourceLocation {
+                    line: positive_decimal(line)?,
+                    column: Some(last),
+                }),
             });
         }
     }
     Some(SourceLocationCandidate {
         path: prefix.to_owned(),
-        line: last,
-        column: None,
+        position: SourcePosition::Point(SourceLocation {
+            line: last,
+            column: None,
+        }),
     })
 }
 
-fn positive_decimal(text: &str) -> Option<NonZeroU32> {
+fn positive_decimal(text: &str) -> Option<usize> {
     if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    NonZeroU32::new(text.parse().ok()?)
+    text.parse::<u32>()
+        .ok()
+        .filter(|&n| n != 0)
+        .map(|n| n as usize)
 }
 
 fn unsafe_character(c: char) -> bool {
@@ -119,9 +160,51 @@ mod tests {
         assert_eq!(parsed.exact_path, "src/Foo.tsx:42:7");
         let location = parsed.source_location.unwrap();
         assert_eq!(location.path, "src/Foo.tsx");
-        assert_eq!(location.line.get(), 42);
-        assert_eq!(location.column.unwrap().get(), 7);
+        assert_eq!(
+            location.position,
+            SourcePosition::Point(SourceLocation {
+                line: 42,
+                column: Some(7)
+            })
+        );
         assert_eq!(parse_candidate("notes:12").unwrap().exact_path, "notes:12");
+    }
+
+    #[test]
+    fn explicit_paths_keep_inclusive_ranges_separate_from_literal_names() {
+        for name in ["./文 档.rs", "src/lib.rs", "/tmp/test-file.rs"] {
+            let raw = format!("{name}:009-12");
+            let parsed = parse_candidate(&raw).unwrap();
+            assert_eq!(parsed.exact_path, raw);
+            let location = parsed.source_location.unwrap();
+            assert_eq!(location.path, name);
+            assert_eq!(
+                location.position,
+                SourcePosition::Lines { first: 9, last: 12 }
+            );
+        }
+        assert!(parse_candidate("host.example:10-20").is_none());
+        for path in [
+            "src/lib.rs:0-5",
+            "src/lib.rs:2-1",
+            "src/lib.rs:7-",
+            "src/lib.rs:-2",
+            "src/lib.rs:2-3-4",
+            "src/lib.rs:2-4294967296",
+            "src/lib.rs:1:2-3",
+            "src/lib.rs:1-2:3",
+            "src/lib.rs:1-2:3:4",
+            "src/lib.rs(1,2):3-4",
+            "src/lib.rs#L1:2-3",
+            "src/lib.rs: 1-2",
+            "src/lib.rs:１-２",
+            "src/:1-2",
+            "src/..:1-2",
+        ] {
+            let candidate = parse_candidate(path).unwrap();
+            assert_eq!(candidate.exact_path, path);
+            assert_eq!(candidate.source_location, None, "{path}");
+        }
     }
 
     #[test]

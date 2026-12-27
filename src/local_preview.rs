@@ -5,6 +5,7 @@ use crate::local_preview_content::{
     self as reader, read_confirmed as read_exact, Content as PreviewContent,
     LocatedContent as LoadedPreview,
 };
+use crate::local_reference::SourcePosition;
 use crate::preview_navigation::{match_background, ImageZoom, Occurrence, SourceMatches};
 use crate::preview_syntax::{
     extract_outline, format_byte_size, parse_markdown_blocks, parse_markdown_inlines,
@@ -382,13 +383,14 @@ struct PreviewPanel {
     loaded: Cell<bool>,
     loading: Cell<bool>,
     is_markdown: Cell<bool>,
-    seek: Cell<Option<(usize, Column)>>,
+    seek: Cell<Option<(usize, LineTarget)>>,
     pending_scroll: RefCell<Option<gtk4::TickCallbackId>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Column {
+enum LineTarget {
     LineOnly,
+    ThroughLine(usize),
     // Resolve from the current match at copy time. A reload may change the
     // source column even when the visible text and byte range are identical.
     FindMatch,
@@ -405,7 +407,7 @@ fn invalid_find_query(query: &str) -> bool {
     query.contains(['\r', '\n']) || query.chars().count() > MAX_FIND_CHARS as usize
 }
 
-fn parse_jump(input: &str) -> Option<(usize, Column)> {
+fn parse_jump(input: &str) -> Option<(usize, LineTarget)> {
     fn number(value: &str) -> Option<usize> {
         let value = value.trim_matches(' ');
         if !value.bytes().all(|b| b.is_ascii_digit()) {
@@ -416,9 +418,13 @@ fn parse_jump(input: &str) -> Option<(usize, Column)> {
     if input.len() > MAX_JUMP_BYTES {
         return None;
     }
+    if let Some((first, last)) = input.split_once('-') {
+        let (first, last) = (number(first)?, number(last)?);
+        return (first <= last).then_some((first, LineTarget::ThroughLine(last)));
+    }
     match input.split_once([':', '：']) {
-        Some((line, column)) => Some((number(line)?, Column::Source(number(column)?))),
-        None => Some((number(input)?, Column::LineOnly)),
+        Some((line, column)) => Some((number(line)?, LineTarget::Source(number(column)?))),
+        None => Some((number(input)?, LineTarget::LineOnly)),
     }
 }
 
@@ -474,12 +480,16 @@ fn keep_image_center(scroll: &gtk4::Adjustment) {
 }
 
 fn flash_copied(button: &gtk4::Button, original: &'static str) {
+    flash_copied_then(button, move |button| button.set_label(original));
+}
+
+fn flash_copied_then(button: &gtk4::Button, restore: impl FnOnce(&gtk4::Button) + 'static) {
     button.set_label("Copied ✓");
     button.add_css_class("local-preview-copied");
     let weak = button.downgrade();
     gtk4::glib::timeout_add_local_once(Duration::from_millis(1200), move || {
         if let Some(button) = weak.upgrade() {
-            button.set_label(original);
+            restore(&button);
             button.remove_css_class("local-preview-copied");
         }
     });
@@ -748,9 +758,6 @@ impl PreviewPanel {
         copy_line.set_visible(false);
         copy_line.set_sensitive(false);
         let copy_location = crate::immediate_button::with_label("Copy location");
-        copy_location.set_tooltip_text(Some(
-            "Copy the full local path and highlighted line, including the column for a jump or active match (Alt+C)",
-        ));
         copy_location.update_property(&[gtk4::accessible::Property::KeyShortcuts("Alt+C")]);
         copy_location.set_visible(false);
         copy_location.set_sensitive(false);
@@ -779,7 +786,7 @@ impl PreviewPanel {
         let source_tools = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
         let line = gtk4::Entry::builder()
             .placeholder_text("Line:column")
-            .tooltip_text("Go to a line or line:column (Ctrl+G). Count Unicode characters from 1.")
+            .tooltip_text("Go to a line, line:column or range like 12-16 (Ctrl+G). Count Unicode characters from 1.")
             .truncate_multiline(false)
             // One extra character makes a truncated paste fail validation.
             .max_length((MAX_JUMP_BYTES + 1) as i32)
@@ -787,7 +794,7 @@ impl PreviewPanel {
             .hexpand(true)
             .build();
         let jump = gtk4::Button::with_label("Go");
-        jump.set_tooltip_text(Some("Jump to line or line:column"));
+        jump.set_tooltip_text(Some("Jump to a line, line:column or line range"));
         source_tools.append(&line);
         source_tools.append(&jump);
         let find = gtk4::ToggleButton::with_label("Find");
@@ -1269,9 +1276,20 @@ impl PreviewPanel {
             );
             let (iter, _) = panel.text.line_at_y(by);
             let target_line = (iter.line() + 1).max(1) as usize;
-            panel.jump_to(target_line, Column::LineOnly, false);
+            panel.jump_to(target_line, LineTarget::LineOnly, false);
         });
         panel.text.add_controller(text_click);
+
+        // A drag can grow or shrink across line boundaries without changing
+        // has-selection. Refresh synchronously so Alt+C sees the final range.
+        let weak = Rc::downgrade(&panel);
+        panel.text.buffer().connect_mark_set(move |_, _, mark| {
+            if matches!(mark.name().as_deref(), Some("insert" | "selection_bound")) {
+                if let Some(panel) = weak.upgrade() {
+                    panel.update_location_action();
+                }
+            }
+        });
 
         let weak = Rc::downgrade(&panel);
         let gutter_scroll_ref = gutter_scroll.clone();
@@ -1541,7 +1559,12 @@ impl PreviewPanel {
         panel.copy_location.connect_clicked(move |button| {
             if let Some(location) = weak.upgrade().and_then(|panel| panel.selected_location()) {
                 button.clipboard().set_text(&location);
-                flash_copied(button, "Copy location");
+                let weak = weak.clone();
+                flash_copied_then(button, move |_| {
+                    if let Some(panel) = weak.upgrade() {
+                        panel.update_location_action();
+                    }
+                });
             }
         });
         for scroll in panel.image_axes() {
@@ -1660,7 +1683,7 @@ impl PreviewPanel {
                     if panel.markdown_toggle.is_active() {
                         panel.markdown_toggle.set_active(false);
                     }
-                    panel.jump_to(target_line, Column::LineOnly, true);
+                    panel.jump_to(target_line, LineTarget::LineOnly, true);
                 }
             });
             self.outline_box.append(&btn);
@@ -1816,24 +1839,67 @@ impl PreviewPanel {
         .then_some(line)
     }
 
-    fn location_prefix(&self) -> Option<String> {
-        if self.remote.is_some() {
+    fn clear_source_range(&self) {
+        let buffer = self.text.buffer();
+        if buffer.has_selection() {
+            buffer.place_cursor(&buffer.iter_at_mark(&buffer.get_insert()));
+        }
+    }
+
+    fn location_target(&self) -> Option<(String, usize, LineTarget)> {
+        if self.remote.is_some()
+            || !self.active.get()
+            || !self.loaded.get()
+            || !self.source_tools.get_visible()
+        {
             return None;
         }
-        let line = self.selected_line()?;
+        let buffer = self.text.buffer();
+        let selection = buffer.selection_bounds().and_then(|(start, end)| {
+            // Preserve a column only for a selection within the same
+            // highlighted line. A shortened drag supersedes an earlier range.
+            if start.line() == end.line()
+                && self.seek.get().is_some_and(|(line, target)| {
+                    line == start.line() as usize + 1
+                        && !matches!(target, LineTarget::ThroughLine(_))
+                })
+            {
+                return None;
+            }
+            let position =
+                |iter: gtk4::TextIter| (iter.line() as usize, iter.line_index() as usize);
+            let (first, last) =
+                crate::preview_navigation::selected_source_lines(position(start), position(end))?;
+            Some((
+                first,
+                if first == last {
+                    LineTarget::LineOnly
+                } else {
+                    LineTarget::ThroughLine(last)
+                },
+            ))
+        });
+        let (line, column) = selection.or(self.seek.get())?;
+        let count = buffer.line_count() as usize;
+        if line > count
+            || matches!(column, LineTarget::ThroughLine(end) if end < line || end > count)
+        {
+            return None;
+        }
         // The loaded target is exact, even after a literal-first fallback.
         // Display labels may escape bytes or truncate a long path.
-        let target = self.target.borrow();
-        location_text(&target.as_ref()?.path, line)
+        let target = self.target.try_borrow().ok()?;
+        let prefix = location_text(&target.as_ref()?.path, line)?;
+        Some((prefix, line, column))
     }
 
     fn selected_location(&self) -> Option<String> {
-        let prefix = self.location_prefix()?;
-        let (line, column) = self.seek.get()?;
+        let (prefix, line, column) = self.location_target()?;
         // Walk the source map only when copying, never on every F3 step.
         let column = match column {
-            Column::Source(column) => Some(column),
-            Column::FindMatch if self.find_tools.is_visible() => self
+            LineTarget::ThroughLine(end) => return Some(format!("{prefix}-{end}")),
+            LineTarget::Source(column) => Some(column),
+            LineTarget::FindMatch if self.find_tools.is_visible() => self
                 .matches
                 .borrow()
                 .active()
@@ -1853,8 +1919,28 @@ impl PreviewPanel {
         self.copy_line.set_sensitive(self.selected_line().is_some());
         self.copy_location
             .set_visible(visible && self.remote.is_none());
-        self.copy_location
-            .set_sensitive(self.location_prefix().is_some());
+        self.update_location_action();
+    }
+
+    fn update_location_action(&self) {
+        let target = self.location_target();
+        self.copy_location.set_sensitive(target.is_some());
+        let (label, hint) = if let Some((_, first, LineTarget::ThroughLine(last))) = target {
+            (
+                "Copy range",
+                format!(
+                    "Copy the local path and lines {first}–{last} as path:{first}-{last} (Alt+C)"
+                ),
+            )
+        } else {
+            ("Copy location", "Copy the local path with the highlighted line and optional column. Select multiple lines to copy a range (Alt+C).".to_owned())
+        };
+        if self.copy_location.label().as_deref() != Some(label) {
+            self.copy_location.set_label(label);
+        }
+        if self.copy_location.tooltip_text().as_deref() != Some(hint.as_str()) {
+            self.copy_location.set_tooltip_text(Some(&hint));
+        }
     }
 
     fn selected_source_line(&self) -> Option<gtk4::glib::GString> {
@@ -1990,7 +2076,7 @@ impl PreviewPanel {
         let origin = if matches.active().is_none() && !matches.is_empty() {
             self.seek.get().map(|(line, column)| {
                 let byte = match column {
-                    Column::Source(n) => self
+                    LineTarget::Source(n) => self
                         .cached_source
                         .borrow()
                         .column_bytes(line, n)
@@ -2013,7 +2099,7 @@ impl PreviewPanel {
     }
 
     fn reveal_match(&self, hit: Occurrence) {
-        self.jump_to(hit.line, Column::FindMatch, false);
+        self.jump_to(hit.line, LineTarget::FindMatch, false);
         self.update_active_match();
         self.scroll_to_line(
             (hit.line - 1) as i32,
@@ -2146,7 +2232,7 @@ impl PreviewPanel {
                     read_exact(&target.path).map(|content| LoadedPreview {
                         path: target.path,
                         content,
-                        location: target.mode.location(),
+                        location: target.mode.location().map(SourcePosition::Point),
                     })
                 };
                 let _ = tx.send(result);
@@ -2302,11 +2388,16 @@ impl PreviewPanel {
                 self.set_meta_chips(&[(lang_label, true), (&byte_size, false)]);
                 let target = preview
                     .location
-                    .map(|location| {
-                        (
+                    .map(|position| match position {
+                        SourcePosition::Point(location) => (
                             location.line,
-                            location.column.map_or(Column::LineOnly, Column::Reported),
-                        )
+                            location
+                                .column
+                                .map_or(LineTarget::LineOnly, LineTarget::Reported),
+                        ),
+                        SourcePosition::Lines { first, last } => {
+                            (first, LineTarget::ThroughLine(last))
+                        }
                     })
                     .or(self.seek.get());
                 if empty {
@@ -2314,7 +2405,9 @@ impl PreviewPanel {
                     self.line.set_text("");
                     self.show_status("Empty file");
                 } else if let Some((line, column)) = target {
-                    self.jump_to(line, column, !same_kind);
+                    // Revalidate positions against the new source map without
+                    // clearing a manual selection when the text is unchanged.
+                    self.highlight_target(line, column, !same_kind);
                 } else {
                     self.show_status(&format!("{} lines", buffer.line_count()));
                 }
@@ -2372,7 +2465,9 @@ impl PreviewPanel {
         }
         match parse_jump(&self.line.text()) {
             Some((line, column)) => self.jump_to(line, column, true),
-            None => self.reject_jump("Enter a positive line or line:column, for example 42:8."),
+            None => self.reject_jump(
+                "Enter a positive line, line:column or range, for example 42, 42:8 or 42-46.",
+            ),
         }
     }
 
@@ -2384,12 +2479,13 @@ impl PreviewPanel {
         let buffer = self.text.buffer();
         let (start, end) = buffer.bounds();
         buffer.remove_tag(&self.highlight, &start, &end);
-        if matches!(column, Column::Source(_)) {
+        if matches!(column, LineTarget::Source(_)) {
             buffer.remove_tag(&self.column_tag, &start, &end);
         }
     }
 
     fn reject_jump(&self, message: &str) {
+        self.clear_source_range();
         self.clear_active_match();
         self.clear_highlight();
         self.update_line_actions();
@@ -2403,21 +2499,31 @@ impl PreviewPanel {
         }
     }
 
-    fn jump_to(&self, line: usize, column: Column, reveal: bool) {
+    fn jump_to(&self, line: usize, column: LineTarget, reveal: bool) {
+        self.clear_source_range();
+        self.highlight_target(line, column, reveal);
+    }
+
+    fn highlight_target(&self, line: usize, column: LineTarget, reveal: bool) {
         let buffer = self.text.buffer();
         let count = buffer.line_count() as usize;
-        let location = match column {
-            Column::LineOnly | Column::FindMatch => format!("Line {line}"),
-            Column::Reported(n) => format!("Line {line}, column {n} (reported)"),
-            Column::Source(n) => format!("Line {line}, column {n}"),
+        let last = match column {
+            LineTarget::ThroughLine(last) => last,
+            _ => line,
         };
-        if !(1..=count).contains(&line) {
+        let location = match column {
+            LineTarget::LineOnly | LineTarget::FindMatch => format!("Line {line}"),
+            LineTarget::ThroughLine(last) => format!("Lines {line}–{last}"),
+            LineTarget::Reported(n) => format!("Line {line}, column {n} (reported)"),
+            LineTarget::Source(n) => format!("Line {line}, column {n}"),
+        };
+        if !(1..=count).contains(&line) || !(line..=count).contains(&last) {
             self.reject_jump(&format!(
                 "{location} is outside this file. Choose 1–{count}."
             ));
             return;
         }
-        let (entry, hit) = if let Column::Source(n) = column {
+        let (entry, hit) = if let LineTarget::Source(n) = column {
             let range = match self.cached_source.borrow().column_bytes(line, n) {
                 Ok(range) => range,
                 Err(0) => {
@@ -2437,24 +2543,27 @@ impl PreviewPanel {
                 end: range.end,
             };
             (format!("{line}:{n}"), Some(hit))
+        } else if matches!(column, LineTarget::ThroughLine(_)) {
+            (format!("{line}-{last}"), None)
         } else {
             (line.to_string(), None)
         };
         // Explicit jumps, outline entries and line clicks establish a new
         // Find origin instead of continuing from an unrelated old match.
-        if column != Column::FindMatch {
+        if column != LineTarget::FindMatch {
             self.clear_active_match();
         }
         self.clear_highlight();
         if let Some(start) = buffer.iter_at_line((line - 1) as i32) {
-            let mut end = start;
-            if !end.ends_line() {
-                end.forward_to_line_end();
-            }
-            // Include the line terminator when present so even empty lines receive the full-line tint.
-            if !end.is_end() {
-                end.forward_char();
-            }
+            // GTK lines are zero-based. The next line starts just after the
+            // inclusive range, so empty lines also receive the full-line tint.
+            let end = if last == count {
+                buffer.end_iter()
+            } else {
+                buffer
+                    .iter_at_line(last as i32)
+                    .unwrap_or_else(|| buffer.end_iter())
+            };
             buffer.apply_tag(&self.highlight, &start, &end);
             if let Some(hit) = hit {
                 self.tag_occurrence(&buffer, &self.column_tag, hit);
@@ -2763,9 +2872,13 @@ mod tests {
 
     #[test]
     fn jump_input_requires_complete_positive_coordinates() {
-        assert_eq!(parse_jump(" 42 "), Some((42, Column::LineOnly)));
+        assert_eq!(parse_jump(" 42 "), Some((42, LineTarget::LineOnly)));
+        for input in ["42-56", " 42 - 056 "] {
+            assert_eq!(parse_jump(input), Some((42, LineTarget::ThroughLine(56))));
+        }
+        assert_eq!(parse_jump("1-1"), Some((1, LineTarget::ThroughLine(1))));
         for input in ["42:8", " 42 ： 08 "] {
-            assert_eq!(parse_jump(input), Some((42, Column::Source(8))));
+            assert_eq!(parse_jump(input), Some((42, LineTarget::Source(8))));
         }
         for input in [
             "",
@@ -2779,6 +2892,15 @@ mod tests {
             "1：:2",
             "1:2:3",
             "1:2x",
+            "0-1",
+            "1-0",
+            "2-1",
+            "1-",
+            "1--2",
+            "1-2-3",
+            "1-2:3",
+            "1:2-3",
+            "1-18446744073709551616",
             "1\n2",
             "18446744073709551616",
         ] {
@@ -2931,7 +3053,7 @@ mod tests {
         panel.line.emit_activate();
         assert!(press(Key::F3, plain));
         assert!(panel.selected_location().unwrap().ends_with(":1397:8"));
-        panel.jump_to(1397, Column::LineOnly, false);
+        panel.jump_to(1397, LineTarget::LineOnly, false);
         assert_eq!(panel.find_count.text(), "3 matches");
         assert!(press(Key::F3, ModifierType::SHIFT_MASK));
         assert!(panel.selected_location().unwrap().ends_with(":1397:12"));
@@ -2960,7 +3082,7 @@ mod tests {
         // The second displayed escape on this line represents one source
         // character. Searching backwards from it must include its interior.
         panel.find_query.set_text("202");
-        panel.jump_to(1399, Column::Source(11), false);
+        panel.jump_to(1399, LineTarget::Source(11), false);
         assert!(press(Key::F3, ModifierType::SHIFT_MASK));
         assert!(panel.selected_location().unwrap().ends_with(":1399:11"));
         assert!(press(Key::F3, ModifierType::SHIFT_MASK));
@@ -3010,6 +3132,7 @@ mod tests {
         let path = fixture.join("source.rs");
         let source = (1..=1600)
             .map(|line| match line {
+                1393 | 1394 => "\n".to_owned(),
                 1396 => format!("{}\n", "é".repeat(257)),
                 1397 => "中🙂 cat cat CAT catalog\n".to_owned(),
                 1398 => format!("中🙂\t\u{1b}{}Z\n", "x".repeat(600)),
@@ -3095,7 +3218,7 @@ mod tests {
         assert_eq!(buffer.line_count(), 1601);
         assert_eq!(std::fs::read(&path).unwrap(), source.as_bytes());
         assert!(panel.status.text().contains("column 3 (reported)"));
-        assert_eq!(panel.seek.get(), Some((1400, Column::Reported(3))));
+        assert_eq!(panel.seek.get(), Some((1400, LineTarget::Reported(3))));
         assert!(panel.selected_location().unwrap().ends_with(":1400"));
         assert_eq!(panel.target.borrow().as_ref().unwrap().path, path);
         let bounds = panel.copy_location.compute_bounds(&window).unwrap();
@@ -3105,14 +3228,55 @@ mod tests {
         check_copy(&panel.copy_line, Some("row 1400"));
         panel.copy_line.clipboard().set_text("untouched");
         assert!(gtk4::prelude::WidgetExt::activate(&panel.copy_line));
-        panel.jump_to(1401, Column::LineOnly, false);
+        panel.jump_to(1401, LineTarget::LineOnly, false);
         let copied = gtk4::glib::MainContext::default()
             .block_on(panel.copy_line.clipboard().read_text_future())
             .unwrap()
             .unwrap();
         assert_eq!(copied.as_str(), "row 1400");
-        panel.jump_to(1400, Column::LineOnly, false);
+        panel.jump_to(1400, LineTarget::LineOnly, false);
         let resolved = format!("{}:1400", path.display());
+        check_copy(&panel.copy_location, Some(&resolved));
+
+        // A range supersedes the terminal's reported line, even if the
+        // drag runs backwards. The clipboard captures the key-down target.
+        assert!(panel.text.grab_focus());
+        let pos = |line, offset| buffer.iter_at_line_offset(line - 1, offset).unwrap();
+        buffer.select_range(&pos(1397, 2), &pos(1393, 0));
+        assert_eq!(panel.copy_location.label().as_deref(), Some("Copy range"));
+        assert!(panel
+            .copy_location
+            .tooltip_text()
+            .unwrap()
+            .contains("1393-1397"));
+        assert!(press(Key::c, alt));
+        buffer.select_range(&pos(1393, 0), &pos(1395, 0));
+        let clipboard = panel.copy_location.clipboard();
+        let copied = gtk4::glib::MainContext::default()
+            .block_on(clipboard.read_text_future())
+            .unwrap()
+            .unwrap();
+        assert_eq!(copied, format!("{}:1393-1397", path.display()));
+        // Both selected rows are empty. The first character of 1395 was
+        // not selected. Reversing direction must keep the same interval.
+        for reverse in [true, false] {
+            let (a, b) = if reverse { (1395, 1393) } else { (1393, 1395) };
+            buffer.select_range(&pos(a, 0), &pos(b, 0));
+            check_copy(
+                &panel.copy_location,
+                Some(&format!("{}:1393-1394", path.display())),
+            );
+        }
+        buffer.select_range(&pos(1393, 0), &pos(1394, 0));
+        check_copy(
+            &panel.copy_location,
+            Some(&format!("{}:1393", path.display())),
+        );
+        buffer.place_cursor(&pos(1394, 0));
+        assert_eq!(
+            panel.copy_location.label().as_deref(),
+            Some("Copy location")
+        );
         check_copy(&panel.copy_location, Some(&resolved));
 
         // Exercise the delegate's actual IM context: a synthetic preedit
@@ -3242,7 +3406,14 @@ mod tests {
             &panel.copy_location,
             Some(&format!("{}:160:1", path.display())),
         );
+        buffer.select_range(&pos(1397, 1), &pos(1398, 2));
+        check_copy(
+            &panel.copy_location,
+            Some(&format!("{}:1397-1398", path.display())),
+        );
         assert!(press(Key::F3, shift));
+        assert!(!buffer.has_selection());
+        assert!(panel.selected_location().unwrap().contains(":1600:"));
         assert_eq!(panel.find_count.text(), "Match 3 of 3");
         assert!(press(Key::KP_Enter, shift));
         assert_eq!(panel.find_count.text(), "Match 2 of 3");
@@ -3312,7 +3483,20 @@ mod tests {
         }
         check_copy(&panel.copy_location, None);
         assert!(!press(Key::c, alt));
-        panel.jump_to(1400, Column::Reported(3), true);
+        // An explicit highlight is optional for a manual source selection.
+        buffer.select_range(&pos(1599, 0), &buffer.end_iter());
+        check_copy(
+            &panel.copy_location,
+            Some(&format!("{}:1599-1600", path.display())),
+        );
+        buffer.select_range(&pos(1599, 0), &pos(1599, 1));
+        check_copy(
+            &panel.copy_location,
+            Some(&format!("{}:1599", path.display())),
+        );
+        buffer.place_cursor(&pos(1599, 1));
+        check_copy(&panel.copy_location, None);
+        panel.jump_to(1400, LineTarget::Reported(3), true);
         wait("source navigation after find", &target_visible);
 
         std::fs::write(&reference, "literal colon filename").unwrap();
@@ -3330,12 +3514,18 @@ mod tests {
         assert_eq!(panel.text.buffer().line_count(), 1601);
         check_copy(&panel.copy_location, Some(&resolved));
         std::fs::write(&path, format!("{source}updated\n")).unwrap();
+        buffer.select_range(&pos(1397, 0), &pos(1399, 1));
+        check_copy(
+            &panel.copy_location,
+            Some(&format!("{}:1397-1399", path.display())),
+        );
         assert!(press(Key::r, ctrl));
         wait("source reload", &|| {
             !panel.loading.get() && target_visible()
         });
         assert_eq!(panel.target.borrow().as_ref().unwrap().path, path);
         assert_eq!(panel.text.buffer().line_count(), 1602);
+        assert!(!panel.text.buffer().has_selection());
         check_copy(&panel.copy_location, Some(&resolved));
         std::fs::write(&path, "shortened").unwrap();
         panel.reload.emit_clicked();
@@ -3360,7 +3550,7 @@ mod tests {
         check_copy(&panel.copy_text, None);
         check_copy(&panel.copy_location, None);
         check_copy(&exact.copy_location, None);
-        exact.jump_to(1, Column::LineOnly, false);
+        exact.jump_to(1, LineTarget::LineOnly, false);
         check_copy(
             &exact.copy_location,
             Some(&format!("{}:1", reference.display())),
@@ -3397,7 +3587,7 @@ mod tests {
         exact.reload.emit_clicked();
         wait("find in literal escape", &|| !exact.loading.get());
         check_copy(&exact.copy_location, Some(&format!("{line}:7")));
-        exact.jump_to(1, Column::LineOnly, false);
+        exact.jump_to(1, LineTarget::LineOnly, false);
         check_copy(&exact.copy_location, Some(&line));
         exact.find_step(false);
         std::fs::write(&reference, "new text").unwrap();
@@ -3406,11 +3596,68 @@ mod tests {
         check_copy(&exact.copy_location, Some(&line));
         check_copy(&exact.copy_line, Some("new text"));
 
+        // A range keeps literal-first approval. Neither selecting nor reloading
+        // a shorter file may leave a stale range available for copying.
+        let range_file = fixture.join("range-test.rs");
+        std::fs::write(&range_file, "before\nfirst\n\nlast\nafter").unwrap();
+        let range_ref = fixture.join("range-test.rs:2-4");
+        let target = ReadTarget::terminal(range_ref.clone(), None);
+        assert!(target.confirmation_target().contains("lines 2–4"));
+        let range = state.present_source(&stack, target, None);
+        assert!(!range.loaded.get() && !range.loading.get());
+        range.confirm.emit_clicked();
+        wait("range approval", &|| range.loaded.get());
+        assert_eq!(range.line.text(), "2-4");
+        let highlighted = |index| {
+            range
+                .text
+                .buffer()
+                .iter_at_line(index)
+                .unwrap()
+                .has_tag(&range.highlight)
+        };
+        assert!(
+            !highlighted(0)
+                && highlighted(1)
+                && highlighted(2)
+                && highlighted(3)
+                && !highlighted(4)
+        );
+        check_copy(&range.copy_line, Some("first"));
+        check_copy(&range.copy_location, range_ref.to_str());
+        let range_buffer = range.text.buffer();
+        range_buffer.select_range(
+            &range_buffer.iter_at_line(4).unwrap(),
+            &range_buffer.end_iter(),
+        );
+        let final_line = format!("{}:5", range_file.display());
+        check_copy(&range.copy_location, Some(&final_line));
+        range.reload.emit_clicked();
+        wait("unchanged range reload", &|| !range.loading.get());
+        assert!(range_buffer.has_selection());
+        check_copy(&range.copy_location, Some(&final_line));
+        range.line.set_text("4-5");
+        range.line.emit_activate();
+        assert!(!range_buffer.has_selection());
+        assert!(!highlighted(2) && highlighted(3) && highlighted(4));
+        check_copy(
+            &range.copy_location,
+            Some(&format!("{}:4-5", range_file.display())),
+        );
+        std::fs::write(&range_ref, "literal").unwrap();
+        std::fs::write(&range_file, "before\nfirst\n\nlast").unwrap();
+        range.reload.emit_clicked();
+        wait("out of bounds range after reload", &|| !range.loading.get());
+        assert!(range.status.text().contains("outside this file"));
+        assert!(!highlighted(3));
+        check_copy(&range.copy_location, None);
+        check_copy(&range.copy_path, range_file.to_str());
+
         let unsafe_name = fixture.join("unsafe\nname.md");
         std::fs::write(&unsafe_name, "# Example").unwrap();
         let markdown = state.present_source(&stack, ReadTarget::exact(unsafe_name.clone()), None);
         wait("Markdown source", &|| markdown.loaded.get());
-        markdown.jump_to(1, Column::LineOnly, false);
+        markdown.jump_to(1, LineTarget::LineOnly, false);
         assert!(!markdown.filename.text().contains('\n'));
         check_copy(&markdown.copy_line, Some("# Example"));
         check_copy(&markdown.copy_location, None);
@@ -3423,6 +3670,9 @@ mod tests {
         wait("rendered reload", &|| !markdown.loading.get());
         markdown.markdown_toggle.set_active(false);
         assert_eq!(markdown.find_count.text(), "2 matches");
+        let unsafe_buffer = markdown.text.buffer();
+        unsafe_buffer.select_range(&unsafe_buffer.start_iter(), &unsafe_buffer.end_iter());
+        check_copy(&markdown.copy_location, None);
         markdown.find_step(false);
         let second = markdown.text.buffer().iter_at_line_index(1, 7).unwrap();
         assert!(second.has_tag(&markdown.match_tag));

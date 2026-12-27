@@ -2,6 +2,19 @@ use std::fmt;
 
 const MATCH_LIMIT: usize = 4096;
 
+/// Convert half-open, zero-based source positions to inclusive line numbers.
+/// A selected line break belongs to the preceding line, including a blank one.
+pub(crate) fn selected_source_lines(
+    anchor: (usize, usize),
+    cursor: (usize, usize),
+) -> Option<(usize, usize)> {
+    if anchor == cursor {
+        return None;
+    }
+    let (first, last) = (anchor.min(cursor), anchor.max(cursor));
+    Some((first.0 + 1, last.0 + usize::from(last.1 != 0)))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Occurrence {
     /// One-based source line and UTF-8 byte offsets within that line.
@@ -295,6 +308,21 @@ impl fmt::Display for ImageZoom {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_line_spans_are_inclusive_in_either_drag_direction() {
+        for (start, end, lines) in [
+            ((11, 0), (15, 4), (12, 16)),
+            ((11, 3), (16, 0), (12, 16)),
+            ((0, 0), (1, 0), (1, 1)),
+            ((1, 0), (3, 0), (2, 3)),
+            ((7, 3), (7, 11), (8, 8)),
+        ] {
+            assert_eq!(selected_source_lines(start, end), Some(lines));
+            assert_eq!(selected_source_lines(end, start), Some(lines));
+        }
+        assert_eq!(selected_source_lines((9, 0), (9, 0)), None);
+    }
 
     #[test]
     fn source_search_indexes_literal_unicode_occurrences_by_byte_range() {
