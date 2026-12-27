@@ -181,6 +181,12 @@ jwm-remote terminal serve --apps anvil --allow-lan
 最多复制 500 条，按显示顺序保留重复行。同一行有多处命中时只复制一次。
 整批连同换行最多 64 KiB。任何一条无法完整复制时，原剪贴板都不会改变。
 
+想把报错前后的内容一起发给同事时，点 **Export results** 或按未被改绑的
+`Alt+E`。例如，三次执行共命中八行，审阅窗口会列出八行、三个块。每次执行只
+导出一次，包含该块保留的完整上下文。最多取结果列表前 500 行对应的块。
+即使搜索框为空，也能按目录、退出码或耗时等条件筛选后导出。默认使用脱敏
+JSON，也可选择 Markdown 或 **Command summary only**。检查预览后再复制或保存。
+
 要汇总分散的记录，可在结果中点星标或按 `Ctrl+Shift+B`。
 打开 JSON 或 Markdown 会话导出，选择 **Bookmarked blocks**，
 按执行顺序导出当前窗格的书签。书签范围在打开导出窗口时确定，之后修改书签
@@ -811,6 +817,14 @@ the current results, up to 500. Each row contributes one full line, even
 when it contains several matches. Identical rows keep their places in the
 list. The combined text, including line separators, must fit in 64 KiB.
 If any line fails the checks above, the clipboard stays unchanged.
+
+Choose **Export results** or press `Alt+E` if unassigned to review the
+blocks behind the displayed rows. This also works when browsing with an
+empty query. Each block appears once in session order, even if several
+lines match. At the 500-row limit the review includes only the blocks
+represented in those rows. Full reports can include sensitive context
+outside the matches. Check the preview or select **Command summary only**.
+See [Export search results](docs/session-export.md#export-search-results).
 
 Bookmarked search is pane-local and runtime-only in both Block and Unified modes.
 Use the visible star on any result or `Ctrl+Shift+B` on the selected result;

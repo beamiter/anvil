@@ -4,6 +4,41 @@ The JSON and Markdown session-export actions open a review dialog. Nothing is
 written until **Save reviewed export**. Cancel or closing the review window
 writes nothing, including while the CPU-only preview worker is running.
 
+## Export search results
+
+1. Open **Search Blocks** with `Ctrl+Shift+G`. Search for an error or leave
+   the query empty and filter the retained blocks. For example, enter
+   `Beam Project` in **Folder** and `101` in **Exit** to find failed runs
+   from that project.
+2. Once the results are ready, choose **Export results** or press `Alt+E`
+   if unassigned. The review shows how many displayed rows and distinct
+   blocks it captured. Wait for any refresh to finish and make sure at least
+   one row is visible. Finish or cancel any existing review for this pane first.
+3. Press `Alt+F` to choose JSON (the default) or Markdown. A full report includes each
+   block’s retained command and output, including lines that did not match
+   and text outside the search preview. For a shorter report, check
+   **Command summary only**. Redaction is on by default.
+4. Prepare the preview, check it, then copy or save. Cancelling leaves the
+   search open. To use a different set of results, close the review and
+   export again from the updated search.
+
+For example, if two lines in the first run and one in a retry match, the
+report contains both runs in session order. Its selection metadata is
+`{"kind":"search_results","displayed_rows":3,"unique_blocks":2,"at_limit":false}`.
+Both full reports and summaries omit the query, filters and ID list from
+this metadata. Individual records retain their IDs and can contain the
+searched text. For a plain copy of matching lines alone, use **Copy
+matches** in the search window.
+
+The display limit applies to rows before grouping. When the list reaches
+500 rows, `at_limit` is true even if there are exactly 500 matches. Only
+blocks represented in those rows are included. Narrow the search to reach
+other runs. Opening the review fixes the set of block IDs. **Prepare**
+captures the retained content for those IDs. If an ID has disappeared or
+is ambiguous, preparation stops without a partial export.
+
+## Choose a session range
+
 If cards are selected, or Unified has an explicitly chosen command, the dialog
 starts with **Current selection**. That option captures the exact IDs when the
 dialog opens; changing the terminal selection or switching panes cannot change

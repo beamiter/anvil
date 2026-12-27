@@ -136,6 +136,9 @@
 - [ ] 重新打开并准备预览，点击 `Save reviewed export` 后出现保存路径。核对文件只包含所选范围，内容与隐私设置一致，权限为 `0600`。
 - [ ] 执行 `Export session as JSON file`，选择 `Working directory`。按 `Alt+P` 输入 `Beam Project`，按 `Alt+E` 输入 `1,101`，按 `Alt+D` 输入 `2s`。准备预览后核对 `records` 中每次执行都满足三个条件，包含符合条件的重试。
 - [ ] 在 JSON 的 `export_metadata.selection` 中检查 `kind` 为 `working_directory`，没有目录查询文本。另一次选择 `Command summary only`，确认筛选元数据只含 `kind`，记录中没有目录、耗时和输出字段。
+- [ ] 在不同的两个块中搜索同一关键词，让第一个块命中两行，第二个命中一行。
+      按 `Alt+E`，审阅窗口显示三行、两个块。准备默认 JSON 预览后核对两条记录的顺序、未命中的上下文及目录脱敏。取消后搜索条件仍在，未创建文件。
+- [ ] 清空查询，按目录筛到一个项目后选择 `Export results`。选择 Markdown 和 `Command summary only`，核对保存后内容与预览一致，未带入其他项目、目录字段或输出。
 - [ ] 同一秒内连续导出两次,第二个文件带 `-1` 后缀,互不覆盖。
 - [ ] 多选块后右键选择 `Copy Blocks as Markdown`,剪贴板为按终端顺序拼接的 Markdown,含 `**Exit Code:**` 元数据;单块时菜单项为 `Copy Block as Markdown`。
 

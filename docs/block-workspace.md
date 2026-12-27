@@ -33,6 +33,12 @@ rules apply in both modes. Clearing the query returns to browsing. Reset clears
 the query and search controls and then browses the retained history again.
 Running output is not promoted into completed-record browse results.
 
+To review the matching blocks, choose **Export results** (`Alt+E` when
+unassigned). Anvil freezes the distinct block IDs from the displayed rows
+without changing the selection or bookmarks. See
+[Export search results](session-export.md#export-search-results) for the
+difference between full blocks and matching lines.
+
 Each pane retains one prepared search expression. Continuation slices and
 refreshes with the same query and matching options reuse its compiled regex;
 invalid regex results are reused too until the query or options change. The

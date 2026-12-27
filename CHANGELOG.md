@@ -5,6 +5,11 @@ versioning for tagged releases while it remains experimental.
 
 ## Unreleased
 
+- Choose **Export results** (`Alt+E`) in cross-block search to review
+  the distinct blocks behind up to 500 displayed rows. Choose JSON or
+  Markdown and review the full context or just command summaries.
+- Resuming a search now skips earlier records without looking up their
+  output snapshots or copying the bookmark set on each scan.
 - Filter each retained run by working directory with **Folder** (`Alt+P`)
   in cross-block search. In session export, choose **Working directory**
   and optionally add exit codes and a duration range. The folder query
