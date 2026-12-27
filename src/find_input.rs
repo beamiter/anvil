@@ -20,22 +20,25 @@ impl FindInput {
             // the delegate's own IM context so the first key after reopening
             // cannot insert a candidate from the previous search.
             let active = self.clone();
-            text.connect_unmap(move |text| {
-                if active.0.upgrade().is_none() {
-                    return;
-                }
-                active.0.set(None);
-                let controllers = text.observe_controllers();
-                for index in 0..controllers.n_items() {
-                    if let Some(im) = controllers
-                        .item(index)
-                        .and_downcast::<gtk::EventControllerKey>()
-                        .and_then(|keys| keys.im_context())
-                    {
-                        im.reset();
-                    }
-                }
-            });
+            text.connect_unmap(move |_| active.cancel_preedit());
+        }
+    }
+
+    /// Also used when a new document reuses an already mapped editor.
+    pub(crate) fn cancel_preedit(&self) {
+        let Some(text) = self.0.upgrade() else {
+            return;
+        };
+        self.0.set(None);
+        let controllers = text.observe_controllers();
+        for index in 0..controllers.n_items() {
+            if let Some(im) = controllers
+                .item(index)
+                .and_downcast::<gtk::EventControllerKey>()
+                .and_then(|keys| keys.im_context())
+            {
+                im.reset();
+            }
         }
     }
 

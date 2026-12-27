@@ -18,13 +18,21 @@ Click **Prepare local target** to freeze the complete path, then separately
 confirm **Read local file**. No terminal-reported cwd,
 remote URI, home expansion, or process cwd is used; parent components are rejected.
 The directory is locked after preparation. Close and reopen the preview to select
-a different directory.
+a different directory. **Ctrl+R** can retry or reload an approved file. The first
+read of a terminal reference always requires **Read local file**.
 
 Click a line in the source or enter its one-based number and press **Go** to
 highlight it. **Find** marks each literal occurrence, including multiple matches
 on one line. **Prev** and **Next** wrap through the matches and reveal the active
 occurrence horizontally. **Match case** is on by default. The preview indexes
 the first 4,096 matches and adds a plus sign to the count when more exist.
+
+With focus in the preview, use **Ctrl+F** to search and **Ctrl+G** to enter a
+line number. While Find is open, **F3** advances and **Shift+F3** goes back.
+In the search field, **Enter** and **Shift+Enter** do the same. **Esc** closes
+Find first, then the preview. During text composition, the input method handles
+confirmation and cancellation first. Switching fields or reloading clears
+unfinished input.
 
 Use **Copy path** for the displayed path or **Copy text** for the full source.
 Two actions follow the highlighted line, including when you step through matches.

@@ -2208,6 +2208,7 @@ impl SimpleComponent for AppModel {
                 // Embedded Vim owns Quick Open before the shell's global
                 // command-palette binding can consume this capture event.
                 if crate::quick_select_dialog::owns_keyboard(&window)
+                    || crate::local_preview::composing(&window)
                     || crate::vim9_ide::native_dialog_owns_keyboard(&window)
                     || crate::vim9_ide::embedded_owns_quick_open_key(&window, keyval, state)
                     || crate::vim9_ide::embedded_owns_font_key(&window, keyval, state)

@@ -1,5 +1,6 @@
 //! Confirmation-first, nonexecuting local source preview. Unknown live VTE
 //! ownership remains with the application; source text never opens an editor.
+use crate::find_input::FindInput;
 use crate::local_preview_content::{
     self as reader, read_confirmed as read_exact, Content as PreviewContent,
     LocatedContent as LoadedPreview,
@@ -10,6 +11,7 @@ use crate::preview_syntax::{
     tokenize_line_stateful, Language, LineLexState, MdBlock, MdInline, OutlineItem, TokenKind,
 };
 use crate::{local_preview_file, local_reference};
+use gtk4::gdk::{Key, ModifierType};
 use gtk4::prelude::*;
 use jterm_core::link::SourceLocation;
 use relm4::gtk as gtk4;
@@ -65,7 +67,31 @@ fn candidate(raw: &str, explicit_literal: bool) -> Option<PathBuf> {
 thread_local! {
     // Weak registrations never keep a closed pane or its PTY alive.
     static OWNERS: RefCell<Vec<std::rc::Weak<crate::block_view::TermView>>> = const { RefCell::new(Vec::new()) };
+    static PANELS: RefCell<Vec<std::rc::Weak<PreviewPanel>>> = const { RefCell::new(Vec::new()) };
 }
+
+/// Window shortcuts run before the preview's capture controller. Give only
+/// this window's focused input method first refusal while composing.
+pub(crate) fn composing(window: &impl IsA<gtk4::Window>) -> bool {
+    PANELS.with(|panels| {
+        panels
+            .borrow()
+            .iter()
+            .filter_map(std::rc::Weak::upgrade)
+            .any(|panel| {
+                panel.active.get()
+                    && panel.composing()
+                    && panel.root.root().as_ref() == Some(window.as_ref().upcast_ref())
+            })
+    })
+}
+
+fn track_input(entry: &gtk4::Entry) -> FindInput {
+    let input = FindInput::default();
+    input.bind(entry);
+    input
+}
+
 pub(crate) fn register_owner(view: &Rc<crate::block_view::TermView>) {
     OWNERS.with(|owners| {
         let mut owners = owners.borrow_mut();
@@ -303,6 +329,7 @@ struct PreviewPanel {
     meta: gtk4::Box,
     approval: gtk4::ScrolledWindow,
     disclosure: gtk4::Label,
+    directory_input: FindInput,
     directory: gtk4::Entry,
     prepare: gtk4::Button,
     confirm: gtk4::Button,
@@ -320,9 +347,11 @@ struct PreviewPanel {
     outline_scroll: gtk4::ScrolledWindow,
     outline_box: gtk4::Box,
     source_tools: gtk4::Box,
+    line_input: FindInput,
     line: gtk4::Entry,
     find: gtk4::ToggleButton,
     find_tools: gtk4::Box,
+    find_input: FindInput,
     find_query: gtk4::Entry,
     match_case: gtk4::CheckButton,
     whole_word: gtk4::CheckButton,
@@ -347,6 +376,7 @@ struct PreviewPanel {
     picture: gtk4::Picture,
     image_scroll: gtk4::ScrolledWindow,
     target: RefCell<Option<ReadTarget>>,
+    read_approved: Cell<bool>,
     active: Cell<bool>,
     loaded: Cell<bool>,
     loading: Cell<bool>,
@@ -509,6 +539,12 @@ fn scroll_body() -> gtk4::ScrolledWindow {
 }
 
 impl PreviewPanel {
+    fn composing(&self) -> bool {
+        self.find_input.composing()
+            || self.line_input.composing()
+            || self.directory_input.composing()
+    }
+
     fn owns_focus(&self) -> bool {
         self.root
             .root()
@@ -624,6 +660,9 @@ impl PreviewPanel {
             .build();
         let reload = gtk4::Button::with_label("Reload");
         reload.set_tooltip_text(Some("Reload file (Ctrl+R)"));
+        // A terminal reference still needs explicit confirmation, even if
+        // its absolute target is already known.
+        reload.set_sensitive(!from_terminal);
         let wrap_toggle = gtk4::ToggleButton::with_label("Wrap");
         wrap_toggle.set_tooltip_text(Some("Toggle soft line wrapping"));
         wrap_toggle.set_visible(false);
@@ -855,6 +894,7 @@ impl PreviewPanel {
             meta,
             approval,
             disclosure,
+            directory_input: track_input(&directory),
             directory,
             prepare,
             confirm,
@@ -872,9 +912,11 @@ impl PreviewPanel {
             outline_scroll,
             outline_box,
             source_tools,
+            line_input: track_input(&line),
             line,
             find,
             find_tools,
+            find_input: track_input(&find_query),
             find_query,
             match_case,
             whole_word,
@@ -899,6 +941,7 @@ impl PreviewPanel {
             picture,
             image_scroll,
             target: RefCell::new((!relative).then(|| target.clone())),
+            read_approved: Cell::new(!from_terminal),
             active: Cell::new(true),
             loaded: Cell::new(false),
             loading: Cell::new(false),
@@ -906,6 +949,21 @@ impl PreviewPanel {
             seek: Cell::new(None),
             pending_scroll: RefCell::new(None),
         });
+        PANELS.with(|panels| {
+            let mut panels = panels.borrow_mut();
+            panels.retain(|panel| panel.strong_count() > 0);
+            panels.push(Rc::downgrade(&panel));
+        });
+        // Focus can move between both entries without unmapping either.
+        for (entry, other) in [
+            (&panel.line, &panel.find_input),
+            (&panel.find_query, &panel.line_input),
+        ] {
+            let focus = gtk4::EventControllerFocus::new();
+            let other = other.clone();
+            focus.connect_enter(move |_| other.cancel_preedit());
+            entry.add_controller(focus);
+        }
         if panel.remote.is_some() {
             let weak = Rc::downgrade(&panel);
             gtk4::glib::timeout_add_local(Duration::from_millis(80), move || {
@@ -954,7 +1012,7 @@ impl PreviewPanel {
                 let Some(panel) = weak.upgrade() else {
                     return;
                 };
-                if panel.target.borrow().is_none() {
+                if panel.target.borrow().is_none() && !panel.directory_input.resume_preedit() {
                     if let Ok(path) = local_preview_file::selected_local_path(
                         &reference.path,
                         panel.directory.text().as_str(),
@@ -987,89 +1045,77 @@ impl PreviewPanel {
         let escape_pressed = Rc::new(Cell::new(false));
         let esc = escape_pressed.clone();
         let weak_press = weak.clone();
-        keys.connect_key_pressed(move |_, key, _, mods| {
-            let ctrl = mods.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
-            let shift = mods.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
-            if ctrl {
-                if let Some(panel) = weak_press.upgrade() {
-                    let has_source = panel.loaded.get() && !panel.cached_source.borrow().is_empty();
-                    if matches!(key, gtk4::gdk::Key::f | gtk4::gdk::Key::F) && has_source {
-                        if panel.markdown_toggle.is_active() {
-                            panel.markdown_toggle.set_active(false);
-                        }
+        keys.connect_key_pressed(move |_, key, _, state| {
+            use gtk4::glib::Propagation::{Proceed, Stop};
+            let Some(panel) = weak_press.upgrade().filter(|panel| panel.active.get()) else {
+                return Proceed;
+            };
+            if panel.composing() {
+                return Proceed;
+            }
+            let mods = state & gtk4::accelerator_get_default_mod_mask();
+            let shift_only = mods == ModifierType::SHIFT_MASK;
+            let plain_or_shift = mods.is_empty() || shift_only;
+            match key {
+                Key::f | Key::F | Key::g | Key::G
+                    if mods == ModifierType::CONTROL_MASK
+                        && panel.loaded.get()
+                        && !panel.cached_source.borrow().is_empty() =>
+                {
+                    panel.markdown_toggle.set_active(false);
+                    let entry = if matches!(key, Key::f | Key::F) {
                         panel.find.set_active(true);
-                        panel.find_query.grab_focus();
-                        panel.find_query.select_region(0, -1);
-                        return gtk4::glib::Propagation::Stop;
-                    }
-                    if matches!(key, gtk4::gdk::Key::g | gtk4::gdk::Key::G) && has_source {
-                        if panel.markdown_toggle.is_active() {
-                            panel.markdown_toggle.set_active(false);
-                        }
-                        panel.line.grab_focus();
-                        panel.line.select_region(0, -1);
-                        return gtk4::glib::Propagation::Stop;
-                    }
-                    if matches!(key, gtk4::gdk::Key::r | gtk4::gdk::Key::R)
-                        && panel.reload.is_sensitive()
-                    {
-                        panel.read();
-                        return gtk4::glib::Propagation::Stop;
+                        &panel.find_query
+                    } else {
+                        &panel.line
+                    };
+                    entry.grab_focus();
+                    entry.select_region(0, -1);
+                }
+                Key::r | Key::R
+                    if mods == ModifierType::CONTROL_MASK
+                        && panel.reload.is_mapped()
+                        && panel.reload.is_sensitive() =>
+                {
+                    panel.read()
+                }
+                Key::F3 if plain_or_shift && panel.find_tools.is_visible() => {
+                    panel.find_step(shift_only)
+                }
+                Key::Return | Key::KP_Enter | Key::ISO_Enter
+                    if shift_only
+                        && panel
+                            .find_query
+                            .delegate()
+                            .and_downcast::<gtk4::Text>()
+                            .is_some_and(|text| text.is_focus()) =>
+                {
+                    panel.find_step(true);
+                }
+                Key::Escape if mods.is_empty() => {
+                    if panel.find.is_active() {
+                        panel.find.set_active(false);
+                        panel.text.grab_focus();
+                    } else {
+                        esc.set(true);
                     }
                 }
-            }
-            if !ctrl {
-                if let Some(panel) = weak_press.upgrade() {
-                    if panel.zoom_bar.is_visible()
-                        && !panel.find_query.has_focus()
-                        && !panel.line.has_focus()
-                    {
-                        if matches!(
-                            key,
-                            gtk4::gdk::Key::plus | gtk4::gdk::Key::equal | gtk4::gdk::Key::KP_Add
-                        ) {
-                            let current = ImageZoom::OPTIONS
-                                .get(panel.zoom.selected() as usize)
-                                .copied()
-                                .unwrap_or_default();
-                            panel.zoom.set_selected(current.zoom_in().index() as u32);
-                            return gtk4::glib::Propagation::Stop;
-                        }
-                        if matches!(key, gtk4::gdk::Key::minus | gtk4::gdk::Key::KP_Subtract) {
-                            let current = ImageZoom::OPTIONS
-                                .get(panel.zoom.selected() as usize)
-                                .copied()
-                                .unwrap_or_default();
-                            panel.zoom.set_selected(current.zoom_out().index() as u32);
-                            return gtk4::glib::Propagation::Stop;
-                        }
-                        if matches!(key, gtk4::gdk::Key::_0 | gtk4::gdk::Key::KP_0) {
-                            panel.zoom.set_selected(ImageZoom::Fit.index() as u32);
-                            return gtk4::glib::Propagation::Stop;
-                        }
-                    }
+                _ if plain_or_shift && panel.zoom_bar.is_visible() => {
+                    let current = ImageZoom::OPTIONS
+                        .get(panel.zoom.selected() as usize)
+                        .copied()
+                        .unwrap_or_default();
+                    let zoom = match key {
+                        Key::plus | Key::equal | Key::KP_Add => current.zoom_in(),
+                        Key::minus | Key::KP_Subtract => current.zoom_out(),
+                        Key::_0 | Key::KP_0 => ImageZoom::Fit,
+                        _ => return Proceed,
+                    };
+                    panel.zoom.set_selected(zoom.index() as u32);
                 }
+                _ => return Proceed,
             }
-            if key == gtk4::gdk::Key::F3 {
-                if let Some(panel) = weak_press.upgrade() {
-                    if panel.find_tools.is_visible() {
-                        panel.find_step(shift);
-                        return gtk4::glib::Propagation::Stop;
-                    }
-                }
-            }
-            if key != gtk4::gdk::Key::Escape {
-                return gtk4::glib::Propagation::Proceed;
-            }
-            if let Some(panel) = weak_press.upgrade() {
-                if panel.find.is_active() {
-                    panel.find.set_active(false);
-                    panel.text.grab_focus();
-                    return gtk4::glib::Propagation::Stop;
-                }
-            }
-            esc.set(true);
-            gtk4::glib::Propagation::Stop
+            Stop
         });
         keys.connect_key_released(move |_, key, _, _| {
             if key != gtk4::gdk::Key::Escape || !escape_pressed.replace(false) {
@@ -1086,21 +1132,6 @@ impl PreviewPanel {
             });
         });
         panel.root.add_controller(keys);
-        // Support Shift+Enter in find_query to step backwards.
-        let find_keys = gtk4::EventControllerKey::new();
-        let weak_find = Rc::downgrade(&panel);
-        find_keys.connect_key_pressed(move |_, key, _, mods| {
-            if matches!(key, gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter)
-                && mods.contains(gtk4::gdk::ModifierType::SHIFT_MASK)
-            {
-                if let Some(panel) = weak_find.upgrade() {
-                    panel.find_step(true);
-                    return gtk4::glib::Propagation::Stop;
-                }
-            }
-            gtk4::glib::Propagation::Proceed
-        });
-        panel.find_query.add_controller(find_keys);
         // Click a source line to highlight it for the line and location actions.
         let text_click = gtk4::GestureClick::new();
         let weak_click = Rc::downgrade(&panel);
@@ -1287,8 +1318,14 @@ impl PreviewPanel {
             let weak = Rc::downgrade(&panel);
             let close = close.clone();
             button.connect_clicked(move |button| {
+                if !button.is_mapped() || !button.is_sensitive() {
+                    return;
+                }
                 if let Some(panel) = weak.upgrade() {
                     let had_focus = button.has_focus();
+                    if button == &panel.confirm {
+                        panel.read_approved.set(true);
+                    }
                     panel.read();
                     if had_focus && (!button.is_mapped() || !button.is_sensitive()) {
                         close.grab_focus();
@@ -1752,7 +1789,7 @@ impl PreviewPanel {
     }
 
     fn find_step(&self, previous: bool) {
-        if !self.active.get() || !self.find_tools.is_visible() {
+        if !self.active.get() || !self.find_tools.is_visible() || self.find_input.resume_preedit() {
             return;
         }
         let hit = self
@@ -1802,7 +1839,9 @@ impl PreviewPanel {
     }
 
     fn read(self: &Rc<Self>) {
-        if !self.active.get() || self.loading.get() {
+        // A known or prepared terminal path alone never authorizes a read.
+        // Only the confirmation button grants retries on this frozen target.
+        if !self.active.get() || !self.read_approved.get() || self.loading.get() {
             return;
         }
         if self
@@ -1824,6 +1863,10 @@ impl PreviewPanel {
             return;
         }
         self.loading.set(true);
+        // Reload leaves the same GtkText delegates mapped. A pending commit
+        // from the previous snapshot must not change the next query or line.
+        self.find_input.cancel_preedit();
+        self.line_input.cancel_preedit();
         self.approval.set_visible(false);
         self.tools.set_visible(true);
         self.reload.set_sensitive(false);
@@ -2100,7 +2143,8 @@ impl PreviewPanel {
     }
 
     fn jump_from_entry(&self) {
-        if !self.source_tools.is_visible() {
+        if !self.active.get() || !self.source_tools.is_visible() || self.line_input.resume_preedit()
+        {
             return;
         }
         self.matches.borrow_mut().clear_active();
@@ -2575,7 +2619,26 @@ mod tests {
         let reference = fixture.join("source.rs:1400:3");
         state.present_source(&stack, ReadTarget::terminal(reference.clone(), None), None);
         let panel = state.current.borrow().as_ref().unwrap().clone();
+        let controllers = panel.root.observe_controllers();
+        let keys = (0..controllers.n_items())
+            .find_map(|i| {
+                controllers
+                    .item(i)
+                    .and_downcast::<gtk4::EventControllerKey>()
+            })
+            .unwrap();
+        let press = |key: Key, mods: ModifierType| {
+            keys.emit_by_name::<bool>("key-pressed", &[&key, &0u32, &mods])
+        };
+        let ctrl = ModifierType::CONTROL_MASK;
+        let shift = ModifierType::SHIFT_MASK;
+        let plain = ModifierType::empty();
         assert!(panel.approval.is_visible() && !panel.loading.get());
+        assert!(panel.target.borrow().as_ref().unwrap().path.is_absolute());
+        assert!(!press(Key::r, ctrl));
+        panel.reload.emit_clicked();
+        panel.read();
+        assert!(!panel.loading.get() && !panel.loaded.get() && panel.approval.is_visible());
         check_copy(&panel.copy_location, None);
         panel.confirm.emit_clicked();
         let target_visible = || {
@@ -2614,12 +2677,106 @@ mod tests {
         let resolved = format!("{}:1400", path.display());
         check_copy(&panel.copy_location, Some(&resolved));
 
-        panel.find.set_active(true);
+        // Exercise the delegate's actual IM context: a synthetic preedit
+        // signal alone cannot detect a commit surviving reload or unmap.
+        let surface = window.surface().unwrap();
+        let display = surface.display();
+        let keyboard = display.default_seat().unwrap().keyboard().unwrap();
+        let input = |im: &gtk4::IMContext, key, mods| {
+            let code = display.map_keyval(key).unwrap()[0];
+            for down in [true, false] {
+                im.filter_key(
+                    down,
+                    &surface,
+                    &keyboard,
+                    0,
+                    code.keycode(),
+                    mods,
+                    code.group(),
+                );
+            }
+        };
+        let compose = |entry: &gtk4::Entry| {
+            assert!(entry.grab_focus());
+            entry.set_position(-1);
+            let text = entry.delegate().and_downcast::<gtk4::Text>().unwrap();
+            let controllers = text.observe_controllers();
+            let im = (0..controllers.n_items())
+                .find_map(|i| {
+                    controllers
+                        .item(i)
+                        .and_downcast::<gtk4::EventControllerKey>()?
+                        .im_context()
+                })
+                .unwrap();
+            if let Some(multi) = im.downcast_ref::<gtk4::IMMulticontext>() {
+                multi.set_context_id(Some("gtk-im-context-simple"));
+            }
+            for key in [Key::u, Key::_3, Key::_1] {
+                input(&im, key, ctrl | shift);
+            }
+            assert!(composing(&window) && !im.preedit_string().0.is_empty());
+            im
+        };
+
+        for key in [Key::F, Key::G, Key::R] {
+            assert!(!press(key, ctrl | shift));
+        }
+        assert!(!panel.loading.get() && !panel.find.is_active());
+        assert!(press(Key::f, ctrl));
         panel.find_query.set_text("row 160");
         assert_eq!(panel.find_count.text(), "2 matches");
+        for mods in [ctrl, ModifierType::ALT_MASK, ctrl | shift] {
+            assert!(!press(Key::F3, mods));
+        }
+        let query_im = compose(&panel.find_query);
+        let other = gtk4::Window::new();
+        assert!(!composing(&other));
+        other.destroy();
+        for (key, mods) in [
+            (Key::F3, plain),
+            (Key::F3, shift),
+            (Key::g, ctrl),
+            (Key::r, ctrl),
+            (Key::Return, plain),
+            (Key::KP_Enter, shift),
+            (Key::Escape, plain),
+        ] {
+            assert!(!press(key, mods));
+        }
+        panel.find_query.emit_activate();
+        panel.find_next.emit_clicked();
+        assert_eq!(panel.selected_line(), Some(1400));
+        assert!(!panel.loading.get() && panel.find.is_active());
+        input(&query_im, Key::Escape, plain);
+        assert!(!composing(&window));
+        assert_eq!(panel.find_query.text(), "row 160");
+
+        assert!(press(Key::g, ctrl));
+        assert!(panel
+            .line
+            .delegate()
+            .and_downcast::<gtk4::Text>()
+            .unwrap()
+            .is_focus());
+        panel.line.set_text("2");
+        let line_im = compose(&panel.line);
+        panel.line.emit_activate();
+        assert!(!press(Key::Escape, plain));
+        input(&line_im, Key::Return, plain);
+        assert!(!composing(&window));
+        assert_eq!(panel.line.text(), "21");
+        assert_eq!(panel.selected_line(), Some(1400));
+        let line_im = compose(&panel.line);
+        panel.find_query.grab_focus();
+        assert!(line_im.preedit_string().0.is_empty());
+        let query_im = compose(&panel.find_query);
+        panel.find.set_active(false);
+        assert!(query_im.preedit_string().0.is_empty());
+        assert!(press(Key::f, ctrl));
         panel.match_case.set_active(false);
         assert_eq!(panel.find_count.text(), "3 matches");
-        panel.find_next.emit_clicked();
+        assert!(press(Key::F3, plain));
         assert_eq!(panel.selected_line(), Some(1600));
         panel.find_next.emit_clicked();
         assert_eq!(panel.selected_line(), Some(1600));
@@ -2641,9 +2798,14 @@ mod tests {
             &panel.copy_location,
             Some(&format!("{}:160", path.display())),
         );
-        panel.find_previous.emit_clicked();
+        assert!(press(Key::F3, shift));
         assert_eq!(panel.find_count.text(), "Match 3 of 3");
-        panel.find.set_active(false);
+        assert!(press(Key::KP_Enter, shift));
+        assert_eq!(panel.find_count.text(), "Match 2 of 3");
+        panel.find_previous.emit_clicked();
+        assert_eq!(panel.selected_line(), Some(160));
+        assert!(press(Key::Escape, plain));
+        assert!(!panel.find.is_active() && panel.text.is_focus());
         panel.line.set_text("0");
         panel.line.emit_activate();
         assert_eq!(panel.selected_line(), None);
@@ -2653,7 +2815,9 @@ mod tests {
 
         std::fs::write(&reference, "literal colon filename").unwrap();
         std::fs::remove_file(&path).unwrap();
+        let line_im = compose(&panel.line);
         panel.reload.emit_clicked();
+        assert!(line_im.preedit_string().0.is_empty());
         assert!(panel.loaded.get() && panel.body.is_visible());
         assert_eq!(panel.text.buffer().line_count(), 1601);
         wait("failed reload", &|| !panel.loading.get());
@@ -2664,7 +2828,7 @@ mod tests {
         assert_eq!(panel.text.buffer().line_count(), 1601);
         check_copy(&panel.copy_location, Some(&resolved));
         std::fs::write(&path, format!("{source}updated\n")).unwrap();
-        panel.reload.emit_clicked();
+        assert!(press(Key::r, ctrl));
         wait("source reload", &|| {
             !panel.loading.get() && target_visible()
         });
@@ -2680,7 +2844,9 @@ mod tests {
         panel.line.emit_activate();
         check_copy(&panel.copy_location, Some(&format!("{}:1", path.display())));
 
+        let line_im = compose(&panel.line);
         state.present_source(&stack, ReadTarget::exact(reference.clone()), None);
+        assert!(line_im.preedit_string().0.is_empty() && !composing(&window));
         let exact = state.current.borrow().as_ref().unwrap().clone();
         wait("exact filename read", &|| exact.loaded.get());
         assert_eq!(exact.text.buffer().line_count(), 1);
@@ -2704,6 +2870,18 @@ mod tests {
         check_copy(&markdown.copy_location, None);
         markdown.markdown_toggle.set_active(true);
         assert!(!markdown.copy_location.is_visible() && !markdown.copy_line.is_visible());
+
+        let prompt =
+            state.present_source(&stack, ReadTarget::terminal("source.rs".into(), None), None);
+        prompt.directory.set_text(fixture.to_str().unwrap());
+        let directory_im = compose(&prompt.directory);
+        prompt.prepare.emit_clicked();
+        assert!(prompt.target.borrow().is_none() && !prompt.confirm.is_sensitive());
+        input(&directory_im, Key::Escape, plain);
+        prompt.prepare.emit_clicked();
+        assert!(prompt.confirm.is_sensitive());
+        prompt.read();
+        assert!(!prompt.loading.get() && prompt.approval.is_visible());
 
         let image_path = fixture.join("sample.png");
         image::RgbaImage::from_pixel(640, 480, image::Rgba([24, 80, 130, 255]))
