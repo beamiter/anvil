@@ -27,8 +27,16 @@ fn button<'a>(widgets: &'a [gtk::Widget], label: &str) -> &'a gtk::Button {
     widgets
         .iter()
         .find_map(|w| {
-            w.downcast_ref::<gtk::Button>()
-                .filter(|button| button.label().as_deref() == Some(label))
+            // On reopen the compact breakpoint may already have removed
+            // the "Copy " prefix when the dialog first becomes mapped.
+            w.downcast_ref::<gtk::Button>().filter(|button| {
+                button.label().is_some_and(|text| {
+                    text == label
+                        || label
+                            .strip_prefix("Copy ")
+                            .is_some_and(|short| text.eq_ignore_ascii_case(short))
+                })
+            })
         })
         .unwrap()
 }
@@ -83,7 +91,7 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
             initial: snapshot(),
             reload: Box::new(move || {
                 calls.set(calls.get() + 1);
-                Some(snapshot())
+                (calls.get() == 1).then(snapshot)
             }),
         },
     );
@@ -110,8 +118,10 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
         .unwrap();
     let copy = button(&widgets, "Copy");
     let paths = button(&widgets, "Copy paths");
+    let dirs = button(&widgets, "Copy dirs");
     let hosts = button(&widgets, "Copy hosts");
     let path_mods = ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK;
+    let dir_mods = ModifierType::ALT_MASK;
     let host_mods = ModifierType::CONTROL_MASK | ModifierType::ALT_MASK;
     let press = |key: Key, mods: ModifierType| {
         let controllers = window.visible_dialog().unwrap().observe_controllers();
@@ -152,8 +162,10 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     // These two filters keep exactly the same number of rows.
     query.set_text("source:grid");
     assert!(!paths.is_sensitive());
+    assert!(!dirs.is_sensitive());
     assert!(hosts.is_sensitive());
     press(Key::Return, path_mods);
+    press(Key::KP_Enter, dir_mods);
     assert!(owns_keyboard(&window));
     let last = list.row_at_index(39).unwrap();
     wait_for("grid filter has been allocated", || {
@@ -165,6 +177,7 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     });
     query.set_text("source:history");
     assert!(paths.is_sensitive());
+    assert!(dirs.is_sensitive());
     assert!(!hosts.is_sensitive());
     press(Key::Return, host_mods);
     assert!(owns_keyboard(&window));
@@ -175,6 +188,10 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
         window.width() <= 340 && dialog.current_breakpoint().is_some() && copy.width() > 0
     });
     assert_visible(48);
+    assert_eq!(paths.label().as_deref(), Some("Paths"));
+    assert_eq!(dirs.label().as_deref(), Some("Dirs"));
+    assert_eq!(hosts.label().as_deref(), Some("Hosts"));
+    let all = button(&widgets, "All");
     let minimum = dialog
         .child()
         .unwrap()
@@ -188,9 +205,10 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
         query.upcast_ref::<gtk::Widget>(),
         copy.upcast_ref(),
         paths.upcast_ref(),
+        dirs.upcast_ref(),
         hosts.upcast_ref(),
         button(&widgets, "JSON").upcast_ref(),
-        button(&widgets, "Copy all").upcast_ref(),
+        all.upcast_ref(),
     ] {
         let b = widget.compute_bounds(&window).unwrap();
         assert!(b.x() >= 0.0 && b.x() + b.width() <= window.width() as f32 + 0.5);
@@ -224,18 +242,13 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     assert!(widgets.iter().any(|w| w
         .downcast_ref::<gtk::Label>()
         .is_some_and(|label| label.is_visible() && label.text() == "Filter too long")));
-    for action in [
-        copy,
-        paths,
-        hosts,
-        button(&widgets, "Copy all"),
-        button(&widgets, "JSON"),
-    ] {
+    for action in [copy, paths, dirs, hosts, all, button(&widgets, "JSON")] {
         assert!(!action.is_sensitive());
         action.emit_clicked();
     }
     query.emit_activate();
     press(Key::Return, host_mods);
+    press(Key::Return, dir_mods);
     press(Key::Return, ModifierType::CONTROL_MASK);
     assert!(owns_keyboard(&window));
     let clipboard = gtk::glib::MainContext::default()
@@ -251,7 +264,9 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     query.set_text("-dir:");
     assert!(!copy.is_sensitive());
     assert!(!paths.is_sensitive());
+    assert!(!dirs.is_sensitive());
     press(Key::KP_Enter, path_mods);
+    press(Key::Return, dir_mods);
     press(Key::Return, ModifierType::SHIFT_MASK);
     assert!(owns_keyboard(&window));
     query.set_text("端口：3000-3001 -port:3001");
@@ -263,7 +278,7 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
         .downcast_ref::<gtk::Label>()
         .is_some_and(|label| label.is_visible() && label.text() == "Invalid scheme")));
     assert!(!copy.is_sensitive() && !hosts.is_sensitive() && !paths.is_sensitive());
-    assert!(!button(&widgets, "Copy all").is_sensitive());
+    assert!(!all.is_sensitive());
     assert!(!button(&widgets, "JSON").is_sensitive());
     press(Key::Return, host_mods);
     assert!(owns_keyboard(&window));
@@ -284,7 +299,7 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     query.set_text("-host:node-38.example.test:3038");
     assert!(!copy.is_sensitive());
     assert!(!button(&widgets, "JSON").is_sensitive());
-    assert!(!button(&widgets, "Copy all").is_sensitive());
+    assert!(!all.is_sensitive());
     assert!(!paths.is_sensitive());
     assert!(!hosts.is_sensitive());
     press(Key::Return, host_mods);
@@ -296,7 +311,7 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     query.set_text("-port:443,65536");
     assert!(!copy.is_sensitive());
     assert!(!button(&widgets, "JSON").is_sensitive());
-    assert!(!button(&widgets, "Copy all").is_sensitive());
+    assert!(!all.is_sensitive());
     assert!(!paths.is_sensitive());
     query.set_text("目录：中文* -dir:row 列号：9876");
     assert!(copy.is_sensitive());
@@ -311,6 +326,7 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
         (Key::_1, ModifierType::ALT_MASK),
         (Key::Return, ModifierType::CONTROL_MASK),
         (Key::Return, path_mods),
+        (Key::Return, dir_mods),
     ] {
         assert!(copy.grab_focus());
         press(key, mods);
@@ -320,6 +336,9 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     copy.emit_clicked();
     assert!(paths.grab_focus());
     paths.emit_clicked();
+    assert!(text.is_focus());
+    assert!(dirs.grab_focus());
+    dirs.emit_clicked();
     assert!(text.is_focus());
     assert_eq!(reloads.get(), 0);
     assert!(owns_keyboard(&window));
@@ -334,6 +353,19 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     press(Key::Page_Down, ModifierType::empty());
     assert_eq!(reloads.get(), 1);
     assert_visible(48);
+    // An unavailable refresh must immediately retire every old copy target.
+    assert!(dirs.is_sensitive());
+    press(Key::F5, ModifierType::empty());
+    assert_eq!(reloads.get(), 2);
+    assert!(!copy.is_sensitive() && !paths.is_sensitive() && !dirs.is_sensitive());
+    press(Key::Return, dir_mods);
+    dirs.emit_clicked();
+    assert!(owns_keyboard(&window));
+    let clipboard = gtk::glib::MainContext::default()
+        .block_on(owner.clipboard().read_text_future())
+        .unwrap()
+        .unwrap();
+    assert_eq!(clipboard, "untouched");
     press(Key::Escape, ModifierType::empty());
     wait_for("return focus to the opener", || {
         !owns_keyboard(&window)
@@ -377,12 +409,13 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
             .unwrap();
         assert_eq!(copied, expected);
         assert!(owner.text().is_empty());
-        assert_eq!(reloads.get(), 1);
+        assert_eq!(reloads.get(), 2);
     };
     // Main Enter intentionally arrives as soon as the dialog maps, before
     // its sheet opens on libadwaita 1.5. Also exercise a fully mapped sheet.
     for (label, mods, filter, expected) in [
         ("Copy paths", path_mods, "", "src/a.rs\n./b.rs"),
+        ("Copy dirs", dir_mods, "ext:rs", "src\n."),
         (
             "Copy hosts",
             host_mods,
@@ -408,7 +441,7 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
             }
             if let Some(key) = key {
                 press(key, mods);
-            } else if label == "Copy hosts" {
+            } else if matches!(label, "Copy hosts" | "Copy dirs") {
                 // Keyboard activation belongs to the filter at keypress,
                 // even if a new query arrives before a button animation ends.
                 assert!(action.grab_focus());
@@ -439,6 +472,7 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     let (picker, controls) = reopen();
     press(Key::Escape, ModifierType::empty());
     button(&controls, "Copy paths").emit_clicked();
+    button(&controls, "Copy dirs").emit_clicked();
     button(&controls, "Copy hosts").emit_clicked();
     let entry = controls
         .iter()
@@ -450,6 +484,7 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     let (picker, controls) = reopen();
     owner.set_visible(false);
     button(&controls, "Copy paths").emit_clicked();
+    button(&controls, "Copy dirs").emit_clicked();
     button(&controls, "Copy hosts").emit_clicked();
     assert_closed(&picker, "hidden owner closes picker", "untouched");
     window.close();

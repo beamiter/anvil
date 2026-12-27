@@ -347,6 +347,7 @@ struct Results {
     all: gtk::Button,
     json: gtk::Button,
     paths: gtk::Button,
+    dirs: gtk::Button,
     hosts: gtk::Button,
 }
 
@@ -365,6 +366,7 @@ impl Results {
         self.all.set_sensitive(false);
         self.json.set_sensitive(false);
         self.paths.set_sensitive(false);
+        self.dirs.set_sensitive(false);
         self.hosts.set_sensitive(false);
         self.status.set_text("");
         let Some(source) = source else {
@@ -518,6 +520,7 @@ impl Results {
         self.all.set_sensitive(snapshot.len() != 0);
         self.json.set_sensitive(snapshot.len() != 0);
         self.paths.set_sensitive(snapshot.has_paths());
+        self.dirs.set_sensitive(snapshot.has_dirs());
         self.hosts.set_sensitive(snapshot.has_hosts());
         self.scroll.vadjustment().set_value(0.0);
         self.reveal_after_layout();
@@ -532,7 +535,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
         .title("Quick Select")
         .width_request(250)
         .height_request(300)
-        .content_width(640)
+        .content_width(720)
         .content_height(480)
         .build();
     dialog.add_css_class("workspace-dialog");
@@ -601,15 +604,20 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     paths.set_tooltip_text(Some(
         "Copy unique file paths without line or column numbers, one per line (Ctrl+Shift+Enter)",
     ));
+    let dirs = crate::immediate_button::with_label("Copy dirs");
+    dirs.set_tooltip_text(Some(
+        "Copy unique parent directories shown in file paths, one per line (Alt+Enter)",
+    ));
     let hosts = crate::immediate_button::with_label("Copy hosts");
     hosts.set_tooltip_text(Some(
         "Copy unique lowercase hostnames and IPs, one per line, without credentials or ports (Ctrl+Alt+Enter)",
     ));
-    // In a narrow picker the status and these two buttons share the first
-    // row, leaving the other three actions together on the second.
+    // In a narrow picker the status shares the first row with the three
+    // extraction buttons. Keep the original-value actions together below.
     let summary = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     summary.append(&status);
     summary.append(&paths);
+    summary.append(&dirs);
     summary.append(&hosts);
     let json = crate::immediate_button::with_label("Copy JSON");
     json.set_tooltip_text(Some("Copy filtered values as a JSON array (Shift+Enter)"));
@@ -626,7 +634,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     footer.append(&actions);
     let compact = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
         adw::BreakpointConditionLengthType::MaxWidth,
-        610.0,
+        690.0,
         adw::LengthUnit::Sp,
     ));
     compact.add_setter(
@@ -635,21 +643,29 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
         Some(&gtk::Orientation::Vertical.to_value()),
     );
     compact.add_setter(&footer, "spacing", Some(&3i32.to_value()));
-    // Keep both button rows within the sheet's 250px minimum, including
-    // the space needed for a wrapped status beside Copy paths and Copy hosts.
+    // Keep both rows and the wrapped status within the 250px minimum,
+    // including when GTK falls back to the wider DejaVu Sans.
     for margin in ["margin-start", "margin-end"] {
-        compact.add_setter(&body, margin, Some(&6i32.to_value()));
+        compact.add_setter(&body, margin, Some(&4i32.to_value()));
     }
-    compact.add_setter(&summary, "spacing", Some(&4i32.to_value()));
-    compact.add_setter(&json, "label", Some(&"JSON".to_value()));
-    compact.add_setter(&all, "label", Some(&"Copy all".to_value()));
+    compact.add_setter(&summary, "spacing", Some(&2i32.to_value()));
+    for (button, short, description) in [
+        (&paths, "Paths", "Copy file paths"),
+        (&dirs, "Dirs", "Copy parent directories"),
+        (&hosts, "Hosts", "Copy hostnames and IP addresses"),
+        (&json, "JSON", "Copy filtered matches as JSON"),
+        (&all, "All", "Copy all filtered matches"),
+    ] {
+        button.update_property(&[gtk::accessible::Property::Label(description)]);
+        compact.add_setter(button, "label", Some(&short.to_value()));
+    }
     dialog.add_breakpoint(compact);
     body.append(&query);
     body.append(&scroll);
     body.append(&footer);
     // Keep each shortcut and its description on the same line.
     let help = gtk::Label::builder()
-        .label("F5 Refresh   ↑ ↓ Navigate   Enter Copy   Alt+1–9 Copy   Ctrl+Enter All   Shift+Enter JSON   Ctrl+Shift+Enter Paths   Ctrl+Alt+Enter Hosts   Esc Cancel")
+        .label("F5 Refresh   ↑ ↓ Navigate   Enter Copy   Alt+1–9 Copy   Ctrl+Enter All   Shift+Enter JSON   Ctrl+Shift+Enter Paths   Alt+Enter Dirs   Ctrl+Alt+Enter Hosts   Esc Cancel")
         .wrap(true)
         .build();
     help.add_css_class("caption");
@@ -673,6 +689,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
         all: all.clone(),
         json: json.clone(),
         paths: paths.clone(),
+        dirs: dirs.clone(),
         hosts: hosts.clone(),
     });
     scroll.vadjustment().connect_changed({
@@ -774,6 +791,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     let copy_paths: fn(&QuickSelect) -> Option<String> = QuickSelect::copy_paths;
     let bulk = [
         (ctrl | shift, paths, copy_paths),
+        (ModifierType::ALT_MASK, dirs, QuickSelect::copy_dirs),
         (
             ctrl | ModifierType::ALT_MASK,
             hosts,
@@ -824,6 +842,11 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
             }
         } else if key == Key::Escape {
             close_picker(&dialog, &key_closing);
+        } else if matches!(key, Key::Return | Key::KP_Enter) {
+            let Some((_, button, _)) = bulk.iter().find(|(mask, _, _)| *mask == mods) else {
+                return false.into();
+            };
+            button.emit_clicked();
         } else if mods == ModifierType::ALT_MASK {
             let Some(number) = key
                 .to_unicode()
@@ -834,11 +857,6 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
             };
             let text = snapshot.borrow().copy_at(number as usize - 1);
             finish(text);
-        } else if matches!(key, Key::Return | Key::KP_Enter) {
-            let Some((_, button, _)) = bulk.iter().find(|(mask, _, _)| *mask == mods) else {
-                return false.into();
-            };
-            button.emit_clicked();
         } else {
             let delta = match key {
                 Key::Down => 1,

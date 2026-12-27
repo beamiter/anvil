@@ -70,14 +70,12 @@ impl Item {
         {
             return None;
         }
-        // A plain //host/share can be a UNC path. A port in the authority
-        // or a query string instead identifies a protocol-relative URL.
+        // A plain //host/share can be a UNC path. Keep URL authorities
+        // with userinfo or ports out of both file and directory copies.
         if let Some(rest) = self.value.strip_prefix("//") {
             let authority = rest.split_once('/').map_or(rest, |(host, _)| host);
-            let port = authority.rsplit_once(':').is_some_and(|(_, port)| {
-                !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
-            });
-            if !authority.is_empty() && (port || rest.contains('?')) {
+            if !authority.is_empty() && (authority.contains(['@', ':', '#']) || rest.contains('?'))
+            {
                 return None;
             }
         }
@@ -97,6 +95,31 @@ impl Item {
         };
         let leaf = path.rsplit(['/', '\\']).next()?;
         (!matches!(leaf, "" | "." | "..")).then_some(path)
+    }
+
+    fn local_dir(&self) -> Option<&str> {
+        let path = self.local_path()?;
+        // Work on the original spelling, including Windows paths on Unix.
+        // A backslash can also escape a space in a Unix filename.
+        let windows = windows_path(path);
+        let backslash = windows || !path.contains('/');
+        let separator = |c| c == '/' || (backslash && c == '\\');
+        let (parent, _) = path.rsplit_once(separator)?;
+        if path.starts_with("//") || path.starts_with(r"\\") {
+            // Never turn a share root into a bare server name.
+            let (host, tail) = parent.get(2..)?.split_once(separator)?;
+            if matches!(host, "" | "." | "..")
+                || matches!(tail.split(separator).next()?, "" | "." | "..")
+            {
+                return None;
+            }
+        }
+        // Preserve the slash in / and C:\. A drive without its slash
+        // would refer to the drive's current directory instead.
+        if parent.is_empty() || (windows && parent.len() == 2) {
+            return Some(&path[..=parent.len()]);
+        }
+        Some(parent)
     }
 
     pub fn hint(&self, position: usize) -> String {
@@ -988,6 +1011,10 @@ impl QuickSelect {
         self.results().any(|(_, item)| item.local_path().is_some())
     }
 
+    pub fn has_dirs(&self) -> bool {
+        self.results().any(|(_, item)| item.local_dir().is_some())
+    }
+
     pub fn has_hosts(&self) -> bool {
         self.results().any(|(_, item)| item.host().is_some())
     }
@@ -1002,6 +1029,11 @@ impl QuickSelect {
     /// No filesystem lookup, URI decoding or shell escaping is involved.
     pub fn copy_paths(&self) -> Option<String> {
         self.copy_distinct(Item::local_path)
+    }
+
+    /// A sibling filename without a separator has no explicit parent.
+    pub fn copy_dirs(&self) -> Option<String> {
+        self.copy_distinct(Item::local_dir)
     }
 
     fn copy_distinct(&self, extract: fn(&Item) -> Option<&str>) -> Option<String> {
@@ -1135,8 +1167,15 @@ fn interrupted_authority<'a>(value: &str, after: &'a str) -> Option<&'a str> {
     if matches!(first, ' ' | '\t') {
         return None;
     }
-    let (scheme, authority) = value.split_once("://")?;
-    if !network_scheme(scheme) || authority.contains(['/', '?', '#']) {
+    // A protocol-relative URL can otherwise leave a username and a
+    // password-shaped path as two separately copyable file candidates.
+    let authority = if let Some(authority) = value.strip_prefix("//") {
+        authority
+    } else {
+        let (scheme, authority) = value.split_once("://")?;
+        network_scheme(scheme).then_some(authority)?
+    };
+    if authority.contains(['/', '?', '#']) {
         return None;
     }
     // A separately quoted password can itself contain spaces. The next
@@ -1597,6 +1636,7 @@ mod tests {
             assert_eq!(picker.copy_at(0), None);
             assert_eq!(picker.copy_hosts(), None);
             assert_eq!(picker.copy_paths(), None);
+            assert_eq!(picker.copy_dirs(), None);
             assert_eq!(picker.copy_json(), None);
             assert_eq!(picker.copy_all(), None);
         }
@@ -2017,6 +2057,8 @@ mod tests {
             "“https://privateToken，pass@example.org/x”",
             "URL=https://privateToken：192.0.2.3，pass@example.org/x",
             "git+ssh://privateToken:22，pass@[::1]:443/repo",
+            "//privateToken，pass@example.org/work/file.rs",
+            "//privateToken:'pass'@example.org/work/file.rs",
         ] {
             let mut picker = QuickSelect::new();
             picker.scan(&format!("{input}，https://safe.test/ ./ok"));
@@ -2026,6 +2068,8 @@ mod tests {
                 "{input}"
             );
             assert_eq!(picker.copy_hosts().as_deref(), Some("safe.test"), "{input}");
+            assert_eq!(picker.copy_paths().as_deref(), Some("./ok"), "{input}");
+            assert_eq!(picker.copy_dirs().as_deref(), Some("."), "{input}");
             for query in [
                 "host:privatetoken",
                 "host:192.0.2.3",
@@ -2694,13 +2738,88 @@ mod tests {
     }
 
     #[test]
+    fn copy_dirs_keeps_explicit_parents_in_filtered_order() {
+        let mut picker = QuickSelect::new();
+        picker.scan(r#"“./İstanbul 项目/Main.RS:8:3” src/lib.rs#L7-L9 “./İstanbul 项目/test.rs”"#);
+        picker.scan(r#"SRC/lib.rs:8:3 ./src/app.rs:1 ./two\ words.rs:2 ../foo.txt"#);
+        picker.scan_archive("src/old.rs:8:3 tests/other.rs:8", std::iter::empty());
+        let paths = picker.copy_paths();
+        assert!(picker.has_dirs());
+        assert_eq!(
+            picker.copy_dirs().as_deref(),
+            Some("./İstanbul 项目\nsrc\nSRC\n./src\n.\n..\ntests")
+        );
+        assert_eq!(picker.copy_paths(), paths);
+        picker.filter("line:8 col:3");
+        assert_eq!(
+            picker.copy_dirs().as_deref(),
+            Some("./İstanbul 项目\nSRC\nsrc")
+        );
+        picker.filter("来源：历史 -目录：tests");
+        assert_eq!(picker.copy_dirs().as_deref(), Some("src"));
+        picker.filter("source:grid 目录：“İstanbul 项目” ext:rs");
+        assert_eq!(picker.copy_dirs().as_deref(), Some("./İstanbul 项目"));
+    }
+
+    #[test]
+    fn copy_dirs_preserves_unix_drive_and_share_roots() {
+        let mut picker = QuickSelect::new();
+        picker.scan(r"/etc.txt:5 /a.rs#L3 C:\Main.cs(4,1) c:/app.c:8:3");
+        picker.scan(r"C:\My Project\Main.cs(8,3): error");
+        picker.scan(r"\\Host\Share\a.rs:2 \\Host\Share\b.rs //host/share/sub/file.rs:3");
+        picker.scan(r"//host/share/app.txt:1 \\Host\Share //host/share");
+        let expected = [
+            "/",
+            r"C:\",
+            "c:/",
+            r"C:\My Project",
+            r"\\Host\Share",
+            "//host/share/sub",
+            "//host/share",
+        ];
+        assert_eq!(picker.copy_dirs(), Some(expected.join("\n")));
+        picker.filter("line:8");
+        assert_eq!(picker.copy_dirs().as_deref(), Some("c:/\nC:\\My Project"));
+    }
+
+    #[test]
+    fn copy_dirs_skips_unknown_parents_and_discards_stale_targets() {
+        let mut picker = QuickSelect::new();
+        picker.scan(r"README.md#L1 Program.cs(4,3): error //host/share \\host\share");
+        picker.scan("ssh://example.org/work/main.rs sandbox:/mnt/data/log.txt file:///tmp/a");
+        picker.scan("host:/tmp/a ./dir/ ./dir/. ./dir/.. ./bad\u{202e}/a.rs");
+        picker.scan_archive("hidden/a.rs:7", std::iter::once(0..3));
+        assert!(picker.has_paths());
+        assert!(!picker.has_dirs());
+        assert_eq!(picker.copy_dirs(), None);
+        picker.scan("src/visible.rs:10");
+        assert_eq!(picker.copy_dirs().as_deref(), Some("src"));
+        for query in [
+            "type:url",
+            "name:README.md",
+            "line:1",
+            "dir:",
+            "line:10 -type:invalid",
+        ] {
+            picker.filter(query);
+            assert!(!picker.has_dirs(), "{query}");
+            assert_eq!(picker.copy_dirs(), None, "{query}");
+        }
+        assert_eq!(QuickSelect::unavailable().copy_dirs(), None);
+    }
+
+    #[test]
     fn copy_paths_distinguishes_protocol_relative_links_from_unc_locations() {
         let mut picker = QuickSelect::new();
         picker.scan("[js](//cdn.example.org:443/assets/app.js?ver=1#L3)");
         picker.scan("//cdn.example.org:8443/app.js //cdn.example.org/app.js?v=2");
         assert_eq!(picker.len(), 3);
+        picker.scan(
+            "//user:secret@site/folder/file.rs //user@site/folder/x.cs //site:bad/share/app.js",
+        );
         assert!(!picker.has_paths());
         assert_eq!(picker.copy_paths(), None);
+        assert_eq!(picker.copy_dirs(), None);
         picker.scan(r"//host/share //server.test/share/main.rs:8:3 \\host\share\app.cs(8,3)");
         assert_eq!(
             picker.copy_paths().as_deref(),
