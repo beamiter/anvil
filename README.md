@@ -224,6 +224,12 @@ JSON，也可选择 Markdown 或 **Command summary only**。检查预览后再�
 按 `Alt+C` 或点 **Copy change** 只复制当前改动段，保留增删标记和换行提示。
 按 `Alt+A` 或点 **Copy all changes** 一次复制所有已显示的改动段，段间用空行分隔。
 它会省去命令和目录标题以及未变化的行，折叠不会影响结果。对比不完整时附带限制说明。
+
+对比两份日志时，按 `Alt+=` 或 `Alt++` 复制所有新增行，按 `Alt+-` 复制所有删除行。
+也可以点 **Copy all changes** 旁的箭头，选择 **Copy added lines** 或 **Copy removed lines**。
+窄窗口中按钮会简写成 **Copy edits** 或 **Copy all**。
+这两项只去掉每行开头的一个增删标记，按显示顺序拼接，保留空行和显示的转义字符。
+没有对应行时，该项不可用，剪贴板内容不变。
 输出本身仍可能包含敏感信息，分享前请检查。
 要一起复制命令、目录及上下文，可点 **Copy displayed comparison**，窄窗口中显示为
 **Copy report**。
@@ -920,8 +926,17 @@ The position counts only changes in the displayed report. Navigation keeps
 any text selection intact. Press `Alt+C` or choose **Copy change** to copy
 only the active edits, including missing-newline and limit notices. Command
 and folder headings stay out of the excerpt. Press `Alt+A` or choose **Copy
-all changes** (**Copy edits** in a very narrow window) to copy every displayed
-group in order, separated by blank lines. Folding does not affect the result.
+all changes** to copy every displayed group in order, separated by blank
+lines. Folding does not affect the result. In compact windows the button
+reads **Copy edits** or **Copy all**.
+
+To collect all new lines from a build log, use **Copy added lines**
+(`Alt+=` or `Alt++`) in the arrow menu beside **Copy all changes**.
+Use **Copy removed lines** (`Alt+-`) to collect the lines that disappeared.
+Both choices strip the leading diff marker and preserve blank lines and
+displayed escapes. A choice is disabled if no lines of that kind are visible.
+Partial comparisons include a limit notice.
+
 The output can still contain sensitive text. Choose **Copy displayed
 comparison** (**Copy report** in a narrow window) for the full displayed
 report and its context.

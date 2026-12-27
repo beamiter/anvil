@@ -124,11 +124,26 @@ report adds a summary of the full comparison above the excerpt. This action
 omits command and folder headings and unchanged lines. The output itself
 can still include sensitive text.
 
-**Copy all changes** (`Alt+A`, labeled **Copy edits** in very narrow windows)
+**Copy all changes** (`Alt+A`, also labeled **Copy edits** or **Copy all**)
 copies all displayed groups in report order with the same exclusions. A blank
 line separates groups. A changed empty line keeps its `+` or `-` marker. Limit
 notes appear once above the edits. Folding and navigation leave this copy
 unchanged. Both edit buttons are disabled when the report shows no edits.
+
+The arrow beside **Copy all changes** opens two options for all displayed
+changes, independent of the active group and any folding.
+
+| Option | Shortcut | Copied lines |
+| --- | --- | --- |
+| **Copy added lines** | `Alt+=` or `Alt++` | Lines prefixed with `+` |
+| **Copy removed lines** | `Alt+-` | Lines prefixed with `-` |
+
+The numeric keypad plus and minus keys also work with Alt. Each option
+strips exactly one prefix. A displayed `+++flag` becomes `++flag`.
+Lines stay in report order with no separators between groups. Blank lines
+and displayed escapes are preserved. A missing final newline stays missing,
+and its annotation is omitted. A limit notice precedes partial content.
+An unavailable option leaves the clipboard intact.
 
 For long output, use **Fold unchanged lines** or `Alt+F` to keep the first
 and last three lines of each long unchanged section. A marker shows the

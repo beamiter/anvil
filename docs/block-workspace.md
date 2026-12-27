@@ -97,6 +97,9 @@ The comparison uses retained text and shows any truncation warnings.
 Press `F3` or `Shift+F3` to step through changes. Use `Alt+Home` and
 `Alt+End` to jump to the first and last displayed changes.
 `Alt+C` copies the current change and `Alt+A` copies all displayed changes.
+Use the arrow beside **Copy all changes** to copy just the added lines
+(`Alt+=`) or just the removed lines (`Alt+-`). These actions omit the diff
+markers and preserve the displayed escape sequences.
 The copied text is unredacted. Check it for sensitive values before sharing.
 
 Press `Esc` to return to the same search without changing the terminal

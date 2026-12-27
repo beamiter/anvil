@@ -5,6 +5,10 @@ versioning for tagged releases while it remains experimental.
 
 ## Unreleased
 
+- Copy just the added or removed lines across an output comparison with
+  `Alt+=` or `Alt+-`, or use the arrow beside **Copy all changes**. The
+  copied lines keep their original order and omit the diff markers.
+
 - Jump to the first or last displayed change with `Alt+Home` or `Alt+End`
   in output comparisons. The active change highlights removals in red and
   additions in green. Copying all changes skips unchanged text directly.
