@@ -46,7 +46,7 @@ for i, (folder, value) in enumerate((
     print(f'\x1b]133;C;id=run-{i};cmdline_url={cmd};cwd_url=%2Fwork%2F{folder}%20Project\x07context')
     print('result-' + value)
     print('middle')
-    print('extra-' + value)
+    print(r'++ extra\path-' + value)
     print('separator')
     print('tail-' + value)
     print('end')
@@ -125,6 +125,24 @@ input()
                 assert query_cursor() == cursor, (cursor, query_cursor())
                 check_primary(primary)
 
+        def check_copies(previous, current):
+            # The middle addition starts with "+++" in the report. Keep
+            # both literal plus signs and the displayed backslash escape.
+            def lines(value):
+                return (f'result-{value}', rf'++ extra\\path-{value}', f'tail-{value}')
+
+            old, new = lines(previous), lines(current)
+            edits = '\n'.join(f'-{a}\n+{b}\n' for a, b in zip(old, new))
+            added = '\n'.join(new) + '\n'
+            removed = '\n'.join(old) + '\n'
+            # Use keysyms so the layout determines which keys need Shift.
+            # Alternate payloads to catch shortcuts that leave a stale copy.
+            for shortcut, expected in (
+                    ('alt+a', edits), ('alt+plus', added), ('alt+minus', removed),
+                    ('alt+equal', added), ('alt+KP_Subtract', removed), ('alt+KP_Add', added)):
+                key(shortcut)
+                wait_for(f'exact clipboard after {shortcut}', lambda: clipboard() == expected.encode())
+
         def compare(previous, current, resize_primary=None):
             nonlocal entry
             cursor = query_cursor()
@@ -134,10 +152,14 @@ input()
                 for width, height in sizes:
                     resize(window, copy_change, width, height)
                     check_primary(resize_primary)
+                    if width == 400:
+                        check_copies(previous, current)
                 key('alt+End', 'alt+c')
                 tail = f'-tail-{previous}\n+tail-{current}\n'.encode()
                 wait_for('copied last change', lambda: clipboard() == tail)
                 key('alt+Home')
+            else:
+                check_copies(previous, current)
             key('alt+c')
             expected = f'-result-{previous}\n+result-{current}\n'.encode()
             wait_for(f'copied {previous} to {current} in session order', lambda: clipboard() == expected)
