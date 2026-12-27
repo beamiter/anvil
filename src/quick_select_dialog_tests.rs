@@ -258,7 +258,16 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     assert_visible(39);
     assert!(copy.is_sensitive());
     assert!(!paths.is_sensitive());
-    query.set_text("主机：*.example.test -host:node-39.* port:3038-3039");
+    query.set_text("-scheme:http,unknown");
+    assert!(widgets.iter().any(|w| w
+        .downcast_ref::<gtk::Label>()
+        .is_some_and(|label| label.is_visible() && label.text() == "Invalid scheme")));
+    assert!(!copy.is_sensitive() && !hosts.is_sensitive() && !paths.is_sensitive());
+    assert!(!button(&widgets, "Copy all").is_sensitive());
+    assert!(!button(&widgets, "JSON").is_sensitive());
+    press(Key::Return, host_mods);
+    assert!(owns_keyboard(&window));
+    query.set_text("协议：HTTPS,ssh 主机：*.example.test -host:node-39.* port:3038-3039");
     assert_visible(1);
     assert!(copy.is_sensitive());
     assert!(!paths.is_sensitive());
@@ -423,7 +432,7 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
             .iter()
             .find_map(|w| w.downcast_ref::<gtk::Entry>())
             .unwrap();
-        entry.set_text("host:ignored");
+        entry.set_text("scheme:https -协议：ssh host:ignored");
         press(Key::Return, mods);
         assert_closed(&picker, "copy original URL closes picker", expected);
     }
