@@ -5,6 +5,14 @@ versioning for tagged releases while it remains experimental.
 
 ## Unreleased
 
+- In **Compare command output**, press `Alt+C` to copy just the current
+  change, including missing-newline and comparison limit notices.
+- Use `Ctrl+Alt+Enter` in Quick Select to copy unique hostnames and IPs
+  without URL credentials, paths or ports.
+- Enter `42:7` or `42：7` after `Ctrl+G` in a source preview to jump to
+  a specific character. Plain line numbers still work.
+- Search failed history for case-sensitive command text with `@!=cargo test`.
+  Closing the palette now cancels queued Return and row activation events.
 - Local source previews now require **Read local file** before `Ctrl+R`
   can reload a terminal reference. Search and line navigation leave
   uncommitted input to the input method, and reload clears stale candidates.

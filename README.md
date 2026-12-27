@@ -37,6 +37,8 @@ restoration as the only copy of work in progress.
 在本地源码预览中，点击一行或用 **Find** 定位，再点 **Copy location** 即可复制
 绝对路径和行号，例如 `/work/app/src/main.rs:42`。从终端打开本地文件引用时，
 先核对路径并点 **Read local file**，之后可用 `Ctrl+R` 重新加载。
+按 `Ctrl+G` 输入 `42:7` 或 `42：7`，定位到第 42 行第 7 个 Unicode 字符。
+行和列从 1 开始，制表符和宽字符各算一列。
 
 按 `Ctrl+Shift+P` 打开命令面板，输入 `@git` 模糊查找历史。记得原文时可输入
 `@=git status`，这会按时间从新到旧列出包含这段文字的命令，例如
@@ -46,7 +48,8 @@ restoration as the only copy of work in progress.
 `Ctrl+Shift+C` 可将完整命令复制到系统剪贴板，面板保持打开，终端输入不变。
 复制前请留意命令中的敏感信息。如果已改绑或停用默认复制键，可点击 **Copy command**。
 
-输入 `@!` 查看最近一次已保存结果为失败的命令，用 `@!cargo` 进一步筛选。
+输入 `@!` 查看最近一次已保存结果为失败的命令，用 `@!cargo` 模糊筛选。
+输入 `@!=cargo test` 可在这些命令中查找连续的原文，区分大小写，且仅匹配命令正文。
 同一命令只显示一次。要查看当前窗格保留的每次失败记录，在会话导出窗口中选择
 **Failed commands**，检查脱敏预览后保存。中断、挂起和退出状态未知的命令会被跳过。
 
@@ -62,6 +65,9 @@ restoration as the only copy of work in progress.
 用 `主机：*.example.org 端口：443 -主机：test.example.org` 筛选子域名并排除测试主机。
 要匹配根域名本身，用 `host:example.org`。主机筛选只检查已识别为地址或网络
 网址的结果，不会把 `example.org:443` 这样的文件名和行号组合当作服务地址。
+按 `Ctrl+Alt+Enter` 或点 **Copy hosts**，只复制筛选后的主机名和 IP，转为小写并按
+首次出现的顺序去重，每行一个。用户名、密码、端口、路径和查询参数都会省去。
+若引号或标点切断了网址的登录信息，快速提取会跳过这个有歧义的网址。
 
 按 `Ctrl+Shift+G` 跨块搜索。在搜索框里用 `F3` 和 `Shift+F3` 循环选择下一条
 或上一条结果，按 `Enter` 再跳转。要汇总分散的记录，可在搜索结果中点星标或按
@@ -70,7 +76,9 @@ restoration as the only copy of work in progress.
 需要重新打开窗口。
 
 在 **Compare command output** 窗口中，用 `F3` 或 `Shift+F3` 在改动段之间循环跳转。
-标题栏显示当前位置，点击复制按钮仍会复制整份可见比较报告。
+按 `Alt+C` 或点 **Copy change** 只复制当前改动段，保留增删标记和换行提示。
+要一起复制命令、目录及上下文，可点 **Copy displayed comparison**，窄窗口中显示为
+**Copy report**。
 
 ### 动态壁纸
 
@@ -676,8 +684,11 @@ comparison limits explicit. Images and terminal layout are outside text comparis
 The view highlights the first change. Use the header arrows, `F3` or
 `Shift+F3` to move between groups of consecutive added or removed lines.
 The position counts only changes in the displayed report. Navigation keeps
-any text selection intact. **Copy displayed comparison** includes the full
-displayed report and its context.
+any text selection intact. Press `Alt+C` or choose **Copy change** to copy
+only the active edits, including missing-newline and limit notices. Command
+and folder headings stay out of the excerpt. Choose **Copy displayed
+comparison** (**Copy report** in a narrow window) for the full displayed
+report and its context.
 
 Session export starts with the current visual selection when one exists.
 The selected IDs are captured when the dialog opens, so later navigation cannot
@@ -871,6 +882,9 @@ the hidden-file setting. Expand a directory first to load its children.
 In a [local source preview](docs/local-source-preview.md), click a line or
 step through **Find** results, then choose **Copy location** to copy the
 absolute path and highlighted line number, for example `/work/app/src/main.rs:42`.
+Press `Ctrl+G` and enter `42:7` or `42：7` to highlight the seventh Unicode
+scalar on line 42. Tabs and wide characters each count once. Tools that
+count bytes or display cells can report a different column.
 
 Press `Ctrl+Alt+P` twice to switch to the previous tab and back. Each tab
 keeps its selected split. Reordering tabs, changing splits and previewing a
@@ -906,8 +920,10 @@ any secrets or text omitted from the row, on the system clipboard. If you
 reassign or disable the default copy shortcut, use **Copy command**.
 
 Type `@!` to list commands whose latest saved run failed, newest first.
-Use `@!cargo` for fuzzy matching within those results. Each command appears
-once. A later saved success, interruption or suspension clears that failure.
+Use `@!cargo` for fuzzy matching within those results. To find an exact,
+case-sensitive sequence in the command itself, use `@!=cargo test`. This
+also finds `cargo test --release`. Each command appears once. A later
+saved success, interruption or suspension clears that failure.
 Live commands without a saved outcome cannot establish a failure.
 
 Press `Ctrl+Shift+Space` to open **Quick Select**. You can also press
@@ -937,6 +953,14 @@ Matching uses the host in a network URL or address, ignoring case. It
 performs no DNS lookups. For IPv6, try `host:[::1]`. A bare
 `example.org:443` can also be a filename and line number, so only a
 recognized network item such as `https://example.org:443` matches this filter.
+
+Press `Ctrl+Alt+Enter` or choose **Copy hosts** to copy one hostname or IP
+address per line from the filtered results. This strips URL credentials,
+ports, paths, queries, fragments and IPv6 brackets. Hosts are lowercased
+and deduplicated in first-seen order. Equivalent IPv6 spellings are kept
+distinct. For example, `https://user@API.example.org:443/status` and
+`ssh://api.example.org:22` produce a single line, `api.example.org`. Quick
+Select skips ambiguous URLs when punctuation splits the login credentials.
 
 Use `source:grid` or `来源：屏幕` for the displayed grid and `source:history`
 or `来源：历史` for items from completed command output. If a value occurs
