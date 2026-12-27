@@ -108,8 +108,19 @@ Comparison runs on a bounded background worker. Removed lines use `-`, added
 lines use `+`, and retained unchanged lines use a space. Capture truncation,
 input bounds, coarse alignment, and report limits remain explicit. The
 comparison covers retained text; it does not compare graphics or terminal
-layout. **Copy displayed comparison** includes its metadata and limit notes.
-Opening, closing, and copying this view do not insert or run a command.
+layout.
+
+Use `F3` or `Shift+F3` to highlight the next or previous group of edits.
+**Copy change** (`Alt+C`) copies the highlighted group with its `-` and `+`
+markers and any attached missing-newline notes. A partial, coarse or clipped
+report adds a summary of the full comparison above the excerpt. This action
+omits command and folder headings and unchanged lines. The output itself
+can still include sensitive text. If no edits are visible, **Copy change**
+is unavailable.
+
+**Copy displayed comparison** (**Copy report** in compact windows) includes
+the entire displayed report with its metadata and limit notes. Neither
+action changes a manual text selection, inserts text or runs a command.
 
 The same palette action compares exactly two explicitly selected finished
 cards in Block/Chat. Their Review dialog also provides **Compare selected

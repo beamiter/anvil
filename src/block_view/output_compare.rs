@@ -13,13 +13,24 @@ const MAX_METADATA_BYTES: usize = 4096;
 // One replacement may contain a "No newline" annotation between its
 // deleted and inserted lines. Keep it in one stop, but don't highlight
 // the annotation. Offsets are GTK character positions, not UTF-8 bytes.
-type Change = Vec<Range<i32>>;
+#[derive(Default)]
+struct Change {
+    highlights: Vec<Range<i32>>,
+    // Include a trailing missing-newline annotation in the excerpt too.
+    excerpt_end: i32,
+}
+
+impl Change {
+    fn excerpt(&self) -> Range<i32> {
+        self.highlights[0].start..self.excerpt_end
+    }
+}
 
 fn displayed_changes(report: &str) -> Vec<Change> {
     // jterm_core counts the entire bounded input, even when the display
     // ends in a clipping notice. Only index the actual rendered body.
     let mut changes = Vec::new();
-    let mut current = Change::new();
+    let mut current = Change::default();
     let mut offset = 0;
     let mut body = false;
     for line in report.split_inclusive('\n') {
@@ -29,15 +40,20 @@ fn displayed_changes(report: &str) -> Vec<Change> {
             // Skip the ---/+++ file labels and any capture/alignment notices.
             body = line.starts_with("@@ -");
         } else if line.starts_with(['+', '-']) {
-            match current.last_mut() {
+            match current.highlights.last_mut() {
                 Some(span) if span.end == start => span.end = offset,
-                _ => current.push(start..offset),
+                _ => current.highlights.push(start..offset),
             }
-        } else if !line.starts_with("\\ ") && !current.is_empty() {
-            changes.push(std::mem::take(&mut current));
+            current.excerpt_end = offset;
+        } else if !current.highlights.is_empty() {
+            if line.starts_with("\\ ") {
+                current.excerpt_end = offset;
+            } else {
+                changes.push(std::mem::take(&mut current));
+            }
         }
     }
-    if !current.is_empty() {
+    if !current.highlights.is_empty() {
         changes.push(current);
     }
     changes
@@ -74,10 +90,25 @@ fn scroll_to_change(output: &gtk::TextView, pending: &Rc<Cell<Option<i32>>>, sta
     });
 }
 
+fn copy_text(button: &gtk::Button, text: &str, announcement: &str) {
+    button.clipboard().set_text(text);
+    button.announce(announcement, gtk::AccessibleAnnouncementPriority::Medium);
+    if !button.has_css_class("dialog-copied-feedback") {
+        button.add_css_class("dialog-copied-feedback");
+        let weak = button.downgrade();
+        gtk::glib::timeout_add_local_once(Duration::from_millis(1200), move || {
+            if let Some(button) = weak.upgrade() {
+                button.remove_css_class("dialog-copied-feedback");
+            }
+        });
+    }
+}
+
 struct ChangeNavigation {
     title: adw::WindowTitle,
     previous: gtk::Button,
     next: gtk::Button,
+    copy_change: gtk::Button,
 }
 
 impl ChangeNavigation {
@@ -101,17 +132,29 @@ impl ChangeNavigation {
         }
         toolbar.add_top_bar(&header);
 
+        let copy_change = gtk::Button::with_label("Copy change");
+        copy_change.set_sensitive(false);
+        copy_change.set_tooltip_text(Some(
+            "Copy the highlighted edits and any limit notices, without command or folder details (Alt+C)",
+        ));
+        copy_change.update_property(&[gtk::accessible::Property::KeyShortcuts("Alt+C")]);
+
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         keys.connect_key_pressed({
             let previous = previous.clone();
             let next = next.clone();
+            let copy_change = copy_change.clone();
             move |_, key, _, state| {
                 let mods = state & gtk::accelerator_get_default_mod_mask();
-                if key != Key::F3 || !(mods.is_empty() || mods == ModifierType::SHIFT_MASK) {
-                    return false.into();
-                }
-                let button = if mods.is_empty() { &next } else { &previous };
+                // A GTK mnemonic can delay clicked until after the next F3.
+                // Copy the active change during this key event instead.
+                let button = match key {
+                    Key::F3 if mods.is_empty() => &next,
+                    Key::F3 if mods == ModifierType::SHIFT_MASK => &previous,
+                    Key::c | Key::C if mods == ModifierType::ALT_MASK => &copy_change,
+                    _ => return false.into(),
+                };
                 if button.is_sensitive() {
                     button.emit_clicked();
                 }
@@ -123,10 +166,11 @@ impl ChangeNavigation {
             title,
             previous,
             next,
+            copy_change,
         }
     }
 
-    fn bind(&self, output: &gtk::TextView, changes: Vec<Change>) {
+    fn bind(&self, output: &gtk::TextView, changes: Vec<Change>, notice: String) {
         if changes.is_empty() {
             self.title.set_subtitle("No changes shown");
             return;
@@ -138,27 +182,48 @@ impl ChangeNavigation {
             .paragraph_background_rgba(&gtk::gdk::RGBA::new(0.24, 0.36, 0.62, 0.34))
             .build();
         buffer.tag_table().add(&highlight);
-        let current = Cell::new(0);
+        let current = Rc::new(Cell::new(0));
+        let changes = Rc::new(changes);
+        // Share the navigation cursor, not the GTK selection or a second
+        // copy of the report. F3 can advance before the scroll tick runs.
+        self.copy_change.connect_clicked({
+            let changes = changes.clone();
+            let current = current.clone();
+            let buffer = buffer.clone();
+            move |button| {
+                if !button.is_sensitive() || !button.is_mapped() {
+                    return;
+                }
+                let range = changes[current.get() as usize].excerpt();
+                let text = buffer.text(
+                    &buffer.iter_at_offset(range.start),
+                    &buffer.iter_at_offset(range.end),
+                    false,
+                );
+                copy_text(button, &format!("{notice}{text}"), "Change copied");
+            }
+        });
+        self.copy_change.set_sensitive(true);
         let pending = Rc::new(Cell::new(None));
         let reveal = Rc::new(move |step: i32| {
             let index = (current.get() + step).rem_euclid(changes.len() as i32);
             let old = current.replace(index);
             let change = &changes[index as usize];
-            for span in &changes[old as usize] {
+            for span in &changes[old as usize].highlights {
                 buffer.remove_tag(
                     &highlight,
                     &buffer.iter_at_offset(span.start),
                     &buffer.iter_at_offset(span.end),
                 );
             }
-            for span in change {
+            for span in &change.highlights {
                 buffer.apply_tag(
                     &highlight,
                     &buffer.iter_at_offset(span.start),
                     &buffer.iter_at_offset(span.end),
                 );
             }
-            scroll_to_change(&output, &pending, change[0].start);
+            scroll_to_change(&output, &pending, change.excerpt().start);
             let count = format!("Change {} of {}", index + 1, changes.len());
             title.set_subtitle(&count);
             output.announce(&count, gtk::AccessibleAnnouncementPriority::Medium);
@@ -385,6 +450,12 @@ pub(super) fn show<'a>(
     for property in ["spacing", "margin-top", "margin-bottom"] {
         compact.add_setter(&body, property, Some(&4i32.to_value()));
     }
+    let copy = gtk::Button::with_label("Copy displayed comparison");
+    copy.set_sensitive(false);
+    copy.set_tooltip_text(Some(
+        "Copy the displayed report with both commands and folders",
+    ));
+    compact.add_setter(&copy, "label", Some(&"Copy report".to_value()));
     dialog.add_breakpoint(compact);
     let context = gtk::Label::new(Some(&format!("{}\n\n{}", before.heading, after.heading)));
     context.set_wrap(true);
@@ -419,15 +490,25 @@ pub(super) fn show<'a>(
             .child(&output)
             .build(),
     );
-    let copy = gtk::Button::with_label("Copy displayed comparison");
-    copy.set_sensitive(false);
-    body.append(&copy);
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    for button in [&navigation.copy_change, &copy] {
+        button.set_hexpand(true);
+        actions.append(button);
+    }
+    body.append(&actions);
     toolbar.set_content(Some(&body));
     dialog.set_child(Some(&toolbar));
     let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let closed = cancelled.clone();
-    dialog.connect_closed(move |_| {
-        closed.store(true, std::sync::atomic::Ordering::Release);
+    let retired = cancelled.clone();
+    dialog.connect_closed({
+        let copy = copy.clone();
+        let change = navigation.copy_change.clone();
+        move |_| {
+            closed.store(true, std::sync::atomic::Ordering::Release);
+            copy.set_sensitive(false);
+            change.set_sensitive(false);
+        }
     });
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
@@ -467,7 +548,7 @@ pub(super) fn show<'a>(
     let copy_context = context.downgrade();
     let copy_status = status.downgrade();
     copy.connect_clicked(move |button| {
-        if !button.is_sensitive() {
+        if !button.is_sensitive() || !button.is_mapped() {
             return;
         }
         if let (Some(output), Some(context), Some(status)) = (
@@ -476,12 +557,13 @@ pub(super) fn show<'a>(
             copy_status.upgrade(),
         ) {
             let buffer = output.buffer();
-            button.clipboard().set_text(&format!(
+            let report = format!(
                 "{}\n\n{}\n\n{}",
                 context.text(),
                 status.text(),
                 buffer.text(&buffer.start_iter(), &buffer.end_iter(), false),
-            ));
+            );
+            copy_text(button, &report, "Comparison copied");
         }
     });
     let weak_dialog = dialog.downgrade();
@@ -489,17 +571,22 @@ pub(super) fn show<'a>(
         let Some(dialog) = weak_dialog.upgrade() else {
             return gtk::glib::ControlFlow::Break;
         };
-        if !dialog.is_visible() {
+        if !dialog.is_visible() || retired.load(std::sync::atomic::Ordering::Acquire) {
             return gtk::glib::ControlFlow::Break;
         }
         match rx.try_recv() {
             Ok((result, changes)) => {
+                let summary = result.summary();
                 status.set_text(&format!(
-                    "{} · Retained text only; images and terminal layout are not compared.",
-                    result.summary()
+                    "{summary} · Retained text only; images and terminal layout are not compared."
                 ));
+                let notice = if result.is_complete() {
+                    String::new()
+                } else {
+                    format!("[Full comparison · {summary}]\n")
+                };
                 output.buffer().set_text(&result.text);
-                navigation.bind(&output, changes);
+                navigation.bind(&output, changes, notice);
                 copy.set_sensitive(true);
                 gtk::glib::ControlFlow::Break
             }
@@ -584,6 +671,7 @@ mod tests {
             .into_iter()
             .map(|change| {
                 change
+                    .highlights
                     .into_iter()
                     .map(|span| {
                         chars[span.start as usize..span.end as usize]
@@ -607,6 +695,33 @@ mod tests {
     }
 
     #[test]
+    fn change_excerpts_preserve_escaped_text_and_all_attached_newline_markers() {
+        let marker = "\\ No newline at end of compared text\n";
+        for (old, new, expected) in [
+            ("", "终", format!("+终\n{marker}")),
+            ("🦀", "", format!("-🦀\n{marker}")),
+            ("a", "a\n", format!("-a\n{marker}+a\n")),
+            ("a\n", "a", format!("-a\n+a\n{marker}")),
+            ("旧", "新", format!("-旧\n{marker}+新\n{marker}")),
+            ("a\r\n", "b\n", "-a\\r\n+b\n".into()),
+        ] {
+            let before = format!("unchanged 🦀\n{old}");
+            let after = format!("unchanged 🦀\n{new}");
+            let report = compare(snapshot(&before), snapshot(&after));
+            let changes = displayed_changes(&report.text);
+            assert_eq!(changes.len(), 1);
+            let span = changes[0].excerpt();
+            let excerpt: String = report
+                .text
+                .chars()
+                .skip(span.start as usize)
+                .take(span.len())
+                .collect();
+            assert_eq!(excerpt, expected);
+        }
+    }
+
+    #[test]
     fn clipped_comparisons_never_navigate_to_unrendered_changes() {
         let huge = "\u{1b}".repeat(MAX_SOURCE_BYTES / 2);
         let before = format!("{huge}\nold\n");
@@ -618,7 +733,7 @@ mod tests {
         assert!(report.rendering_limited);
         let changes = displayed_changes(&report.text);
         assert_eq!(changes.len(), 1);
-        let last = changes[0].last().unwrap();
+        let last = changes[0].highlights.last().unwrap();
         assert_eq!(report.text.chars().nth(last.end as usize), Some('['));
     }
 
@@ -681,8 +796,26 @@ mod tests {
             .unwrap();
         let copy = buttons
             .iter()
-            .find(|b| b.label().as_deref() == Some("Copy displayed comparison"))
+            .find(|b| {
+                matches!(
+                    b.label().as_deref(),
+                    Some("Copy report" | "Copy displayed comparison")
+                )
+            })
             .unwrap();
+        let change_button = |dialog: &adw::Dialog| {
+            descendants::<gtk::Button>(dialog.upcast_ref())
+                .into_iter()
+                .find(|b| b.label().as_deref() == Some("Copy change"))
+                .unwrap()
+        };
+        let change = change_button(&dialog);
+        let clipboard = || {
+            gtk::glib::MainContext::default()
+                .block_on(owner.clipboard().read_text_future())
+                .unwrap()
+                .unwrap()
+        };
         let controllers = dialog.observe_controllers();
         let keys = (0..controllers.n_items())
             .filter_map(|i| {
@@ -695,6 +828,7 @@ mod tests {
         let press =
             |mods: Mods| keys.emit_by_name::<bool>("key-pressed", &[&Key::F3, &0u32, &mods]);
         assert!(!previous.is_sensitive() && !next.is_sensitive() && !copy.is_sensitive());
+        assert!(!change.is_sensitive());
         assert!(press(Mods::empty()));
         wait_for("comparison ready", || {
             copy.is_sensitive() && view.is_mapped()
@@ -730,7 +864,9 @@ mod tests {
                     .iter()
                     .all(|label| label.is_mapped() && !label.layout().is_ellipsized())
         });
-        for button in [previous, next, copy] {
+        assert_eq!(copy.label().as_deref(), Some("Copy report"));
+        assert!(change.is_sensitive());
+        for button in [previous, next, copy, &change] {
             let bounds = button.compute_bounds(&window).unwrap();
             assert!(
                 bounds.width() > 0.0
@@ -740,10 +876,20 @@ mod tests {
         }
         buffer.select_range(&buffer.start_iter(), &buffer.iter_at_offset(3));
         assert!(!press(Mods::CONTROL_MASK));
+        let copy_key =
+            |mods: Mods| keys.emit_by_name::<bool>("key-pressed", &[&Key::c, &0u32, &mods]);
+        assert!(!copy_key(Mods::CONTROL_MASK));
+        assert!(!copy_key(Mods::ALT_MASK | Mods::SHIFT_MASK));
+        assert!(copy_key(Mods::ALT_MASK));
         assert!(press(Mods::SHIFT_MASK));
+        assert_eq!(clipboard(), "-old\n+new\n");
         // A burst of keys can arrive before the new position is laid out.
         assert!(press(Mods::empty()));
         assert!(press(Mods::SHIFT_MASK));
+        // The active stop changes synchronously even before scrolling settles.
+        change.emit_clicked();
+        let marker = "\\ No newline at end of compared text\n";
+        assert_eq!(clipboard(), format!("-gone\n{marker}+added\n{marker}"));
         visible(2, "-gone");
         visible(2, "+added");
         assert!(press(Mods::empty()));
@@ -752,17 +898,51 @@ mod tests {
         visible(2, "-gone");
         previous.emit_clicked();
         visible(1, "-old");
+        change.emit_clicked();
+        assert_eq!(clipboard(), "-old\n+new\n");
         let (start, end) = buffer.selection_bounds().unwrap();
         assert_eq!((start.offset(), end.offset()), (0, 3));
         copy.emit_clicked();
-        let copied = gtk::glib::MainContext::default()
-            .block_on(copy.clipboard().read_text_future())
-            .unwrap()
-            .unwrap();
+        let copied = clipboard();
         assert!(copied.starts_with("Before · Block #1") && copied.ends_with(&expected.text));
         assert!(!copied.contains("Change 1 of 2"));
         assert!(owner.text().is_empty());
         dialog.force_close();
+        wait_for("comparison closed", || dialog.parent().is_none());
+        owner.clipboard().set_text("keep");
+        change.emit_clicked();
+        copy.emit_clicked();
+        assert_eq!(clipboard(), "keep");
+
+        for identical in [true, false] {
+            let mut old = record(1, "private command", "a\n");
+            old.output_head_dropped = true;
+            let new = record(2, "private command", if identical { "a\n" } else { "b\n" });
+            show(
+                owner.upcast_ref(),
+                [&old, &new].into_iter().map(BackendRecordRef::Block),
+                &HashSet::from([1, 2]),
+            )
+            .unwrap();
+            let dialog = window.visible_dialog().unwrap();
+            let change = change_button(&dialog);
+            let title = descendants::<adw::WindowTitle>(dialog.upcast_ref()).remove(0);
+            wait_for("partial comparison ready", || {
+                change.is_mapped() && !title.subtitle().is_empty()
+            });
+            assert_eq!(change.is_sensitive(), !identical);
+            change.emit_clicked();
+            let copied = clipboard();
+            if identical {
+                assert_eq!(copied, "keep");
+            } else {
+                assert!(copied.contains("partial captured output"));
+                assert!(copied.ends_with("-a\n+b\n"));
+                assert!(!copied.contains("private command") && !copied.contains("/workspace"));
+            }
+            dialog.force_close();
+            wait_for("partial comparison closed", || dialog.parent().is_none());
+        }
         window.close();
     }
 
