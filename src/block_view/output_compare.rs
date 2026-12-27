@@ -3,14 +3,16 @@
 
 mod changes;
 mod copy_menu;
+mod folding;
 mod search;
 
 use changes::{displayed_changes, Changes};
 use copy_menu::{CopyMenu, EditCopies};
+use folding::{FoldedContext, SelectionMap};
 
 use super::{BackendRecordRef, BackendRecords, BlockState, TermView};
 use gtk::prelude::*;
-use jterm_core::output_compare::{compare, OutputSnapshot, MAX_RENDER_BYTES};
+use jterm_core::output_compare::{compare, OutputSnapshot};
 use relm4::{adw, gtk};
 use std::{cell::Cell, collections::HashSet, rc::Rc, time::Duration};
 
@@ -19,55 +21,6 @@ const MAX_METADATA_BYTES: usize = 4096;
 const NARROW_TITLE: &str = "Compare";
 pub(super) const BACKGROUND_NOTICE: &str =
     "Background output has no command to compare. Choose completed commands instead.";
-
-// Only a space-prefixed line in the escaped report is unchanged output.
-// Keep both ends of each run, including the line a trailing annotation
-// belongs to. Capture, alignment and clipping notices always stay visible.
-fn fold_context(report: &str) -> Option<String> {
-    const EDGE: usize = 3;
-    let mut folded = String::new();
-    // Keep the start of the hidden section and just the last EDGE line
-    // offsets. A long run of blank lines can dwarf the report in a Vec.
-    let mut hidden_start = 0;
-    let mut tail = [0; EDGE];
-    let mut run_len = 0;
-    let mut offset = 0;
-    let mut copied = 0;
-    // A final sentinel flushes trailing context. No second report is
-    // allocated for short output or a long uninterrupted replacement.
-    for line in report.split_inclusive('\n').chain([""]) {
-        if line.starts_with(' ') {
-            if run_len == EDGE {
-                hidden_start = offset;
-            }
-            tail[run_len % EDGE] = offset;
-            run_len += 1;
-            offset += line.len();
-            continue;
-        }
-        if run_len >= 2 * EDGE + 2 {
-            let hidden = run_len - 2 * EDGE;
-            let start = hidden_start;
-            // The next slot to overwrite is the oldest preserved tail line.
-            let end = tail[run_len % EDGE];
-            let marker = format!("[{hidden} unchanged lines folded]\n");
-            // Short blank lines can take fewer bytes than the marker.
-            let prefix_len = folded.len() + (start - copied);
-            if prefix_len + marker.len() + (report.len() - end) <= MAX_RENDER_BYTES {
-                folded.push_str(&report[copied..start]);
-                folded.push_str(&marker);
-                copied = end;
-            }
-        }
-        run_len = 0;
-        offset += line.len();
-    }
-    if copied == 0 {
-        return None;
-    }
-    folded.push_str(&report[copied..]);
-    Some(folded)
-}
 
 // GtkTextView initially estimates heights, especially for mixed scripts.
 // Wait for its layout idles and follow only the most recent key. Adjust
@@ -261,7 +214,7 @@ impl ChangeNavigation {
         &self,
         output: &gtk::TextView,
         changes: Changes,
-        folded: Option<(String, Changes)>,
+        folded: Option<(FoldedContext, Changes)>,
         notice: String,
     ) {
         if changes.is_empty() {
@@ -301,9 +254,11 @@ impl ChangeNavigation {
         // Defer importing a second, potentially large report into GTK
         // until the user first switches views. Reuse the buffer thereafter.
         let pending_fold = Cell::new(None);
-        let folded = folded.map(|(text, index)| {
+        let mut selections = SelectionMap::default();
+        let folded = folded.map(|(context, index)| {
+            selections = context.selections;
             let page = gtk::TextBuffer::new(Some(&buffer.tag_table()));
-            pending_fold.set(Some((page.clone(), text)));
+            pending_fold.set(Some((page.clone(), context.text)));
             (page, index)
         });
         self.fold.set_visible(folded.is_some());
@@ -350,7 +305,7 @@ impl ChangeNavigation {
             }
             if let Some(fold) = fold {
                 pages.folding.set(fold);
-                output.set_buffer(Some(&pages.visible().0));
+                selections.switch(&output, &pages.visible().0, fold);
             }
             let (buffer, changes) = pages.visible();
             for run in changes.highlights(index as usize) {
@@ -837,9 +792,9 @@ pub(super) fn show_records(
                 let folded = if changes.is_empty() {
                     None
                 } else {
-                    fold_context(&result.text).map(|text| {
-                        let index = displayed_changes(&text);
-                        (text, index)
+                    folding::fold_context(&result.text).map(|context| {
+                        let index = displayed_changes(&context.text);
+                        (context, index)
                     })
                 };
                 let _ = tx.send((result, changes, folded, edits));
@@ -946,6 +901,11 @@ impl TermView {
 mod tests {
     use super::changes::all_changes;
     use super::*;
+    use jterm_core::output_compare::MAX_RENDER_BYTES;
+
+    fn fold_context(report: &str) -> Option<String> {
+        folding::fold_context(report).map(|context| context.text)
+    }
 
     pub(super) fn record(id: u64, command: &str, output: &str) -> super::super::BlockData {
         serde_json::from_value(serde_json::json!({
@@ -1556,6 +1516,52 @@ mod tests {
         visible(1, "-old");
         copy.emit_clicked();
         assert_eq!(clipboard(), copied);
+
+        // The same characters have different offsets after both folds.
+        // Check the caret as well as the selected text after a rapid toggle.
+        let retained = "不变的输出 🦀\n-gone";
+        let range = |page: &gtk::TextBuffer, needle: &str| {
+            page.start_iter()
+                .forward_search(needle, gtk::TextSearchFlags::empty(), None)
+                .unwrap()
+        };
+        let primary = view.primary_clipboard();
+        for backwards in [true, false] {
+            let (start, end) = range(&buffer, retained);
+            if backwards {
+                buffer.select_range(&start, &end);
+            } else {
+                buffer.select_range(&end, &start);
+            }
+            for _ in 0..4 {
+                assert!(fold_key(Mods::ALT_MASK));
+                let page = view.buffer();
+                let (start, end) = page.selection_bounds().unwrap();
+                assert_eq!(page.text(&start, &end, false), retained);
+                let caret = if backwards { start } else { end };
+                assert_eq!(page.cursor_position(), caret.offset());
+                // GTK exposes the owner synchronously. The live X11 test
+                // checks text transfer through a separate client.
+                assert!(primary.is_local() && primary.content().is_some());
+            }
+        }
+        // A selection that overlaps hidden context or a marker must be
+        // cleared in both views, even on subsequent switches.
+        buffer.select_range(&buffer.start_iter(), &buffer.end_iter());
+        assert!(fold_key(Mods::ALT_MASK));
+        let compact = view.buffer();
+        assert!(!compact.has_selection());
+        let (start, end) = range(&compact, "[74 unchanged lines folded]");
+        compact.select_range(&end, &start);
+        assert!(fold_key(Mods::ALT_MASK));
+        assert!(!buffer.has_selection());
+        primary.set_text("outside the report");
+        let outside = primary.content().unwrap();
+        for _ in 0..2 {
+            assert!(fold_key(Mods::ALT_MASK));
+            assert!(!view.buffer().has_selection());
+            assert_eq!(primary.content().as_ref(), Some(&outside));
+        }
         dialog.force_close();
         wait_for("comparison closed", || dialog.parent().is_none());
         assert!(!fold.is_sensitive());
