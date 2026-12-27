@@ -189,19 +189,43 @@ class PageFind:
         self.report = report
         self.query = None
         self.counting = False
+        self.loading = None
+        self.pending = None
         controller.connect("found-text", self.found)
         controller.connect("failed-to-find-text", self.found)
         controller.connect("counted-matches", self.counted)
 
     def clear(self):
+        self.pending = None
         if self.query is not None:
             self.query = None
             self.controller.search_finish()
             self.report("")
 
+    def begin_load(self):
+        if self.loading is None:
+            previous = self.query
+            self.clear()
+            self.pending = previous, 0
+        self.loading = object()
+
+    def finish_load(self, token, text, match_case):
+        if token is None or token is not self.loading:
+            return  # A newer navigation superseded this scroll restoration.
+        self.loading = None
+        previous, step = self.pending or (None, 0)
+        self.pending = None
+        unchanged = previous == (text, match_case)
+        self.search(text, match_case, step if unchanged else 0, count_only=unchanged and not step)
+
     def search(self, text, match_case, step=0, count_only=False):
         if not text:
             self.clear()
+            return
+        if self.loading is not None:
+            # A delayed search-changed must not erase an explicit direction.
+            if step:
+                self.pending = (text, match_case), step
             return
         if self.query == (text, match_case):
             if not step:
@@ -377,6 +401,7 @@ def preview(path):
     add_button("view-refresh-symbolic", "Reload (Ctrl+R)", lambda _: view.reload_bypass_cache())
     toggle = Gtk.ToggleButton(label="Live")
     toggle.set_tooltip_text("Reload on save (Ctrl+Shift+R)")
+    toggle.set_focus_on_click(False)
 
     def toggle_live(button):
         nonlocal revision, saved
@@ -384,7 +409,6 @@ def preview(path):
         saved = None
         header.set_subtitle("Local web preview")
         live.enable(button.get_active())
-        view.grab_focus()
 
     toggle.connect("toggled", toggle_live)
     toggle.set_active(True)
@@ -416,9 +440,11 @@ def preview(path):
             find.clear()
             view.grab_focus()
 
-    def search(step=0, count_only=False):
-        if search_bar.get_search_mode() and not view.is_loading():
-            find.search(query.get_text(), match_case.get_active(), step, count_only)
+    def search(step=0):
+        if search_bar.get_search_mode():
+            if view.is_loading() and find.loading is None:
+                find.begin_load()  # A reload can precede the STARTED signal.
+            find.search(query.get_text(), match_case.get_active(), step)
 
     def entry_key(_entry, event):
         # GTK 3 emits activate for Return but not Shift+Return. Give the input
@@ -460,7 +486,7 @@ def preview(path):
         nonlocal revision, saved
         if event == WebKit2.LoadEvent.STARTED:
             revision += 1
-            find.clear()
+            find.begin_load()
             if saved and saved[0] != view.get_uri():
                 saved = None
             live.reset()
@@ -472,15 +498,19 @@ def preview(path):
             except (ValueError, KeyError):
                 header.set_title(path.name)
         elif event == WebKit2.LoadEvent.FINISHED:
-            search(count_only=True)
-            if not saved:
-                return
-            page, position = saved
-            saved = None
-            if live.enabled and view.get_uri() == page:
+            token = find.loading
+
+            def ready(*_):
+                text = query.get_text() if search_bar.get_search_mode() else ""
+                find.finish_load(token, text, match_case.get_active())
+
+            position, saved = saved, None
+            if position and live.enabled and view.get_uri() == position[0]:
                 # IDs may contain quotes and Unicode. Pass them as data, never code.
-                args = GLib.Variant("a{sv}", {"position": GLib.Variant("s", position)})
-                view.call_async_javascript_function(RESTORE, -1, args, WORLD, None, None, None)
+                args = GLib.Variant("a{sv}", {"position": GLib.Variant("s", position[1])})
+                view.call_async_javascript_function(RESTORE, -1, args, WORLD, None, None, ready)
+            else:
+                ready()
 
     def key(_window, event):
         if event.keyval == Gdk.KEY_Escape:
