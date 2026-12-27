@@ -2,6 +2,7 @@
 
 use jterm_core::output_compare::MAX_RENDER_BYTES;
 use relm4::gtk::{self, prelude::*};
+use std::fmt::Write as _;
 
 pub(super) struct FoldedContext {
     pub text: String,
@@ -74,6 +75,7 @@ impl SelectionMap {
 // belongs to. Capture, alignment and clipping notices always stay visible.
 pub(super) fn fold_context(report: &str) -> Option<FoldedContext> {
     const EDGE: usize = 3;
+    const MARKER_SUFFIX: &str = " unchanged lines folded]\n";
     let mut folded = String::new();
     let mut selections = SelectionMap::default();
     let (mut full_pos, mut folded_pos) = (0, 0);
@@ -82,18 +84,18 @@ pub(super) fn fold_context(report: &str) -> Option<FoldedContext> {
     let mut hidden_start = 0;
     let mut tail = [0; EDGE];
     let mut run_len = 0;
-    let mut offset = 0;
     let mut copied = 0;
-    // A final sentinel flushes trailing context. No second report is
-    // allocated for short output or a long uninterrupted replacement.
-    for line in report.split_inclusive('\n').chain([""]) {
-        if line.starts_with(' ') {
+    // Only line starts matter. The sentinel flushes a final run even
+    // when the last line has no newline.
+    let bytes = report.as_bytes();
+    let starts = std::iter::once(0).chain(memchr::memchr_iter(b'\n', bytes).map(|i| i + 1));
+    for offset in starts.chain([bytes.len()]) {
+        if bytes.get(offset) == Some(&b' ') {
             if run_len == EDGE {
                 hidden_start = offset;
             }
             tail[run_len % EDGE] = offset;
             run_len += 1;
-            offset += line.len();
             continue;
         }
         if run_len >= 2 * EDGE + 2 {
@@ -101,10 +103,12 @@ pub(super) fn fold_context(report: &str) -> Option<FoldedContext> {
             let start = hidden_start;
             // The next slot to overwrite is the oldest preserved tail line.
             let end = tail[run_len % EDGE];
-            let marker = format!("[{hidden} unchanged lines folded]\n");
             // Short blank lines can take fewer bytes than the marker.
+            // Check the exact ASCII size without allocating a temporary.
+            let digits = hidden.ilog10() as usize + 1;
+            let marker_len = 1 + digits + MARKER_SUFFIX.len();
             let prefix_len = folded.len() + (start - copied);
-            if prefix_len + marker.len() + (report.len() - end) <= MAX_RENDER_BYTES {
+            if prefix_len + marker_len + (report.len() - end) <= MAX_RENDER_BYTES {
                 let shared = &report[copied..start];
                 let len = shared.chars().count() as i32;
                 selections.0.push(Shared {
@@ -113,14 +117,16 @@ pub(super) fn fold_context(report: &str) -> Option<FoldedContext> {
                     len,
                 });
                 full_pos += len + report[start..end].chars().count() as i32;
-                folded_pos += len + marker.len() as i32; // ASCII marker
+                folded_pos += len + marker_len as i32;
+                // The three trailing lines will also be retained. Reserve
+                // them now so appending a marker cannot double a large prefix.
+                folded.reserve(shared.len() + marker_len + (offset - end));
                 folded.push_str(shared);
-                folded.push_str(&marker);
+                write!(folded, "[{hidden}{MARKER_SUFFIX}").unwrap();
                 copied = end;
             }
         }
         run_len = 0;
-        offset += line.len();
     }
     if copied == 0 {
         return None;
@@ -131,6 +137,7 @@ pub(super) fn fold_context(report: &str) -> Option<FoldedContext> {
         folded: folded_pos,
         len: tail.chars().count() as i32,
     });
+    folded.reserve_exact(tail.len());
     folded.push_str(tail);
     Some(FoldedContext {
         text: folded,
@@ -141,6 +148,29 @@ pub(super) fn fold_context(report: &str) -> Option<FoldedContext> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marker_width_and_final_unterminated_line_fit_the_exact_budget() {
+        for hidden in [9, 10] {
+            let marker = format!("[{hidden} unchanged lines folded]\n");
+            let head = " \n".repeat(3);
+            let tail = " \n \n 末🦀";
+            let padding = MAX_RENDER_BYTES - head.len() - marker.len() - tail.len() - 2;
+            let prefix = format!("+{}\n{head}", "x".repeat(padding));
+            let full = format!("{prefix}{}{tail}", " \n".repeat(hidden));
+            let folded = fold_context(&full).unwrap();
+            assert_eq!(folded.text, format!("{prefix}{marker}{tail}"));
+            assert_eq!(folded.text.len(), MAX_RENDER_BYTES);
+            let start = prefix.len() as i32;
+            let before = start + (hidden * 2) as i32;
+            let after = start + marker.len() as i32;
+            assert_eq!(
+                folded.selections.translate(before, before + 1, true),
+                Some((after, after + 1))
+            );
+            assert!(fold_context(&format!("+{full}")).is_none());
+        }
+    }
 
     #[test]
     fn retained_selections_round_trip_with_direction_and_unicode_offsets() {
