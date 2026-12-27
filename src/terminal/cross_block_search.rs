@@ -3373,7 +3373,6 @@ mod tests {
                 })
             });
         }
-        drop(toolbar);
         let metadata = compare
             .ancestor(gtk::ScrolledWindow::static_type())
             .and_downcast::<gtk::ScrolledWindow>()
@@ -3408,7 +3407,15 @@ mod tests {
         assert!(!copy_matches.is_sensitive());
         copy_matches.emit_clicked();
         assert_eq!(copied(), both);
-        wait("output match", || copy.is_sensitive());
+        // The scan can finish while Adwaita is replacing the narrow sheet.
+        // Keyboard activation deliberately ignores unmapped buttons.
+        wait("output match in the restored toolbar", || {
+            toolbar.width() > 420
+                && copy.is_mapped()
+                && copy.is_sensitive()
+                && super::search_is_frontmost(&dialog)
+        });
+        drop(toolbar);
         assert!(WidgetExt::activate(&copy));
         query.set_text("echo"); // do not retarget a previous keyboard activation
         assert!(!copy.is_sensitive());
