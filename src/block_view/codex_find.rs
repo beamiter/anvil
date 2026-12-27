@@ -212,6 +212,7 @@ pub(super) struct MessageFind {
     toggle: gtk::ToggleButton,
     leave_file: RefCell<Option<Box<dyn Fn()>>>,
     entry: gtk::SearchEntry,
+    input: crate::find_input::FindInput,
     scope: gtk::DropDown,
     scope_focus: Cell<Option<glib::SourceId>>,
     locate: gtk::Button,
@@ -243,6 +244,8 @@ impl MessageFind {
         header.append(&toggle);
         let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let entry = gtk::SearchEntry::new();
+        let input = crate::find_input::FindInput::default();
+        input.bind(&entry);
         entry.set_hexpand(true);
         entry.set_width_chars(8);
         entry.set_placeholder_text(Some("查找消息 · #3 或 #last 路径"));
@@ -288,6 +291,7 @@ impl MessageFind {
             toggle: toggle.clone(),
             leave_file: RefCell::default(),
             entry,
+            input,
             scope,
             scope_focus: Cell::new(None),
             locate,
@@ -308,7 +312,7 @@ impl MessageFind {
             let weak = Rc::downgrade(&find);
             button.connect_clicked(move |_| {
                 if let Some(find) = weak.upgrade() {
-                    find.select(step, true);
+                    find.navigate(step);
                 }
             });
         }
@@ -317,8 +321,8 @@ impl MessageFind {
         find.scope.connect_selected_notify(move |scope| {
             let Some(find) = weak.upgrade() else { return };
             let text = find.entry.text();
-            if !text.is_empty() {
-                find.search(&text);
+            if find.query.borrow().is_some() {
+                find.reindex(false);
             }
             find.cancel_scope_focus();
             if !scope.is_mapped() {
@@ -345,6 +349,7 @@ impl MessageFind {
         // between pointer down and up. Never follow its replacement.
         let pressed = Rc::new(Cell::new(None));
         let press = gtk::GestureClick::new();
+        press.set_name(Some("codex-message-locate"));
         press.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(&find);
         let armed = pressed.clone();
@@ -407,11 +412,6 @@ impl MessageFind {
         let dismiss = toggle.downgrade();
         // Let the input method commit or cancel a candidate with Enter/Esc
         // before these keys can navigate or close the search bar.
-        let composing = Rc::new(Cell::new(false));
-        if let Some(text) = find.entry.delegate().and_downcast::<gtk::Text>() {
-            let active = composing.clone();
-            text.connect_preedit_changed(move |_, value| active.set(!value.is_empty()));
-        }
         keys.connect_key_pressed(move |_, key, _, state| {
             let Some(find) = weak.upgrade() else {
                 return glib::Propagation::Proceed;
@@ -424,7 +424,7 @@ impl MessageFind {
                     .root()
                     .and_then(|root| root.focus())
                     .is_some_and(|focus| focus.ancestor(gtk::Popover::static_type()).is_some())
-                || composing.get() && find.entry.focus_child().is_some()
+                || find.input.composing()
             {
                 return glib::Propagation::Proceed;
             }
@@ -441,10 +441,10 @@ impl MessageFind {
             } else if mods == ModifierType::ALT_MASK && find.entry.focus_child().is_some() {
                 match key {
                     Key::Return | Key::KP_Enter => find.locate_result(),
-                    Key::Up => find.select(Step::PreviousMessage, true),
-                    Key::Down => find.select(Step::NextMessage, true),
-                    Key::Home => find.select(Step::First, true),
-                    Key::End => find.select(Step::Last, true),
+                    Key::Up => find.navigate(Step::PreviousMessage),
+                    Key::Down => find.navigate(Step::NextMessage),
+                    Key::Home => find.navigate(Step::First),
+                    Key::End => find.navigate(Step::Last),
                     _ => return glib::Propagation::Proceed,
                 }
             } else if (mods.is_empty() || mods == ModifierType::SHIFT_MASK)
@@ -452,14 +452,11 @@ impl MessageFind {
                     || (matches!(key, Key::Return | Key::KP_Enter)
                         && find.entry.focus_child().is_some()))
             {
-                find.select(
-                    if mods.is_empty() {
-                        Step::Next
-                    } else {
-                        Step::Previous
-                    },
-                    true,
-                );
+                find.navigate(if mods.is_empty() {
+                    Step::Next
+                } else {
+                    Step::Previous
+                });
             } else {
                 return glib::Propagation::Proceed;
             }
@@ -486,11 +483,19 @@ impl MessageFind {
             .borrow()
             .as_ref()
             .filter(|_| in_scope(self.scope.selected(), &row.kind, row.id, &row.item_type))
-            .map(|query| Hits::in_row(row, query))
-            .unwrap_or_default();
+            .map(|query| Hits::in_row(row, query));
+    }
+
+    fn navigate(self: &Rc<Self>, step: Step) {
+        if !self.input.resume_preedit() {
+            self.select(step, true);
+        }
     }
 
     fn locate_result(self: &Rc<Self>) {
+        if self.input.resume_preedit() {
+            return;
+        }
         let Some((id, hit)) = self.active.borrow().clone() else {
             return;
         };
@@ -501,9 +506,12 @@ impl MessageFind {
             return;
         }
         let rows = self.rows.borrow();
-        if !rows
+        if rows
             .iter()
-            .any(|row| row.id == id && row.hits.at(&query, hit.ordinal).as_ref() == Some(&hit))
+            .find(|row| row.id == id)
+            .and_then(|row| row.hits.as_ref()?.at(&query, hit.ordinal))
+            .as_ref()
+            != Some(&hit)
         {
             return;
         }
@@ -567,10 +575,18 @@ impl MessageFind {
             .zip(query.as_ref())
             .is_some_and(|(old, new)| old.pattern.as_str() == new.pattern.as_str());
         self.query.replace(query);
+        self.reindex(!same_term);
+    }
+
+    fn reindex(self: &Rc<Self>, new_term: bool) {
+        // Scope changes can reuse an existing label index. A stream edit
+        // reindexes the changed row or invalidates it while out of scope.
         for row in self.rows.borrow_mut().iter_mut() {
-            self.index(row);
+            if new_term || row.hits.is_none() {
+                self.index(row);
+            }
         }
-        self.select(if same_term { Step::Keep } else { Step::NewTerm }, true);
+        self.select(if new_term { Step::NewTerm } else { Step::Keep }, true);
         self.reconcile_navigation(false, None);
     }
 
@@ -590,13 +606,20 @@ impl MessageFind {
             let turn = query.turn;
             let bounds = turn.bounds(&rows, |row| row.question.is_some());
             let scoped = &rows[bounds];
+            let scope = self.scope.selected();
             let counts = scoped.iter().map(|row| {
-                let included = turn == Turn::All || row.id != 0;
-                (row.id, if included { row.hits.len() } else { 0 })
+                let included = (turn == Turn::All || row.id != 0)
+                    && in_scope(scope, &row.kind, row.id, &row.item_type);
+                let len = if included {
+                    row.hits.as_ref().map_or(0, Hits::len)
+                } else {
+                    0
+                };
+                (row.id, len)
             });
             let cursor = cursor(counts, old, step)?;
             let row = &scoped[cursor.row];
-            let hit = row.hits.at(query, cursor.ordinal)?;
+            let hit = row.hits.as_ref()?.at(query, cursor.ordinal)?;
             Some((row, hit, cursor))
         });
         let multiple = selection
@@ -676,6 +699,7 @@ impl MessageFind {
     }
 
     fn reset_query(&self) {
+        self.input.cancel_preedit();
         self.entry.set_text("");
         self.scope.set_selected(0);
         self.cancel_scope_focus();
@@ -920,11 +944,33 @@ mod tests {
         };
         find.entry.set_text("Hello 界");
         assert_eq!(find.count.text(), "1 / 3 处");
+        let text = find.entry.delegate().and_downcast::<gtk::Text>().unwrap();
+        text.emit_by_name::<()>("preedit-changed", &[&"候选"]);
+        assert!(find.input.composing());
+        for key in [Key::Return, Key::Escape, Key::F3] {
+            assert!(
+                !keys.emit_by_name::<bool>("key-pressed", &[&key, &0u32, &ModifierType::empty()])
+            );
+        }
+        find.next.emit_clicked();
+        find.locate.emit_clicked();
+        assert_eq!(find.count.text(), "1 / 3 处");
+        assert!(find.toggle.is_active());
+        text.emit_by_name::<()>("preedit-changed", &[&""]);
+        let press = find.locate.observe_controllers();
+        let press = (0..press.n_items())
+            .filter_map(|i| press.item(i).and_downcast::<gtk::GestureClick>())
+            .find(|p| p.name().as_deref() == Some("codex-message-locate"))
+            .unwrap();
+        press.emit_by_name::<()>("pressed", &[&1i32, &1.0, &1.0]);
         let rich = find.active.borrow().as_ref().unwrap().1.label.clone();
         rich.select_region(0, 3);
         assert!(has_style(&rich, pango::AttrType::Background));
         find.next.emit_clicked();
         assert_eq!(find.count.text(), "2 / 3 处");
+        // A release from the previous occurrence in the same label is stale.
+        find.locate.emit_clicked();
+        assert!(find.toggle.is_active());
         assert_eq!(find.active.borrow().as_ref().unwrap().1.label, rich);
         assert_eq!(
             find.active.borrow().as_ref().unwrap().1.range.start,
@@ -946,6 +992,7 @@ mod tests {
         find.scope.set_selected(3);
         assert_eq!(find.count.text(), "1 / 1 处");
         assert_eq!(selected(), Some(2));
+        assert!(find.rows.borrow()[0].hits.is_some());
         find.scope.set_selected(0);
         assert_eq!(find.count.text(), "3 / 4 处");
         find.scope.set_selected(1);
@@ -954,7 +1001,7 @@ mod tests {
         find.scope.set_selected(2);
         assert_eq!(selected(), Some(1));
         find.scope.set_selected(0);
-        find.select(Step::NextMessage, true);
+        find.navigate(Step::NextMessage);
         assert_eq!(selected(), Some(2));
         {
             let mut rows = find.rows.borrow_mut();
@@ -1030,7 +1077,9 @@ mod tests {
         find.scope.set_selected(3);
         find.entry.set_text("Shell");
         assert_eq!(selected(), Some(2));
+        text.emit_by_name::<()>("preedit-changed", &[&"候选"]);
         find.reset();
+        assert!(!find.input.resume_preedit());
         find.locate.emit_clicked();
         assert!(find.active.borrow().is_none() && expanded.borrow().is_empty());
         assert_eq!(find.scope.selected(), 0);

@@ -672,7 +672,7 @@ mod tests {
                 .filter(|a| a.type_() == pango::AttrType::Background)
                 .map(|a| a.start_index() as usize..a.end_index() as usize)
                 .collect::<Vec<_>>();
-            assert_eq!(areas, [hit.range.clone()]);
+            assert_eq!(areas, std::slice::from_ref(&hit.range));
             visible(hit);
             assert!(find.entry.focus_child().is_some());
         };

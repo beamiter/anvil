@@ -597,7 +597,7 @@ struct RenderedEntry {
     body_box: Option<gtk::Box>,
     caption: Option<gtk::Label>,
     fold: Option<(gtk::Expander, glib::SignalHandlerId)>,
-    hits: find::Hits,
+    hits: Option<find::Hits>,
 }
 
 fn collect_paths(entry: &Entry) -> Vec<String> {
@@ -792,7 +792,7 @@ fn append_entry(
         body_box,
         caption,
         fold,
-        hits: find::Hits::default(),
+        hits: None,
     }
 }
 
