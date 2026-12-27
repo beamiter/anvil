@@ -181,6 +181,9 @@ jwm-remote terminal serve --apps anvil --allow-lan
 或上一条结果，用 `Ctrl+Home` 和 `Ctrl+End` 选择首条或末条，按 `Enter` 再跳转。
 鼠标悬停不会改选。点结果文字直接跳转，点右侧书签按钮只切换该块的书签。
 同一块的其他命中行也会同步更新。`Ctrl+Shift+B` 作用于键盘选中的结果。
+已完成的文本卡片用下划线标出当前匹配。Unified 会核对整段命令或输出，
+核对成功后直接显示选中的命中行，并高亮这一行的首个匹配。长输出超过核对预算、
+内容变化或原文已丢失时，仍可按保留情况跳到命令开头或查看快照。
 搜索框有文字时，`Home` 和 `End` 移动输入光标。输入查询并选中结果后，点 **Copy match**
 或按默认的 `Ctrl+Shift+C` 可复制完整命中行，包括预览中省略的文字。快捷键优先复制
 搜索框中选中的文字。命中行不做脱敏，分享前请检查。搜索尚未完成、命中行可能不完整
@@ -756,6 +759,11 @@ Hovering over a result keeps the keyboard selection in place. Click the
 result text to jump or the bookmark button on the right to mark its block.
 Every matching line from that block shares the same bookmark. `Ctrl+Shift+B`
 acts on the selected result even when the pointer is over a different row.
+
+Completed text cards underline the current match. In Unified, Anvil verifies
+the entire command or output before showing the selected line and highlighting
+its first match. If the text changed, expired or exceeds the verification
+budget, Anvil uses the command heading or a retained snapshot when available.
 
 Cross-block search combines `Aa` (case sensitive), `.*` (regular expression),
 and `W` (Unicode whole word) controls. `Ctrl+I` / `Ctrl+R` / `Ctrl+W` toggle

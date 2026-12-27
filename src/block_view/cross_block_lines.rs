@@ -41,6 +41,24 @@ impl MatchedLine {
         self.fingerprint.is_some() || self.bytes.len() > MATCH_COPY_LIMIT
     }
 
+    /// Recheck the stable ID, clipped edges and hidden preview contents.
+    /// The scanner lists each logical line once. Its first accepted match
+    /// maps directly back to the original field, even among identical rows.
+    #[cfg(any(test, anvil_shared_terminal))]
+    pub(super) fn first_match_bytes(
+        &self,
+        record: BackendRecordRef<'_>,
+        hit: &CrossBlockHit,
+        expression: &dyn crate::block_view::prepared_search::LinePattern,
+        whole_word: bool,
+    ) -> Option<std::ops::Range<usize>> {
+        let line = self.resolve(record, hit).ok()?;
+        let first =
+            crate::block_view::cross_block_matches::line_matches(expression, line, whole_word)
+                .next()?;
+        (!first.is_empty()).then_some(self.bytes.start + first.start..self.bytes.start + first.end)
+    }
+
     pub(super) fn resolve<'a>(
         &self,
         record: BackendRecordRef<'a>,

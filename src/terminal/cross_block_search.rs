@@ -2096,13 +2096,13 @@ pub(super) fn toggle(
                 regex: regex_toggle.is_active(),
                 whole_word: whole_word_toggle.is_active(),
             };
-            let outcome = jump_outcome(view.navigate_to_record_id(hit.block_id, hit.is_output));
+            let outcome = jump_outcome(view.navigate_to_search_hit(&hit, &pattern, options));
             match outcome {
                 JumpOutcome::Close => {
                     // The surface has already scrolled and taken focus. A
                     // highlight that cannot be set is not a reason to strand
                     // this modal over it.
-                    if !pattern.is_empty() {
+                    if !pattern.is_empty() && !view.is_unified() {
                         view.focus_match_in_block(
                             hit.block_id,
                             &pattern,
