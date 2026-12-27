@@ -59,10 +59,15 @@ impl DiagnosticReport {
             CheckStatus::Warning => self.warnings += 1,
             CheckStatus::Error => self.errors += 1,
         }
+        // Both output formats may end up in terminals or support archives.
+        // Keep externally supplied names, paths and errors on one line.
         self.checks.push(DiagnosticCheck {
             name,
             status,
-            detail: detail.into(),
+            detail: crate::review_input::safe_inline_display(
+                &detail.into(),
+                DIAGNOSTIC_DETAIL_BYTES,
+            ),
         });
     }
 
@@ -104,12 +109,13 @@ fn executable_exists(executable: &str) -> bool {
 /// Support-bundle mode retains readiness checks while suppressing local paths
 /// and user-authored values. It is intentionally an internal environment flag,
 /// not a general command-line option.
-fn diagnostics_redacted() -> bool {
+pub(crate) fn diagnostics_redacted() -> bool {
     std::env::var_os("ANVIL_DIAGNOSTICS_REDACT")
         .is_some_and(|value| !value.is_empty() && value != "0")
 }
 
 const DIAGNOSTIC_PATH_BYTES: usize = 2 * 1024;
+const DIAGNOSTIC_DETAIL_BYTES: usize = 4 * 1024;
 
 fn diagnostic_path_for(path: &Path, redacted: bool) -> String {
     if redacted {
@@ -121,6 +127,65 @@ fn diagnostic_path_for(path: &Path, redacted: bool) -> String {
 
 fn diagnostic_path(path: &Path) -> String {
     diagnostic_path_for(path, diagnostics_redacted())
+}
+
+/// Check the same parent, file and lock invariants as the history store.
+/// Read-only preparation never creates entries, changes modes or reads lines.
+fn check_history_entries(path: &Path) -> io::Result<(CheckStatus, &'static str)> {
+    crate::command_history::prepare_path(path, false)?;
+    // The store appends ".lock" to the full filename, including its extension.
+    let mut lock = path.as_os_str().to_owned();
+    lock.push(".lock");
+    let mut present = false;
+    for entry in [path, Path::new(&lock)] {
+        let metadata = match fs::symlink_metadata(entry) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if !metadata.is_file() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        present |= entry == path;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = metadata.permissions().mode();
+            if mode & 0o600 != 0o600 || mode & 0o077 != 0 {
+                return Ok((
+                    CheckStatus::Warning,
+                    "check the history file and lock permissions (recommended mode 0600)",
+                ));
+            }
+        }
+    }
+    Ok((
+        CheckStatus::Ok,
+        if present {
+            "history file and path checks passed"
+        } else {
+            "enabled, no history file yet"
+        },
+    ))
+}
+
+fn history_diagnostic(path: &Path, redacted: bool) -> (CheckStatus, String) {
+    use io::ErrorKind;
+    // Store errors can contain raw file names. Keep only the error class.
+    let (status, reason) = check_history_entries(path).unwrap_or_else(|error| {
+        let reason = match error.kind() {
+            ErrorKind::PermissionDenied => "check ownership, permissions and hard links on the history file, lock and directory",
+            ErrorKind::InvalidData | ErrorKind::InvalidInput => "expected regular files for history and its lock",
+            _ => "cannot check history safely, check the directory, file and lock for symbolic links",
+        };
+        (CheckStatus::Warning, reason)
+    });
+    let detail = if redacted {
+        reason.to_string()
+    } else {
+        format!("{} ({reason})", diagnostic_path_for(path, false))
+    };
+    (status, detail)
 }
 
 fn config_backup_health() -> (usize, usize, usize) {
@@ -309,14 +374,18 @@ fn collect() -> DiagnosticReport {
     let shell_argv = choose_shell_argv(config.shell.as_deref());
     let shell = shell_argv.first().cloned().unwrap_or_default();
     if executable_exists(&shell) {
-        let detail = if diagnostics_redacted() {
-            Path::new(&shell)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("available")
-                .to_string()
-        } else {
-            shell_argv.join(" ")
+        let detail = match shell_argv.as_slice() {
+            _ if diagnostics_redacted() => "available".to_string(),
+            [wrapper, flag, exec, jsh]
+                if flag == "-ic" && exec == jterm_core::vim9::VIM9_SHELL_EXEC =>
+            {
+                format!(
+                    "{} (via {})",
+                    diagnostic_path_for(Path::new(jsh), false),
+                    diagnostic_path_for(Path::new(wrapper), false)
+                )
+            }
+            _ => diagnostic_path_for(Path::new(&shell), false),
         };
         report.push("shell", CheckStatus::Ok, detail);
     } else {
@@ -326,7 +395,10 @@ fn collect() -> DiagnosticReport {
             if diagnostics_redacted() {
                 "configured shell is not executable".to_string()
             } else {
-                format!("not executable: {shell}")
+                format!(
+                    "not executable: {}",
+                    diagnostic_path_for(Path::new(&shell), false)
+                )
             },
         );
     }
@@ -351,14 +423,13 @@ fn collect() -> DiagnosticReport {
     }
 
     match &config.command_history_path {
-        Some(path) => report.push(
-            "command history",
-            CheckStatus::Ok,
-            if diagnostics_redacted() {
-                "enabled; metadata only".to_string()
-            } else {
-                path.clone()
-            },
+        Some(path) => {
+            let (status, detail) = history_diagnostic(Path::new(path), diagnostics_redacted());
+            report.push("command history", status, detail);
+        }
+        None if config.command_history_enabled => report.push(
+            "command history", CheckStatus::Warning,
+            "enabled without a usable path, check command_history_path and ANVIL_COMMAND_HISTORY_PATH",
         ),
         None => report.push("command history", CheckStatus::Warning, "disabled"),
     }
@@ -604,6 +675,82 @@ mod tests {
             diagnostic_path_for(Path::new("/private/config.toml"), true),
             "<config-file>"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_check_is_read_only_and_never_includes_history_content() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = std::env::temp_dir().join(format!(
+            "anvil-private-history-{}",
+            relm4::gtk::glib::uuid_string_random()
+        ));
+        let history = directory.join("private-name.jsonl");
+        let lock = directory.join("private-name.jsonl.lock");
+        let (status, detail) = history_diagnostic(&history, true);
+        assert_eq!(status, CheckStatus::Ok);
+        assert!(detail.contains("no history file yet"));
+        assert!(!directory.exists());
+
+        fs::create_dir(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&history, "sensitive-test-command\n").unwrap();
+        for (mode, expected) in [
+            (0o600, CheckStatus::Ok),
+            (0o400, CheckStatus::Warning),
+            (0o644, CheckStatus::Warning),
+            (0o666, CheckStatus::Warning),
+        ] {
+            fs::set_permissions(&history, fs::Permissions::from_mode(mode)).unwrap();
+            for redacted in [false, true] {
+                let (status, detail) = history_diagnostic(&history, redacted);
+                assert_eq!(status, expected, "{mode:o}: {detail}");
+                assert_eq!(detail.contains("private-name"), !redacted);
+                assert!(!detail.contains("sensitive-test-command"));
+            }
+            assert_eq!(
+                fs::metadata(&history).unwrap().permissions().mode() & 0o777,
+                mode
+            );
+            assert!(!lock.exists());
+        }
+        fs::set_permissions(&history, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&lock, "").unwrap();
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(history_diagnostic(&history, true).0, CheckStatus::Warning);
+        assert_eq!(
+            fs::metadata(&lock).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+        fs::remove_file(&lock).unwrap();
+        std::os::unix::fs::symlink(&history, &lock).unwrap();
+        let (status, detail) = history_diagnostic(&history, true);
+        assert_eq!(status, CheckStatus::Warning);
+        assert!(!detail.contains("private-name"));
+        fs::remove_file(&lock).unwrap();
+        fs::hard_link(&history, directory.join("alias")).unwrap();
+        assert_eq!(history_diagnostic(&history, false).0, CheckStatus::Warning);
+        assert_eq!(
+            fs::read_to_string(&history).unwrap(),
+            "sensitive-test-command\n"
+        );
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn all_report_details_are_bounded_and_single_line() {
+        let mut report = DiagnosticReport::new();
+        report.push(
+            "shell",
+            CheckStatus::Warning,
+            format!("x\n\u{1b}\u{202e}{}", "界".repeat(3000)),
+        );
+        let detail = &report.checks[0].detail;
+        assert!(detail.len() <= DIAGNOSTIC_DETAIL_BYTES);
+        assert!(detail.ends_with('…'));
+        assert!(!detail.chars().any(char::is_control));
+        assert!(!crate::review_input::contains_visual_spoofing(detail));
     }
 
     #[test]

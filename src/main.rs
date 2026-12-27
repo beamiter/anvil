@@ -3782,7 +3782,11 @@ fn main() {
         cli::Command::Help => print!("{}", cli::HELP),
         cli::Command::Version => println!("anvil {}", env!("CARGO_PKG_VERSION")),
         cli::Command::Doctor(format) => {
-            init_logging();
+            // Loader warnings can contain raw configured paths, even when
+            // the structured support report omits them.
+            if !diagnostics::diagnostics_redacted() {
+                init_logging();
+            }
             if !run_doctor(format) {
                 std::process::exit(1);
             }
