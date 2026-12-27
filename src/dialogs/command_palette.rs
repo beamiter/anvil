@@ -8,6 +8,8 @@ use relm4::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use super::scroll_row_into_view;
 use crate::keybindings::{Action, KeybindingMap};
@@ -206,6 +208,8 @@ pub(crate) enum PaletteMsg {
     /// when this dialog is still presented; a closed palette will consume the
     /// same cache the next time it opens.
     WorkflowsChanged,
+    /// The configured history source changed or was disabled.
+    HistoryPathChanged,
     /// A bounded command-history snapshot produced for one particular dialog
     /// opening. The generation prevents a slow read from populating a later
     /// opening after Close/reopen.
@@ -272,6 +276,7 @@ struct HistoryLoadRequest {
 struct HistoryLoadState {
     in_flight: Option<u64>,
     pending: Option<HistoryLoadRequest>,
+    cancelled: Arc<AtomicBool>,
 }
 
 struct HistoryLoadCompletion {
@@ -328,6 +333,10 @@ impl HistoryLoadState {
 
     fn close(&mut self) {
         self.pending = None;
+        if self.in_flight.is_some() {
+            // A reopening must never revive the old worker's token.
+            std::mem::take(&mut self.cancelled).store(true, Ordering::Release);
+        }
     }
 }
 
@@ -377,7 +386,7 @@ impl Component for PaletteModel {
                     gtk::SearchEntry {
                         set_hexpand: true,
                         set_margin_all: 12,
-                        set_tooltip_text: Some("@ searches history. Use @=git status to find that exact text in commands, including case."),
+                        set_tooltip_text: Some("@ searches history. @! lists commands whose latest saved run failed. Try @!cargo to narrow the list or @=git status for case-sensitive command text."),
                         connect_search_changed[sender, generation = model.opening.active.clone()] => move |_| {
                             if let Some(generation) = generation.get() {
                                 sender.input(PaletteMsg::Search(generation));
@@ -613,6 +622,19 @@ impl Component for PaletteModel {
                 }
             }
             PaletteMsg::Search(_) => self.refresh_filter(widgets),
+            PaletteMsg::HistoryPathChanged => {
+                // Invalidate signals and queued loads before touching GTK.
+                // A running read still owns its slot until completion, but
+                // its generation can no longer publish the old history.
+                let was_open = self.opening.active().is_some();
+                self.close_opening(widgets);
+                self.rows.guard().clear();
+                self.query.clear();
+                widgets.filter_entry.set_text("");
+                if was_open {
+                    root.force_close();
+                }
+            }
             PaletteMsg::WorkflowsChanged => {
                 if root.parent().is_some() && query_uses_workflows(&self.query, self.mode) {
                     self.rebuild_preserving_selection(widgets);
@@ -731,7 +753,11 @@ impl PaletteModel {
         widgets: &PaletteModelWidgets,
     ) {
         let generation = request.generation;
-        if let Err(error) = spawn_history_snapshot_load(sender.clone(), request) {
+        if let Err(error) = spawn_history_snapshot_load(
+            sender.clone(),
+            request,
+            self.history_load.cancelled.clone(),
+        ) {
             self.history_load.spawn_failed(generation);
             let error = crate::review_input::safe_inline_display(&error.to_string(), 1024);
             log::warn!("could not start palette history worker: {error}");
@@ -806,7 +832,7 @@ impl PaletteModel {
             let query = Query::parse(&self.query, self.mode);
             if matches!(
                 query.mode,
-                PaletteMode::History | PaletteMode::LiteralHistory
+                PaletteMode::History | PaletteMode::LiteralHistory | PaletteMode::FailedHistory
             ) {
                 show_empty = !widgets.history_status.is_visible();
             }
@@ -815,8 +841,12 @@ impl PaletteModel {
                     "Enter case-sensitive command text after @="
                 }
                 PaletteMode::LiteralHistory => "No history commands contain this exact text",
+                PaletteMode::FailedHistory if query.text.is_empty() => {
+                    "No failed commands in saved history"
+                }
+                PaletteMode::FailedHistory => "No matching failed commands in saved history",
                 _ => {
-                    "No matches — try > commands, @ history, @= literal text, : workflows, or ? AI"
+                    "No matches — try > commands, @ history, @! failures, @= literal text, : workflows, or ? AI"
                 }
             });
         }
@@ -899,6 +929,7 @@ impl PaletteModel {
 fn spawn_history_snapshot_load(
     sender: ComponentSender<PaletteModel>,
     request: HistoryLoadRequest,
+    cancelled: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("anvil-palette-history".to_string())
@@ -909,7 +940,11 @@ fn spawn_history_snapshot_load(
                 live_history,
             } = request;
             let result = std::panic::catch_unwind(|| {
-                palette_data::load_history_snapshot(history_path.as_deref(), &live_history)
+                palette_data::load_history_snapshot(
+                    history_path.as_deref(),
+                    &live_history,
+                    &cancelled,
+                )
             })
             .map_err(|_| "command-history loader panicked".to_string());
             sender.input(PaletteMsg::HistorySnapshotReady { generation, result });
@@ -922,6 +957,7 @@ fn title(mode: PaletteMode) -> &'static str {
         PaletteMode::All => "Palette",
         PaletteMode::Commands => "Command Palette",
         PaletteMode::History | PaletteMode::LiteralHistory => "History",
+        PaletteMode::FailedHistory => "Failed commands",
         PaletteMode::Ai => "Ask AI",
         PaletteMode::Workflows => "Workflows",
     }
@@ -931,7 +967,10 @@ fn history_affects_rows(query: &str, mode: PaletteMode, old: usize, new: usize) 
     (old != 0 || new != 0)
         && matches!(
             Query::parse(query, mode).mode,
-            PaletteMode::All | PaletteMode::History | PaletteMode::LiteralHistory
+            PaletteMode::All
+                | PaletteMode::History
+                | PaletteMode::LiteralHistory
+                | PaletteMode::FailedHistory
         )
 }
 
@@ -946,8 +985,9 @@ fn placeholder(mode: PaletteMode) -> &'static str {
     match mode {
         PaletteMode::All => "Search everything…  (> commands, @ history, : workflows, ? AI)",
         PaletteMode::Commands => "Search commands…  (@ history, : workflows, ? AI)",
-        PaletteMode::History => "Search history…  (@= literal command text)",
+        PaletteMode::History => "Search history…  (@! failures, @= literal command text)",
         PaletteMode::LiteralHistory => "Find exact text in commands…",
+        PaletteMode::FailedHistory => "Search failed commands in saved history…",
         PaletteMode::Ai => "Describe what you want…",
         PaletteMode::Workflows => "Search workflows…  (> commands, @ history)",
     }
@@ -1259,6 +1299,14 @@ mod tests {
             live_history: vec!["git  status".into(), "git status --short".into()],
         });
         wait(&|| text.is_mapped() && text.is_focus());
+        filter.set_text("@!");
+        wait(&|| {
+            let widgets = palette.widgets();
+            widgets.empty_state.is_visible()
+                && widgets.empty_state.label().contains("No failed commands")
+                && !widgets.history_status.is_visible()
+                && list.selected_row().is_none()
+        });
         filter.set_text("@=");
         wait(&|| {
             let widgets = palette.widgets();
@@ -1282,6 +1330,65 @@ mod tests {
             outputs.borrow().as_slice(),
             [PaletteOutput::QuickSelect(Some(42)), PaletteOutput::TypeCommand(command, Some(43))]
                 if command == "git status --short"
+        ));
+
+        // A saved failure can have the same text as a live command. Retire
+        // both the row and its activation when the history source changes.
+        wait(&|| palette.widget().parent().is_none());
+        let path = std::env::temp_dir().join(format!("palette-{}.jsonl", uuid::Uuid::new_v4()));
+        std::fs::write(
+            &path,
+            concat!(
+                "{\"command\":\"cargo test --release\",\"exit_code\":101}\n",
+                "{\"command\":\"cargo check\",\"exit_code\":0}\n",
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let open_failures = |target| {
+            palette.emit(PaletteMsg::Toggle {
+                workflow_target: Some(target),
+                mode: PaletteMode::Commands,
+                history_path: Some(path.clone()),
+                live_history: vec!["cargo test --release".into(), "cargo build".into()],
+            });
+            wait(&|| text.is_mapped() && text.is_focus());
+            filter.set_text("@!cargo");
+            wait(&|| {
+                list.selected_row()
+                    .and_downcast::<adw::ActionRow>()
+                    .is_some_and(|row| {
+                        row.title() == "cargo test --release"
+                            && row.subtitle().is_some_and(|s| s.contains("exit 101"))
+                    })
+                    && list.row_at_index(1).is_none()
+            });
+        };
+        open_failures(44);
+        let stale = list.selected_row().unwrap();
+        palette.emit(PaletteMsg::HistoryPathChanged);
+        wait(&|| palette.widget().parent().is_none());
+        assert!(filter.text().is_empty() && list.row_at_index(0).is_none());
+        palette.emit(PaletteMsg::HistoryPathChanged);
+        open_failures(45);
+        std::fs::remove_file(path).unwrap();
+        stale.emit_by_name::<()>("activated", &[]);
+        assert!(controller.emit_by_name::<bool>(
+            "key-pressed",
+            &[
+                &gtk::gdk::Key::Return,
+                &0u32,
+                &gtk::gdk::ModifierType::empty()
+            ],
+        ));
+        wait(&|| outputs.borrow().len() >= 3);
+        assert!(matches!(
+            outputs.borrow().as_slice(),
+            [_, _, PaletteOutput::TypeCommand(command, Some(45))] if command == "cargo test --release"
         ));
         parent.close();
     }
@@ -1439,7 +1546,7 @@ mod tests {
             .split("#[cfg(test)]\nmod tests {")
             .next()
             .unwrap();
-        assert_eq!(source.matches("self.close_opening(widgets)").count(), 4);
+        assert_eq!(source.matches("self.close_opening(widgets)").count(), 5);
         let cleanup = source
             .split("    fn close_opening(")
             .nth(1)
@@ -1474,6 +1581,8 @@ mod tests {
         assert!(!history_affects_rows("> codex", PaletteMode::All, 0, 3));
         assert!(!history_affects_rows("agy", PaletteMode::Commands, 0, 3));
         assert!(history_affects_rows("@ agy", PaletteMode::Commands, 0, 3));
+        assert!(history_affects_rows("@!cargo", PaletteMode::Commands, 0, 3));
+        assert!(!history_affects_rows("@!", PaletteMode::History, 0, 0));
         assert!(history_affects_rows(
             "@=git status",
             PaletteMode::Commands,
@@ -1493,6 +1602,7 @@ mod tests {
         assert!(query_uses_workflows("", PaletteMode::All));
         assert!(!query_uses_workflows("@ history", PaletteMode::All));
         assert!(!query_uses_workflows("@=:deploy", PaletteMode::Workflows));
+        assert!(!query_uses_workflows("@!:deploy", PaletteMode::Workflows));
         assert!(!query_uses_workflows("> commands", PaletteMode::Workflows));
         assert!(!query_uses_workflows("? request", PaletteMode::All));
     }
@@ -1577,6 +1687,7 @@ mod tests {
     fn history_loader_is_single_flight_and_close_clears_pending() {
         let mut loads = HistoryLoadState::default();
         let first = loads.submit(history_request(1)).unwrap();
+        let admitted = loads.cancelled.clone();
         assert_eq!(first.generation, 1);
         assert_eq!(loads.in_flight, Some(1));
 
@@ -1586,6 +1697,8 @@ mod tests {
 
         loads.close();
         assert!(loads.pending.is_none());
+        assert!(admitted.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!loads.cancelled.load(std::sync::atomic::Ordering::Acquire));
         let completion = loads.complete(1, None);
         assert!(completion.recognized);
         assert!(completion.next.is_none());

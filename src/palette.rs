@@ -1,5 +1,6 @@
 //! Command palette: fuzzy-ranked search over multiple sources (actions, shell
-//! history), with prefix-driven filters (`>` commands, `@` history, `@=` literal history).
+//! history), with prefix-driven filters (`>` commands, `@` history, `@=` literal
+//! history, `@!` failed history).
 //!
 //! The UI lives in the `dialogs::command_palette` Relm4 component — this
 //! module is the pure data + ranking layer so it can be tested independently
@@ -7,12 +8,13 @@
 
 use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::command_history;
@@ -33,6 +35,8 @@ pub(crate) enum PaletteMode {
     History,
     /// Case-sensitive substring of the command itself, newest first.
     LiteralHistory,
+    /// Fuzzy history restricted to commands whose latest saved run failed.
+    FailedHistory,
     /// `?` prefix: AI natural-language → shell command. The remaining text
     /// becomes the user prompt; gather returns a single "Ask AI" entry.
     Ai,
@@ -50,7 +54,8 @@ pub(crate) struct Query {
 
 impl Query {
     /// `>foo` forces command-only, `@foo` searches history fuzzily,
-    /// `@=foo` searches commands in history literally, `?foo` forces
+    /// `@=foo` searches commands in history literally, `@!foo` filters
+    /// failed commands with the usual fuzzy matcher, `?foo` forces
     /// AI natural-language → command, `:foo` forces workflows-only. Otherwise
     /// the query inherits `default_mode`.
     pub fn parse(raw: &str, default_mode: PaletteMode) -> Self {
@@ -64,6 +69,12 @@ impl Query {
         if let Some(rest) = trimmed.strip_prefix("@=") {
             return Query {
                 mode: PaletteMode::LiteralHistory,
+                text: rest.trim_start().to_string(),
+            };
+        }
+        if let Some(rest) = trimmed.strip_prefix("@!") {
+            return Query {
+                mode: PaletteMode::FailedHistory,
                 text: rest.trim_start().to_string(),
             };
         }
@@ -253,21 +264,45 @@ fn read_history_checked(
 #[derive(Debug)]
 pub(crate) struct HistoryItem {
     command: Arc<str>,
-    sublabel: String,
+    live: bool,
+    saved_sublabel: String,
+    // A live command has no exit status. A matching saved failure keeps
+    // its own recency and metadata exclusively for the @! view.
+    failure_rank: Option<usize>,
 }
 
 impl HistoryItem {
     fn new(command: &str) -> Option<Self> {
         Some(Self {
             command: crate::review_input::validate(command).ok()?.into(),
-            sublabel: String::new(),
+            live: true,
+            saved_sublabel: String::new(),
+            failure_rank: None,
         })
     }
 
-    fn from_record(record: command_history::CommandHistoryRecord) -> Option<Self> {
+    fn from_record((rank, record): (usize, command_history::CommandHistoryRecord)) -> Option<Self> {
         let mut item = Self::new(&record.command)?;
-        item.sublabel = history_sublabel(&record);
+        item.live = false;
+        item.attach_saved(rank, &record);
         Some(item)
+    }
+
+    fn attach_saved(&mut self, rank: usize, record: &command_history::CommandHistoryRecord) {
+        self.failure_rank =
+            crate::block_view::block_is_failure(&record.command, Some(record.exit_code))
+                .then_some(rank);
+        if !self.live || self.failure_rank.is_some() {
+            self.saved_sublabel = history_sublabel(record);
+        }
+    }
+
+    fn sublabel(&self, mode: PaletteMode) -> &str {
+        if self.live && mode != PaletteMode::FailedHistory {
+            ""
+        } else {
+            &self.saved_sublabel
+        }
     }
 }
 
@@ -282,18 +317,52 @@ impl HistoryItem {
 pub(crate) fn load_history_snapshot(
     path: Option<&Path>,
     live_commands: &[String],
+    cancelled: &AtomicBool,
 ) -> Vec<HistoryItem> {
-    let mut seen = HashSet::with_capacity(HISTORY_SNAPSHOT_LIMIT.min(256));
-    let live = live_commands.iter().filter_map(|s| HistoryItem::new(s));
-    // Keep the file read lazy when the live pane already fills the snapshot.
-    let persisted = path
+    let mut live = HashMap::new();
+    let mut items = Vec::new();
+    for command in live_commands {
+        if cancelled.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let Some(item) = HistoryItem::new(command) else {
+            continue;
+        };
+        if let std::collections::hash_map::Entry::Vacant(slot) =
+            live.entry(Arc::clone(&item.command))
+        {
+            slot.insert(items.len());
+            items.push(item);
+            if items.len() == HISTORY_SNAPSHOT_LIMIT {
+                break;
+            }
+        }
+    }
+    let Some(path) = path else { return items };
+    // Closing or changing paths can invalidate an admitted worker before
+    // it starts I/O. Never wait for an already-running read on the UI thread.
+    if cancelled.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    // Read the bounded tail even for a full live pane. read_history already
+    // keeps only the newest saved record per command, so an older failure
+    // cannot override a later success, interruption or suspension.
+    for (rank, record) in read_history(path, HISTORY_SNAPSHOT_LIMIT)
         .into_iter()
-        .flat_map(|path| read_history(path, HISTORY_SNAPSHOT_LIMIT))
-        .filter_map(HistoryItem::from_record);
-    live.chain(persisted)
-        .filter(|item| seen.insert(Arc::clone(&item.command)))
-        .take(HISTORY_SNAPSHOT_LIMIT)
-        .collect()
+        .enumerate()
+    {
+        if cancelled.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        if let Some(&index) = live.get(record.command.as_str()) {
+            items[index].attach_saved(rank, &record);
+        } else if items.len() < HISTORY_SNAPSHOT_LIMIT {
+            if let Some(item) = HistoryItem::from_record((rank, record)) {
+                items.push(item);
+            }
+        }
+    }
+    items
 }
 
 // Only complete phrases promote an existing command. Name the visible
@@ -407,7 +476,7 @@ pub(crate) fn gather(
             })
             .take(limit)
             .map(|(index, item, offset)| {
-                history_entry(item, (history.len() - index) as i64, offset)
+                history_entry(item, (history.len() - index) as i64, offset, query.mode)
             })
             .collect();
     }
@@ -548,39 +617,52 @@ pub(crate) fn gather(
     // History is always the last tier. Only build rows that can still fit.
     out.sort_by(|a, b| a.tier.cmp(&b.tier).then(b.score.cmp(&a.score)));
     out.truncate(limit);
-    if out.len() < limit && matches!(query.mode, PaletteMode::All | PaletteMode::History) {
+    if out.len() < limit
+        && matches!(
+            query.mode,
+            PaletteMode::All | PaletteMode::History | PaletteMode::FailedHistory
+        )
+    {
         let remaining = limit - out.len();
         let mut hits = Vec::new();
+        let failed_only = query.mode == PaletteMode::FailedHistory;
         for (index, item) in history.iter().enumerate() {
+            let recency = if failed_only {
+                let Some(rank) = item.failure_rank else {
+                    continue;
+                };
+                (HISTORY_SNAPSHOT_LIMIT - rank) as i64
+            } else {
+                (history.len() - index) as i64
+            };
             // A full command can be 256 KiB. Score by reference, keeping the
             // full string available even when the displayed label is clipped.
             let Some(score) = fuzzy_score(
                 &matcher,
                 &query.text,
                 &item.command,
-                [item.sublabel.as_str()],
+                [item.sublabel(query.mode)],
             ) else {
                 continue;
             };
-            let recency = (history.len() - index) as i64;
             hits.push((score + recency, item));
-            if query.text.is_empty() && hits.len() == remaining {
-                break; // The snapshot is already newest first.
+            if !failed_only && query.text.is_empty() && hits.len() == remaining {
+                break; // Only regular history follows the merged snapshot order.
             }
         }
-        if !query.text.is_empty() {
+        if failed_only || !query.text.is_empty() {
             hits.sort_by_key(|(score, ..)| std::cmp::Reverse(*score));
         }
         out.extend(
             hits.into_iter()
                 .take(remaining)
-                .map(|(score, item)| history_entry(item, score, 0)),
+                .map(|(score, item)| history_entry(item, score, 0, query.mode)),
         );
     }
     out
 }
 
-fn history_entry(item: &HistoryItem, score: i64, match_start: usize) -> Entry {
+fn history_entry(item: &HistoryItem, score: i64, match_start: usize, mode: PaletteMode) -> Entry {
     // HistoryItem has already rejected controls and invisible formatting.
     // Keep the executable visible when a literal hit is far down the line.
     let command = &item.command;
@@ -603,7 +685,7 @@ fn history_entry(item: &HistoryItem, score: i64, match_start: usize) -> Entry {
         tier: 2,
         score,
         label,
-        sublabel: Some(item.sublabel.clone()),
+        sublabel: Some(item.sublabel(mode).to_string()),
         right: None,
         search_extra: None,
         accept: Accept::TypeCommand(Arc::clone(&item.command)),
@@ -671,6 +753,10 @@ fn shorten_path(p: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn history_snapshot(path: Option<&Path>, live: &[String]) -> Vec<HistoryItem> {
+        load_history_snapshot(path, live, &AtomicBool::new(false))
+    }
 
     #[test]
     fn codex_cli_command_filters_without_launching() {
@@ -938,6 +1024,15 @@ mod tests {
         assert_eq!(q.mode, PaletteMode::History);
         assert_eq!(q.text, "git");
 
+        let q = Query::parse("  @!  cargo", PaletteMode::Workflows);
+        assert_eq!(q.mode, PaletteMode::FailedHistory);
+        assert_eq!(q.text, "cargo");
+        assert_eq!(
+            Query::parse("@ !git", PaletteMode::All).mode,
+            PaletteMode::History
+        );
+        assert_eq!(Query::parse("@=!git", PaletteMode::All).text, "!git");
+
         let q = Query::parse("foo", PaletteMode::All);
         assert_eq!(q.mode, PaletteMode::All);
         assert_eq!(q.text, "foo");
@@ -1183,7 +1278,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
-        let snapshot = load_history_snapshot(Some(&path), &[]);
+        let snapshot = history_snapshot(Some(&path), &[]);
 
         // Simulate another process replacing/appending history while the
         // palette remains open. Filtering the existing snapshot must not touch
@@ -1198,7 +1293,7 @@ mod tests {
         assert_eq!(cached.len(), 1);
         assert_eq!(cached[0].label, "before");
 
-        let refreshed = load_history_snapshot(Some(&path), &[]);
+        let refreshed = history_snapshot(Some(&path), &[]);
         let reopened = gather(&query, &kbmap, &refreshed, &[], 10);
         assert_eq!(reopened.len(), 1);
         assert_eq!(reopened[0].label, "after");
@@ -1232,7 +1327,7 @@ mod tests {
             "duplicate".to_string(),
             "bad\ncommand".to_string(),
         ];
-        let snapshot = load_history_snapshot(Some(&path), &live);
+        let snapshot = history_snapshot(Some(&path), &live);
         let commands: Vec<_> = snapshot
             .iter()
             .map(|record| record.command.as_ref())
@@ -1248,6 +1343,88 @@ mod tests {
         );
 
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn failed_history_uses_only_the_latest_saved_outcome_for_each_command() {
+        let path = std::env::temp_dir().join(format!("palette-{}.jsonl", uuid::Uuid::new_v4()));
+        std::fs::write(
+            &path,
+            concat!(
+                "{\"command\":\"fixed\",\"exit_code\":2}\n",
+                "{\"command\":\"fixed\",\"exit_code\":0}\n",
+                "{\"command\":\"interrupted\",\"exit_code\":1}\n",
+                "{\"command\":\"interrupted\",\"exit_code\":130}\n",
+                "{\"command\":\"stopped\",\"exit_code\":148}\n",
+                "{\"command\":\"pipe\",\"exit_code\":141}\n",
+                "{\"command\":\"term\",\"exit_code\":143}\n",
+                "{\"command\":\"missing\"}\n",
+                "{\"command\":\"unknown\",\"exit_code\":null}\n",
+                "{\"command\":\"  \",\"exit_code\":1}\n",
+                "{\"command\":\"echo\\u202ehidden\",\"exit_code\":1}\n",
+                "{\"command\":\"cargo test\",\"exit_code\":0}\n",
+                "{\"command\":\"cargo test\",\"exit_code\":2,\"cwd\":\"/old\"}\n",
+                "{\"command\":\"cargo test\",\"exit_code\":101,\"cwd\":\"/rust\\u202eproject\"}\n",
+                "{\"command\":\"run cargo fmt\",\"exit_code\":1}\n",
+                "{\"command\":\"部署\",\"exit_code\":137}\n",
+                "{\"command\":\"partial\",\"exit_code\":2}",
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let live = ["cargo test", "live only", "fixed", "cargo test"].map(str::to_string);
+        let cancelled = AtomicBool::new(true);
+        assert!(load_history_snapshot(Some(&path), &[], &cancelled).is_empty());
+        assert!(load_history_snapshot(Some(&path), &live, &cancelled).is_empty());
+        let snapshot = history_snapshot(Some(&path), &live);
+        let mut full = (0..HISTORY_SNAPSHOT_LIMIT)
+            .map(|i| format!("live-{i}"))
+            .collect::<Vec<_>>();
+        full[HISTORY_SNAPSHOT_LIMIT - 1] = "cargo test".into();
+        let full = history_snapshot(Some(&path), &full);
+        std::fs::remove_file(path).unwrap();
+        let kb = KeybindingMap::from_defaults();
+        let results = |raw: &str, history: &[HistoryItem], limit| {
+            gather(
+                &Query::parse(raw, PaletteMode::All),
+                &kb,
+                history,
+                &[],
+                limit,
+            )
+        };
+        let failed = results("@!", &snapshot, 20);
+        let labels = failed.iter().map(|e| e.label.as_str()).collect::<Vec<_>>();
+        assert_eq!(labels, ["部署", "run cargo fmt", "cargo test"]);
+        assert_eq!(results("@!", &snapshot, 1)[0].label, "部署");
+        assert!(results("@!", &snapshot, 0).is_empty());
+        assert_eq!(results("@!cgt", &snapshot, 1)[0].label, "cargo test");
+        let matched = results("@!rust", &snapshot, 1);
+        assert_eq!(
+            matched[0].sublabel.as_deref(),
+            Some("/rust�project  · exit 101")
+        );
+        let Accept::TypeCommand(command) = &matched[0].accept else {
+            panic!("insert only")
+        };
+        assert!(Arc::ptr_eq(command, &snapshot[0].command));
+        // Ordinary and literal history retain live order and hide the saved
+        // metadata. The live command alone cannot provide an outcome.
+        for raw in ["@", "@=cargo"] {
+            let entries = results(raw, &snapshot, 1);
+            assert_eq!(entries[0].label, "cargo test");
+            assert_eq!(entries[0].sublabel.as_deref(), Some(""));
+        }
+        assert!(results("@rust", &snapshot, 10).is_empty());
+        assert!(results("@!", &history_snapshot(None, &live), 10).is_empty());
+        assert_eq!(full.len(), HISTORY_SNAPSHOT_LIMIT);
+        let matches = results("@!", &full, 10);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].label, "cargo test");
     }
 
     #[test]
@@ -1268,6 +1445,7 @@ mod tests {
         ];
         let history = history
             .into_iter()
+            .enumerate()
             .filter_map(HistoryItem::from_record)
             .collect::<Vec<_>>();
         let entries = gather(
@@ -1318,7 +1496,7 @@ mod tests {
     fn history_search_reaches_past_clipped_labels_without_changing_inserted_text() {
         for prefix in ["x".repeat(8192), "界".repeat(4096), "x".repeat(40_000)] {
             let command = format!("echo {prefix} --needle-after-preview");
-            let history = load_history_snapshot(None, std::slice::from_ref(&command));
+            let history = history_snapshot(None, std::slice::from_ref(&command));
             let entries = gather(
                 &Query::parse("@needle-after-preview", PaletteMode::All),
                 &KeybindingMap::from_defaults(),
@@ -1379,6 +1557,7 @@ mod tests {
         ];
         let history = history
             .into_iter()
+            .enumerate()
             .filter_map(HistoryItem::from_record)
             .collect::<Vec<_>>();
         let result = |text, limit| {
@@ -1416,7 +1595,7 @@ mod tests {
     #[test]
     fn literal_history_shows_distant_hits_and_shares_the_whole_command() {
         let command = format!("echo {}--指定=42", "界".repeat(4096));
-        let history = load_history_snapshot(None, std::slice::from_ref(&command));
+        let history = history_snapshot(None, std::slice::from_ref(&command));
         let hits = gather(
             &Query::parse("@=--指定=42", PaletteMode::Ai),
             &KeybindingMap::from_defaults(),
@@ -1444,7 +1623,7 @@ mod tests {
                 "b".repeat(60)
             )
         });
-        let history = load_history_snapshot(None, &commands);
+        let history = history_snapshot(None, &commands);
         let hits = gather(
             &Query::parse("@=--check", PaletteMode::History),
             &KeybindingMap::from_defaults(),
@@ -1461,12 +1640,18 @@ mod tests {
     fn history_label_bounds_both_sides_of_a_unicode_literal_match() {
         let cmd = format!("echo {}标记{}", "😀".repeat(128), "文".repeat(4096));
         let item = HistoryItem::new(&cmd).unwrap();
-        let label = history_entry(&item, 1, cmd.find("标记").unwrap()).label;
+        let label = history_entry(
+            &item,
+            1,
+            cmd.find("标记").unwrap(),
+            PaletteMode::LiteralHistory,
+        )
+        .label;
         assert!(label.contains("标记"));
         assert_eq!(label.matches('…').count(), 2);
         assert!(label.len() <= MAX_PALETTE_METADATA_DISPLAY_BYTES);
         assert_eq!(
-            history_entry(&item, 1, 0).label,
+            history_entry(&item, 1, 0, PaletteMode::History).label,
             crate::review_input::safe_inline_display(&cmd, MAX_PALETTE_METADATA_DISPLAY_BYTES)
         );
     }
@@ -1489,6 +1674,7 @@ mod tests {
         ];
         let history = history
             .into_iter()
+            .enumerate()
             .filter_map(HistoryItem::from_record)
             .collect::<Vec<_>>();
         for text in ["@", "@cargo", "cargo", ""] {
