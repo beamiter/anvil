@@ -80,7 +80,9 @@ impl OpeningQuery {
             text.connect_changed(move |_| changed.set(None));
             let focus = selection.clone();
             text.connect_has_focus_notify(move |text| {
-                if !text.is_focus() {
+                // Before the first map Adwaita can briefly focus the sheet
+                // itself. Keep the caret so the next key appends to the prefix.
+                if text.is_mapped() && !text.is_focus() {
                     focus.set(None);
                 }
             });

@@ -641,6 +641,7 @@ pub(crate) fn present(
         "Copy unique file paths without line numbers, ranges or columns, one per line (Ctrl+Shift+Enter)",
     ));
     let args = crate::immediate_button::with_label("Copy shell arguments");
+    args.update_property(&[gtk::accessible::Property::Label("Copy shell arguments")]);
     let args_chord = jterm_core::keybindings::parse("Alt+A").expect("static chord");
     let args_shortcut = bindings.borrow().lookup(&args_chord).is_none();
     args.set_tooltip_text(Some(if args_shortcut {
@@ -720,21 +721,25 @@ pub(crate) fn present(
     }
     compact.add_setter(&summary, "spacing", Some(&2i32.to_value()));
     compact.add_setter(&actions, "spacing", Some(&2i32.to_value()));
+    let args_icon = gtk::Image::from_icon_name("utilities-terminal-symbolic");
+    compact.add_setter(&args, "child", Some(&args_icon.to_value()));
     let location_icon = gtk::Image::from_icon_name("mark-location-symbolic");
     compact.add_setter(&locations, "child", Some(&location_icon.to_value()));
+    let caption = ["caption"].to_value();
     for (button, short, description) in [
         (&paths, "Paths", "Copy file paths"),
-        (&args, "Args", "Copy shell arguments"),
         (&names, "Names", "Copy file names"),
         (&dirs, "Dirs", "Copy parent directories"),
         (&hosts, "Hosts", "Copy hostnames and IP addresses"),
         (&json, "JSON", "Copy filtered matches as JSON"),
         (&all, "All", "Copy all filtered matches"),
     ] {
-        // A label child keeps all four names on one compact row without
-        // GtkButton's extra text-button padding at the 250px minimum.
+        // GTK can add text-button padding even for a custom label.
+        // Use compact captions so all five actions fit without ellipses.
         let label = gtk::Label::new(button.label().as_deref());
+        compact.add_setter(&label, "css-classes", Some(&caption));
         button.set_child(Some(&label));
+        button.remove_css_class("text-button");
         button.update_property(&[gtk::accessible::Property::Label(description)]);
         compact.add_setter(&label, "label", Some(&short.to_value()));
     }
@@ -759,7 +764,7 @@ pub(crate) fn present(
                 if args_shortcut {
                     "Alt+A"
                 } else {
-                    "Args button"
+                    "Terminal icon"
                 },
                 "Copy shell arguments",
             ),
@@ -1095,13 +1100,51 @@ pub(crate) fn present(
         }
         true.into()
     });
-    // The dialog receives input before Adwaita maps the filter. Forward
-    // unhandled keys to its native editor and IM context during that gap.
+    // Adwaita can move initial focus twice, first to the unmapped sheet
+    // around the entry and then to the shortcuts button or list. Route typing via
+    // GtkText's own IM context in both gaps, until the first map settles.
     let forward = crate::dialogs::forward_opening_key;
     let opening = crate::find_input::OpeningQuery::new(&query);
+    let opening_help = Rc::new(keyboard.downgrade());
+    let initial_focus = {
+        let scroll = scroll.downgrade();
+        move |focus: &gtk::Widget, menu: &gtk::MenuButton| {
+            focus == menu
+                || focus.is_ancestor(menu)
+                || scroll.upgrade().is_some_and(|s| focus == &s)
+        }
+    };
     let release = forward;
-    keys.connect_key_pressed(move |controller, _, _, _| {
-        opening.opening_query_key(|| forward(controller)).into()
+    keys.connect_key_pressed({
+        let help = opening_help.clone();
+        let initial_focus = initial_focus.clone();
+        let query = query.downgrade();
+        move |controller, key, _, _| {
+            if matches!(key, Key::Tab | Key::ISO_Left_Tab | Key::KP_Tab) {
+                // Explicit focus traversal cancels the automatic handoff.
+                help.set(None);
+            }
+            if let (Some(menu), Some(entry)) = (help.upgrade(), query.upgrade()) {
+                if let Some(focus) = entry.root().and_then(|root| root.focus()) {
+                    if !entry.is_mapped() && (focus == entry || entry.is_ancestor(&focus)) {
+                        entry.grab_focus_without_selecting();
+                    } else if entry.is_mapped()
+                        && !menu.is_active()
+                        && initial_focus(&focus, &menu)
+                        && key.to_unicode().is_some_and(|ch| !ch.is_control())
+                        && entry.grab_focus_without_selecting()
+                    {
+                        // GTK already chose the previous focus for this event.
+                        if let Some(editor) = entry.delegate().and_downcast::<gtk::Text>() {
+                            return opening
+                                .opening_query_key(|| controller.forward(&editor))
+                                .into();
+                        }
+                    }
+                }
+            }
+            opening.opening_query_key(|| forward(controller)).into()
+        }
     });
     keys.connect_key_released(move |controller, _, _, _| {
         release(controller);
@@ -1142,21 +1185,25 @@ pub(crate) fn present(
     // The first compact-sheet allocation can hand initial focus to the
     // shortcut button. Repair only that handoff, without stealing focus on
     // later resizes, changing an opening selection, or closing a popover.
-    let opening_help = Cell::new(Some(keyboard.downgrade()));
+    let first_map = Cell::new(Some((opening_help, initial_focus)));
     query.connect_map(move |entry| {
-        let Some(help) = opening_help.take() else {
+        let Some((help, initial_focus)) = first_map.take() else {
             return;
         };
         let weak = entry.downgrade();
         gtk::glib::idle_add_local_once(move || {
-            let (Some(entry), Some(help)) = (weak.upgrade(), help.upgrade()) else {
+            let Some(menu) = help.upgrade() else {
                 return;
             };
-            if !entry.is_mapped() || help.is_active() {
+            help.set(None);
+            let Some(entry) = weak.upgrade() else {
+                return;
+            };
+            if !entry.is_mapped() || menu.is_active() {
                 return;
             }
             let focus = entry.root().and_then(|root| root.focus());
-            if focus.is_none_or(|w| w == help || w.is_ancestor(&help)) {
+            if focus.is_none_or(|w| initial_focus(&w, &menu)) {
                 entry.grab_focus_without_selecting();
             }
         });

@@ -145,6 +145,11 @@ fn opening_query_preserves_only_the_current_edit() {
         editor.set_position(2);
         true
     }));
+    // A sheet transition can briefly remove focus before the first
+    // allocation and select all when the editor gets it back.
+    gtk::prelude::GtkWindowExt::set_focus(&window, None::<&gtk::Widget>);
+    assert!(!editor.is_focus() && !editor.is_mapped());
+    gtk::prelude::GtkWindowExt::set_focus(&window, Some(&editor));
     editor.select_region(0, -1);
     assert!(opening.opening_query_key(|| {
         assert_eq!(editor.position(), 2);

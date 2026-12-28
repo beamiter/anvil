@@ -61,6 +61,10 @@ def workspace_application(binary, config):
 def resize(window, find_control, width, height, *, replace_query=None):
     # A sheet can replace its controls after the X window has already resized.
     # Wait for the new GTK allocation and refetch the live control together.
+    # AdwApplicationWindow gained a 360px minimum in libadwaita 1.6.
+    # Still request 320px to exercise the narrower sheet on older hosts.
+    widths = (320, 360) if width == 320 else (width,)
+
     def allocated():
         control = find_control()
         frame = control
@@ -69,7 +73,7 @@ def resize(window, find_control, width, height, *, replace_query=None):
         if frame:
             size = frame.get_component_iface().get_extents(Atspi.CoordType.WINDOW)
             bounds = control.get_component_iface().get_extents(Atspi.CoordType.WINDOW)
-            if (size.width, size.height) == (width, height) and bounds.width > 0 and bounds.height > 0:
+            if size.width in widths and size.height == height and bounds.width > 0 and bounds.height > 0:
                 return control
 
     xdotool('windowsize', '--sync', window, str(width), str(height))
@@ -232,9 +236,19 @@ def run_card_selection(binary, root, mode):
             xdotool('keydown', 'Alt_L', 'keydown', 'n', 'keyup', 'Alt_L', 'sleep', '1.3', 'keyup', 'n')
             wait_for('one file name for both diagnostics', lambda:
                      clipboard_bytes() == b'probe.cs' and shared_screen(pid))
+            # Both diagnostic formats refer to one path. In the compact
+            # picker Alt+A must copy one quoted argument and return focus.
+            xdotool('key', '--clearmodifiers', 'ctrl+shift+space')
+            wait_for('compact Quick Select query', quick_filter)
+            xdotool('type', '--clearmodifiers', 'ext:cs')
+            wait_for('filtered shell arguments', lambda: accessible_text(quick_filter()) == 'ext:cs'
+                     and enabled_button('Copy shell arguments'))
+            xdotool('key', '--clearmodifiers', 'alt+a')
+            wait_for('one quoted file argument for both diagnostics', lambda:
+                     clipboard_bytes() == b"'src/probe.cs'" and shared_screen(pid))
             resize(main_window, lambda: shared_screen(pid), 1200, 720)
             assert not (root / 'receipt').exists()
-            print('Anvil copied matching lines, a folder match, one source location and one file name.')
+            print('Anvil copied matching lines, a folder match, one source location, a file name and a quoted argument.')
 
         xdotool('key', '--clearmodifiers', 'ctrl+Up')
         wait_for('Ctrl+Up selects one card', lambda: review_button() == one)

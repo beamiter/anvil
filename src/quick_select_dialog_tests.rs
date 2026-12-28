@@ -1,5 +1,6 @@
 //! Exercise the real picker on an isolated display, with a fixed local snapshot.
 use super::*;
+use crate::keybindings::KeybindingMap;
 use std::time::{Duration, Instant};
 
 #[track_caller]
@@ -99,6 +100,7 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     wait_for("mapped owner", || owner.is_mapped());
     assert!(owner.grab_focus());
     owner.clipboard().set_text("untouched");
+    let bindings = Rc::new(RefCell::new(KeybindingMap::from_defaults()));
     let reloads = Rc::new(Cell::new(0));
     let calls = reloads.clone();
     present(
@@ -111,6 +113,7 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
                 (calls.get() == 1).then(snapshot)
             }),
         },
+        bindings.clone(),
     );
     wait_for("mapped picker", || {
         window
@@ -142,7 +145,7 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     let path_mods = ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK;
     let dir_mods = ModifierType::ALT_MASK;
     let host_mods = ModifierType::CONTROL_MASK | ModifierType::ALT_MASK;
-    let press = |key: Key, mods: ModifierType| {
+    let dispatch = |key: Key, mods: ModifierType| {
         let controllers = window.visible_dialog().unwrap().observe_controllers();
         for i in 0..controllers.n_items() {
             if let Some(keys) = controllers
@@ -153,11 +156,14 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
                     && keys.emit_by_name::<bool>("key-pressed", &[&key, &0u32, &mods])
                 {
                     keys.emit_by_name::<()>("key-released", &[&key, &0u32, &mods]);
-                    return;
+                    return true;
                 }
             }
         }
-        panic!("unhandled picker key {key:?}");
+        false
+    };
+    let press = |key: Key, mods: ModifierType| {
+        assert!(dispatch(key, mods), "unhandled picker key {key:?}");
     };
     let assert_visible = |index| {
         let row = list.selected_row().unwrap();
@@ -577,6 +583,7 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
                     None
                 }),
             },
+            bindings.clone(),
         );
         wait_for("reopened picker", || {
             window.visible_dialog().is_some_and(|d| d.is_mapped())
@@ -598,6 +605,20 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
         assert!(owner.text().is_empty());
         assert_eq!(reloads.get(), 2);
     };
+    // A live keybinding reload must take precedence even in an open picker.
+    let (picker, _) = reopen();
+    let overrides = "quick_select = 'Alt+A'".parse::<toml::Table>().unwrap();
+    *bindings.borrow_mut() = KeybindingMap::from_user_overrides(&overrides).unwrap();
+    assert!(!dispatch(Key::a, ModifierType::ALT_MASK));
+    assert!(owns_keyboard(&window));
+    *bindings.borrow_mut() = KeybindingMap::from_defaults();
+    press(Key::a, ModifierType::ALT_MASK);
+    assert_closed(
+        &picker,
+        "copy shell arguments",
+        "'src/a.rs' './b.rs' 'tests/c.rs'",
+    );
+
     for key in [Some(Key::n), Some(Key::N), None] {
         let (picker, controls) = reopen();
         let entry = controls
