@@ -13469,6 +13469,8 @@ impl TermView {
                 || current.welcome_theme != config.welcome_theme
         };
         self.block_onboarding
+            .set_animation(config.wallpaper_animation);
+        self.block_onboarding
             .sync_workspace(config.welcome_theme, config.workspace_wallpaper);
         let density_changed = replace_runtime_config(&self.config, config);
         if density_changed {
@@ -14115,6 +14117,7 @@ impl TermView {
             config.welcome_theme,
             config.workspace_wallpaper,
         );
+        block_onboarding.set_animation(config.wallpaper_animation);
         #[cfg(anvil_shared_terminal)]
         if unified {
             if let Some(terminal) = &shared_active {

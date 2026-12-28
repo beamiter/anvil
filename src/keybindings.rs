@@ -57,6 +57,7 @@ pub(crate) enum Action {
     ToggleSidebar,
     CopyCurrentDirectory,
     ToggleWorkspaceWallpaper,
+    ToggleWallpaperAnimation,
     NextWallpaper,
     PreviousWallpaper,
     SplitHorizontal,
@@ -214,6 +215,7 @@ impl Action {
             Action::ToggleSidebar => "Toggle sidebar",
             Action::CopyCurrentDirectory => "Copy current directory",
             Action::ToggleWorkspaceWallpaper => "Toggle workspace wallpaper",
+            Action::ToggleWallpaperAnimation => "Toggle wallpaper animation",
             Action::NextWallpaper => "Next wallpaper",
             Action::PreviousWallpaper => "Previous wallpaper",
             Action::SplitHorizontal => "Split left/right",
@@ -354,6 +356,7 @@ impl Action {
             Action::ToggleSidebar => Some("toggle_sidebar"),
             Action::CopyCurrentDirectory => Some("copy_current_directory"),
             Action::ToggleWorkspaceWallpaper => Some("toggle_workspace_wallpaper"),
+            Action::ToggleWallpaperAnimation => Some("toggle_wallpaper_animation"),
             Action::NextWallpaper => Some("next_wallpaper"),
             Action::PreviousWallpaper => Some("previous_wallpaper"),
             Action::SplitHorizontal => Some("split_horizontal"),
@@ -492,6 +495,7 @@ impl Action {
             Action::ToggleSidebar,
             Action::CopyCurrentDirectory,
             Action::ToggleWorkspaceWallpaper,
+            Action::ToggleWallpaperAnimation,
             Action::NextWallpaper,
             Action::PreviousWallpaper,
             Action::SplitHorizontal,
@@ -999,6 +1003,25 @@ impl KeybindingMap {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wallpaper_animation_is_discoverable_and_only_explicitly_bound() {
+        let action = Action::ToggleWallpaperAnimation;
+        assert_eq!(
+            Action::from_config_key("toggle_wallpaper_animation"),
+            Some(action)
+        );
+        let defaults = KeybindingMap::from_defaults();
+        assert!(defaults.binding_display(&action).is_empty());
+        let mut custom = defaults;
+        let table = "toggle_wallpaper_animation = 'Alt+F8'"
+            .parse::<toml::Table>()
+            .unwrap();
+        custom.apply_user_overrides(&table).unwrap();
+        assert_eq!(
+            custom.lookup(&jterm_core::keybindings::parse("Alt+F8").unwrap()),
+            Some(action)
+        );
+    }
 
     #[test]
     fn eva_palette_titles_keep_existing_action_identity() {

@@ -150,6 +150,7 @@ pub(crate) enum AppMsg {
     SettingsShowWelcomeOnStartup(bool),
     SettingsWelcomeTheme(crate::welcome_scene::WelcomeTheme),
     SettingsWorkspaceWallpaper(bool),
+    SettingsWallpaperAnimation(bool),
     SettingsCommandHistory(bool),
     SettingsEvaCompanion(bool),
     SettingsAsciiOrganism(bool),

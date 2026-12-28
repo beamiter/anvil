@@ -230,6 +230,7 @@ pub(crate) struct WallpaperLayer {
     area: gtk::DrawingArea,
     workspace: bool,
     alternate: Cell<bool>,
+    animation: Cell<bool>,
     enabled: Cell<bool>,
     shell_paper: Cell<Option<gtk::gdk::RGBA>>,
     theme: Cell<WelcomeTheme>,
@@ -273,6 +274,7 @@ impl WallpaperLayer {
             area: area.clone(),
             workspace,
             alternate: Cell::new(false),
+            animation: Cell::new(true),
             enabled: Cell::new(false),
             shell_paper: Cell::new(None),
             theme: Cell::new(theme),
@@ -549,6 +551,13 @@ impl WallpaperLayer {
         self.background.take();
     }
 
+    pub(crate) fn set_animation(self: &Rc<Self>, enabled: bool) {
+        if self.animation.replace(enabled) != enabled {
+            self.sync_animation();
+            self.area.queue_draw();
+        }
+    }
+
     fn sync_animation(self: &Rc<Self>) {
         if !self.enabled.get() || !self.area.is_mapped() {
             self.stop();
@@ -560,7 +569,7 @@ impl WallpaperLayer {
             .root()
             .and_downcast::<gtk::Window>()
             .is_some_and(|window| !window.is_active());
-        if reduced || inactive {
+        if reduced || inactive || !self.animation.get() {
             self.stop();
             if reduced {
                 self.phase.set(0.85);
@@ -973,6 +982,7 @@ struct BlockOnboardingInner {
     workspace: std::cell::OnceCell<Rc<WallpaperLayer>>,
     card: gtk::Box,
     phase: Cell<BlockOnboardingPhase>,
+    animation: Cell<bool>,
     surface_suspended: Cell<bool>,
     inline_notices: RefCell<Vec<ObservedInlineNotice>>,
 }
@@ -1044,6 +1054,7 @@ impl BlockOnboarding {
                 welcome: std::cell::OnceCell::new(),
                 workspace: std::cell::OnceCell::new(),
                 phase: Cell::new(phase),
+                animation: Cell::new(true),
                 surface_suspended: Cell::new(false),
                 inline_notices: RefCell::new(Vec::new()),
             }),
@@ -1073,6 +1084,16 @@ impl BlockOnboarding {
             if layer.alternate.replace(alternate) != alternate {
                 layer.sync_opacity();
             }
+        }
+    }
+
+    pub(super) fn set_animation(&self, enabled: bool) {
+        self.inner.animation.set(enabled);
+        if let Some(layer) = self.inner.workspace.get() {
+            layer.set_animation(enabled);
+        }
+        if let Some(welcome) = self.inner.welcome.get() {
+            welcome.wallpaper.set_animation(enabled);
         }
     }
 
@@ -1245,6 +1266,7 @@ impl BlockOnboarding {
 
         let welcome = self.inner.welcome.get_or_init(|| {
             let wallpaper = WallpaperLayer::new(&overlay, initial_theme, false);
+            wallpaper.set_animation(self.inner.animation.get());
             let observer = &wallpaper.area;
             observer.add_css_class("entry-glow");
             let weak_map = Rc::downgrade(&self.inner);
@@ -1578,6 +1600,21 @@ mod tests {
         settings.set_gtk_enable_animations(true);
         wait_for(|| window.is_active() && layer.area.is_mapped());
         assert!(layer.tick.borrow().is_some());
+        let paused_phase = layer.phase.get();
+        layer.set_animation(false);
+        assert!(layer.area.is_visible() && layer.area.is_mapped());
+        assert!(layer.tick.borrow().is_none());
+        assert!(layer.input.widget().is_none());
+        assert_eq!(layer.phase.get(), paused_phase);
+        layer.configure_shell(WelcomeTheme::Daylight, true, background);
+        assert!(!layer.animation.get());
+        assert!(layer.tick.borrow().is_none());
+        assert!(layer.minute_timer.borrow().is_some());
+        assert_eq!(layer.phase.get(), paused_phase);
+        layer.configure_shell(theme, true, background);
+        layer.set_animation(true);
+        assert!(layer.tick.borrow().is_some());
+        assert_eq!(layer.phase.get(), paused_phase);
         assert_eq!(
             layer.input.propagation_phase(),
             gtk::PropagationPhase::Capture

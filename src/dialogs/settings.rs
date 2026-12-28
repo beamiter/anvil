@@ -1856,6 +1856,7 @@ pub(crate) struct SettingsValues {
     pub(crate) show_welcome_on_startup: bool,
     pub(crate) welcome_theme: WelcomeTheme,
     pub(crate) workspace_wallpaper: bool,
+    pub(crate) wallpaper_animation: bool,
     pub(crate) command_history: bool,
     pub(crate) eva_companion_enabled: bool,
     pub(crate) ascii_organism_enabled: bool,
@@ -2015,6 +2016,7 @@ pub(crate) enum SettingsMsg {
     ShowWelcomeOnStartup(bool),
     WelcomeTheme(WelcomeTheme),
     WorkspaceWallpaper(bool),
+    WallpaperAnimation(bool),
     CommandHistory(bool),
     EvaCompanion(bool),
     AsciiOrganism(bool),
@@ -2064,6 +2066,7 @@ pub(crate) enum SettingsOutput {
     ShowWelcomeOnStartup(bool),
     WelcomeTheme(WelcomeTheme),
     WorkspaceWallpaper(bool),
+    WallpaperAnimation(bool),
     CommandHistory(bool),
     EvaCompanion(bool),
     AsciiOrganism(bool),
@@ -2303,6 +2306,15 @@ impl Component for SettingsModel {
                         connect_active_notify[sender] => move |row| {
                             sender.input(SettingsMsg::WorkspaceWallpaper(row.is_active()));
                         },
+                    },
+
+                    #[name(wallpaper_animation_row)]
+                    adw::SwitchRow {
+                        set_title: "Animate wallpaper",
+                        set_subtitle: "Pause motion while keeping the wallpaper visible",
+                        set_active: model.values.wallpaper_animation,
+                        set_sensitive: !model.values.safe_mode,
+                        connect_active_notify[sender] => move |row| {sender.input(SettingsMsg::WallpaperAnimation(row.is_active()));},
                     },
 
                     #[name(command_history_row)]
@@ -2688,6 +2700,12 @@ impl Component for SettingsModel {
                 widgets
                     .workspace_wallpaper_row
                     .set_sensitive(!self.values.safe_mode);
+                widgets
+                    .wallpaper_animation_row
+                    .set_active(self.values.wallpaper_animation);
+                widgets
+                    .wallpaper_animation_row
+                    .set_sensitive(!self.values.safe_mode);
                 self.reflect_command_history(widgets);
                 reflect_ascii_organism_controls(
                     &self.organism_syncing,
@@ -2828,6 +2846,12 @@ impl Component for SettingsModel {
                 if self.values.welcome_theme != theme {
                     self.values.welcome_theme = theme;
                     let _ = sender.output(SettingsOutput::WelcomeTheme(theme));
+                }
+            }
+            SettingsMsg::WallpaperAnimation(enabled) => {
+                if self.values.wallpaper_animation != enabled {
+                    self.values.wallpaper_animation = enabled;
+                    let _ = sender.output(SettingsOutput::WallpaperAnimation(enabled));
                 }
             }
             SettingsMsg::WorkspaceWallpaper(enabled) => {
@@ -3690,6 +3714,7 @@ mod tests {
                 show_welcome_on_startup: true,
                 welcome_theme: WelcomeTheme::Winter,
                 workspace_wallpaper: true,
+                wallpaper_animation: true,
                 command_history: true,
                 eva_companion_enabled: false,
                 ascii_organism_enabled: false,

@@ -19,6 +19,32 @@ fn band(x: f32, y: f32, right: f32, bottom: f32, top: Color, base: Color) -> Sha
 const TEAL: Color = [95, 255, 224, 255];
 const PINK: Color = [255, 169, 220, 255];
 
+#[derive(Clone, Copy)]
+struct SkyLight {
+    center: Point,
+    radius: f32,
+    color: Color,
+}
+
+// Opposite arcs fade through the horizon instead of wrapping a single
+// light across the entire lake at 06:00 and 18:00. The pair also shares
+// one brightness budget as the two reflections trade places.
+fn sky_lights(hour: f32, w: f32, h: f32) -> [SkyLight; 2] {
+    let (east, up) = ((hour - 12.) * PI / 12.).sin_cos();
+    let f = (0.5 + up * 3.).clamp(0., 1.);
+    let daylight = f * f * (3. - 2. * f);
+    let span = h.min(w * 0.85);
+    let body = |side: f32, size: f32, color, strength| SkyLight {
+        center: [w * (0.5 + side * east * 0.36), h * (0.55 - side * up * 0.4)],
+        radius: span * size,
+        color: alpha(color, 255. * strength),
+    };
+    [
+        body(1., 0.057, [255, 243, 195, 255], daylight),
+        body(-1., 0.042, ICE, 1. - daylight),
+    ]
+}
+
 struct View<'a> {
     scene: Scene,
     w: f32,
@@ -643,36 +669,42 @@ impl View<'_> {
         let (top, horizon, night) = palette(hour);
         self.sky(top, horizon, mix(top, [14, 27, 62, 255], 0.68), 0.76);
         self.stars(night, 0.62);
-        let day = (6.0..18.0).contains(&hour);
-        let angle = (hour - 6.).rem_euclid(12.) * PI / 12.;
-        let visible = (angle.sin() * 5.).clamp(0., 1.);
-        let pos = [
-            w * (0.5 - angle.cos() * 0.36),
-            h * (0.646 - 0.49 * angle.sin()),
-        ];
-        let light = if day { [255, 243, 195, 255] } else { ICE };
-        (self.emit)(Glow(pos, h * 0.312, alpha(light, 145. * visible)));
-        (self.emit)(Circle(
-            pos,
-            h * if day { 0.057 } else { 0.042 },
-            alpha(light, 255. * visible),
-        ));
+        let lights = sky_lights(hour, w, h);
+        for light in lights {
+            if light.color[3] == 0 {
+                continue;
+            }
+            (self.emit)(Glow(
+                light.center,
+                light.radius * 5.5,
+                alpha(light.color, f32::from(light.color[3]) * 0.57),
+            ));
+            (self.emit)(Circle(light.center, light.radius, light.color));
+        }
         for i in 0..3 {
             let z = i as f32;
             let color = mix(horizon, [6, 19, 46, 255], 0.47 + 0.21 * z);
             self.ridge(0.555 + 0.085 * z, 0.12 - 0.038 * z, 0.76, color, 5 + i * 8);
         }
-        for i in 0..44 {
-            let z = sample(i + 338);
-            let p = [
-                pos[0] + (sample(i + 432) - 0.5) * (0.05 + z * 0.14) * w,
-                h * (0.765 + z * 0.235),
-            ];
-            (self.emit)(Line(
-                [p, [p[0] + w * 0.026 * sample(i + 482), p[1]]],
-                1.6 * self.s,
-                alpha(light, 95. * visible),
-            ));
+        // The minute-keyed backdrop owns the dense reflection. Only the
+        // small set of foreground ripples needs to move each frame.
+        for light in lights {
+            if light.color[3] == 0 {
+                continue;
+            }
+            for i in 0..44 {
+                let depth = sample(i + 338);
+                let spread = w.min(h * 1.7) * (0.045 + 0.15 * depth);
+                let x = light.center[0] + (sample(i + 432) - 0.5) * spread;
+                let y = h * (0.765 + depth * 0.228);
+                let half = light.radius * (0.075 + 0.32 * sample(i + 482));
+                let brightness = f32::from(light.color[3]) * (0.58 - depth * 0.39);
+                (self.emit)(Line(
+                    [[x - half, y], [x + half, y]],
+                    (1. + depth) * self.s,
+                    alpha(light.color, brightness),
+                ));
+            }
         }
     }
 
@@ -1159,5 +1191,33 @@ pub(super) fn foreground(scene: Scene, w: f32, h: f32, emit: &mut dyn FnMut(Shap
         WelcomeTheme::Fireflies => view.fireflies(),
         WelcomeTheme::Orbit => view.satellites(),
         _ => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daylight_handover_keeps_both_reflections_local_and_continuous() {
+        for (w, h) in [(144., 900.), (1280., 720.), (3840., 600.)] {
+            let mut previous = sky_lights(0., w, h);
+            for minute in 1..=1440 {
+                let now = sky_lights((minute % 1440) as f32 / 60., w, h);
+                assert!((254..=256)
+                    .contains(&(u16::from(now[0].color[3]) + u16::from(now[1].color[3]))));
+                for (a, b) in previous.iter().zip(now) {
+                    assert!(a.color[3].abs_diff(b.color[3]) <= 6);
+                    assert!((a.center[0] - b.center[0]).abs() < w * 0.002);
+                    assert!(b.radius <= b.center[0].min(w - b.center[0]));
+                }
+                previous = now;
+            }
+            for hour in [6., 18.] {
+                let pair = sky_lights(hour, w, h);
+                assert!(pair.iter().all(|s| s.color[3] >= 127));
+                assert!((pair[0].center[0] - pair[1].center[0]).abs() > 0.7 * w);
+            }
+        }
     }
 }

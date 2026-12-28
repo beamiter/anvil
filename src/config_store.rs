@@ -847,6 +847,10 @@ fn apply_config_to_table(config: &Config, table: &mut toml::Table) {
         toml::Value::Boolean(config.show_welcome_on_startup),
     );
     table.insert(
+        "wallpaper_animation".into(),
+        toml::Value::Boolean(config.wallpaper_animation),
+    );
+    table.insert(
         "workspace_wallpaper".into(),
         toml::Value::Boolean(config.workspace_wallpaper),
     );
@@ -1667,6 +1671,7 @@ fn validate_table(path: &Path, table: &toml::Table) -> ConfigValidationReport {
         "block_compact",
         "show_welcome_on_startup",
         "workspace_wallpaper",
+        "wallpaper_animation",
         "welcome_theme",
         "eva_companion_enabled",
         "ascii_organism_enabled",
@@ -1761,6 +1766,7 @@ fn validate_table(path: &Path, table: &toml::Table) -> ConfigValidationReport {
         "block_compact",
         "show_welcome_on_startup",
         "workspace_wallpaper",
+        "wallpaper_animation",
         "allow_remote_clipboard_write",
         "sidebar_visible",
         "agent_workspace_enabled",
@@ -2628,8 +2634,10 @@ mod tests {
         let mut config = config::load_config_from_table(None).0;
         assert_eq!(config.welcome_theme, WelcomeTheme::Winter);
         assert!(config.workspace_wallpaper);
+        assert!(config.wallpaper_animation);
         let mut table = toml::Table::new();
-        for theme in WelcomeTheme::ALL {
+        for (i, theme) in WelcomeTheme::ALL.into_iter().enumerate() {
+            config.wallpaper_animation = i % 2 == 0;
             config.welcome_theme = theme;
             config.workspace_wallpaper = theme != WelcomeTheme::Aura;
             apply_config_to_table(&config, &mut table);
@@ -2644,11 +2652,13 @@ mod tests {
             let (loaded, _, _) = config::load_config_from_table(Some(&table));
             assert_eq!(loaded.welcome_theme, theme);
             assert_eq!(loaded.workspace_wallpaper, config.workspace_wallpaper);
+            assert_eq!(loaded.wallpaper_animation, config.wallpaper_animation);
         }
         for source in [
             "welcome_theme = 'fog'",
             "welcome_theme = 0",
             "workspace_wallpaper = 1",
+            "wallpaper_animation = 1",
         ] {
             let invalid = source.parse().unwrap();
             assert_eq!(

@@ -475,6 +475,7 @@ impl SharedTerminal {
             config.workspace_wallpaper,
             config.background,
         )
+        .inspect(|layer| layer.set_animation(config.wallpaper_animation))
     }
 
     pub(crate) fn shell_theme(config: &Config) -> Theme {
@@ -905,6 +906,7 @@ impl SharedTerminal {
                     VteInput::ApplyTheme | VteInput::SetFont(_) | VteInput::SetFontScale(_) => {
                         let settings = self.config.borrow();
                         if let Some(layer) = &self.wallpaper {
+                            layer.set_animation(settings.wallpaper_animation);
                             layer.configure_shell(
                                 settings.welcome_theme,
                                 settings.workspace_wallpaper,
@@ -920,6 +922,7 @@ impl SharedTerminal {
                     VteInput::SyncConfig => {
                         if let Some(layer) = &self.wallpaper {
                             let config = self.config.borrow();
+                            layer.set_animation(config.wallpaper_animation);
                             if layer.configure_shell(
                                 config.welcome_theme,
                                 config.workspace_wallpaper,

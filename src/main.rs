@@ -1578,6 +1578,7 @@ impl SimpleComponent for AppModel {
                     show_welcome_on_startup: config.borrow().show_welcome_on_startup,
                     welcome_theme: config.borrow().welcome_theme,
                     workspace_wallpaper: config.borrow().workspace_wallpaper,
+                    wallpaper_animation: config.borrow().wallpaper_animation,
                     command_history: config.borrow().command_history_enabled,
                     eva_companion_enabled: config.borrow().eva_companion_enabled,
                     ascii_organism_enabled: config.borrow().ascii_organism_enabled,
@@ -1642,6 +1643,9 @@ impl SimpleComponent for AppModel {
                 }
                 dialogs::settings::SettingsOutput::WorkspaceWallpaper(enabled) => {
                     AppMsg::SettingsWorkspaceWallpaper(enabled)
+                }
+                dialogs::settings::SettingsOutput::WallpaperAnimation(enabled) => {
+                    AppMsg::SettingsWallpaperAnimation(enabled)
                 }
                 dialogs::settings::SettingsOutput::CommandHistory(enabled) => {
                     AppMsg::SettingsCommandHistory(enabled)
@@ -1721,9 +1725,10 @@ impl SimpleComponent for AppModel {
                 dialogs::command_palette::PaletteOutput::OpenCliTab(action, pane_id) => {
                     AppMsg::OpenCliTab(action, pane_id)
                 }
-                dialogs::command_palette::PaletteOutput::CopyHistoryDirectory(directory, pane_id) => {
-                    AppMsg::CopyHistoryDirectory(directory, pane_id)
-                }
+                dialogs::command_palette::PaletteOutput::CopyHistoryDirectory(
+                    directory,
+                    pane_id,
+                ) => AppMsg::CopyHistoryDirectory(directory, pane_id),
                 dialogs::command_palette::PaletteOutput::CopyCurrentDirectory(pane_id) => {
                     AppMsg::CopyCurrentDirectory(pane_id)
                 }
@@ -3247,6 +3252,13 @@ impl SimpleComponent for AppModel {
                     self.persist_config();
                 }
             }
+            AppMsg::SettingsWallpaperAnimation(enabled) => {
+                if !self.safe_mode {
+                    self.config.borrow_mut().wallpaper_animation = enabled;
+                    self.sync_terminal_configs();
+                    self.persist_config();
+                }
+            }
             AppMsg::SettingsWorkspaceWallpaper(enabled) => {
                 if !self.safe_mode {
                     self.config.borrow_mut().workspace_wallpaper = enabled;
@@ -3643,7 +3655,9 @@ impl SimpleComponent for AppModel {
             AppMsg::OpenCliTab(action, pane_id) => self.open_cli_tab(action, pane_id, &sender),
             AppMsg::QuickSelect(pane_id) => self.open_quick_select(pane_id),
             AppMsg::CopyCurrentDirectory(pane_id) => self.copy_current_directory(pane_id),
-            AppMsg::CopyHistoryDirectory(directory, pane_id) => self.copy_history_directory(&directory, pane_id),
+            AppMsg::CopyHistoryDirectory(directory, pane_id) => {
+                self.copy_history_directory(&directory, pane_id)
+            }
             AppMsg::AsciiOrganismHello(pane_id) => self.greet_ascii_organism(pane_id),
             AppMsg::InspectAsciiOrganism(pane_id) => self.inspect_ascii_organism(pane_id),
             AppMsg::SetVteCompanionExpanded(pane_id, expanded) => {

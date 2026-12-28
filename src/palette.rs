@@ -574,6 +574,7 @@ fn chinese_terminal_action(query: &str) -> Option<Action> {
             Some(Action::CopyCurrentDirectory)
         }
         "切换壁纸" | "显示壁纸" | "隐藏壁纸" => Some(Action::ToggleWorkspaceWallpaper),
+        "切换壁纸动画" | "壁纸动画" => Some(Action::ToggleWallpaperAnimation),
         "下一张壁纸" | "下一个壁纸" => Some(Action::NextWallpaper),
         "上一张壁纸" | "上一个壁纸" => Some(Action::PreviousWallpaper),
         "快速选择" | "快速提取" | "提取路径" | "复制路径" => {
@@ -1134,6 +1135,8 @@ mod tests {
             ("复制当前目录", Action::CopyCurrentDirectory),
             ("复制工作目录", Action::CopyCurrentDirectory),
             ("切换壁纸", Action::ToggleWorkspaceWallpaper),
+            ("切换壁纸动画", Action::ToggleWallpaperAnimation),
+            ("壁纸动画", Action::ToggleWallpaperAnimation),
             ("下一张壁纸", Action::NextWallpaper),
             ("上一张壁纸", Action::PreviousWallpaper),
         ] {

@@ -376,6 +376,9 @@ impl AppModel {
         {
             let mut config = self.config.borrow_mut();
             match action {
+                Action::ToggleWallpaperAnimation => {
+                    config.wallpaper_animation = !config.wallpaper_animation;
+                }
                 Action::ToggleWorkspaceWallpaper => {
                     config.workspace_wallpaper = !config.workspace_wallpaper
                 }
@@ -398,7 +401,13 @@ impl AppModel {
         let config = self.config.borrow();
         self.show_live_toast(
             &self.workspace_toast,
-            &if config.workspace_wallpaper {
+            &if action == Action::ToggleWallpaperAnimation {
+                if config.wallpaper_animation {
+                    "Wallpaper animation resumed.".into()
+                } else {
+                    "Wallpaper animation paused.".into()
+                }
+            } else if config.workspace_wallpaper {
                 format!("Wallpaper: {}", config.welcome_theme.label())
             } else {
                 "Workspace wallpaper hidden.".into()
@@ -503,6 +512,7 @@ impl AppModel {
             Action::ToggleSidebar => self.toggle_sidebar(),
             Action::CopyCurrentDirectory => self.copy_current_directory(self.active_pane_id()),
             Action::ToggleWorkspaceWallpaper
+            | Action::ToggleWallpaperAnimation
             | Action::NextWallpaper
             | Action::PreviousWallpaper => {
                 self.change_workspace_wallpaper(action);
@@ -601,6 +611,7 @@ impl AppModel {
                         show_welcome_on_startup: config.show_welcome_on_startup,
                         welcome_theme: config.welcome_theme,
                         workspace_wallpaper: config.workspace_wallpaper,
+                        wallpaper_animation: config.wallpaper_animation,
                         command_history: config.command_history_enabled,
                         eva_companion_enabled: self.config.borrow().eva_companion_enabled,
                         ascii_organism_enabled: config.ascii_organism_enabled,

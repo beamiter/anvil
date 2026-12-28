@@ -80,6 +80,7 @@ impl crate::keybindings::Action {
             && !matches!(
                 self,
                 Self::ToggleWorkspaceWallpaper
+                    | Self::ToggleWallpaperAnimation
                     | Self::NextWallpaper
                     | Self::PreviousWallpaper
                     | Self::OpenCodexCli
@@ -844,6 +845,7 @@ pub struct Config {
     pub(crate) show_welcome_on_startup: bool,
     pub(crate) welcome_theme: WelcomeTheme,
     pub(crate) workspace_wallpaper: bool,
+    pub(crate) wallpaper_animation: bool,
     pub(crate) eva_companion_enabled: bool,
     pub(crate) ascii_organism_enabled: bool,
     /// Optional gentle breaks; one foreground clock for the whole window.
@@ -1018,6 +1020,7 @@ impl Config {
             show_welcome_on_startup: true,
             welcome_theme: WelcomeTheme::default(),
             workspace_wallpaper: true,
+            wallpaper_animation: true,
             eva_companion_enabled: false,
             ascii_organism_enabled: false,
             ascii_organism_care_enabled: false,
@@ -1438,6 +1441,7 @@ struct FileConfig {
     show_welcome_on_startup: Option<bool>,
     welcome_theme: Option<WelcomeTheme>,
     workspace_wallpaper: Option<bool>,
+    wallpaper_animation: Option<bool>,
     eva_companion_enabled: Option<bool>,
     ascii_organism_enabled: Option<bool>,
     ascii_organism_care_enabled: Option<bool>,
@@ -1635,6 +1639,9 @@ fn file_config_from_table(table: &toml::Table) -> FileConfig {
             .get("block_history_compress")
             .and_then(|v| v.as_bool()),
         block_compact: table.get("block_compact").and_then(|v| v.as_bool()),
+        wallpaper_animation: table
+            .get("wallpaper_animation")
+            .and_then(toml::Value::as_bool),
         workspace_wallpaper: table
             .get("workspace_wallpaper")
             .and_then(toml::Value::as_bool),
@@ -2336,6 +2343,7 @@ fn resolve_file_config(fc: FileConfig) -> (Config, Vec<Theme>, KeybindingMap) {
         show_welcome_on_startup,
         welcome_theme: fc.welcome_theme.unwrap_or_default(),
         workspace_wallpaper: fc.workspace_wallpaper.unwrap_or(true),
+        wallpaper_animation: fc.wallpaper_animation.unwrap_or(true),
         eva_companion_enabled,
         ascii_organism_enabled,
         ascii_organism_care_enabled,
