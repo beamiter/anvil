@@ -272,7 +272,7 @@ JSON，也可选择 Markdown 或 **Command summary only**。检查预览后再�
 
 默认主题 **Winter** 会飘雪。**Christmas** 有在雪地上走动的驯鹿，**Aura** 的四色光晕每 6.4 秒呼吸一次。还可选择 **Rain** 雨夜玻璃、**Aurora** 北极光、**Sakura** 樱花、**Ocean** 深海、**Meteors** 流星雨、随本机时间变化的 **Daylight**，以及 **Dunes** 日落沙丘、**Fireflies** 森林萤火和 **Orbit** 行星星环。配置文件中的 `welcome_theme` 使用小写主题名，例如 `welcome_theme = "aurora"`。
 
-Block、Chat、Unified 和 Shell 默认沿用淡化的壁纸，保留终端配色。取消勾选 **Keep background** 或设置 `workspace_wallpaper = false` 即可仅在欢迎页显示。移动鼠标时，光晕或粒子会随指针变化。输入、滚动和绘制负载升高时，动画会降低帧率。窗口失焦或系统关闭动画时，壁纸暂停，Daylight 仍每分钟更新。
+Block、Chat、Unified 和 Shell 默认沿用淡化的壁纸，保留终端配色。取消勾选 **Keep background** 或设置 `workspace_wallpaper = false` 即可仅在欢迎页显示。Codex CLI 等程序切到备用屏幕时，默认底色仍会透出壁纸。程序指定的背景色、反色文本和选区保留原样。退出备用屏幕后恢复平时的壁纸亮度。移动鼠标时，光晕或粒子会随指针变化。输入、滚动和绘制负载升高时，动画会降低帧率。窗口失焦或系统关闭动画时，壁纸暂停，Daylight 仍每分钟更新。
 
 Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取路径和行号、网址、命令参数或中文词段。按住第二次点击向两侧拖动，可以整词扩展或缩回选区。普通文件预览会等待双击判定，避免选词时打开侧栏。Ctrl 点击仍可直接操作。
 

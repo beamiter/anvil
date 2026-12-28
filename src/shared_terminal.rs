@@ -491,10 +491,6 @@ impl SharedTerminal {
         }
     }
 
-    pub(crate) fn theme(config: &Config) -> Theme {
-        Self::theme_at_scale(config, config.default_font_scale)
-    }
-
     pub(crate) fn theme_at_scale(config: &Config, scale: f64) -> Theme {
         let mut font = crate::font::terminal_font_description(&config.font_desc, config);
         if font.size() > 0 && scale.is_finite() && scale > 0.0 {

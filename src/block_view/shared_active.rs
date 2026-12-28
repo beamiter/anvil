@@ -18,6 +18,7 @@ pub(super) struct SharedActiveTerminal {
     #[cfg(target_os = "linux")]
     pub(super) phone: Rc<crate::terminal_remote_gtk::Recent>,
     terminal: Rc<EmbeddedTerminal<Transport>>,
+    shell_paper: Rc<Cell<Option<gtk::gdk::RGBA>>>,
     output: Rc<ActiveTerminalOutput>,
     transcript: Option<TranscriptView<Transport>>,
     output_start: Cell<Option<TranscriptAnchor>>,
@@ -130,6 +131,12 @@ impl Pty for Transport {
     }
 }
 
+fn active_shell_paper(config: &Config) -> Option<gtk::gdk::RGBA> {
+    config
+        .workspace_wallpaper
+        .then(|| crate::block_view::WallpaperLayer::shell_background(config.background, true))
+}
+
 impl SharedActiveTerminal {
     pub(super) fn new(config: &Config, pty: Rc<OwnedPty>) -> Result<Rc<Self>, String> {
         let input = Rc::new(OnceCell::new());
@@ -144,17 +151,34 @@ impl SharedActiveTerminal {
             TerminalProfile::Embedded,
             links.admit,
         )?;
-        let theme = if config.terminal_mode.is_unified() {
-            SharedTerminal::shell_theme(config)
-        } else {
-            SharedTerminal::theme(config)
-        };
+        // Block and Chat retain the same live surface when a TUI enters its
+        // alternate screen. Its default paper must reveal the workspace too.
+        let theme = SharedTerminal::shell_theme(config);
+        let shell_paper = Rc::new(Cell::new(active_shell_paper(config)));
         let (widget, terminal) = EmbeddedTerminal::attach(
             runtime.handle(),
             theme.clone(),
             |message, _| message.to_owned(),
             links,
         )?;
+        let paper = Rc::clone(&shell_paper);
+        terminal
+            .pane()
+            .screen()
+            .buffer()
+            .tag_table()
+            .connect_tag_added(move |_, tag| {
+                // Explicit opaque ANSI colors and named Find/selection tags keep
+                // their backgrounds. Only the repeated translucent default goes.
+                if tag.name().is_none()
+                    && tag.is_background_set()
+                    && paper
+                        .get()
+                        .is_some_and(|expected| tag.background_rgba() == Some(expected))
+                {
+                    tag.set_background_rgba(None);
+                }
+            });
         terminal
             .pane()
             .set_history_row_limit(config.terminal_scrollback_lines as usize);
@@ -182,6 +206,7 @@ impl SharedActiveTerminal {
             #[cfg(target_os = "linux")]
             phone,
             terminal,
+            shell_paper,
             output: Rc::new(ActiveTerminalOutput {
                 runtime,
                 kitty: KittyScreenRouting::default(),
@@ -385,11 +410,8 @@ impl SharedActiveTerminal {
     }
 
     pub(super) fn update_theme(&self, config: &Config, scale: f64) {
-        let theme = if self.transcript.is_some() {
-            SharedTerminal::shell_theme_at_scale(config, scale)
-        } else {
-            SharedTerminal::theme_at_scale(config, scale)
-        };
+        self.shell_paper.set(active_shell_paper(config));
+        let theme = SharedTerminal::shell_theme_at_scale(config, scale);
         self.space_layout.set_font_description(Some(&theme.font));
         self.terminal.pane().set_theme(theme);
         #[cfg(target_os = "linux")]
@@ -517,4 +539,34 @@ impl SubmissionSurface for SharedActiveTerminal {
 pub(super) fn directory_uri(bytes: &[u8]) -> Option<&str> {
     let payload = bytes.strip_prefix(b"\x1b]7;")?.strip_suffix(b"\x1b\\")?;
     std::str::from_utf8(payload).ok()
+}
+
+#[cfg(test)]
+mod wallpaper_tests {
+    use super::*;
+
+    #[test]
+    fn alternate_screen_paper_uses_the_workspace_opacity_in_every_mode() {
+        let mut config = Config::safe_defaults();
+        config.workspace_wallpaper = true;
+        for mode in [
+            crate::config::TerminalMode::Block,
+            crate::config::TerminalMode::Chat,
+            crate::config::TerminalMode::Unified,
+        ] {
+            config.terminal_mode = mode;
+            let theme = SharedTerminal::shell_theme(&config);
+            assert_eq!(Some(theme.background), active_shell_paper(&config));
+            assert_eq!(theme.background.alpha(), 0.72);
+            assert_eq!(theme.background.red(), config.background.red());
+            assert_eq!(theme.background.green(), config.background.green());
+            assert_eq!(theme.background.blue(), config.background.blue());
+        }
+        config.workspace_wallpaper = false;
+        assert!(active_shell_paper(&config).is_none());
+        assert_eq!(
+            SharedTerminal::shell_theme(&config).background,
+            config.background
+        );
+    }
 }

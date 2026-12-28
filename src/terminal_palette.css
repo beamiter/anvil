@@ -45,6 +45,7 @@
 /* Let the shared screen paint its own paper, including OSC 11 and resets.
    Only the surrounding canvas and completed records reveal the scene here. */
 .workspace-wallpaper { background: @PAPER@; }
+.workspace-center .workspace-wallpaper > .chat-canvas,
 .workspace-wallpaper .block-scroll,
 .workspace-wallpaper .block-scroll > viewport,
 .workspace-wallpaper .block-list,

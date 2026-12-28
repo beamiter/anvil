@@ -13963,19 +13963,6 @@ impl TermView {
                 && !direct_cli
                 && initial_commands.is_empty(),
         );
-        block_onboarding.install_workspace(
-            &scroll_overlay,
-            config.welcome_theme,
-            config.workspace_wallpaper,
-        );
-        // Unified's full-bleed shared screen uses translucent shell paper.
-        // Its OSC 11 reset must restore the exact palette in every margin.
-        #[cfg(anvil_shared_terminal)]
-        if unified {
-            if let Some(terminal) = &shared_active {
-                block_onboarding.inset_workspace_to_grid(terminal.screen());
-            }
-        }
 
         // Streaming output would normally repaint away a live-VTE selection.
         // Park the raw feed during that drag and explain the frozen surface only
@@ -14115,6 +14102,25 @@ impl TermView {
             root.append(&scroll_overlay);
             None
         };
+
+        // Block and Chat hide the transcript and move the live terminal into
+        // chat_frame for a fullscreen client. Keep one scene under both seats.
+        let wallpaper_host = if docked_input {
+            &chat_frame
+        } else {
+            &scroll_overlay
+        };
+        block_onboarding.install_workspace(
+            wallpaper_host,
+            config.welcome_theme,
+            config.workspace_wallpaper,
+        );
+        #[cfg(anvil_shared_terminal)]
+        if unified {
+            if let Some(terminal) = &shared_active {
+                block_onboarding.inset_workspace_to_grid(terminal.screen());
+            }
+        }
 
         // Cards dock BELOW the surface as a sibling that takes space, not as
         // an overlay: the row an overlay would cover is the prompt the user is
@@ -14970,6 +14976,15 @@ impl TermView {
                 .push(Box::new(move |_| onboarding.human_input_observed()));
         }
         let alt_screen_callbacks: AltScreenCallbacks = Rc::new(RefCell::new(vec![]));
+        #[cfg(anvil_shared_terminal)]
+        if shared_active.is_some() {
+            let onboarding = block_onboarding.clone();
+            alt_screen_callbacks
+                .borrow_mut()
+                .push(Box::new(move |transition| {
+                    onboarding.set_workspace_alternate(transition == AltScreenTransition::Entered);
+                }));
+        }
         #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
         if let Some(terminal) = &shared_active {
             let surface = Rc::downgrade(terminal);

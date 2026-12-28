@@ -229,6 +229,7 @@ fn paint_aura(cr: &gtk::cairo::Context, width: f32, height: f32, scene: Scene) {
 pub(crate) struct WallpaperLayer {
     area: gtk::DrawingArea,
     workspace: bool,
+    alternate: Cell<bool>,
     enabled: Cell<bool>,
     shell_paper: Cell<Option<gtk::gdk::RGBA>>,
     theme: Cell<WelcomeTheme>,
@@ -271,6 +272,7 @@ impl WallpaperLayer {
         let layer = Rc::new(Self {
             area: area.clone(),
             workspace,
+            alternate: Cell::new(false),
             enabled: Cell::new(false),
             shell_paper: Cell::new(None),
             theme: Cell::new(theme),
@@ -456,12 +458,21 @@ impl WallpaperLayer {
             }
         }
         self.change_theme(theme);
-        self.area.set_opacity(if theme == WelcomeTheme::Aura {
-            0.40
-        } else {
-            0.23
-        });
+        self.sync_opacity();
         self.area.set_visible(enabled && !covered);
+    }
+
+    fn sync_opacity(&self) {
+        // A full grid covers the entire scene with 72% terminal paper.
+        // Compensate behind it only, so reverse video and ANSI ink keep
+        // their normal contrast. Recompute on theme changes as well.
+        let aura = self.theme.get() == WelcomeTheme::Aura;
+        self.area.set_opacity(match (self.alternate.get(), aura) {
+            (true, true) => 0.82,
+            (true, false) => 0.65,
+            (false, true) => 0.40,
+            (false, false) => 0.23,
+        });
     }
 
     fn change_theme(self: &Rc<Self>, theme: WelcomeTheme) {
@@ -1057,6 +1068,14 @@ impl BlockOnboarding {
         }
     }
 
+    pub(super) fn set_workspace_alternate(&self, alternate: bool) {
+        if let Some(layer) = self.inner.workspace.get() {
+            if layer.alternate.replace(alternate) != alternate {
+                layer.sync_opacity();
+            }
+        }
+    }
+
     pub(super) fn sync_workspace(&self, theme: WelcomeTheme, enabled: bool) {
         let welcome = self.inner.welcome.get();
         if let Some(layer) = self.inner.workspace.get() {
@@ -1615,6 +1634,15 @@ mod tests {
         let entry = BlockOnboarding::attach(&overlay, true);
         entry.install_workspace(&overlay, WelcomeTheme::Winter, true);
         let workspace = entry.inner.workspace.get().unwrap();
+        let normal = workspace.area.opacity();
+        entry.set_workspace_alternate(true);
+        assert!(workspace.area.opacity() > normal * 2.0);
+        entry.sync_workspace(WelcomeTheme::Aura, false);
+        assert!(!workspace.area.is_visible());
+        entry.sync_workspace(WelcomeTheme::Winter, true);
+        assert!(workspace.area.opacity() > normal * 2.0);
+        entry.set_workspace_alternate(false);
+        assert_eq!(workspace.area.opacity(), normal);
         let focused = Rc::new(Cell::new(false));
         let target = focused.clone();
         let events = Rc::new(RefCell::new(Vec::new()));
