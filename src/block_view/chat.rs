@@ -183,6 +183,35 @@ impl RunningCommand {
     }
 }
 
+/// GTK rechecks the widget under the pointer when a mapped tooltip changes.
+/// Repeating that hit test for every command in one PTY read can walk all
+/// retained cards many times. Keep the label, controls and Stop authority
+/// synchronous, but publish only the final tooltip when GTK gets control.
+fn bind_controls_tooltip(hint: &gtk::Label, controls: &gtk::Box) {
+    let pending = Rc::new(Cell::new(false));
+    let controls = controls.downgrade();
+    let queue = move |hint: &gtk::Label| {
+        if pending.replace(true) {
+            return;
+        }
+        let pending = pending.clone();
+        let hint = hint.downgrade();
+        let controls = controls.clone();
+        glib::idle_add_local_once(move || {
+            pending.set(false);
+            let (Some(hint), Some(controls)) = (hint.upgrade(), controls.upgrade()) else {
+                return;
+            };
+            let text = hint.text();
+            if controls.tooltip_text().as_deref() != Some(text.as_str()) {
+                controls.set_tooltip_text(Some(text.as_str()));
+            }
+        });
+    };
+    queue(hint);
+    hint.connect_label_notify(queue);
+}
+
 pub(super) struct LayoutWidgets<'a> {
     pub transcript: &'a gtk::Overlay,
     pub dock: &'a gtk::Box,
@@ -203,6 +232,7 @@ pub(super) fn layout(
     widgets: LayoutWidgets<'_>,
     block_layout: Rc<dyn Fn()>,
 ) -> Rc<dyn Fn()> {
+    bind_controls_tooltip(widgets.hint, widgets.controls);
     let active = Rc::downgrade(active);
     let state = state.clone();
     let transcript = widgets.transcript.downgrade();
@@ -331,7 +361,6 @@ pub(super) fn layout(
         send.set_sensitive(state.get() == BlockState::AwaitingCommand);
         stop.set_sensitive(state.get() == BlockState::CollectingOutput);
         running.update(state.get(), &hint);
-        controls.set_tooltip_text(Some(hint.text().as_str()));
         if prompt || in_transcript {
             // A running command changes terminal ownership, not the shared
             // minimum input/tool frame or its viewport insets.
@@ -1054,6 +1083,59 @@ mod tests {
             assert!(Instant::now() < deadline, "{message}");
             pump_for(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    #[ignore = "requires DISPLAY for GTK tooltip notifications"]
+    fn prompt_bursts_publish_only_the_final_hint_without_retaining_the_pane() {
+        gtk::init().expect("GTK display");
+        let hint = gtk::Label::new(None);
+        let controls = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let updates = Rc::new(Cell::new(0));
+        controls.connect_tooltip_text_notify({
+            let updates = updates.clone();
+            move |_| updates.set(updates.get() + 1)
+        });
+        bind_controls_tooltip(&hint, &controls);
+        let running = RunningCommand::default();
+        for _ in 0..384 {
+            running.started();
+            running.update(BlockState::CollectingOutput, &hint);
+            assert!(hint.text().starts_with("Running ·"));
+            assert_eq!(running.displayed.get(), Some(running.generation.get()));
+            running.update(BlockState::AwaitingCommand, &hint);
+            assert_eq!(running.displayed.get(), None);
+        }
+        assert_eq!(updates.get(), 0);
+        wait_for("at most one pending tooltip", || updates.get() > 0);
+        assert_eq!(updates.get(), 1);
+        assert_eq!(hint.tooltip_text().as_deref(), Some(hint.text().as_str()));
+        assert_eq!(controls.tooltip_text(), hint.tooltip_text());
+
+        // The intermediate state never reached the screen.
+        running.update(BlockState::CollectingOutput, &hint);
+        running.update(BlockState::AwaitingCommand, &hint);
+        pump_for(Duration::from_millis(40));
+        assert_eq!(updates.get(), 1);
+        running.update(BlockState::CollectingOutput, &hint);
+        wait_for("the visible running status reaches the tooltip", || {
+            updates.get() > 1
+        });
+        assert_eq!(updates.get(), 2);
+        assert_eq!(
+            controls.tooltip_text().as_deref(),
+            Some(hint.text().as_str())
+        );
+
+        running.update(BlockState::AwaitingCommand, &hint);
+        let old_hint = hint.downgrade();
+        let old_controls = controls.downgrade();
+        drop(hint);
+        drop(controls);
+        assert!(old_hint.upgrade().is_none());
+        assert!(old_controls.upgrade().is_none());
+        pump_for(Duration::from_millis(40));
+        assert_eq!(updates.get(), 2);
     }
 
     fn fixture() -> (Rc<TermView>, gtk::Window, gtk::Entry) {

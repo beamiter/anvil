@@ -84,6 +84,7 @@ tests=(
     file_tree::tests::filter_changes_can_refilter_the_live_model
     block_view::output_compare::tests::change_navigation_tracks_visible_edits_and_copies_the_full_report
     native_editor_clipboard_tests::editor_signals_keep_the_terminal_stack_on_its_own_route
+    block_view::chat::tests::prompt_bursts_publish_only_the_final_hint_without_retaining_the_pane
     block_view::chat::tests::chat_completion_never_expands_between_shell_markers
     block_view::scroll::canvas_native_tests::capped_output_hands_remaining_pixels_to_retained_canvas
     block_view::scroll::canvas_native_tests::retained_canvas_scrolls_through_frames_and_yields_to_reading
