@@ -131,6 +131,12 @@ mod sidebar;
 mod sidebar_toggle;
 mod startup_ui;
 mod tab_navigation;
+#[path = "../vendor/tab_scope.rs"]
+#[allow(
+    dead_code,
+    reason = "Shared tab criteria support multiple terminal hosts"
+)]
+mod tab_scope;
 mod tab_strip;
 mod task_ops;
 mod terminal;
@@ -3152,15 +3158,21 @@ impl SimpleComponent for AppModel {
                     if let Some(title) =
                         label.filter(|title| is_selected_pane && self.tabs[idx].title != *title)
                     {
-                        let matches = crate::tab_navigation::title_filter(&self.tab_filter);
-                        let was_visible = matches(self.tabs[idx].display_title());
+                        let matches = crate::tab_navigation::TabFilter::parse(&self.tab_filter);
+                        let was_visible = matches.matches(
+                            self.tabs[idx].display_title(),
+                            self.tabs[idx].filter_state(idx == self.active),
+                        );
                         self.tabs[idx].title = title;
                         self.shell
                             .sync_workspace_entry_title(id, self.tabs[idx].display_title());
                         if idx == self.active && !self.tabs[idx].private_title {
                             self.sync_window_title();
                         }
-                        let is_visible = matches(self.tabs[idx].display_title());
+                        let is_visible = matches.matches(
+                            self.tabs[idx].display_title(),
+                            self.tabs[idx].filter_state(idx == self.active),
+                        );
                         // A filter membership change really does alter the row
                         // set. Otherwise update only the label: OSC-title
                         // spinners can arrive many times per second.

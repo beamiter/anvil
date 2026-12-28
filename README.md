@@ -42,8 +42,17 @@ jwm-remote terminal serve --apps anvil --allow-lan
 
 在历史结果中按 `Alt+D` 复制所选命令记录的完整目录，含空格时仍保留原文。复制后面板保持打开，不回填或执行命令。当前源窗格已变化、标题私密、记录缺少目录或路径无效时，剪贴板保持原样。若 `Alt+D` 已绑定其他动作，则使用原绑定。
 
-按 `Ctrl+Shift+L` 筛选标签页。筛选词会忽略首尾空白，标题更新后仍按相同规则匹配。只剩一个匹配项时，按 `Enter` 切换到该标签页的
-活动终端。查询为空、没有匹配或有多个匹配时，光标留在筛选框内。
+按 `Ctrl+Shift+L` 后，可以组合多个条件，再输入标题中的文字。例如 `panes:2+ -is:active build` 会查找标题包含 build、至少有两个窗格的其他标签。只剩一个匹配标签时，按 `Enter` 切到它的活动窗格。
+
+- `panes:2`、`panes:2+` 和 `panes:2-4` 分别表示恰好两个、至少两个、两个至四个窗格。放大窗格时仍按完整布局计数。
+- `is:pinned`、`is:marked`、`is:split`、`is:private`、`is:active` 分别匹配置顶、标记、分屏、私密标题和当前标签。`is:current` 与 `is:active` 等效。加前导 `-` 可排除条件。
+- 中文可写 `状态：置顶 -状态：标记 窗格数：2+`。用 `title:is:split` 或 `标题：is:split` 查找字面标题。私密标签只匹配公开的 Private 标签文字。无效条件不会触发跳转。
+
+循环、数字和最近标签快捷键会忽略当前标签条件，保留其余筛选，方便从当前标签切到别处。切换后，筛选列表会随新的活动标签更新。
+
+筛选不会取消隐藏项的标记。“关闭标记标签”仍会关闭所有已标记标签。
+
+筛选词会忽略首尾空白，标题更新后仍按相同规则匹配。查询为空、没有匹配或有多个匹配时，光标留在筛选框内。
 在窄窗口中，按 `Esc` 收起侧栏并返回终端。再次打开时，筛选内容仍会保留。
 
 在 **Files** 侧栏点放大镜，输入文件名，或用 `path:src/main.rs`、`路径：资料 夹/说明`
@@ -1222,7 +1231,9 @@ are currently active.
 | `Ctrl+Alt+-` / `Ctrl+Alt+=` | Decrease / increase window opacity |
 | `Ctrl+Up/Down` | Scroll terminal output |
 
-Press `Ctrl+Shift+L` to filter tabs by title. When a nonempty query leaves
+Press `Ctrl+Shift+L` to filter tabs by title or status. Try
+`panes:2+ -is:active` to find other tabs with splits, or `title:is:split`
+to search for those words in the displayed title. When a nonempty query leaves
 one visible tab, press `Enter` to focus that tab's active terminal. With
 zero or several matches, the filter keeps focus. The query stays in place
 until you edit or clear it. In a compact window, press `Esc` in the filter

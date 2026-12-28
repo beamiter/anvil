@@ -228,6 +228,19 @@ impl AppModel {
     pub(crate) fn set_tab_filter(&mut self, text: String) {
         if text != self.tab_filter {
             self.tab_filter = text;
+            let filter = crate::tab_navigation::TabFilter::parse(&self.tab_filter);
+            let entry = self.tab_filter_control.widget();
+            if filter.error().is_some() {
+                entry.add_css_class("error");
+            } else {
+                entry.remove_css_class("error");
+            }
+            entry.set_tooltip_text(Some(
+                filter.error().unwrap_or(crate::tab_navigation::FILTER_HELP),
+            ));
+            entry.update_property(&[gtk::accessible::Property::Description(
+                filter.error().unwrap_or(crate::tab_navigation::FILTER_HELP),
+            )]);
             self.sync_tab_strip();
         }
     }
@@ -498,23 +511,29 @@ impl AppModel {
         self.refresh_tab_strip(false);
     }
 
+    pub(crate) fn refresh_tab_filter_after_panes_changed(&mut self) {
+        if crate::tab_navigation::TabFilter::parse(&self.tab_filter).needs_panes() {
+            self.sync_tab_strip();
+        }
+    }
+
     fn refresh_tab_strip(&mut self, persist: bool) {
         let config = self.config.borrow();
         let remote_hosts = dialogs::remote_picker::captured_menu_profiles(&config.remote_hosts);
         let tab_width = config.tab_width;
         drop(config);
 
-        let matches = crate::tab_navigation::title_filter(&self.tab_filter);
+        let matches = crate::tab_navigation::TabFilter::parse(&self.tab_filter);
         let sidebar = self.tab_placement.get() == config::TabPlacement::Sidebar;
         let rows: Vec<_> = self
             .tabs
             .iter()
             .enumerate()
-            .filter(|(_, tab)| {
+            .filter(|(index, tab)| {
                 !tab.panes
                     .iter()
                     .all(|pane| self.agent_session_tabs.values().any(|id| *id == pane.id))
-                    && matches(tab.display_title())
+                    && matches.matches(tab.display_title(), tab.filter_state(*index == self.active))
             })
             .map(|(index, tab)| tab_strip::TabRowInit {
                 id: tab.id,
@@ -545,6 +564,24 @@ impl AppModel {
             self.tabs.get(self.active).map(|tab| tab.id),
             rows.iter().map(|row| (row.target_index, row.id)),
         );
+
+        if matches.needs_active() {
+            let navigation = self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(index, tab)| {
+                    !tab.panes
+                        .iter()
+                        .all(|pane| self.agent_session_tabs.values().any(|id| *id == pane.id))
+                        && matches.navigation_matches(
+                            tab.display_title(),
+                            tab.filter_state(*index == self.active),
+                        )
+                })
+                .map(|(index, tab)| (index, tab.id));
+            self.tab_navigation.set_navigation(navigation);
+        }
 
         // The mirror is always a vertical list, whatever the strip's placement.
         let mirror_rows: Vec<_> = rows

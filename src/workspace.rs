@@ -477,6 +477,15 @@ pub(crate) struct Tab {
 }
 
 impl Tab {
+    pub(crate) fn filter_state(&self, active: bool) -> crate::tab_navigation::TabState {
+        crate::tab_navigation::TabState {
+            pinned: self.pinned,
+            marked: self.marked,
+            private: self.private_title,
+            active,
+            panes: self.panes.len(),
+        }
+    }
     pub(crate) fn display_title(&self) -> &str {
         if self.private_title {
             "Private"

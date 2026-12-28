@@ -2698,8 +2698,11 @@ impl AppModel {
         self.tabs[ti].title = title;
         // A filter is matched against the label, so a changed label can move
         // the row in or out of the filtered set; that needs a full rebuild.
-        let matches = crate::tab_navigation::title_filter(&self.tab_filter);
-        let visible = matches(self.tabs[ti].display_title());
+        let matches = crate::tab_navigation::TabFilter::parse(&self.tab_filter);
+        let visible = matches.matches(
+            self.tabs[ti].display_title(),
+            self.tabs[ti].filter_state(ti == self.active),
+        );
         if !visible || !self.update_tab_title_widget(id) {
             self.rebuild_tab_strip(sender);
         }
@@ -3383,6 +3386,7 @@ impl AppModel {
                     .emit(VteInput::GrabFocus);
                 // The tab just became split, so every pane's header appears now.
                 self.refresh_pane_headers(ti);
+                self.refresh_tab_filter_after_panes_changed();
             },
         );
         if let Err(error) = split {
@@ -3437,6 +3441,7 @@ impl AppModel {
                 "Split rollback removed pane {pane_id}, but source pane {source_pane_id} disappeared"
             );
             self.refresh_pane_headers(tab_index);
+            self.refresh_tab_filter_after_panes_changed();
             self.finish_search_pane_transition(search_transition);
             self.finish_organism_focus_transfer(focus_transfer);
             return true;
@@ -3445,6 +3450,7 @@ impl AppModel {
             self.tabs[tab_index].active_pane = source_index;
         }
         self.refresh_pane_headers(tab_index);
+        self.refresh_tab_filter_after_panes_changed();
         self.finish_search_pane_transition(search_transition);
         self.finish_organism_focus_transfer(focus_transfer);
         if was_active_tab && failed_was_active {
@@ -3562,6 +3568,7 @@ impl AppModel {
         }
         // Numbering shifted, and dropping back to one pane hides the headers.
         self.refresh_pane_headers(ti);
+        self.refresh_tab_filter_after_panes_changed();
         self.finish_organism_focus_transfer(focus_transfer);
         if restore_pane_focus {
             let ap = self.tabs[ti].active_pane;

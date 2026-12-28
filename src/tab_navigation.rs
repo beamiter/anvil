@@ -1,17 +1,101 @@
 //! Window-local tab navigation. History contains stable IDs only. The tab
 //! strip supplies the exact visible order, including gaps left by filtering.
 
-/// The visible title remains the only search source, including private labels.
-/// Normalize the query consistently for filtering and live title changes.
+pub(crate) const FILTER_HELP: &str = "Filter visible titles or use is:pinned, is:marked, is:split, is:private, is:active and panes:2+. Prefix a condition with - to exclude it. title: searches literal title text.";
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TabState {
+    pub pinned: bool,
+    pub marked: bool,
+    pub private: bool,
+    pub active: bool,
+    pub panes: usize,
+}
+
+pub(crate) struct TabFilter {
+    scope: Option<crate::tab_scope::TabScope<'static>>,
+    title: String,
+    error: Option<&'static str>,
+}
+
+impl TabFilter {
+    pub(crate) fn parse(query: &str) -> Self {
+        match crate::tab_scope::TabScope::parse(query) {
+            Ok(scope) => {
+                let title = scope.title.to_lowercase();
+                Self {
+                    scope: Some(scope.state_only()),
+                    title,
+                    error: None,
+                }
+            }
+            Err(error) => Self {
+                scope: None,
+                title: String::new(),
+                error: Some(error),
+            },
+        }
+    }
+    pub(crate) fn error(&self) -> Option<&'static str> {
+        self.error
+    }
+    pub(crate) fn needs_panes(&self) -> bool {
+        self.scope.as_ref().is_some_and(|scope| scope.needs_panes())
+    }
+    pub(crate) fn needs_active(&self) -> bool {
+        self.scope
+            .as_ref()
+            .is_some_and(|scope| scope.needs_active())
+    }
+    pub(crate) fn matches(&self, title: &str, state: TabState) -> bool {
+        let title = if state.private { "Private" } else { title };
+        self.scope.as_ref().is_some_and(|scope| {
+            scope.matches(
+                state.pinned,
+                state.marked,
+                state.private,
+                state.active,
+                state.panes,
+            )
+        }) && (self.title.is_empty() || title.to_lowercase().contains(&self.title))
+    }
+    /// Cycling is allowed to move away from an active-only result. All other
+    /// metadata and title conditions still constrain ordinary navigation.
+    pub(crate) fn navigation_matches(&self, title: &str, mut state: TabState) -> bool {
+        if !self.needs_active() {
+            return self.matches(title, state);
+        }
+        state.active = true;
+        if self.matches(title, state) {
+            return true;
+        }
+        state.active = false;
+        self.matches(title, state)
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn title_filter(query: &str) -> impl Fn(&str) -> bool {
-    let query = query.trim().to_lowercase();
-    move |title| query.is_empty() || title.to_lowercase().contains(&query)
+    let filter = TabFilter::parse(query);
+    move |title| {
+        filter.matches(
+            title,
+            TabState {
+                pinned: false,
+                marked: false,
+                private: false,
+                active: false,
+                panes: 1,
+            },
+        )
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct TabNavigation {
     visits: Vec<u64>,
     visible: Vec<(usize, u64)>,
+    navigation: Option<Vec<(usize, u64)>>,
     active: Option<u64>,
 }
 
@@ -33,8 +117,16 @@ impl TabNavigation {
         rows: impl Iterator<Item = (usize, u64)>,
     ) {
         self.active = active;
+        self.navigation = None;
         self.visible.clear();
         self.visible.extend(rows);
+    }
+
+    pub(crate) fn set_navigation(&mut self, rows: impl Iterator<Item = (usize, u64)>) {
+        self.navigation = Some(rows.collect());
+    }
+    fn navigation_rows(&self) -> &[(usize, u64)] {
+        self.navigation.as_deref().unwrap_or(&self.visible)
     }
 
     pub(crate) fn last_used(&self) -> Option<u64> {
@@ -44,7 +136,7 @@ impl TabNavigation {
             return None;
         }
         let visible: std::collections::HashSet<_> =
-            self.visible.iter().map(|&(_, id)| id).collect();
+            self.navigation_rows().iter().map(|&(_, id)| id).collect();
         self.visits
             .iter()
             .rev()
@@ -61,35 +153,136 @@ impl TabNavigation {
     }
 
     pub(crate) fn step(&self, active: usize, delta: i32) -> Option<u64> {
-        if self.visible.is_empty() || delta == 0 {
+        let rows = self.navigation_rows();
+        if rows.is_empty() || delta == 0 {
             return None;
         }
         // If filtering hid the current tab, start at its nearest visible
         // neighbour in the requested direction. Wrap at either edge.
         let start = if delta > 0 {
-            self.visible.partition_point(|&(index, _)| index <= active) as i64 - 1
+            rows.partition_point(|&(index, _)| index <= active) as i64 - 1
         } else {
-            self.visible.partition_point(|&(index, _)| index < active) as i64
+            rows.partition_point(|&(index, _)| index < active) as i64
         };
-        let pos = (start + i64::from(delta)).rem_euclid(self.visible.len() as i64);
-        Some(self.visible[pos as usize].1)
+        let pos = (start + i64::from(delta)).rem_euclid(rows.len() as i64);
+        Some(rows[pos as usize].1)
     }
 
     /// Ctrl+1 through Ctrl+8 use zero-based slots. Ctrl+9 is the last tab.
     pub(crate) fn numbered(&self, slot: u8) -> Option<u64> {
-        let last = self.visible.len().checked_sub(1)?;
+        let rows = self.navigation_rows();
+        let last = rows.len().checked_sub(1)?;
         let pos = if slot == 9 {
             last
         } else {
             usize::from(slot).min(last)
         };
-        Some(self.visible[pos].1)
+        Some(rows[pos].1)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_titles_keep_privacy_and_use_current_state() {
+        let base = TabState {
+            pinned: true,
+            marked: false,
+            private: false,
+            active: false,
+            panes: 2,
+        };
+        let filter = TabFilter::parse("is:pinned -is:marked panes:2+ server");
+        assert!(filter.matches("Build Server", base));
+        assert!(!filter.matches(
+            "Build Server",
+            TabState {
+                marked: true,
+                ..base
+            }
+        ));
+        assert!(!filter.matches("Build Server", TabState { panes: 1, ..base }));
+        assert!(!filter.matches(
+            "Build Server",
+            TabState {
+                pinned: false,
+                ..base
+            }
+        ));
+        assert!(!filter.matches(
+            "Build Server",
+            TabState {
+                private: true,
+                ..base
+            }
+        ));
+        let private = TabFilter::parse("is:private Private");
+        assert!(private.matches(
+            "secret project name",
+            TabState {
+                private: true,
+                ..base
+            }
+        ));
+        assert!(!TabFilter::parse("is:private secret").matches(
+            "secret project name",
+            TabState {
+                private: true,
+                ..base
+            }
+        ));
+        assert!(TabFilter::parse("状态：置顶 -状态：标记 窗格数：2+ server")
+            .matches("Build Server", base));
+        assert!(TabFilter::parse("title:is:pinned").matches("is:pinned", base));
+        for query in ["is:", "is:pinnd", "panes:two", "is:pinned -is:pinned"] {
+            let bad = TabFilter::parse(query);
+            assert!(bad.error().is_some(), "{query}");
+            assert!(!bad.matches("Build Server", base));
+        }
+    }
+
+    #[test]
+    fn active_scope_does_not_lock_navigation_or_widen_visible_activation() {
+        let scope = TabFilter::parse("is:active is:pinned");
+        let mut state = TabState {
+            pinned: true,
+            marked: false,
+            private: false,
+            active: true,
+            panes: 1,
+        };
+        assert!(scope.matches("current", state));
+        state.active = false;
+        assert!(!scope.matches("other", state));
+        assert!(scope.navigation_matches("other", state));
+        assert!(!scope.navigation_matches(
+            "unpinned",
+            TabState {
+                pinned: false,
+                ..state
+            }
+        ));
+        let mut tabs = TabNavigation::default();
+        tabs.visit(3);
+        tabs.visit(1);
+        tabs.refresh(Some(1), [(0, 1)].into_iter());
+        tabs.set_navigation([(0, 1), (2, 3)].into_iter());
+        assert_eq!(tabs.step(0, 1), Some(3));
+        assert_eq!(tabs.numbered(1), Some(3));
+        assert_eq!(tabs.last_used(), Some(3));
+        assert_eq!(tabs.sole_match("is:active is:pinned"), Some(1));
+        tabs.refresh(Some(3), [(2, 3)].into_iter());
+        assert_eq!(tabs.numbered(0), Some(3));
+        assert!(TabFilter::parse("-is:active").navigation_matches(
+            "current",
+            TabState {
+                active: true,
+                ..state
+            }
+        ));
+    }
 
     #[test]
     fn title_filter_ignores_boundary_whitespace_and_rechecks_live_titles() {

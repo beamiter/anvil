@@ -61,7 +61,7 @@ impl Component for TabFilterModel {
     view! {
         root = gtk::SearchEntry {
             set_placeholder_text: Some("Filter tabs…"),
-            set_tooltip_text: Some("Press Enter to focus the only matching tab"),
+            set_tooltip_text: Some(crate::tab_navigation::FILTER_HELP),
             connect_search_changed[sender] => move |entry| {
                 let _ = sender.output(TabFilterOutput::Changed(entry.text().to_string()));
             },
