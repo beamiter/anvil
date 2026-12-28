@@ -562,6 +562,8 @@ struct AppModel {
     /// Ctrl+Alt+=/- presses update one toast in place instead of queueing a
     /// separate toast per step.
     opacity_toast: Rc<RefCell<Option<adw::Toast>>>,
+    /// Keep only the latest wallpaper or directory-copy confirmation.
+    workspace_toast: Rc<RefCell<Option<adw::Toast>>>,
     /// Same in-place slot for Ctrl+=/-/0 and Ctrl+wheel font steps.
     font_toast: Rc<RefCell<Option<adw::Toast>>>,
     quit_draining: std::cell::Cell<bool>,
@@ -1718,6 +1720,9 @@ impl SimpleComponent for AppModel {
                 dialogs::command_palette::PaletteOutput::OpenCliTab(action, pane_id) => {
                     AppMsg::OpenCliTab(action, pane_id)
                 }
+                dialogs::command_palette::PaletteOutput::CopyCurrentDirectory(pane_id) => {
+                    AppMsg::CopyCurrentDirectory(pane_id)
+                }
                 dialogs::command_palette::PaletteOutput::QuickSelect(pane_id) => {
                     AppMsg::QuickSelect(pane_id)
                 }
@@ -1998,6 +2003,7 @@ impl SimpleComponent for AppModel {
             remote_desktop_window: Default::default(),
             task_feedback,
             opacity_toast: Rc::new(RefCell::new(None)),
+            workspace_toast: Rc::new(RefCell::new(None)),
             font_toast: Rc::new(RefCell::new(None)),
             quit_draining: std::cell::Cell::new(false),
             quit_allowed: quit_allowed.clone(),
@@ -3632,6 +3638,7 @@ impl SimpleComponent for AppModel {
             }
             AppMsg::OpenCliTab(action, pane_id) => self.open_cli_tab(action, pane_id, &sender),
             AppMsg::QuickSelect(pane_id) => self.open_quick_select(pane_id),
+            AppMsg::CopyCurrentDirectory(pane_id) => self.copy_current_directory(pane_id),
             AppMsg::AsciiOrganismHello(pane_id) => self.greet_ascii_organism(pane_id),
             AppMsg::InspectAsciiOrganism(pane_id) => self.inspect_ascii_organism(pane_id),
             AppMsg::SetVteCompanionExpanded(pane_id, expanded) => {

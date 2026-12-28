@@ -427,6 +427,7 @@ pub(crate) enum AppMsg {
     PaletteRunWorkflow(std::path::PathBuf, Option<u64>),
     OpenCliTab(Action, Option<u64>),
     QuickSelect(Option<u64>),
+    CopyCurrentDirectory(Option<u64>),
     AsciiOrganismHello(Option<u64>),
     InspectAsciiOrganism(Option<u64>),
     SetVteCompanionExpanded(Option<u64>, bool),

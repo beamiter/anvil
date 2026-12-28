@@ -35,6 +35,16 @@ impl WelcomeTheme {
         Self::Orbit,
     ];
 
+    /// The welcome gallery and command palette share one cyclic order.
+    pub fn offset(self, step: isize) -> Self {
+        let index = Self::ALL
+            .iter()
+            .position(|t| *t == self)
+            .expect("registered theme");
+        let n = Self::ALL.len();
+        Self::ALL[(index + step.rem_euclid(n as isize) as usize) % n]
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Aura => "Aura",
@@ -184,6 +194,7 @@ impl Scene {
                 width,
                 height,
                 self.seconds.rem_euclid(38.4) as f32,
+                self.working,
                 self.pointer,
                 emit,
             ),
@@ -235,6 +246,7 @@ fn draw_aura(
     width: f32,
     height: f32,
     seconds: f32,
+    working: bool,
     pointer: Option<Point>,
     mut emit: impl FnMut(Shape),
 ) {
@@ -278,6 +290,11 @@ fn draw_aura(
     }
     // Two thin, gently tilted orbits. Fade through the crossings instead
     // of rotating the entire ellipse, which would sweep across the controls.
+    let segments = if working {
+        motion_count(width, height, 136).max(56)
+    } else {
+        136
+    };
     for layer in [0., 1.] {
         let expansion = 0.93 + pulse * 0.061 + layer * 0.035;
         let tilt = 0.13 * (1. - 2. * layer) + 0.038 * drift.sin();
@@ -286,10 +303,9 @@ fn draw_aura(
             let reach = expansion + 0.018 * (3. * a + drift).sin();
             [cx + rx * reach * x, cy + ry * reach * (y + tilt * x)]
         };
-        const SEGMENTS: usize = 136;
         let mut last = point(0.);
-        for i in 1..=SEGMENTS {
-            let a = TAU * i as f32 / SEGMENTS as f32;
+        for i in 1..=segments {
+            let a = TAU * i as f32 / segments as f32;
             let next = point(a);
             let shimmer = 0.5 + 0.5 * (2. * a - 2. * drift + layer * PI).cos();
             let alpha =
@@ -319,7 +335,11 @@ fn draw_aura(
     }
 
     // Sparse stationary points give the moving halo a frame of reference.
-    for i in 1..=72 {
+    for i in 1..=if working {
+        motion_count(width, height, 72)
+    } else {
+        72
+    } {
         let x = sample(i) * width;
         let y = sample(i + 223) * height;
         let wave = 0.5 + 0.5 * (3. * drift + i as f32 * 2.4).sin();
@@ -357,6 +377,13 @@ fn draw_aura(
             ));
         }
     }
+}
+
+// Scale only the moving details in small workspace panes. Keep the first
+// samples in the same order so resizing never reshuffles the entire scene.
+fn motion_count(width: f32, height: f32, full: u32) -> u32 {
+    let ratio = (width * height / (960. * 540.)).clamp(0.25, 1.);
+    (full as f32 * ratio).ceil() as u32
 }
 
 fn scene_scale(width: f32, height: f32) -> f32 {
@@ -638,7 +665,11 @@ fn seasonal_foreground(scene: Scene, width: f32, height: f32, mut emit: impl FnM
     let scale = scene_scale(width, height);
     let festive = theme == WelcomeTheme::Christmas;
     let light = if festive { GOLD } else { ICE };
-    let stars = if working { 12 } else { 33 };
+    let stars = if working {
+        motion_count(width, height, 12)
+    } else {
+        33
+    };
     for i in 1..=stars {
         let x = sample(i) * width;
         let y = sample(i + 61) * height * 0.38;
@@ -674,7 +705,11 @@ fn snowfall(w: f32, h: f32, s: f32, scene: Scene, emit: &mut impl FnMut(Shape)) 
     let time = scene.seconds;
     let working = scene.working;
     let count = (w * h / (3400. * s * s)).clamp(64., 230.) as u32;
-    let count = if working { count * 2 / 5 } else { count };
+    let count = if working {
+        motion_count(w, h, count * 2 / 5)
+    } else {
+        count
+    };
     for i in 1..=count {
         let depth = sample(i + 211);
         let angle = angle(time, 0.43 + depth * 0.22) + i as f32;
@@ -785,13 +820,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cycling_wraps_and_matches_the_gallery() {
+        let n = WelcomeTheme::ALL.len();
+        for (i, theme) in WelcomeTheme::ALL.into_iter().enumerate() {
+            assert_eq!(theme.offset(1), WelcomeTheme::ALL[(i + 1) % n]);
+            assert_eq!(theme.offset(-1), WelcomeTheme::ALL[(i + n - 1) % n]);
+            assert_eq!(theme.offset(-(n as isize)), theme);
+            assert_eq!(
+                theme.offset(isize::MIN).offset(isize::MAX),
+                theme.offset(-1)
+            );
+        }
+    }
+
+    #[test]
+    fn split_panes_scale_motion_independently_of_the_cached_background() {
+        for theme in WelcomeTheme::ALL {
+            let mut scene = Scene::new(theme, 2.5, true, None);
+            scene.minute = 1190;
+            let count = |w, h| {
+                let mut n = 0;
+                scene.foreground(w, h, |_| n += 1);
+                n
+            };
+            let small = count(360., 240.);
+            let large = count(1280., 720.);
+            assert!(small > 0 && small < large, "{theme:?} {small}/{large}");
+        }
+    }
+
+    #[test]
     fn aura_has_a_smooth_pulse_and_keeps_the_glow_outside_the_center() {
         assert!(breath(0.).abs() < 0.001);
         assert!((breath(3.2) - 1.).abs() < 0.001);
         assert!((breath(0.85) - breath(7.25)).abs() < 0.001);
         let frame = |time| {
             let mut shapes = Vec::new();
-            draw_aura(1080., 640., time, None, |shape| shapes.push(shape));
+            draw_aura(1080., 640., time, false, None, |shape| shapes.push(shape));
             shapes
         };
         let still = frame(0.85);
@@ -804,7 +869,7 @@ mod tests {
             )
         });
         assert_eq!(glows.count(), 4);
-        draw_aura(0., 0., 0., None, |_| panic!("empty viewport"));
+        draw_aura(0., 0., 0., false, None, |_| panic!("empty viewport"));
     }
 
     #[test]

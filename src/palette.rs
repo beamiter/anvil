@@ -533,6 +533,12 @@ fn chinese_terminal_action(query: &str) -> Option<Action> {
     }
     let text = query.replace([' ', '　'], "");
     match text.as_str() {
+        "复制当前目录" | "复制工作目录" | "复制目录" => {
+            Some(Action::CopyCurrentDirectory)
+        }
+        "切换壁纸" | "显示壁纸" | "隐藏壁纸" => Some(Action::ToggleWorkspaceWallpaper),
+        "下一张壁纸" | "下一个壁纸" => Some(Action::NextWallpaper),
+        "上一张壁纸" | "上一个壁纸" => Some(Action::PreviousWallpaper),
         "快速选择" | "快速提取" | "提取路径" | "复制路径" => {
             Some(Action::QuickSelect)
         }
@@ -986,6 +992,33 @@ mod tests {
 
     fn history_snapshot(path: Option<&Path>, live: &[String]) -> Vec<HistoryItem> {
         load_history_snapshot(path, live, &AtomicBool::new(false))
+    }
+
+    #[test]
+    fn workspace_actions_are_discoverable_without_reserving_terminal_keys() {
+        let map = KeybindingMap::from_defaults();
+        for (query, action) in [
+            ("复制当前目录", Action::CopyCurrentDirectory),
+            ("复制工作目录", Action::CopyCurrentDirectory),
+            ("切换壁纸", Action::ToggleWorkspaceWallpaper),
+            ("下一张壁纸", Action::NextWallpaper),
+            ("上一张壁纸", Action::PreviousWallpaper),
+        ] {
+            assert_eq!(chinese_terminal_action(query), Some(action));
+            for query in [query, action.name()] {
+                let results = gather(&Query::parse(query, PaletteMode::All), &map, &[], &[], 12);
+                assert_eq!(
+                    results.first().map(|entry| &entry.accept),
+                    Some(&Accept::Action(action)),
+                    "{query}"
+                );
+            }
+            assert!(map.binding_display(&action).is_empty());
+            assert_eq!(
+                Action::from_config_key(action.config_key().unwrap()),
+                Some(action)
+            );
+        }
     }
 
     #[test]

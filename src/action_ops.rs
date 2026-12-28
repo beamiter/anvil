@@ -45,17 +45,28 @@ impl AppModel {
     /// presses update the toast in place rather than queueing one per step.
     fn show_opacity_toast(&self) {
         let message = format!("Opacity: {:.0}%", self.window_opacity * 100.0);
-        if let Some(toast) = self.opacity_toast.borrow().as_ref() {
-            toast.set_title(&message);
+        self.show_live_toast(&self.opacity_toast, &message);
+    }
+
+    fn show_live_toast(&self, slot: &Rc<RefCell<Option<adw::Toast>>>, message: &str) {
+        let current = slot.borrow().clone();
+        if let Some(toast) = current {
+            toast.set_title(message);
+            // Re-adding the same visible toast restarts its timeout.
+            self.toast_overlay.add_toast(toast);
             return;
         }
-        let toast = adw::Toast::new(&message);
+        let toast = adw::Toast::new("");
+        toast.set_use_markup(false);
+        toast.set_title(message);
         toast.set_timeout(2);
-        let slot = Rc::clone(&self.opacity_toast);
+        let weak = Rc::downgrade(slot);
         toast.connect_dismissed(move |_| {
-            slot.borrow_mut().take();
+            if let Some(slot) = weak.upgrade() {
+                slot.borrow_mut().take();
+            }
         });
-        *self.opacity_toast.borrow_mut() = Some(toast.clone());
+        *slot.borrow_mut() = Some(toast.clone());
         self.toast_overlay.add_toast(toast);
     }
 
@@ -63,18 +74,7 @@ impl AppModel {
     /// percentage. Repeat presses update the toast in place, like opacity.
     pub(crate) fn show_font_toast(&self) {
         let message = font_scale_toast_title(self.font_scale);
-        if let Some(toast) = self.font_toast.borrow().as_ref() {
-            toast.set_title(&message);
-            return;
-        }
-        let toast = adw::Toast::new(&message);
-        toast.set_timeout(2);
-        let slot = Rc::clone(&self.font_toast);
-        toast.connect_dismissed(move |_| {
-            slot.borrow_mut().take();
-        });
-        *self.font_toast.borrow_mut() = Some(toast.clone());
-        self.toast_overlay.add_toast(toast);
+        self.show_live_toast(&self.font_toast, &message);
     }
 
     fn workspace_find_view(&self) -> Option<(u64, std::rc::Weak<block_view::TermView>)> {
@@ -309,6 +309,83 @@ impl AppModel {
             });
     }
 
+    pub(crate) fn copy_current_directory(&self, target: Option<u64>) {
+        let directory = self.tabs.get(self.active).and_then(|tab| {
+            let pane = tab.panes.get(tab.active_pane)?;
+            if tab.private_title
+                || target != Some(pane.id)
+                || self.workspace_stack.visible_child_name().as_deref() != Some("terminal")
+                || !pane.terminal.widget().is_mapped()
+            {
+                return None;
+            }
+            let remote = pane.cwd_external
+                || tab
+                    .remote
+                    .as_ref()
+                    .is_some_and(|remote| remote.pane_id == pane.id);
+            let directory = if remote {
+                pane.cwd.clone()
+            } else {
+                pane.working_directory_for_launch()
+            }?;
+            (directory.len() <= 16 * 1024
+                && std::path::Path::new(&directory).is_absolute()
+                && jterm_core::execution_journal::is_valid_jsh_cwd(&directory))
+            .then_some(directory)
+        });
+        let Some(directory) = directory else {
+            self.show_live_toast(
+                &self.workspace_toast,
+                "The original pane's directory is unavailable or private.",
+            );
+            return;
+        };
+        self.window.clipboard().set_text(&directory);
+        self.show_live_toast(&self.workspace_toast, "Current directory copied.");
+    }
+
+    fn change_workspace_wallpaper(&mut self, action: Action) {
+        if self.safe_mode {
+            self.show_live_toast(
+                &self.workspace_toast,
+                "Wallpaper changes are unavailable in safe mode.",
+            );
+            return;
+        }
+        {
+            let mut config = self.config.borrow_mut();
+            match action {
+                Action::ToggleWorkspaceWallpaper => {
+                    config.workspace_wallpaper = !config.workspace_wallpaper
+                }
+                Action::NextWallpaper | Action::PreviousWallpaper => {
+                    config.welcome_theme =
+                        config
+                            .welcome_theme
+                            .offset(if action == Action::NextWallpaper {
+                                1
+                            } else {
+                                -1
+                            });
+                    config.workspace_wallpaper = true;
+                }
+                _ => return,
+            }
+        }
+        self.sync_terminal_configs();
+        self.persist_config();
+        let config = self.config.borrow();
+        self.show_live_toast(
+            &self.workspace_toast,
+            &if config.workspace_wallpaper {
+                format!("Wallpaper: {}", config.welcome_theme.label())
+            } else {
+                "Workspace wallpaper hidden.".into()
+            },
+        );
+    }
+
     pub(crate) fn execute_action(&mut self, action: Action, sender: &ComponentSender<AppModel>) {
         match action {
             Action::NewShellTab
@@ -404,6 +481,12 @@ impl AppModel {
                 self.show_opacity_toast();
             }
             Action::ToggleSidebar => self.toggle_sidebar(),
+            Action::CopyCurrentDirectory => self.copy_current_directory(self.active_pane_id()),
+            Action::ToggleWorkspaceWallpaper
+            | Action::NextWallpaper
+            | Action::PreviousWallpaper => {
+                self.change_workspace_wallpaper(action);
+            }
             Action::OpenVim9Ide => {
                 if self.safe_mode {
                     self.show_toast("Vim9 IDE is unavailable in safe mode.");

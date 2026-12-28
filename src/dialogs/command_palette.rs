@@ -172,6 +172,7 @@ pub(crate) enum PaletteOutput {
     Action(Action),
     OpenCliTab(Action, Option<u64>),
     QuickSelect(Option<u64>),
+    CopyCurrentDirectory(Option<u64>),
     AsciiOrganismHello(Option<u64>),
     InspectAsciiOrganism(Option<u64>),
     SetVteCompanionExpanded(Option<u64>, bool),
@@ -1065,6 +1066,9 @@ impl PaletteModel {
                 | Action::ResumeAgyCli),
             ) => PaletteOutput::OpenCliTab(action, workflow_target),
             Accept::Action(Action::QuickSelect) => PaletteOutput::QuickSelect(workflow_target),
+            Accept::Action(Action::CopyCurrentDirectory) => {
+                PaletteOutput::CopyCurrentDirectory(workflow_target)
+            }
             Accept::Action(Action::AsciiOrganismHello) => {
                 PaletteOutput::AsciiOrganismHello(workflow_target)
             }

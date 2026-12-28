@@ -27,6 +27,14 @@ struct View<'a> {
     emit: &'a mut dyn FnMut(Shape),
 }
 impl View<'_> {
+    fn particles(&self, workspace: u32, welcome: u32) -> u32 {
+        if self.scene.working {
+            motion_count(self.w, self.h, workspace)
+        } else {
+            welcome
+        }
+    }
+
     fn sky(&mut self, zenith: Color, horizon: Color, water: Color, shore: f32) {
         let (w, h) = (self.w, self.h);
         (self.emit)(band(-1., -1., w + 1., shore * h + 1., zenith, horizon));
@@ -83,7 +91,7 @@ impl View<'_> {
 
     fn ripples(&mut self, waterline: f32, color: Color) {
         let t = self.scene.seconds;
-        for i in 0..if self.scene.working { 24 } else { 52 } {
+        for i in 0..self.particles(24, 52) {
             let z = sample(i + 41);
             let p = [
                 self.w * sample(i + 276) + 9. * self.s * (angle(t, 0.35) + i as f32).sin(),
@@ -186,7 +194,7 @@ impl View<'_> {
     fn rain(&mut self) {
         self.ripples(0.8, [165, 204, 255, 255]);
         let (w, h, s, t) = (self.w, self.h, self.s, self.scene.seconds);
-        for i in 0..if self.scene.working { 70 } else { 153 } {
+        for i in 0..self.particles(70, 153) {
             let depth = sample(i + 526);
             let drop = i % 4 == 0;
             let speed = if drop {
@@ -258,7 +266,11 @@ impl View<'_> {
         self.ripples(0.792, TEAL);
         let offset = self.scene.pointer.map_or(0., |[x, _]| (x / w - 0.5) * 1.15);
         // Joined vertical gradient strips form two translucent curtains.
-        let n = (w / if self.scene.working { 10. } else { 6. }).clamp(50., 176.) as u32;
+        let n = if self.scene.working {
+            (w / 10.).clamp(30., 176.) as u32
+        } else {
+            (w / 6.).clamp(50., 176.) as u32
+        };
         // Taper the tilt at the edges so even portrait panes are covered.
         let tilt = |x: f32| 0.06 * h.min(w) * (x / w * 7.).clamp(0., 1.);
         for layer in 0..2 {
@@ -350,7 +362,7 @@ impl View<'_> {
 
     fn meteors(&mut self) {
         let (w, h, s, t) = (self.w, self.h, self.s, self.scene.seconds);
-        for i in 0..if self.scene.working { 10 } else { 24 } {
+        for i in 0..self.particles(10, 24) {
             let p = [w * sample(i + 263), h * 0.72 * sample(345 + i)];
             let [x, y] = breeze(p, self.scene.pointer, s, 0.45);
             let r = (2.3 + 1.8 * (angle(t, 1.25) + i as f32).sin()) * s;
@@ -362,7 +374,7 @@ impl View<'_> {
                 ));
             }
         }
-        for i in 0..if self.scene.working { 4 } else { 7 } {
+        for i in 0..self.particles(4, 7) {
             let cycle = 4. + sample(i + 517) * 3.5;
             let clock = t / f64::from(cycle) + f64::from(i) * 0.29;
             let u = clock.fract() as f32 * 2.;
@@ -452,7 +464,7 @@ impl View<'_> {
 
     fn shoals(&mut self) {
         let (w, h, s, t) = (self.w, self.h, self.s, self.scene.seconds);
-        for i in 0..if self.scene.working { 41 } else { 75 } {
+        for i in 0..self.particles(41, 75) {
             let z = sample(i + 683);
             let p = [
                 w * sample(i + 488) + 15. * s * (i as f32 + angle(t, 0.51)).cos(),
@@ -467,7 +479,8 @@ impl View<'_> {
                 alpha(ICE, 183.),
             ));
         }
-        for i in 0..24 {
+        // Sample each school separately so a small split keeps both directions.
+        for i in (0..self.particles(14, 14)).chain((0..self.particles(10, 10)).map(|i| i + 14)) {
             let left = i >= 14;
             let span = w * 1.36;
             let trail = sample(i + 183);
@@ -596,7 +609,7 @@ impl View<'_> {
     fn petals(&mut self) {
         self.ripples(0.76, GOLD);
         let (w, h, s, t) = (self.w, self.h, self.s, self.scene.seconds);
-        for i in 0..if self.scene.working { 42 } else { 86 } {
+        for i in 0..self.particles(42, 86) {
             let z = sample(i + 863);
             let a = i as f32 + angle(t, 0.65 + z);
             let p = [
@@ -669,16 +682,14 @@ impl View<'_> {
         self.ripples(0.768, ICE);
         for i in 0..if night <= 0. {
             0
-        } else if self.scene.working {
-            16
         } else {
-            34
+            self.particles(16, 34)
         } {
             let p = [w * sample(81 + i), sample(441 + i) * 0.62 * h];
             let r = s * (1.2 + 0.9 * (angle(t, 1.) + i as f32).sin());
             (self.emit)(Circle(p, r, alpha(ICE, night * 150.)));
         }
-        for i in 0..10 {
+        for i in 0..self.particles(10, 10) {
             let z = i as f32;
             let x = (w * 0.24 + travel(t, s * 21., w + 280. * s)).rem_euclid(w + 280. * s)
                 - z * 24. * s;
@@ -799,7 +810,7 @@ impl View<'_> {
     fn sand(&mut self) {
         let (w, h, s, t) = (self.w, self.h, self.s, self.scene.seconds);
         let span = w + 52. * s;
-        for i in 0..if self.scene.working { 28 } else { 80 } {
+        for i in 0..self.particles(28, 80) {
             let z = sample(i + 75);
             let a = angle(t, 0.38 + 0.23 * z) + i as f32;
             let x = (sample(i + 31) * span + travel(t, s * (18. + 41. * z), span)).rem_euclid(span)
@@ -909,7 +920,7 @@ impl View<'_> {
 
     fn fireflies(&mut self) {
         let (w, h, s, t) = (self.w, self.h, self.s, self.scene.seconds);
-        for i in 0..if self.scene.working { 22 } else { 58 } {
+        for i in 0..self.particles(22, 58) {
             let z = sample(i + 132);
             let a = angle(t, 0.24 + z * 0.18) + i as f32;
             let p = [
@@ -997,7 +1008,7 @@ impl View<'_> {
     fn satellites(&mut self) {
         let (w, h, s, t) = (self.w, self.h, self.s, self.scene.seconds);
         let planet = Planet::new(w, h);
-        for i in 0..if self.scene.working { 18 } else { 42 } {
+        for i in 0..self.particles(18, 42) {
             let p = [w * sample(741 + i), h * 0.78 * sample(i + 928)];
             if planet.occludes(p) {
                 continue;
@@ -1017,7 +1028,7 @@ impl View<'_> {
             };
             let tint = [ICE, GOLD, PINK][i];
             let mut p = position(a);
-            for k in 0..if self.scene.working { 5 } else { 12 } {
+            for k in 0..self.particles(5, 12) {
                 let b = a - (k + 1) as f32 * 0.024;
                 let tail = position(b);
                 if b.sin() >= 0. || !planet.occludes(p) {

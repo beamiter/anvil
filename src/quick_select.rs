@@ -1,5 +1,7 @@
 //! Quick Select works on a frozen, local snapshot. No query or candidate is
 //! a command, an OSC 8 target, a path to resolve, or a request to a provider.
+#[path = "../vendor/quick_select_scope.rs"]
+mod directory_scope;
 pub(crate) use jterm_core::quick_select::MAX_BYTES;
 use jterm_core::quick_select::{explicit_port, PortGroup, SchemeFilter};
 #[cfg(test)]
@@ -27,6 +29,7 @@ pub(crate) struct Item {
     pub kind: &'static str,
     pub value: Arc<str>,
     search: String,
+    parent_key: directory_scope::ParentKey,
     origin: Origin,
     // Path filtering and copying share one parse per frozen item.
     file: OnceCell<FileReference>,
@@ -234,6 +237,7 @@ enum FilterError {
     Extension,
     Filename,
     Directory,
+    DirectoryPath,
     Path,
     Line,
     Column,
@@ -424,6 +428,7 @@ impl QuickSelect {
             let Candidate { kind, value } = candidate;
             visible.push(items.len());
             items.push(Item {
+                parent_key: directory_scope::ParentKey::default(),
                 kind,
                 origin,
                 search,
@@ -495,6 +500,7 @@ impl QuickSelect {
         let mut extensions = Vec::new();
         let mut names = Vec::new();
         let mut directories = Vec::new();
+        let mut scopes = Vec::new();
         let mut paths = Vec::new();
         let mut lines = Vec::new();
         let mut columns = Vec::new();
@@ -523,6 +529,20 @@ impl QuickSelect {
                 words.push(token);
                 continue;
             };
+            if directory_scope::is_scope(field) {
+                let Some(scope) = directory_scope::Scope::parse(
+                    field,
+                    list,
+                    &input[token.len() - list.len()..],
+                    &mut rest,
+                    exclude,
+                ) else {
+                    self.error = Some(FilterError::DirectoryPath);
+                    return;
+                };
+                scopes.push(scope);
+                continue;
+            }
             let component = match field {
                 "name" | "文件名" => Some((&mut names, FilterError::Filename)),
                 "dir" | "目录" => Some((&mut directories, FilterError::Directory)),
@@ -628,6 +648,8 @@ impl QuickSelect {
         phrases.dedup();
         names.sort_unstable();
         names.dedup();
+        scopes.sort_unstable();
+        scopes.dedup();
         directories.sort_unstable();
         directories.dedup();
         paths.sort_unstable();
@@ -644,6 +666,9 @@ impl QuickSelect {
                     return None;
                 }
                 let value = item.search_value();
+                if !item.parent_key.accepts(&scopes, item.kind, value) {
+                    return None;
+                }
                 if !ports.is_empty() || !hosts.is_empty() {
                     let server = item.endpoint();
                     let host = &value[server.host.clone()];
@@ -705,6 +730,7 @@ impl QuickSelect {
             FilterError::Host => Some("Invalid host"),
             FilterError::Filename => Some("Invalid filename"),
             FilterError::Directory => Some("Invalid directory"),
+            FilterError::DirectoryPath => Some("Invalid directory path"),
             FilterError::Path => Some("Invalid path"),
             FilterError::Type => Some("Invalid type"),
             FilterError::Source => Some("Invalid source"),
@@ -729,6 +755,7 @@ impl QuickSelect {
             FilterError::Filename => {
                 Some("Try name:main.rs or -文件名：*.test.* · Only * is a wildcard")
             }
+            FilterError::DirectoryPath => Some("Try parent:src or tree:src -tree:src/build"),
             FilterError::Directory => {
                 Some("Try dir:src or -目录：test* · Match one directory name at any depth")
             }
