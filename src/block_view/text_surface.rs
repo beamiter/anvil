@@ -82,7 +82,12 @@ impl TerminalTextSurface {
             #[cfg(anvil_shared_terminal)]
             Self::Document(text) => {
                 let buffer = text.buffer();
-                buffer.place_cursor(&buffer.start_iter());
+                // Moving GTK's insert and selection marks wakes the text
+                // view and accessibility clients, even at the same offset.
+                // A history gesture must not move any unrelated caret.
+                if buffer.has_selection() {
+                    buffer.place_cursor(&buffer.start_iter());
+                }
             }
         }
     }

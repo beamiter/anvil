@@ -1330,6 +1330,15 @@ mod tests {
             buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
             "echo needle needle"
         );
+        // Walking other cards must neither move this caret nor leave an
+        // actual text range selected behind the new card selection.
+        buffer.place_cursor(&buffer.iter_at_offset(5));
+        view.cross_selection.clear_all();
+        assert_eq!(buffer.cursor_position(), 5);
+        buffer.select_range(&buffer.start_iter(), &buffer.iter_at_offset(4));
+        assert!(buffer.has_selection());
+        view.cross_selection.clear_all();
+        assert!(!buffer.has_selection());
         let selection = || {
             buffer
                 .selection_bounds()
