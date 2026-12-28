@@ -1322,6 +1322,8 @@ If a build exits with 101 and the retry succeeds, its saved status is now
 to find the earlier attempt in the current pane. Both accept the same list
 without the `@exit:` prefix.
 
+Quick Select 中按 `Alt+D` 复制当前筛选中的文件父目录，同一目录只出现一次。也支持原有的 `Alt+Enter`。`Page Up` / `Page Down` 按窗口中实际分配的行高度翻页，`Ctrl+Home` / `Ctrl+End` 跳到首尾，`Ctrl+P` / `Ctrl+N` 移动上一项或下一项。输入法候选期间这些操作不会复制内容。
+
 Press `Ctrl+Shift+Space` to open **Quick Select**. You can also press
 `Ctrl+Shift+P`, search for `Quick Select` and press `Enter`. The picker freezes
 matches from this pane when it opens. Filter by text or type, e.g. `path`,
@@ -1382,6 +1384,10 @@ A displayed path such as `“./monthly report.pdf”` stays in one piece. Use
 Quoted phrases search only the value you would copy, ignoring case. Use
 double quotes, `“”`, `「」` or `『』` and separate terms with spaces. Empty or
 unfinished phrases display `Invalid phrase` and disable copying.
+
+Quick Select 内按 `Ctrl+F` 可回到筛选框并选中当前查询。命令面板和 Quick Select 会根据当前列表的可见高度和实际换行位置处理 `Page Up`、`Page Down`。窗口或字号变化后，下一次布局会重新计算翻页距离。
+
+在 Quick Select 中用 `has:line` 查找带有效行号的位置，`has:column` 进一步要求列号，`has:parent` 只保留有明确父目录的文件路径。可用 `tree:src has:line -has:column` 提取源码树中只有行号的记录，也可写成 `目录树：src 有：行号 -有：列号`。网址的端口不算行号，查询词本身可用双引号包住进行字面匹配。
 
 Quick Select 支持按完整目录筛选。用 `parent:src` 只看直接位于 `src` 的文件，用 `tree:src -tree:src/build ext:rs` 检索整棵子树并排除构建目录。也可输入 `目录树：“项目 甲” -父目录：“项目 甲”` 只看下级目录。匹配忽略大小写，保留 `src`、`./src`、`/src` 的区别，不访问磁盘，不改写复制内容。
 

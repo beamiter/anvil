@@ -99,6 +99,7 @@ use jterm_core::jterm_remote_client as jwm_remote_session;
 mod jwm_remote_session;
 mod keybindings;
 mod launch_path;
+mod list_paging;
 mod local_preview;
 mod local_preview_content;
 mod local_preview_file;

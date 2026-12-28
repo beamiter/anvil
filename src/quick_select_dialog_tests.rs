@@ -177,6 +177,39 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
                 })
         });
     };
+    // Wait for the actual layout and reveal callbacks, then compare the
+    // selected row to the number of uniform rows that fit in this window.
+    assert_visible(0);
+    let frame = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = frame.clone();
+    list.add_tick_callback(move |_, _| {
+        count.set(count.get() + 1);
+        if count.get() == 3 {
+            gtk::glib::ControlFlow::Break
+        } else {
+            gtk::glib::ControlFlow::Continue
+        }
+    });
+    wait_for("three layout ticks", || frame.get() >= 3);
+    let first = list.row_at_index(0).unwrap();
+    let row_height = first.compute_bounds(list).unwrap().height() as f64;
+    let page = scroll.vadjustment().page_size();
+    press(Key::KP_Page_Down, ModifierType::empty());
+    let paged = list.selected_row().unwrap().index();
+    assert!(paged > 0);
+    if page > row_height * 2. {
+        assert!((paged as f64 * row_height - (page - row_height)).abs() <= row_height * 2.);
+    }
+    press(Key::Home, ModifierType::CONTROL_MASK);
+    assert_visible(0);
+    press(Key::n, ModifierType::CONTROL_MASK);
+    assert_visible(1);
+    press(Key::p, ModifierType::CONTROL_MASK);
+    assert_visible(0);
+    query.set_text("has:line");
+    press(Key::f, ModifierType::CONTROL_MASK);
+    assert_eq!(query.selection_bounds(), Some((0, 8)));
+    query.set_text("");
     // A rapid key can arrive before GTK reallocates a changed filter.
     // These two filters keep exactly the same number of rows.
     query.set_text("source:grid");
@@ -206,7 +239,10 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     assert!(!hosts.is_sensitive());
     press(Key::Return, host_mods);
     assert!(owns_keyboard(&window));
-    press(Key::Page_Down, ModifierType::empty());
+    // Fixed row identities below exercise copy/mark behavior independently of paging.
+    for _ in 0..8 {
+        press(Key::Down, ModifierType::empty());
+    }
     assert_visible(48);
     let keyboard = widgets
         .iter()
@@ -492,7 +528,10 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     text.emit_by_name::<()>("preedit-changed", &[&""]);
     assert_visible(41);
     press(Key::F5, ModifierType::empty());
-    press(Key::Page_Down, ModifierType::empty());
+    // Fixed row identities below exercise copy/mark behavior independently of paging.
+    for _ in 0..8 {
+        press(Key::Down, ModifierType::empty());
+    }
     assert_eq!(reloads.get(), 1);
     assert_visible(48);
     // An unavailable refresh must immediately retire every old copy target.
@@ -600,7 +639,10 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
             "site\n::1\n192.0.2.7",
         ),
     ] {
-        for key in [Some(Key::Return), Some(Key::KP_Enter), None] {
+        for key in [Some(Key::Return), Some(Key::KP_Enter), Some(Key::d), None] {
+            if key == Some(Key::d) && label != "Copy dirs" {
+                continue;
+            }
             let (picker, controls) = reopen();
             let entry = controls
                 .iter()

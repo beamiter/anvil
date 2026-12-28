@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use super::{forward_opening_key, scroll_row_into_view};
 use crate::keybindings::{Action, KeybindingMap};
+use crate::list_paging::ListMove;
 use crate::palette::{self as palette_data, Accept, Entry, PaletteMode, Query};
 use crate::workflows::Workflow;
 
@@ -155,7 +156,7 @@ pub(crate) enum PaletteMsg {
         result: Result<Vec<palette_data::HistoryItem>, String>,
     },
     Activate(u64, u64, Accept),
-    Move(u64, i32),
+    Move(u64, ListMove),
     AcceptSelected(u64, u64),
     CopySelected {
         generation: u64,
@@ -479,14 +480,14 @@ impl Component for PaletteModel {
                             generation, revision: revision.get(), shortcut: true,
                         }),
                         Key::Return | Key::KP_Enter => Some(PaletteMsg::AcceptSelected(generation, query_revision.get())),
-                        Key::Down | Key::KP_Down => Some(PaletteMsg::Move(generation, 1)),
-                        Key::Up | Key::KP_Up => Some(PaletteMsg::Move(generation, -1)),
-                        Key::Page_Down | Key::KP_Page_Down => Some(PaletteMsg::Move(generation, 8)),
-                        Key::Page_Up | Key::KP_Page_Up => Some(PaletteMsg::Move(generation, -8)),
-                        Key::n | Key::N if ctrl_only => Some(PaletteMsg::Move(generation, 1)),
-                        Key::p | Key::P if ctrl_only => Some(PaletteMsg::Move(generation, -1)),
-                        Key::Home | Key::KP_Home if ctrl_only => Some(PaletteMsg::Move(generation, i32::MIN)),
-                        Key::End | Key::KP_End if ctrl_only => Some(PaletteMsg::Move(generation, i32::MAX)),
+                        Key::Down | Key::KP_Down => Some(PaletteMsg::Move(generation, ListMove::Down)),
+                        Key::Up | Key::KP_Up => Some(PaletteMsg::Move(generation, ListMove::Up)),
+                        Key::Page_Down | Key::KP_Page_Down => Some(PaletteMsg::Move(generation, ListMove::PageDown)),
+                        Key::Page_Up | Key::KP_Page_Up => Some(PaletteMsg::Move(generation, ListMove::PageUp)),
+                        Key::n | Key::N if ctrl_only => Some(PaletteMsg::Move(generation, ListMove::Down)),
+                        Key::p | Key::P if ctrl_only => Some(PaletteMsg::Move(generation, ListMove::Up)),
+                        Key::Home | Key::KP_Home if ctrl_only => Some(PaletteMsg::Move(generation, ListMove::First)),
+                        Key::End | Key::KP_End if ctrl_only => Some(PaletteMsg::Move(generation, ListMove::Last)),
                         _ => None,
                     };
                     if let Some(message) = message {
@@ -775,8 +776,19 @@ impl Component for PaletteModel {
                     .selected_row()
                     .map(|row| row.index())
                     .unwrap_or(0);
-                let next = current.saturating_add(delta).clamp(0, len - 1);
-                if let Some(row) = widgets.list_box.row_at_index(next) {
+                let next = delta.target(
+                    len as usize,
+                    current as usize,
+                    || widgets.list_scroll.vadjustment().page_size(),
+                    |i| {
+                        let r = widgets
+                            .list_box
+                            .row_at_index(i as i32)?
+                            .compute_bounds(&widgets.list_box)?;
+                        Some((f64::from(r.y()), f64::from(r.height())))
+                    },
+                );
+                if let Some(row) = widgets.list_box.row_at_index(next as i32) {
                     widgets.list_box.select_row(Some(&row));
                     scroll_row_into_view(&widgets.list_scroll, &widgets.list_box, &row);
                 }

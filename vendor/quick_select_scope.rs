@@ -1,7 +1,7 @@
-//! Complete directory filters on a frozen Quick Select snapshot. No I/O,
+//! Path and source-position filters on a frozen Quick Select snapshot. No I/O,
 //! expansion of dot components or interpretation of URL authorities.
 use super::quoted_term;
-use jterm_core::quick_select::{copy_path, path_components, unsafe_path_text};
+use jterm_core::quick_select::{copy_path, path_components, unsafe_path_text, SourceSpan};
 use std::cell::OnceCell;
 
 #[derive(Default)]
@@ -61,9 +61,61 @@ impl Scope {
     }
 }
 
+/// Compile all presence predicates once per query. Opposite requirements
+/// for one field intersect to an empty result, just as two scopes would.
+#[derive(Default)]
+pub(super) struct Presence {
+    required: u8,
+    excluded: u8,
+}
+
+impl Presence {
+    const LINE: u8 = 1;
+    const COLUMN: u8 = 2;
+    const PARENT: u8 = 4;
+
+    pub(super) fn add(&mut self, name: &str, exclude: bool) -> bool {
+        let bit = match name {
+            "line" | "行" | "行号" => Self::LINE,
+            "col" | "column" | "列" | "列号" => Self::COLUMN,
+            "parent" | "父目录" => Self::PARENT,
+            _ => return false,
+        };
+        if exclude {
+            self.excluded |= bit;
+        } else {
+            self.required |= bit;
+        }
+        true
+    }
+
+    pub(super) fn needs_position(&self) -> bool {
+        (self.required | self.excluded) & (Self::LINE | Self::COLUMN) != 0
+    }
+
+    pub(super) fn matches_position(&self, position: Option<SourceSpan>) -> bool {
+        // Only a parsed source span counts. A URL port, timestamp or
+        // malformed column must never qualify by visual resemblance.
+        let present = match position {
+            None => 0,
+            Some(span) if span.columns.is_some() => Self::LINE | Self::COLUMN,
+            Some(_) => Self::LINE,
+        };
+        let wanted = self.required & (Self::LINE | Self::COLUMN);
+        present & wanted == wanted && present & self.excluded == 0
+    }
+}
+
 impl ParentKey {
-    pub(super) fn accepts(&self, filters: &[Scope], kind: &str, folded: &str) -> bool {
-        if filters.is_empty() {
+    pub(super) fn accepts(
+        &self,
+        filters: &[Scope],
+        presence: &Presence,
+        kind: &str,
+        folded: &str,
+    ) -> bool {
+        let parent_bit = Presence::PARENT;
+        if filters.is_empty() && (presence.required | presence.excluded) & parent_bit == 0 {
             return true;
         }
         let parent = self.0.get_or_init(|| {
@@ -74,7 +126,11 @@ impl ParentKey {
                 .replace('\\', "/")
                 .into_boxed_str()
         });
-        filters.iter().all(|f| f.matches(parent) != f.exclude)
+        if parent.is_empty() {
+            return presence.required & parent_bit == 0 && filters.iter().all(|f| f.exclude);
+        }
+        presence.excluded & parent_bit == 0
+            && filters.iter().all(|f| f.matches(parent) != f.exclude)
     }
 }
 
@@ -112,6 +168,72 @@ fn directory_path(pattern: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::super::QuickSelect;
+
+    #[test]
+    fn presence_uses_only_explicit_source_positions_and_original_parents() {
+        let mut picker = QuickSelect::new();
+        picker.scan(
+            "src/a.rs:12:3 src/b.rs:4 src/other.rs ./x.rs:0 https://example.org:443/code.rs#L8C2",
+        );
+        picker.scan_archive("src/sub/历史.rs#L12-L20", std::iter::empty());
+        for (query, expected) in [
+            (
+                "has:line -has:column type:path",
+                "src/b.rs:4\nsrc/sub/历史.rs#L12-L20",
+            ),
+            ("HAS:Col 有：父目录", "src/a.rs:12:3"),
+            (
+                "有：列号 -has:parent",
+                "https://example.org:443/code.rs#L8C2",
+            ),
+            ("type:path -有：行号", "src/other.rs\n./x.rs:0"),
+            (
+                "tree:src 有：行 source:history line:18",
+                "src/sub/历史.rs#L12-L20",
+            ),
+            (
+                "has:parent has:parent -有：列 parent:src",
+                "src/b.rs:4\nsrc/other.rs",
+            ),
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.filter_error(), None, "{query}");
+            assert_eq!(picker.copy_all().as_deref(), Some(expected), "{query}");
+        }
+        for query in [
+            "has:line -has:line",
+            "has:column -has:line",
+            "has:parent -has:parent",
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.filter_error(), None, "{query}");
+            assert_eq!(picker.copy_all(), None, "{query}");
+        }
+    }
+
+    #[test]
+    fn malformed_presence_never_widens_copy_and_quoted_words_stay_literal() {
+        let mut picker = QuickSelect::new();
+        picker.scan("src/a.rs:2 ./has:line https://example.org:443/file.rs");
+        for query in [
+            "-has:",
+            "有：",
+            "type:path -has:lin",
+            "-有：目录",
+            "has:line,column",
+            "-has:parent:",
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.filter_error(), Some("Invalid property"), "{query}");
+            assert_eq!(picker.copy_at(0), None);
+            assert_eq!(picker.copy_json(), None);
+            assert_eq!(picker.copy_all(), None);
+        }
+        picker.filter(r#""has:line""#);
+        assert_eq!(picker.copy_all().as_deref(), Some("./has:line"));
+        picker.filter("has:line");
+        assert_eq!(picker.copy_all().as_deref(), Some("src/a.rs:2"));
+    }
 
     #[test]
     fn explicit_parent_and_subtree_are_literal_and_boundary_aware() {

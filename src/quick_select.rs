@@ -238,6 +238,7 @@ enum FilterError {
     Filename,
     Directory,
     DirectoryPath,
+    Property,
     Path,
     Line,
     Column,
@@ -501,6 +502,7 @@ impl QuickSelect {
         let mut names = Vec::new();
         let mut directories = Vec::new();
         let mut scopes = Vec::new();
+        let mut presence = directory_scope::Presence::default();
         let mut paths = Vec::new();
         let mut lines = Vec::new();
         let mut columns = Vec::new();
@@ -529,6 +531,13 @@ impl QuickSelect {
                 words.push(token);
                 continue;
             };
+            if matches!(field, "has" | "有") {
+                if !presence.add(list, exclude) {
+                    self.error = Some(FilterError::Property);
+                    return;
+                }
+                continue;
+            }
             if directory_scope::is_scope(field) {
                 let Some(scope) = directory_scope::Scope::parse(
                     field,
@@ -666,7 +675,10 @@ impl QuickSelect {
                     return None;
                 }
                 let value = item.search_value();
-                if !item.parent_key.accepts(&scopes, item.kind, value) {
+                if !item
+                    .parent_key
+                    .accepts(&scopes, &presence, item.kind, value)
+                {
                     return None;
                 }
                 if !ports.is_empty() || !hosts.is_empty() {
@@ -689,13 +701,15 @@ impl QuickSelect {
                 }
                 if !extensions.is_empty()
                     || !names.is_empty()
+                    || presence.needs_position()
                     || !lines.is_empty()
                     || !columns.is_empty()
                     || !directories.is_empty()
                 {
                     let file = item.file_parts();
                     let leaf = &value[file.name.clone()];
-                    if !matches_location(file.span, &lines, &columns)
+                    if !presence.matches_position(file.span)
+                        || !matches_location(file.span, &lines, &columns)
                         || !extensions.iter().all(|group| group.matches(leaf))
                         || !WildcardPattern::accepts(&names, leaf)
                         || directories.iter().any(|pattern| {
@@ -731,6 +745,7 @@ impl QuickSelect {
             FilterError::Filename => Some("Invalid filename"),
             FilterError::Directory => Some("Invalid directory"),
             FilterError::DirectoryPath => Some("Invalid directory path"),
+            FilterError::Property => Some("Invalid property"),
             FilterError::Path => Some("Invalid path"),
             FilterError::Type => Some("Invalid type"),
             FilterError::Source => Some("Invalid source"),
@@ -755,6 +770,7 @@ impl QuickSelect {
             FilterError::Filename => {
                 Some("Try name:main.rs or -文件名：*.test.* · Only * is a wildcard")
             }
+            FilterError::Property => Some("Try has:line, has:column or -has:parent"),
             FilterError::DirectoryPath => Some("Try parent:src or tree:src -tree:src/build"),
             FilterError::Directory => {
                 Some("Try dir:src or -目录：test* · Match one directory name at any depth")
@@ -795,27 +811,50 @@ impl QuickSelect {
         self.copy_row(*self.visible.get(position)?)
     }
 
+    #[cfg(test)]
     pub fn has_paths(&self) -> bool {
         self.results().any(|(_, item)| item.local().is_some())
     }
 
+    #[cfg(test)]
     pub fn has_file_names(&self) -> bool {
         self.results().any(|(_, item)| item.file_name().is_some())
     }
 
+    #[cfg(test)]
     pub fn has_locations(&self) -> bool {
         self.results()
             .any(|(_, item)| item.local_location().is_some())
     }
 
+    #[cfg(test)]
     pub fn has_dirs(&self) -> bool {
         self.results()
             .any(|(_, item)| item.local().is_some_and(|path| path.parent_end.is_some()))
     }
 
+    #[cfg(test)]
     pub fn has_hosts(&self) -> bool {
         self.results()
             .any(|(_, item)| !item.endpoint().host.is_empty())
+    }
+
+    /// Compute the footer capabilities in one traversal of the visible rows.
+    /// Item parsers remain cached on the immutable snapshot.
+    pub fn projection_availability(&self) -> (bool, bool, bool, bool, bool) {
+        let (mut paths, mut names, mut locations, mut dirs, mut hosts) =
+            (false, false, false, false, false);
+        for (_, item) in self.results() {
+            paths = paths || item.local().is_some();
+            names = names || item.file_name().is_some();
+            locations = locations || item.local_location().is_some();
+            dirs = dirs || item.local().is_some_and(|path| path.parent_end.is_some());
+            hosts = hosts || !item.endpoint().host.is_empty();
+            if paths && names && locations && dirs && hosts {
+                break;
+            }
+        }
+        (paths, names, locations, dirs, hosts)
     }
 
     /// Copy only the same lowercased host that host: matches. Never apply
@@ -913,6 +952,34 @@ fn kind_bit(label: &str) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn footer_availability_matches_copy_projections_across_edits() {
+        let mut picker = QuickSelect::new();
+        picker.scan("README.md#L2 src/main.rs:8:2 https://example.org/log.txt:1 ./a/b.c");
+        for query in [
+            "",
+            "tree:src",
+            "type:url",
+            "has:column",
+            "name:README.md",
+            "has:",
+            "name:nope",
+        ] {
+            picker.filter(query);
+            assert_eq!(
+                picker.projection_availability(),
+                (
+                    picker.has_paths(),
+                    picker.has_file_names(),
+                    picker.has_locations(),
+                    picker.has_dirs(),
+                    picker.has_hosts()
+                ),
+                "{query}"
+            );
+        }
+    }
 
     #[test]
     fn trace_locations_are_copied_with_their_original_paths() {

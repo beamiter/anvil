@@ -7,6 +7,8 @@ use std::{
     rc::Rc,
 };
 
+use crate::list_paging::ListMove;
+
 #[path = "quick_select_shortcuts.rs"]
 mod shortcuts;
 
@@ -530,11 +532,12 @@ impl Results {
         self.copy.set_sensitive(snapshot.len() != 0);
         self.all.set_sensitive(snapshot.len() != 0);
         self.json.set_sensitive(snapshot.len() != 0);
-        self.paths.set_sensitive(snapshot.has_paths());
-        self.names.set_sensitive(snapshot.has_file_names());
-        self.locations.set_sensitive(snapshot.has_locations());
-        self.dirs.set_sensitive(snapshot.has_dirs());
-        self.hosts.set_sensitive(snapshot.has_hosts());
+        let (paths, names, locations, dirs, hosts) = snapshot.projection_availability();
+        self.paths.set_sensitive(paths);
+        self.names.set_sensitive(names);
+        self.locations.set_sensitive(locations);
+        self.dirs.set_sensitive(dirs);
+        self.hosts.set_sensitive(hosts);
         self.scroll.vadjustment().set_value(0.0);
         self.reveal_after_layout();
     }
@@ -578,6 +581,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
             "Combine filters with spaces\n\
               dir:src ext:rs -dir:generated\n\
               parent:src or tree:src -tree:src/build\n\
+              has:line -has:column or 有：父目录\n\
               path:src/* -路径：src/generated/*\n\
               type:path name:main.* line:7-20 col:3\n\
               scheme:https,ssh -协议：http\n\
@@ -634,7 +638,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     locations.update_property(&[gtk::accessible::Property::Label("Copy locations")]);
     let dirs = crate::immediate_button::with_label("Copy dirs");
     dirs.set_tooltip_text(Some(
-        "Copy unique parent directories shown in file paths, one per line (Alt+Enter)",
+        "Copy unique parent directories shown in file paths, one per line (Alt+D or Alt+Enter)",
     ));
     let hosts = crate::immediate_button::with_label("Copy hosts");
     hosts.set_tooltip_text(Some(
@@ -662,7 +666,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     for (button, shortcut) in [
         (&paths, "Control+Shift+Enter"),
         (&names, "Alt+N"),
-        (&dirs, "Alt+Enter"),
+        (&dirs, "Alt+D Alt+Enter"),
         (&hosts, "Control+Alt+Enter"),
         (&locations, "Alt+L"),
         (&json, "Shift+Enter"),
@@ -718,7 +722,10 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
         &compact,
         &[
             ("↑ / ↓", "Navigate"),
-            ("Page ↑ / ↓", "Move eight rows"),
+            ("Page ↑ / ↓", "Move by visible page"),
+            ("Ctrl+P / N", "Previous / next row"),
+            ("Ctrl+Home / End", "First / last row"),
+            ("Ctrl+F", "Edit filter"),
             ("Enter", "Copy selected"),
             ("Alt+1–9", "Copy by number"),
             ("Ctrl+Enter", "Copy matches"),
@@ -726,7 +733,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
             ("Ctrl+Shift+Enter", "Copy paths"),
             ("Alt+N", "Copy file names"),
             ("Alt+L", "Copy locations"),
-            ("Alt+Enter", "Copy directories"),
+            ("Alt+D / Alt+Enter", "Copy directories"),
             ("Ctrl+Alt+Enter", "Copy hosts"),
             ("F5", "Refresh snapshot"),
             ("Ctrl+F1", "Keyboard shortcuts"),
@@ -944,6 +951,14 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
                 return true.into();
             }
         }
+        if matches!(key, Key::f | Key::F) && mods == ModifierType::CONTROL_MASK {
+            if let Some(entry) = weak_query.upgrade() {
+                if !find_input.resume_preedit() && entry.grab_focus_without_selecting() {
+                    entry.select_region(0, -1);
+                }
+            }
+            return true.into();
+        }
         if key == Key::F5 && mods.is_empty() {
             if !repeat {
                 if let Some(query) = weak_query.upgrade() {
@@ -952,13 +967,17 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
             }
         } else if key == Key::Escape {
             close_picker(&dialog, &key_closing);
-        } else if matches!(
-            key,
-            Key::Return | Key::KP_Enter | Key::l | Key::L | Key::n | Key::N
-        ) {
+        } else if matches!(key, Key::Return | Key::KP_Enter)
+            || (mods == ModifierType::ALT_MASK
+                && matches!(key, Key::l | Key::L | Key::n | Key::N | Key::d | Key::D))
+        {
+            if matches!(key, Key::d | Key::D) && mods == ModifierType::ALT_MASK {
+                crate::enter_ownership::claim_shortcut(code);
+            }
             let key = match key {
                 Key::KP_Enter => Key::Return,
                 Key::L => Key::l,
+                Key::d | Key::D if mods == ModifierType::ALT_MASK => Key::Return,
                 Key::N => Key::n,
                 key => key,
             };
@@ -984,11 +1003,15 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
             let text = snapshot.borrow().copy_at(number as usize - 1);
             finish(text);
         } else {
-            let delta = match key {
-                Key::Down => 1,
-                Key::Up => -1,
-                Key::Page_Down => 8,
-                Key::Page_Up => -8,
+            let navigation = match key {
+                Key::Down | Key::KP_Down if mods.is_empty() => ListMove::Down,
+                Key::Up | Key::KP_Up if mods.is_empty() => ListMove::Up,
+                Key::n | Key::N if mods == ModifierType::CONTROL_MASK => ListMove::Down,
+                Key::p | Key::P if mods == ModifierType::CONTROL_MASK => ListMove::Up,
+                Key::Page_Down | Key::KP_Page_Down if mods.is_empty() => ListMove::PageDown,
+                Key::Page_Up | Key::KP_Page_Up if mods.is_empty() => ListMove::PageUp,
+                Key::Home | Key::KP_Home if mods == ModifierType::CONTROL_MASK => ListMove::First,
+                Key::End | Key::KP_End if mods == ModifierType::CONTROL_MASK => ListMove::Last,
                 _ => return false.into(),
             };
             let snapshot = snapshot.borrow();
@@ -997,9 +1020,22 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
                 .results()
                 .position(|(id, _)| Some(id) == current)
                 .unwrap_or(0);
-            let next = pos
-                .saturating_add_signed(delta)
-                .min(snapshot.len().saturating_sub(1));
+            let next = navigation.target(
+                snapshot.len(),
+                pos,
+                || {
+                    if results.reveal_ticks.get() == 0 {
+                        results.scroll.vadjustment().page_size()
+                    } else {
+                        0.
+                    }
+                },
+                |i| {
+                    let (id, _) = snapshot.results().nth(i)?;
+                    let r = list.row_at_index(id as i32)?.compute_bounds(&list)?;
+                    Some((f64::from(r.y()), f64::from(r.height())))
+                },
+            );
             if let Some((id, _)) = snapshot.results().nth(next) {
                 if let Some(row) = list.row_at_index(id as i32) {
                     list.select_row(Some(&row));
@@ -1054,6 +1090,28 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
         if let (Some(owner), Some(id)) = (weak.upgrade(), on_hide.take()) {
             owner.disconnect(id);
         }
+    });
+    // The first compact-sheet allocation can hand initial focus to the
+    // shortcut button. Repair only that handoff, without stealing focus on
+    // later resizes, changing an opening selection, or closing a popover.
+    let opening_help = Cell::new(Some(keyboard.downgrade()));
+    query.connect_map(move |entry| {
+        let Some(help) = opening_help.take() else {
+            return;
+        };
+        let weak = entry.downgrade();
+        gtk::glib::idle_add_local_once(move || {
+            let (Some(entry), Some(help)) = (weak.upgrade(), help.upgrade()) else {
+                return;
+            };
+            if !entry.is_mapped() || help.is_active() {
+                return;
+            }
+            let focus = entry.root().and_then(|root| root.focus());
+            if focus.is_none_or(|w| w == help || w.is_ancestor(&help)) {
+                entry.grab_focus_without_selecting();
+            }
+        });
     });
     dialog.set_focus(Some(&query));
     dialog.present(Some(window));
