@@ -264,9 +264,9 @@ JSON，也可选择 Markdown 或 **Command summary only**。检查预览后再�
 
 ### 动态壁纸
 
-点击欢迎卡片底部的主题缩略图，从九张预览中选择壁纸。也可以用方向键移动，按 Enter 选定或 Esc 取消。Anvil 会记住选择。工作时可从 **Settings → Terminal & Blocks → Wallpaper** 切换。
+点击欢迎卡片底部的主题缩略图，从十二张预览中选择壁纸。悬停或用方向键浏览时，大背景会即时预览，按 Enter 或点击后才会记住选择，按 Esc 取消并恢复原主题。Anvil 会记住选择。工作时可从 **Settings → Terminal & Blocks → Wallpaper** 切换。
 
-默认主题 **Winter** 会飘雪。**Christmas** 有在雪地上走动的驯鹿，**Aura** 的四色光晕每 6.4 秒呼吸一次。还可选择 **Rain** 雨夜玻璃、**Aurora** 北极光、**Sakura** 樱花、**Ocean** 深海、**Meteors** 流星雨或随本机时间变化的 **Daylight**。配置文件中的 `welcome_theme` 使用小写主题名，例如 `welcome_theme = "aurora"`。
+默认主题 **Winter** 会飘雪。**Christmas** 有在雪地上走动的驯鹿，**Aura** 的四色光晕每 6.4 秒呼吸一次。还可选择 **Rain** 雨夜玻璃、**Aurora** 北极光、**Sakura** 樱花、**Ocean** 深海、**Meteors** 流星雨、随本机时间变化的 **Daylight**，以及 **Dunes** 日落沙丘、**Fireflies** 森林萤火和 **Orbit** 行星星环。配置文件中的 `welcome_theme` 使用小写主题名，例如 `welcome_theme = "aurora"`。
 
 Block、Chat、Unified 和 Shell 默认沿用淡化的壁纸，保留终端配色。取消勾选 **Keep background** 或设置 `workspace_wallpaper = false` 即可仅在欢迎页显示。移动鼠标时，光晕或粒子会随指针变化。输入、滚动和绘制负载升高时，动画会降低帧率。窗口失焦或系统关闭动画时，壁纸暂停，Daylight 仍每分钟更新。
 

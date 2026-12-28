@@ -74,6 +74,7 @@ block_compact = false
 show_welcome_on_startup = true
 # Wallpapers: "aura", "winter", "christmas", "rain", "aurora", "sakura",
 # "ocean", "meteors" or "daylight" (follows local time).
+# Wallpaper choices: aura, winter, christmas, rain, aurora, sakura, ocean, meteors, daylight, dunes, fireflies, orbit.
 welcome_theme = "winter"
 # Keep a dimmer version behind Block, Chat, Unified and Shell.
 workspace_wallpaper = true

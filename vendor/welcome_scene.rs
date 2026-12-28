@@ -14,10 +14,13 @@ pub enum WelcomeTheme {
     Ocean,
     Meteors,
     Daylight,
+    Dunes,
+    Fireflies,
+    Orbit,
 }
 
 impl WelcomeTheme {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 12] = [
         Self::Aura,
         Self::Winter,
         Self::Christmas,
@@ -27,6 +30,9 @@ impl WelcomeTheme {
         Self::Ocean,
         Self::Meteors,
         Self::Daylight,
+        Self::Dunes,
+        Self::Fireflies,
+        Self::Orbit,
     ];
 
     pub fn label(self) -> &'static str {
@@ -40,6 +46,9 @@ impl WelcomeTheme {
             Self::Ocean => "Ocean",
             Self::Meteors => "Meteors",
             Self::Daylight => "Daylight",
+            Self::Dunes => "Dunes",
+            Self::Fireflies => "Fireflies",
+            Self::Orbit => "Orbit",
         }
     }
 
@@ -54,6 +63,9 @@ impl WelcomeTheme {
             Self::Ocean => "ocean",
             Self::Meteors => "meteors",
             Self::Daylight => "daylight",
+            Self::Dunes => "dunes",
+            Self::Fireflies => "fireflies",
+            Self::Orbit => "orbit",
         }
     }
 
@@ -86,7 +98,7 @@ pub enum Shape {
     Circle(Point, f32, Color),
     Glow(Point, f32, Color),
     Triangle([Point; 3], Color),
-    /// Clockwise from upper left. Linear gradient between the horizontal edges.
+    /// Linear gradient from the first pair of vertices to the second pair.
     Quad([Point; 4], [Color; 2]),
     Line([Point; 2], f32, Color),
 }
@@ -414,6 +426,16 @@ fn draw_background(theme: WelcomeTheme, width: f32, height: f32, mut emit: impl 
         [light[0], light[1], light[2], 78],
     ));
     emit(Circle(moon, 24.0 * scale, light));
+    // A few flecks of light sit behind the animated flakes. Keep the
+    // translucent layers in the static backdrop, including at reduced motion.
+    for i in 0..75 {
+        let point = [sample(i + 412) * width, sample(i + 554) * height * 0.44];
+        emit(Circle(
+            point,
+            (0.44 + sample(i + 882)) * scale,
+            [213, 238, 255, 149],
+        ));
+    }
 
     // Faceted ridges, with one side catching the moonlight.
     let rock = if festive {
@@ -462,6 +484,15 @@ fn draw_background(theme: WelcomeTheme, width: f32, height: f32, mut emit: impl 
             [197, 225, 252, 72],
         ));
     }
+    emit(Quad(
+        [
+            [0., height * 0.48],
+            [width, height * 0.48],
+            [width, ground],
+            [0., ground],
+        ],
+        [[143, 205, 238, 0], [143, 205, 238, 96]],
+    ));
     let far = if festive {
         [16, 59, 62, 255]
     } else {
@@ -503,6 +534,24 @@ fn draw_background(theme: WelcomeTheme, width: f32, height: f32, mut emit: impl 
                 [[x - r, bottom], [x, y], [x - r * 0.57, bottom - 0.05 * h]],
                 [172, 220, 244, 82],
             ));
+            if !decorate {
+                emit(Triangle(
+                    [
+                        [x - r, bottom],
+                        [x - r * 0.36, bottom - 0.28 * h],
+                        [x - r * 0.48, bottom - 0.13 * h],
+                    ],
+                    [210, 233, 254, 163],
+                ));
+                emit(Triangle(
+                    [
+                        [x + r, bottom],
+                        [x + r * 0.39, bottom - 0.27 * h],
+                        [x + r * 0.45, bottom - 0.13 * h],
+                    ],
+                    [153, 201, 245, 127],
+                ));
+            }
         }
         if decorate {
             let y = ground - h;
@@ -521,6 +570,37 @@ fn draw_background(theme: WelcomeTheme, width: f32, height: f32, mut emit: impl 
         }
     }
 
+    // The right-hand drift covers the base of the cabin. Place the lit
+    // windows clear of the center card and of the reindeer’s path.
+    let x = width * 0.855;
+    let unit = scale.min(width / 580.);
+    let y = height - scale * 53. + unit * 10.;
+    let at = |u: f32, v: f32| [x + u * unit, y + v * unit];
+    let wood = [53, 40, 65, 255];
+    let rect = |u, v, w, h, color| {
+        Quad(
+            [at(u, v), at(u + w, v), at(u + w, v + h), at(u, v + h)],
+            [color; 2],
+        )
+    };
+    emit(rect(-38., -35., 76., 51., wood));
+    emit(rect(19., -78., 9., 32., wood));
+    emit(rect(17., -79., 13., 4., ICE));
+    emit(Triangle(
+        [at(-38., -35.), at(-14., -66.), at(10., -35.)],
+        wood,
+    ));
+    emit(Quad(
+        [at(-14., -66.), at(22., -66.), at(46., -34.), at(10., -34.)],
+        [[215, 235, 255, 255], [130, 174, 216, 255]],
+    ));
+    emit(Line([at(-43., -32.), at(-14., -66.)], 5. * unit, ICE));
+    emit(Line([at(-14., -66.), at(12., -33.)], 5. * unit, ICE));
+    for u in [-27., -12., 20.] {
+        emit(Glow(at(u + 4., -16.), unit * 23., [255, 157, 59, 158]));
+        emit(rect(u, -22., 8., 12., GOLD));
+        emit(rect(u, -17., 8., 1., wood));
+    }
     let snow = if festive {
         [123, 174, 179, 255]
     } else {
@@ -765,6 +845,48 @@ mod tests {
                             ..scene
                         })
                         .len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn new_wallpapers_bound_animation_work_in_splits_and_at_4k() {
+        for theme in [
+            WelcomeTheme::Dunes,
+            WelcomeTheme::Fireflies,
+            WelcomeTheme::Orbit,
+        ] {
+            for (w, h) in [
+                (1., 1.),
+                (96., 55.),
+                (240., 900.),
+                (1280., 720.),
+                (3840., 2160.),
+            ] {
+                let frame = |working| {
+                    let scene = Scene::new(theme, 3.75, working, Some([w * 0.7, h * 0.4]));
+                    let mut count = 0;
+                    scene.foreground(w, h, |shape| {
+                        count += 1;
+                        let finite = |p: Point| p.into_iter().all(f32::is_finite);
+                        match shape {
+                            Circle(p, r, _) | Glow(p, r, _) => {
+                                assert!(finite(p) && r.is_finite() && r > 0.)
+                            }
+                            Line(points, width, _) => assert!(
+                                points.into_iter().all(finite) && width.is_finite() && width > 0.
+                            ),
+                            Quad(points, _) => assert!(points.into_iter().all(finite)),
+                            Triangle(points, _) => assert!(points.into_iter().all(finite)),
+                        }
+                    });
+                    count
+                };
+                let (work, welcome) = (frame(true), frame(false));
+                assert!(
+                    work > 0 && work < welcome && work <= 48 && welcome <= 120,
+                    "{theme:?} {w}×{h}: {work} / {welcome}"
                 );
             }
         }

@@ -1360,3 +1360,16 @@ popover.entry-wallpapers > contents {
   color:#ffffff;
 }
 
+
+.terminal-entry.fireflies label.entry-kicker { background: #14382e; color: #bdeaa6; }
+.terminal-entry.fireflies label.entry-symbol, .terminal-entry.fireflies button.entry-primary {
+  border-color: #7da96d; background: linear-gradient(135deg, #285b44, #253f49);
+}
+.terminal-entry.dunes label.entry-kicker { background: #48302c; color: #ffd1ad; }
+.terminal-entry.dunes label.entry-symbol, .terminal-entry.dunes button.entry-primary {
+  border-color: #cf9276; background: linear-gradient(135deg, #875044, #503b59);
+}
+.terminal-entry.orbit label.entry-kicker { background: #302d50; color: #d3c3ff; }
+.terminal-entry.orbit label.entry-symbol, .terminal-entry.orbit button.entry-primary {
+  border-color: #a79bd1; background: linear-gradient(135deg, #514575, #293f64);
+}

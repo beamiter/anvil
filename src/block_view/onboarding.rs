@@ -34,6 +34,8 @@ struct Welcome {
     startup_toggle: gtk::CheckButton,
     keep_toggle: gtk::CheckButton,
     theme_buttons: [gtk::ToggleButton; WelcomeTheme::ALL.len()],
+    committed_theme: Rc<Cell<WelcomeTheme>>,
+    theme_menu: gtk::MenuButton,
     collapsed: Cell<bool>,
     reflecting: Cell<bool>,
 }
@@ -647,10 +649,11 @@ fn show_current_theme(menu: &gtk::MenuButton, theme: WelcomeTheme) {
 
 fn wallpaper_picker(
     selected: WelcomeTheme,
-    on_change: impl Fn(WelcomeTheme) + 'static,
+    on_change: impl Fn(WelcomeTheme, bool) + 'static,
 ) -> (
     gtk::MenuButton,
     [gtk::ToggleButton; WelcomeTheme::ALL.len()],
+    Rc<Cell<WelcomeTheme>>,
 ) {
     let menu = gtk::MenuButton::new();
     menu.add_css_class("entry-themes");
@@ -698,6 +701,17 @@ fn wallpaper_picker(
     });
 
     let on_change = Rc::new(on_change);
+    let committed = Rc::new(Cell::new(selected));
+    let restore = on_change.clone();
+    let selection = committed.clone();
+    let trigger = menu.downgrade();
+    popover.connect_closed(move |_| {
+        let theme = selection.get();
+        if let Some(menu) = trigger.upgrade() {
+            show_current_theme(&menu, theme);
+        }
+        restore(theme, false);
+    });
     let mut group = None;
     let mut index = 0;
     let buttons = WelcomeTheme::ALL.map(|theme| {
@@ -705,7 +719,7 @@ fn wallpaper_picker(
         button.set_focus_on_click(false);
         button.update_property(&[gtk::accessible::Property::Label(theme.label())]);
         let tile = gtk::Box::new(gtk::Orientation::Vertical, 3);
-        tile.append(&theme_preview(theme, 86, 40));
+        tile.append(&theme_preview(theme, 74, 40));
         tile.append(&gtk::Label::new(Some(theme.label())));
         button.set_child(Some(&tile));
         if theme == WelcomeTheme::Daylight {
@@ -718,25 +732,82 @@ fn wallpaper_picker(
         }
         button.set_active(theme == selected);
         let picker = menu.downgrade();
+        let popup = popover.downgrade();
         let changed = on_change.clone();
+        let selection = committed.clone();
         button.connect_toggled(move |button| {
             if button.is_active() {
+                let commit = !popup.upgrade().is_some_and(|p| p.is_visible());
+                if commit {
+                    selection.set(theme);
+                }
                 if let Some(menu) = picker.upgrade() {
                     show_current_theme(&menu, theme);
                 }
-                changed(theme);
+                changed(theme, commit);
             }
         });
         let popup = popover.downgrade();
+        let changed = on_change.clone();
+        let selection = committed.clone();
         button.connect_clicked(move |_| {
+            if selection.replace(theme) != theme {
+                changed(theme, true);
+            }
             if let Some(popover) = popup.upgrade() {
                 popover.popdown();
             }
         });
-        grid.attach(&button, index % 3, index / 3, 1, 1);
+        let changed = on_change.clone();
+        let popup = popover.downgrade();
+        let picker = menu.downgrade();
+        button.connect_has_focus_notify(move |button| {
+            if button.has_focus() && popup.upgrade().is_some_and(|p| p.is_visible()) {
+                if let Some(menu) = picker.upgrade() {
+                    show_current_theme(&menu, theme);
+                }
+                changed(theme, false);
+            }
+        });
+        // Keep the keyboard target aligned with the hovered preview, so
+        // pressing Enter applies exactly the scene that is on screen.
+        let motion = gtk::EventControllerMotion::new();
+        let target = button.downgrade();
+        motion.connect_enter(move |_, _, _| {
+            if let Some(tile) = target.upgrade() {
+                tile.grab_focus();
+            }
+        });
+        button.add_controller(motion);
+        grid.attach(&button, index % 4, index / 4, 1, 1);
         index += 1;
         button
     });
+    // Arrow navigation previews a tile. Enter or Space uses gtk's normal
+    // button activation to apply it. Escape restores the saved selection.
+    for (index, button) in buttons.iter().enumerate() {
+        let targets = buttons.each_ref().map(|button| button.downgrade());
+        let keys = gtk::EventControllerKey::new();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            use gtk::gdk::Key;
+            let count = WelcomeTheme::ALL.len() as isize;
+            let next = match key {
+                Key::Left => (index as isize - 1).rem_euclid(count),
+                Key::Right => (index as isize + 1).rem_euclid(count),
+                Key::Up => (index as isize - 4).rem_euclid(count),
+                Key::Down => (index as isize + 4).rem_euclid(count),
+                Key::Home => 0,
+                Key::End => count - 1,
+                _ => return glib::Propagation::Proceed,
+            };
+            if let Some(target) = targets[next as usize].upgrade() {
+                target.grab_focus();
+            }
+            glib::Propagation::Stop
+        });
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        button.add_controller(keys);
+    }
     let active = buttons.each_ref().map(|button| button.downgrade());
     popover.connect_show(move |_| {
         if let Some(button) = active
@@ -747,10 +818,17 @@ fn wallpaper_picker(
             button.grab_focus();
         }
     });
-    (menu, buttons)
+    (menu, buttons, committed)
 }
 
 impl Welcome {
+    fn preview_theme(&self, theme: WelcomeTheme) {
+        self.panel
+            .remove_css_class(self.wallpaper.theme.get().as_str());
+        self.panel.add_css_class(theme.as_str());
+        self.wallpaper.change_theme(theme);
+    }
+
     fn sync_shortcuts(&self, map: &KeybindingMap) {
         while let Some(child) = self.shortcuts.first_child() {
             self.shortcuts.remove(&child);
@@ -992,12 +1070,15 @@ impl BlockOnboarding {
         // Reflect it in the controls without writing the configuration again.
         if let Some(welcome) = welcome {
             welcome.reflecting.set(true);
+            welcome.committed_theme.set(theme);
             welcome.keep_toggle.set_active(enabled);
             for (item, button) in WelcomeTheme::ALL.into_iter().zip(&welcome.theme_buttons) {
                 if theme == item {
                     button.set_active(true);
                 }
             }
+            welcome.preview_theme(theme);
+            show_current_theme(&welcome.theme_menu, theme);
             welcome.reflecting.set(false);
         }
     }
@@ -1022,11 +1103,14 @@ impl BlockOnboarding {
     ) {
         if let Some(welcome) = self.inner.welcome.get() {
             welcome.startup_toggle.set_active(show_welcome_by_default);
+            welcome.committed_theme.set(initial_theme);
             for (theme, button) in WelcomeTheme::ALL.into_iter().zip(&welcome.theme_buttons) {
                 if theme == initial_theme {
                     button.set_active(true);
                 }
             }
+            welcome.preview_theme(initial_theme);
+            show_current_theme(&welcome.theme_menu, initial_theme);
             self.sync_shortcuts(map);
             return;
         }
@@ -1126,19 +1210,17 @@ impl BlockOnboarding {
 
         panel.add_css_class(initial_theme.as_str());
         let weak = Rc::downgrade(&self.inner);
-        let (themes, theme_buttons) = wallpaper_picker(initial_theme, move |theme| {
-            let Some(inner) = weak.upgrade() else { return };
-            let Some(welcome) = inner.welcome.get() else {
-                return;
-            };
-            let previous = welcome.wallpaper.theme.get();
-            welcome.panel.remove_css_class(previous.as_str());
-            welcome.panel.add_css_class(theme.as_str());
-            welcome.wallpaper.change_theme(theme);
-            if !welcome.reflecting.get() {
-                on_change(WelcomeChange::Theme(theme));
-            }
-        });
+        let (themes, theme_buttons, committed_theme) =
+            wallpaper_picker(initial_theme, move |theme, commit| {
+                let Some(inner) = weak.upgrade() else { return };
+                let Some(welcome) = inner.welcome.get() else {
+                    return;
+                };
+                welcome.preview_theme(theme);
+                if commit && !welcome.reflecting.get() {
+                    on_change(WelcomeChange::Theme(theme));
+                }
+            });
         footer.append(&themes);
         panel.append(&footer);
 
@@ -1176,6 +1258,8 @@ impl BlockOnboarding {
                 startup_toggle,
                 keep_toggle,
                 theme_buttons,
+                committed_theme,
+                theme_menu: themes.clone(),
                 collapsed: Cell::default(),
                 reflecting: Cell::default(),
             }
@@ -1587,6 +1671,39 @@ mod tests {
         assert!(changes.borrow().is_empty());
         menu.popup();
         let popover = menu.popover().unwrap();
+        wait_for(|| popover.is_mapped());
+        let saved = welcome.wallpaper.theme.get();
+        let ocean = WelcomeTheme::ALL
+            .iter()
+            .position(|t| *t == WelcomeTheme::Ocean)
+            .unwrap();
+        welcome.theme_buttons[ocean].grab_focus();
+        wait_for(|| welcome.wallpaper.theme.get() == WelcomeTheme::Ocean);
+        assert!(
+            changes.borrow().is_empty(),
+            "browsing must not save preferences"
+        );
+        popover.popdown();
+        wait_for(|| !popover.is_mapped() && prompt.has_focus());
+        assert_eq!(
+            welcome.wallpaper.theme.get(),
+            saved,
+            "cancel restores the saved wallpaper"
+        );
+        assert!(changes.borrow().is_empty());
+        menu.popup();
+        wait_for(|| popover.is_mapped());
+        welcome.theme_buttons[ocean].grab_focus();
+        wait_for(|| welcome.wallpaper.theme.get() == WelcomeTheme::Ocean);
+        entry.sync_workspace(WelcomeTheme::Winter, true);
+        popover.popdown();
+        wait_for(|| !popover.is_mapped());
+        assert_eq!(welcome.wallpaper.theme.get(), WelcomeTheme::Winter);
+        assert!(
+            changes.borrow().is_empty(),
+            "external settings remain authoritative during preview"
+        );
+        menu.popup();
         wait_for(|| popover.is_mapped());
         for (theme, button) in WelcomeTheme::ALL.into_iter().zip(&welcome.theme_buttons) {
             assert!(!button.gets_focus_on_click());
