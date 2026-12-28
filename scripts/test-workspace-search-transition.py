@@ -2,9 +2,10 @@
 """Run actual AppModel pane transitions against deterministic widget boundaries.
 
 No GTK/PTY or model services are launched. Rust methods are extracted unchanged
-from workspace_ops.rs, task_ops.rs, agent_workspace_ui.rs and action_ops.rs. The geometry
-selector comes from the locked core dependency. External controllers and tree
-operations are stubbed, including process retention and central-surface widgets.
+from workspace_ops.rs, navigation_ui.rs, task_ops.rs, agent_workspace_ui.rs
+and action_ops.rs. The geometry selector comes from the locked core dependency.
+External controllers and tree operations are stubbed, including process
+retention and central-surface widgets.
 """
 from pathlib import Path
 import json
@@ -34,8 +35,9 @@ def main():
     ).stdout)
     core = next(package for package in metadata['packages'] if package['name'] == 'jterm_core')
     pane_layout = Path(core['manifest_path']).parent / 'src/pane_layout.rs'
-    fixture = fixture.replace('// @tab_navigation',
-        '#[path = ' + json.dumps(str(ROOT / 'src/tab_navigation.rs')) + ']\nmod tab_navigation;')
+    for module, path in [('tab_scope', 'vendor/tab_scope.rs'), ('tab_navigation', 'src/tab_navigation.rs')]:
+        fixture = fixture.replace(f'// @{module}',
+            '#[path = ' + json.dumps(str(ROOT / path), ensure_ascii=False) + f']\nmod {module};')
     fixture = fixture.replace('// @pane_layout',
         '#[path = ' + json.dumps(str(pane_layout), ensure_ascii=False) + ']\nmod pane_layout;\n'
         'use pane_layout::{directional_focus_target, PaneDirection as Direction, PaneRect, Rect as PaneBounds};')
@@ -63,10 +65,13 @@ def main():
     assert 'let mode = source.terminal.mode()' in duplicate
     assert 'let cwd = source.working_directory_for_launch()' in duplicate
     assert re.search(r'mode,\s*InitialCommands::default\(\),\s*cwd,', duplicate)
+    navigation = (ROOT / 'src/navigation_ui.rs').read_text()
     task_ops = (ROOT / 'src/task_ops.rs').read_text()
     workspace_ui = (ROOT / 'src/agent_workspace_ui.rs').read_text()
     actions = (ROOT / 'src/action_ops.rs').read_text()
     extracted = '\n'.join(item(source, marker) for marker in methods)
+    for method in ('rebuild_tab_strip', 'sync_tab_strip', 'refresh_tab_filter_after_panes_changed'):
+        extracted += '\n' + item(navigation, f'pub(crate) fn {method}(')
     extracted += '\n' + item(task_ops, 'pub(crate) fn release_task_terminal(')
     extracted += '\n' + item(task_ops, 'pub(crate) fn note_task_terminals_closed(')
     extracted += '\n' + item(workspace_ui, 'pub(crate) fn show_terminal_workspace(')

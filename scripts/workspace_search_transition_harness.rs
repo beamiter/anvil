@@ -5,6 +5,7 @@ use std::{
     marker::PhantomData,
     rc::Rc,
 };
+// @tab_scope
 // @tab_navigation
 // @pane_layout
 extern crate self as log;
@@ -280,6 +281,8 @@ struct AppModel {
     ai_panel_visible: Cell<bool>,
     tabs: Vec<Tab>,
     tab_navigation: tab_navigation::TabNavigation,
+    tab_filter: String,
+    strip_refreshes: Vec<(bool, usize)>,
     tab_drag_origin: Option<(u64, u64, u64)>,
     tab_drag_coordinator: DragCoordinator,
     hidden_tabs: Vec<u64>,
@@ -338,7 +341,9 @@ impl AppModel {
     }
     fn file_tree_goto_current_cwd(&self, _: &ComponentSender<Self>) {}
     fn show_toast(&self, _: &str) {}
-    fn rebuild_tab_strip(&mut self, _: &ComponentSender<Self>) {
+    fn refresh_tab_strip(&mut self, persist: bool) {
+        let panes = self.tabs.get(self.active).map_or(0, |tab| tab.panes.len());
+        self.strip_refreshes.push((persist, panes));
         self.tab_navigation.refresh(
             self.tabs.get(self.active).map(|tab| tab.id),
             self.tabs
@@ -382,6 +387,8 @@ fn model() -> (AppModel, Events) {
             tasks_panel_visible: Cell::new(false),
             ai_panel_visible: Cell::new(false),
             tab_navigation: Default::default(),
+            tab_filter: String::new(),
+            strip_refreshes: Vec::new(),
             tab_drag_origin: None,
             tab_drag_coordinator: DragCoordinator,
             hidden_tabs: Vec::new(),
@@ -525,6 +532,26 @@ fn closing_inactive_split_preserves_focus_outside_panes() {
         *e.borrow(),
         vec![Event::Retained(vec![2]), Event::HistorySaveQueued(2)]
     );
+}
+#[test]
+fn pane_filters_refresh_after_close_and_rollback_without_taking_find_focus() {
+    for (query, expected) in [
+        ("panes:2", vec![(false, 2), (false, 1)]),
+        ("title:panes:2", vec![]),
+    ] {
+        let (mut m, events) = model();
+        m.tab_filter = query.into();
+        m.window.focus = Some(gtk::Widget(gtk::FIND_ENTRY));
+        m.close_pane(3, &ComponentSender(PhantomData));
+        assert!(m.rollback_failed_split(2, 10, 1));
+        assert_eq!(m.strip_refreshes, expected, "{query}");
+        assert_eq!(m.active_pane_id(), Some(1));
+        assert_eq!(m.window.focus, Some(gtk::Widget(gtk::FIND_ENTRY)));
+        assert_eq!(
+            *events.borrow(),
+            vec![Event::Retained(vec![3]), Event::HistorySaveQueued(3)]
+        );
+    }
 }
 #[test]
 fn closing_hidden_zoomed_split_leaves_the_visible_pane_and_focus_untouched() {
