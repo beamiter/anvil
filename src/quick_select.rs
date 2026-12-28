@@ -869,6 +869,19 @@ impl QuickSelect {
         self.copy_distinct(Item::local_path)
     }
 
+    /// POSIX shell words use the same local paths as Copy paths. Quoting
+    /// changes neither option handling nor the path's spelling.
+    pub fn copy_args(&self) -> Option<String> {
+        let mut seen = std::collections::HashSet::new();
+        let args: Vec<String> = self
+            .results()
+            .filter_map(|(_, item)| item.local_path())
+            .filter(|path| seen.insert(*path))
+            .map(jterm_core::process::shell_single_quote)
+            .collect();
+        (!args.is_empty()).then(|| args.join(" "))
+    }
+
     pub fn copy_file_names(&self) -> Option<String> {
         self.copy_distinct(Item::file_name)
     }
@@ -2269,6 +2282,50 @@ mod tests {
             assert_eq!(picker.copy_locations(), None, "{query}");
         }
         assert_eq!(QuickSelect::unavailable().copy_locations(), None);
+    }
+
+    #[test]
+    fn copy_args_quotes_literal_paths_in_filtered_display_order() {
+        let mut picker = QuickSelect::new();
+        let paths = [
+            "./my project/a.rs",
+            "./O'Brien.rs",
+            "./$(printf injected).rs",
+            "./back`tick`.rs",
+            r"C:\My Files\main.rs",
+        ];
+        for (i, path) in paths.iter().enumerate() {
+            picker.scan(&format!("“{path}:{}”", i + 1));
+        }
+        picker.scan("“./my project/a.rs:99” https://example.org/x.rs");
+        let originals = picker.copy_all();
+        let expected="'./my project/a.rs' './O'\"'\"'Brien.rs' './$(printf injected).rs' './back`tick`.rs' 'C:\\My Files\\main.rs'";
+        assert_eq!(picker.copy_args().as_deref(), Some(expected));
+        assert_eq!(picker.copy_all(), originals);
+        assert_eq!(
+            picker.copy_paths().as_deref(),
+            Some(paths.join("\n").as_str())
+        );
+        #[cfg(unix)]
+        {
+            let output = std::process::Command::new("/bin/sh")
+                .args(["-c", &format!("printf '%s\\0' {expected}")])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let mut argv = paths.join("\0").into_bytes();
+            argv.push(0);
+            assert_eq!(output.stdout, argv);
+        }
+        picker.filter("line:2");
+        assert_eq!(picker.copy_args().as_deref(), Some("'./O'\"'\"'Brien.rs'"));
+        for query in ["type:url", "line:0", "path:"] {
+            picker.filter(query);
+            assert_eq!(picker.copy_args(), None, "{query}");
+        }
+        picker.filter("");
+        assert_eq!(picker.copy_args().as_deref(), Some(expected));
+        assert_eq!(QuickSelect::unavailable().copy_args(), None);
     }
 
     #[test]

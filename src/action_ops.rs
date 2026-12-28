@@ -139,7 +139,12 @@ impl AppModel {
             TermCtl::Vte(_) => None,
         };
         if let Some(source) = source {
-            quick_select_dialog::present(&self.window, &terminal.widget(), source);
+            quick_select_dialog::present(
+                &self.window,
+                &terminal.widget(),
+                source,
+                self.shortcuts.map.clone(),
+            );
         } else {
             self.show_toast("Quick Select needs an attached terminal.");
         }

@@ -2698,12 +2698,8 @@ impl AppModel {
         self.tabs[ti].title = title;
         // A filter is matched against the label, so a changed label can move
         // the row in or out of the filtered set; that needs a full rebuild.
-        let filter = self.tab_filter.to_lowercase();
-        let visible = filter.is_empty()
-            || self.tabs[ti]
-                .display_title()
-                .to_lowercase()
-                .contains(&filter);
+        let matches = crate::tab_navigation::title_filter(&self.tab_filter);
+        let visible = matches(self.tabs[ti].display_title());
         if !visible || !self.update_tab_title_widget(id) {
             self.rebuild_tab_strip(sender);
         }

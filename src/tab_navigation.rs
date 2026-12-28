@@ -1,6 +1,13 @@
 //! Window-local tab navigation. History contains stable IDs only. The tab
 //! strip supplies the exact visible order, including gaps left by filtering.
 
+/// The visible title remains the only search source, including private labels.
+/// Normalize the query consistently for filtering and live title changes.
+pub(crate) fn title_filter(query: &str) -> impl Fn(&str) -> bool {
+    let query = query.trim().to_lowercase();
+    move |title| query.is_empty() || title.to_lowercase().contains(&query)
+}
+
 #[derive(Default)]
 pub(crate) struct TabNavigation {
     visits: Vec<u64>,
@@ -83,6 +90,27 @@ impl TabNavigation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn title_filter_ignores_boundary_whitespace_and_rechecks_live_titles() {
+        let matches = title_filter("  SERV  ");
+        assert!(matches("Build Server"));
+        assert!(!matches("Private tab"));
+        assert!(!title_filter("build server")("Build nightly Server"));
+        let titles = ["Build worker", "Build Server"];
+        let mut tabs = TabNavigation::default();
+        for (query, expected) in [(" server ", Some(2)), ("　 ", None)] {
+            let visible = title_filter(query);
+            tabs.refresh(
+                Some(1),
+                [(0, 1), (1, 2)]
+                    .into_iter()
+                    .filter(|(index, _)| visible(titles[*index])),
+            );
+            assert_eq!(tabs.sole_match(query), expected);
+        }
+        assert!(title_filter("　 ")("Private tab"));
+    }
 
     #[test]
     fn history_only_includes_committed_visits_and_skips_closed_tabs() {

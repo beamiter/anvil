@@ -42,7 +42,7 @@ jwm-remote terminal serve --apps anvil --allow-lan
 
 在历史结果中按 `Alt+D` 复制所选命令记录的完整目录，含空格时仍保留原文。复制后面板保持打开，不回填或执行命令。当前源窗格已变化、标题私密、记录缺少目录或路径无效时，剪贴板保持原样。若 `Alt+D` 已绑定其他动作，则使用原绑定。
 
-按 `Ctrl+Shift+L` 筛选标签页。只剩一个匹配项时，按 `Enter` 切换到该标签页的
+按 `Ctrl+Shift+L` 筛选标签页。筛选词会忽略首尾空白，标题更新后仍按相同规则匹配。只剩一个匹配项时，按 `Enter` 切换到该标签页的
 活动终端。查询为空、没有匹配或有多个匹配时，光标留在筛选框内。
 在窄窗口中，按 `Esc` 收起侧栏并返回终端。再次打开时，筛选内容仍会保留。
 
@@ -143,6 +143,13 @@ jwm-remote terminal serve --apps anvil --allow-lan
 `Ctrl+Shift+Enter` 或点 **Copy paths**，去掉行列号后按首次出现的顺序去重，
 每行一个路径。保留 Windows 盘符和 UNC 路径，跳过已识别的网址、`sandbox:`
 链接和 `host:/path` 形式的远端引用。
+
+用 `has:space` 或 `有：空格` 找出含空格的路径，用 `has:absolute` 或 `有：绝对路径` 匹配以 `/` 开头的路径、带根目录的 Windows 盘符路径和 UNC 路径。它们只检查提取到的拼写，不展开 `~`，也不访问文件。条件可组合或用减号排除。例如 `has:absolute has:space ext:rs` 只看绝对路径中带空格的 Rust 文件。
+
+按 `Alt+A` 或选择 **Copy shell arguments**（紧凑布局为 **Args**），将路径复制成 POSIX Shell 参数。复制当前筛选中的本地路径。`Ctrl+Alt+Enter` 仍用于复制主机名。
+有效行列号会被去掉，路径按原始拼写和结果顺序去重，每个参数单独引用，空格、单引号、美元符号和通配符都保留为字面内容。
+例如 `"src/My File.rs:7" src/lib.rs:4` 会得到 `'src/My File.rs' 'src/lib.rs'`。操作只复制，不会回填或执行命令。
+如果路径以 `-` 开头且目标命令支持，请在参数前自行添加 `--`。已有 `Alt+A` 绑定时仍可使用按钮。
 
 按 `Alt+N` 或点 **Copy file names**，只复制筛选结果中的本地文件名。比如
 `src/main.rs:8` 和 `tests/main.rs#L42` 只会输出一行 `main.rs`。大小写不同

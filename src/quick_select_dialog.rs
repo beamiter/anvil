@@ -313,7 +313,12 @@ pub(crate) fn owns_keyboard(window: &adw::ApplicationWindow) -> bool {
 }
 
 fn owner_is_current(owner: &gtk::Widget, child: &impl IsA<gtk::Widget>) -> bool {
-    owner.is_mapped() && owner.root() == child.root()
+    owner.is_mapped()
+        && owner.root() == child.root()
+        && owner
+            .root()
+            .and_downcast::<gtk::Window>()
+            .is_some_and(|window| window.is_active())
 }
 
 fn close_picker(dialog: &adw::Dialog, closing: &Cell<bool>) {
@@ -356,6 +361,7 @@ struct Results {
     all: gtk::Button,
     json: gtk::Button,
     paths: gtk::Button,
+    args: gtk::Button,
     names: gtk::Button,
     locations: gtk::Button,
     dirs: gtk::Button,
@@ -377,6 +383,7 @@ impl Results {
         self.all.set_sensitive(false);
         self.json.set_sensitive(false);
         self.paths.set_sensitive(false);
+        self.args.set_sensitive(false);
         self.names.set_sensitive(false);
         self.locations.set_sensitive(false);
         self.dirs.set_sensitive(false);
@@ -534,6 +541,7 @@ impl Results {
         self.json.set_sensitive(snapshot.len() != 0);
         let (paths, names, locations, dirs, hosts) = snapshot.projection_availability();
         self.paths.set_sensitive(paths);
+        self.args.set_sensitive(paths);
         self.names.set_sensitive(names);
         self.locations.set_sensitive(locations);
         self.dirs.set_sensitive(dirs);
@@ -543,7 +551,12 @@ impl Results {
     }
 }
 
-pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, source: Source) {
+pub(crate) fn present(
+    window: &adw::ApplicationWindow,
+    owner: &gtk::Widget,
+    source: Source,
+    bindings: Rc<RefCell<crate::keybindings::KeybindingMap>>,
+) {
     if !owner.is_mapped() || owns_keyboard(window) {
         return;
     }
@@ -627,6 +640,14 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     paths.set_tooltip_text(Some(
         "Copy unique file paths without line numbers, ranges or columns, one per line (Ctrl+Shift+Enter)",
     ));
+    let args = crate::immediate_button::with_label("Copy shell arguments");
+    let args_chord = jterm_core::keybindings::parse("Alt+A").expect("static chord");
+    let args_shortcut = bindings.borrow().lookup(&args_chord).is_none();
+    args.set_tooltip_text(Some(if args_shortcut {
+        "Copy unique file paths as POSIX shell arguments (Alt+A). No command or -- is added."
+    } else {
+        "Copy unique file paths as POSIX shell arguments. No command or -- is added."
+    }));
     let names = crate::immediate_button::with_label("Copy file names");
     names.set_tooltip_text(Some(
         "Copy unique file names without directories or line numbers, one per line (Alt+N)",
@@ -648,6 +669,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     let summary = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     summary.set_hexpand(true);
     summary.append(&paths);
+    summary.append(&args);
     summary.append(&names);
     summary.append(&dirs);
     summary.append(&hosts);
@@ -665,6 +687,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     actions.append(&copy);
     for (button, shortcut) in [
         (&paths, "Control+Shift+Enter"),
+        (&args, if args_shortcut { "Alt+A" } else { "" }),
         (&names, "Alt+N"),
         (&dirs, "Alt+D Alt+Enter"),
         (&hosts, "Control+Alt+Enter"),
@@ -681,7 +704,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     footer.append(&actions);
     let compact = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
         adw::BreakpointConditionLengthType::MaxWidth,
-        995.0,
+        1135.0,
         adw::LengthUnit::Sp,
     ));
     compact.add_setter(
@@ -701,6 +724,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     compact.add_setter(&locations, "child", Some(&location_icon.to_value()));
     for (button, short, description) in [
         (&paths, "Paths", "Copy file paths"),
+        (&args, "Args", "Copy shell arguments"),
         (&names, "Names", "Copy file names"),
         (&dirs, "Dirs", "Copy parent directories"),
         (&hosts, "Hosts", "Copy hostnames and IP addresses"),
@@ -731,6 +755,14 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
             ("Ctrl+Enter", "Copy matches"),
             ("Shift+Enter", "Copy as JSON"),
             ("Ctrl+Shift+Enter", "Copy paths"),
+            (
+                if args_shortcut {
+                    "Alt+A"
+                } else {
+                    "Args button"
+                },
+                "Copy shell arguments",
+            ),
             ("Alt+N", "Copy file names"),
             ("Alt+L", "Copy locations"),
             ("Alt+D / Alt+Enter", "Copy directories"),
@@ -764,6 +796,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
         all: all.clone(),
         json: json.clone(),
         paths: paths.clone(),
+        args: args.clone(),
         names: names.clone(),
         locations: locations.clone(),
         dirs: dirs.clone(),
@@ -871,6 +904,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
     let copy_paths: fn(&QuickSelect) -> Option<String> = QuickSelect::copy_paths;
     let bulk = [
         (Key::Return, ctrl | shift, paths, copy_paths),
+        (Key::a, ModifierType::ALT_MASK, args, QuickSelect::copy_args),
         (
             Key::n,
             ModifierType::ALT_MASK,
@@ -936,6 +970,16 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
             return false.into();
         };
         let mods = state & gtk::accelerator_get_default_mod_mask();
+        // Bindings can be reloaded while the dialog is open.
+        if mods == ModifierType::ALT_MASK
+            && matches!(key, Key::a | Key::A)
+            && !bindings
+                .try_borrow()
+                .is_ok_and(|map| map.lookup(&args_chord).is_none())
+        {
+            return false.into();
+        }
+
         if let Some(menu) = weak_keyboard.upgrade() {
             if menu.is_active() {
                 if key == Key::Escape {
@@ -969,7 +1013,10 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
             close_picker(&dialog, &key_closing);
         } else if matches!(key, Key::Return | Key::KP_Enter)
             || (mods == ModifierType::ALT_MASK
-                && matches!(key, Key::l | Key::L | Key::n | Key::N | Key::d | Key::D))
+                && matches!(
+                    key,
+                    Key::l | Key::L | Key::n | Key::N | Key::d | Key::D | Key::a | Key::A
+                ))
         {
             if matches!(key, Key::d | Key::D) && mods == ModifierType::ALT_MASK {
                 crate::enter_ownership::claim_shortcut(code);
@@ -977,6 +1024,7 @@ pub(crate) fn present(window: &adw::ApplicationWindow, owner: &gtk::Widget, sour
             let key = match key {
                 Key::KP_Enter => Key::Return,
                 Key::L => Key::l,
+                Key::A => Key::a,
                 Key::d | Key::D if mods == ModifierType::ALT_MASK => Key::Return,
                 Key::N => Key::n,
                 key => key,

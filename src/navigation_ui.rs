@@ -504,7 +504,7 @@ impl AppModel {
         let tab_width = config.tab_width;
         drop(config);
 
-        let filter = self.tab_filter.to_lowercase();
+        let matches = crate::tab_navigation::title_filter(&self.tab_filter);
         let sidebar = self.tab_placement.get() == config::TabPlacement::Sidebar;
         let rows: Vec<_> = self
             .tabs
@@ -514,7 +514,7 @@ impl AppModel {
                 !tab.panes
                     .iter()
                     .all(|pane| self.agent_session_tabs.values().any(|id| *id == pane.id))
-                    && (filter.is_empty() || tab.display_title().to_lowercase().contains(&filter))
+                    && matches(tab.display_title())
             })
             .map(|(index, tab)| tab_strip::TabRowInit {
                 id: tab.id,

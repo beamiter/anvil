@@ -3152,23 +3152,15 @@ impl SimpleComponent for AppModel {
                     if let Some(title) =
                         label.filter(|title| is_selected_pane && self.tabs[idx].title != *title)
                     {
-                        let filter = self.tab_filter.to_lowercase();
-                        let was_visible = filter.is_empty()
-                            || self.tabs[idx]
-                                .display_title()
-                                .to_lowercase()
-                                .contains(&filter);
+                        let matches = crate::tab_navigation::title_filter(&self.tab_filter);
+                        let was_visible = matches(self.tabs[idx].display_title());
                         self.tabs[idx].title = title;
                         self.shell
                             .sync_workspace_entry_title(id, self.tabs[idx].display_title());
                         if idx == self.active && !self.tabs[idx].private_title {
                             self.sync_window_title();
                         }
-                        let is_visible = filter.is_empty()
-                            || self.tabs[idx]
-                                .display_title()
-                                .to_lowercase()
-                                .contains(&filter);
+                        let is_visible = matches(self.tabs[idx].display_title());
                         // A filter membership change really does alter the row
                         // set. Otherwise update only the label: OSC-title
                         // spinners can arrive many times per second.

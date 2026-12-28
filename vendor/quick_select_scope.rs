@@ -1,11 +1,16 @@
 //! Path and source-position filters on a frozen Quick Select snapshot. No I/O,
 //! expansion of dot components or interpretation of URL authorities.
 use super::quoted_term;
-use jterm_core::quick_select::{copy_path, path_components, unsafe_path_text, SourceSpan};
+use jterm_core::quick_select::{
+    copy_path, local_root, path_components, unsafe_path_text, windows_path, SourceSpan,
+};
 use std::cell::OnceCell;
 
 #[derive(Default)]
-pub(super) struct ParentKey(OnceCell<Box<str>>);
+pub(super) struct ParentKey {
+    parent: OnceCell<Box<str>>,
+    path_flags: OnceCell<u8>,
+}
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Scope {
@@ -73,12 +78,17 @@ impl Presence {
     const LINE: u8 = 1;
     const COLUMN: u8 = 2;
     const PARENT: u8 = 4;
+    const SPACE: u8 = 8;
+    const ABSOLUTE: u8 = 16;
+    const PATH_FLAGS: u8 = Self::SPACE | Self::ABSOLUTE;
 
     pub(super) fn add(&mut self, name: &str, exclude: bool) -> bool {
         let bit = match name {
             "line" | "行" | "行号" => Self::LINE,
             "col" | "column" | "列" | "列号" => Self::COLUMN,
             "parent" | "父目录" => Self::PARENT,
+            "space" | "空格" => Self::SPACE,
+            "absolute" | "绝对路径" => Self::ABSOLUTE,
             _ => return false,
         };
         if exclude {
@@ -114,11 +124,33 @@ impl ParentKey {
         kind: &str,
         folded: &str,
     ) -> bool {
+        // Only the path projection counts. Do not expand ~, resolve the
+        // active directory, or treat a URL/authority as an absolute file.
+        // Cache the two bits without constructing an owned parent on each edit.
+        if (presence.required | presence.excluded) & Presence::PATH_FLAGS != 0 {
+            let flags = *self.path_flags.get_or_init(|| {
+                let Some(path) = copy_path(kind, folded) else {
+                    return 0;
+                };
+                let mut bits = 0;
+                if path.contains(' ') {
+                    bits |= Presence::SPACE;
+                }
+                if (path.starts_with('/') && local_root(path)) || windows_path(path) {
+                    bits |= Presence::ABSOLUTE;
+                }
+                bits
+            });
+            let wanted = presence.required & Presence::PATH_FLAGS;
+            if flags & wanted != wanted || flags & presence.excluded != 0 {
+                return false;
+            }
+        }
         let parent_bit = Presence::PARENT;
         if filters.is_empty() && (presence.required | presence.excluded) & parent_bit == 0 {
             return true;
         }
-        let parent = self.0.get_or_init(|| {
+        let parent = self.parent.get_or_init(|| {
             copy_path(kind, folded)
                 .and_then(path_components)
                 .and_then(|parts| parts.parent)
@@ -168,6 +200,52 @@ fn directory_path(pattern: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::super::QuickSelect;
+
+    #[test]
+    fn path_flags_are_lexical_and_do_not_change_the_export() {
+        let mut picker = QuickSelect::new();
+        picker.scan(r#""/work/Project A/İ.rs:7:2" "./docs/用户 甲.md:17" ~/draft.md ./local.rs:9 /opt/app.rs"#);
+        picker.scan(r#""C:\My Project\b.rs(42,2)" \\server\share\main.rs https://site.org/a.rs#L7 127.0.0.1"#);
+        let before = picker.copy_all();
+        for (query, expected) in [
+            ("has:space -has:absolute", "./docs/用户 甲.md:17"),
+            (
+                "有：绝对路径 有：空格 has:line",
+                "/work/Project A/İ.rs:7:2\nC:\\My Project\\b.rs(42,2)",
+            ),
+            (
+                "HAS:ABSOLUTE -有：空格",
+                "/opt/app.rs\n\\\\server\\share\\main.rs",
+            ),
+            (
+                "has:space parent:\"/work/project a\"",
+                "/work/Project A/İ.rs:7:2",
+            ),
+            ("-has:absolute type:url", "https://site.org/a.rs#L7"),
+            (
+                "type:path -has:absolute -has:space",
+                "~/draft.md\n./local.rs:9",
+            ),
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.filter_error(), None, "{query}");
+            assert_eq!(picker.copy_all().as_deref(), Some(expected), "{query}");
+        }
+        for query in [
+            "has:space -has:space",
+            "type:url has:absolute",
+            "has:absolute -has:absolute",
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.filter_error(), None);
+            assert_eq!(picker.copy_all(), None);
+        }
+        picker.filter("-has:absolut");
+        assert_eq!(picker.filter_error(), Some("Invalid property"));
+        assert_eq!(picker.copy_paths(), None);
+        picker.filter("");
+        assert_eq!(picker.copy_all(), before);
+    }
 
     #[test]
     fn presence_uses_only_explicit_source_positions_and_original_parents() {
