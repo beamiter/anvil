@@ -19,6 +19,7 @@ pub(super) struct SharedActiveTerminal {
     pub(super) phone: Rc<crate::terminal_remote_gtk::Recent>,
     terminal: Rc<EmbeddedTerminal<Transport>>,
     shell_paper: Rc<Cell<Option<gtk::gdk::RGBA>>>,
+    margin_style: Option<gtk::CssProvider>,
     output: Rc<ActiveTerminalOutput>,
     transcript: Option<TranscriptView<Transport>>,
     output_start: Cell<Option<TranscriptAnchor>>,
@@ -137,6 +138,25 @@ fn active_shell_paper(config: &Config) -> Option<gtk::gdk::RGBA> {
         .then(|| crate::block_view::WallpaperLayer::shell_background(config.background, true))
 }
 
+// The Block/Chat screen moves between the dock and the transcript. Unlike
+// Unified, its margins cannot be cut out of the stationary workspace scene.
+// Paint behind the screen, so OSC 11 still covers the entire viewport.
+fn style_margins(style: &gtk::CssProvider, screen: &gtk::TextView, config: &Config) {
+    if !config.workspace_wallpaper {
+        style.load_from_string("");
+        return;
+    }
+    let paper = config.background;
+    style.load_from_string(&format!(
+        "overlay {{ box-shadow: inset {}px 0 {paper}, inset {}px 0 {paper}, \
+                    inset 0 {}px {paper}, inset 0 {}px {paper}; }}",
+        screen.left_margin(),
+        -screen.right_margin(),
+        screen.top_margin(),
+        -screen.bottom_margin(),
+    ));
+}
+
 impl SharedActiveTerminal {
     pub(super) fn new(config: &Config, pty: Rc<OwnedPty>) -> Result<Rc<Self>, String> {
         let input = Rc::new(OnceCell::new());
@@ -161,6 +181,22 @@ impl SharedActiveTerminal {
             |message, _| message.to_owned(),
             links,
         )?;
+        let screen = terminal.pane().screen();
+        let margin_style = if config.terminal_mode.is_unified() {
+            None
+        } else {
+            screen
+                .ancestor(gtk::Overlay::static_type())
+                .map(|viewport| {
+                    let style = gtk::CssProvider::new();
+                    style_margins(&style, screen, config);
+                    #[allow(deprecated)]
+                    viewport
+                        .style_context()
+                        .add_provider(&style, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+                    style
+                })
+        };
         let paper = Rc::clone(&shell_paper);
         terminal
             .pane()
@@ -207,6 +243,7 @@ impl SharedActiveTerminal {
             phone,
             terminal,
             shell_paper,
+            margin_style,
             output: Rc::new(ActiveTerminalOutput {
                 runtime,
                 kitty: KittyScreenRouting::default(),
@@ -411,6 +448,9 @@ impl SharedActiveTerminal {
 
     pub(super) fn update_theme(&self, config: &Config, scale: f64) {
         self.shell_paper.set(active_shell_paper(config));
+        if let Some(style) = &self.margin_style {
+            style_margins(style, self.screen(), config);
+        }
         let theme = SharedTerminal::shell_theme_at_scale(config, scale);
         self.space_layout.set_font_description(Some(&theme.font));
         self.terminal.pane().set_theme(theme);
