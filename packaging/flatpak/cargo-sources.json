@@ -771,14 +771,14 @@
     {
         "type": "archive",
         "archive-type": "tar-gzip",
-        "url": "https://static.crates.io/crates/field-offset/field-offset-0.3.6.crate",
-        "sha256": "38e2275cc4e4fc009b0669731a1e5ab7ebf11f469eaede2bab9309a5b4d6057f",
-        "dest": "cargo/vendor/field-offset-0.3.6"
+        "url": "https://static.crates.io/crates/field-offset/field-offset-0.3.8.crate",
+        "sha256": "ad8997c5852f91b33ca373ba3682ce7bb3f17e42f92b801a138cd9ecec0b596c",
+        "dest": "cargo/vendor/field-offset-0.3.8"
     },
     {
         "type": "inline",
-        "contents": "{\"package\": \"38e2275cc4e4fc009b0669731a1e5ab7ebf11f469eaede2bab9309a5b4d6057f\", \"files\": {}}",
-        "dest": "cargo/vendor/field-offset-0.3.6",
+        "contents": "{\"package\": \"ad8997c5852f91b33ca373ba3682ce7bb3f17e42f92b801a138cd9ecec0b596c\", \"files\": {}}",
+        "dest": "cargo/vendor/field-offset-0.3.8",
         "dest-filename": ".cargo-checksum.json"
     },
     {
@@ -1574,7 +1574,7 @@
     },
     {
         "type": "inline",
-        "contents": "[package]\nname = \"jterm_core\"\nversion = \"0.2.0\"\nedition = \"2021\"\nrust-version = \"1.89\"\ndescription = \"Shared UI-independent core for the jterm family of terminal emulators\"\nreadme = \"README.md\"\nrepository = \"https://github.com/beamiter/jterm_core\"\nlicense = \"MIT\"\nkeywords = [\"terminal\", \"pty\", \"parser\", \"jterm\"]\ncategories = [\"command-line-utilities\", \"development-tools\"]\n\n[features]\nimage-viewer = [\"dep:png\"]\ninline-media = [\"dep:jterm_media\"]\ninline-media-ffmpeg = [\"inline-media\", \"jterm_media/ffmpeg\"]\nsession-parity-tests = []\nterminal-session-actor = [\"jterm_runtime/session-actor\"]\nterminal-session-actor-test-hooks = [\"terminal-session-actor\", \"jterm_runtime/session-actor-test-hooks\"]\n\n[dependencies]\nbase64 = \"0.23\"\ncrossbeam-channel = \"0.5\"\nparking_lot = \"0.12\"\nlibc = \"0.2.189\"\nlog = \"0.4\"\nlru = \"0.19\"\nmemchr = \"2.8.3\"\nonce_cell = \"1.21\"\ndirs = \"7.0\"\nfuzzy-matcher = \"0.3\"\nregex = \"1\"\nsha2 = \"0.10\"\nserde_norway = \"=0.9.42\"\ntoml = \"1.1\"\nunicode-width = \"0.2.3\"\nzstd = \"0.14\"\n\n[dependencies.png]\nversion = \"0.18\"\noptional = true\n\n[dependencies.organism_contracts]\nversion = \"0.1.0\"\npath = \"crates/organism_contracts\"\n\n[dependencies.jterm_engine]\nversion = \"0.1.0\"\npath = \"crates/jterm_engine\"\n\n[dependencies.jterm_media]\nversion = \"0.1.0\"\npath = \"crates/jterm_media\"\noptional = true\n\n[dependencies.jterm_protocol]\nversion = \"0.1.0\"\npath = \"crates/jterm_protocol\"\nfeatures = [\"engine-projection\"]\n\n[dependencies.jterm_remote_client]\nversion = \"0.1.0\"\npath = \"crates/jterm_remote_client\"\n\n[dependencies.jterm_runtime]\nversion = \"0.1.0\"\npath = \"crates/jterm_runtime\"\nfeatures = [\"session-actor\"]\n\n[dependencies.companion-protocol]\nversion = \"0.1.0\"\ngit = \"https://github.com/beamiter/jcompanion.git\"\nrev = \"240fe5ac33f34d86906e40ad5baa64fc2a9d90d9\"\n\n[dependencies.companion-core]\nversion = \"0.1.0\"\ngit = \"https://github.com/beamiter/jcompanion.git\"\nrev = \"240fe5ac33f34d86906e40ad5baa64fc2a9d90d9\"\n\n[dependencies.companion-client]\nversion = \"0.1.0\"\ngit = \"https://github.com/beamiter/jcompanion.git\"\nrev = \"240fe5ac33f34d86906e40ad5baa64fc2a9d90d9\"\n\n[dependencies.eva-character-atlas]\nversion = \"0.1.0\"\ngit = \"https://github.com/beamiter/jcompanion.git\"\nrev = \"240fe5ac33f34d86906e40ad5baa64fc2a9d90d9\"\n\n[dependencies.jagent]\nversion = \"0.7.0\"\ngit = \"https://github.com/beamiter/jagent.git\"\nrev = \"b6ecae39a901f4836543541b0147a15a76ecbc4e\"\n\n[dependencies.uuid]\nversion = \"~1.26.0\"\nfeatures = [\"v4\", \"serde\"]\n\n[dependencies.serde]\nversion = \"1.0.229\"\nfeatures = [\"derive\", \"rc\"]\n\n[dependencies.serde_json]\nversion = \"1.0.151\"\nfeatures = [\"raw_value\"]\n\n[dependencies.rusqlite]\nversion = \"=0.41.0\"\nfeatures = [\"bundled\", \"fallible_uint\"]\n\n[dependencies.roxmltree]\nversion = \"=0.21.2\"\ndefault-features = false\nfeatures = [\"std\"]\n",
+        "contents": "[package]\nname = \"jterm_core\"\nversion = \"0.2.0\"\nedition = \"2021\"\nrust-version = \"1.89\"\ndescription = \"Shared UI-independent core for the jterm family of terminal emulators\"\nreadme = \"README.md\"\nrepository = \"https://github.com/beamiter/jterm_core\"\nlicense = \"MIT\"\nkeywords = [\"terminal\", \"pty\", \"parser\", \"jterm\"]\ncategories = [\"command-line-utilities\", \"development-tools\"]\n\n[features]\nimage-viewer = [\"dep:png\"]\ninline-media = [\"dep:jterm_media\"]\ninline-media-ffmpeg = [\"inline-media\", \"jterm_media/ffmpeg\"]\nsession-parity-tests = []\nterminal-session-actor = [\"jterm_runtime/session-actor\"]\nterminal-session-actor-test-hooks = [\"terminal-session-actor\", \"jterm_runtime/session-actor-test-hooks\"]\n\n[dependencies]\nbase64 = \"0.23\"\ncrossbeam-channel = \"0.5\"\nparking_lot = \"0.12\"\nlibc = \"0.2.189\"\nlog = \"0.4\"\nlru = \"0.19\"\nmemchr = \"2.8.3\"\nonce_cell = \"1.21\"\ndirs = \"7.0\"\nfuzzy-matcher = \"0.3\"\nregex = \"1\"\nregex-syntax = \"0.8\"\nsha2 = \"0.10\"\nserde_norway = \"=0.9.42\"\ntoml = \"1.1\"\nunicode-segmentation = \"1.13.3\"\nunicode-width = \"0.2.3\"\nzstd = \"0.14\"\n\n[dependencies.png]\nversion = \"0.18\"\noptional = true\n\n[dependencies.organism_contracts]\nversion = \"0.1.0\"\npath = \"crates/organism_contracts\"\n\n[dependencies.jterm_engine]\nversion = \"0.1.0\"\npath = \"crates/jterm_engine\"\n\n[dependencies.jterm_media]\nversion = \"0.1.0\"\npath = \"crates/jterm_media\"\noptional = true\n\n[dependencies.jterm_protocol]\nversion = \"0.1.0\"\npath = \"crates/jterm_protocol\"\nfeatures = [\"engine-projection\"]\n\n[dependencies.jterm_remote_client]\nversion = \"0.1.0\"\npath = \"crates/jterm_remote_client\"\n\n[dependencies.jterm_runtime]\nversion = \"0.1.0\"\npath = \"crates/jterm_runtime\"\nfeatures = [\"session-actor\"]\n\n[dependencies.companion-protocol]\nversion = \"0.1.0\"\ngit = \"https://github.com/beamiter/jcompanion.git\"\nrev = \"240fe5ac33f34d86906e40ad5baa64fc2a9d90d9\"\n\n[dependencies.companion-core]\nversion = \"0.1.0\"\ngit = \"https://github.com/beamiter/jcompanion.git\"\nrev = \"240fe5ac33f34d86906e40ad5baa64fc2a9d90d9\"\n\n[dependencies.companion-client]\nversion = \"0.1.0\"\ngit = \"https://github.com/beamiter/jcompanion.git\"\nrev = \"240fe5ac33f34d86906e40ad5baa64fc2a9d90d9\"\n\n[dependencies.eva-character-atlas]\nversion = \"0.1.0\"\ngit = \"https://github.com/beamiter/jcompanion.git\"\nrev = \"240fe5ac33f34d86906e40ad5baa64fc2a9d90d9\"\n\n[dependencies.jagent]\nversion = \"0.7.0\"\ngit = \"https://github.com/beamiter/jagent.git\"\nrev = \"b6ecae39a901f4836543541b0147a15a76ecbc4e\"\n\n[dependencies.uuid]\nversion = \"~1.26.0\"\nfeatures = [\"v4\", \"serde\"]\n\n[dependencies.serde]\nversion = \"1.0.229\"\nfeatures = [\"derive\", \"rc\"]\n\n[dependencies.serde_json]\nversion = \"1.0.151\"\nfeatures = [\"raw_value\"]\n\n[dependencies.rusqlite]\nversion = \"=0.41.0\"\nfeatures = [\"bundled\", \"fallible_uint\"]\n\n[dependencies.roxmltree]\nversion = \"=0.21.2\"\ndefault-features = false\nfeatures = [\"std\"]\n",
         "dest": "cargo/vendor/jterm_core",
         "dest-filename": "Cargo.toml"
     },
@@ -1628,7 +1628,7 @@
     },
     {
         "type": "inline",
-        "contents": "[package]\nname = \"jterm_media\"\nversion = \"0.1.0\"\nedition = \"2021\"\nrust-version = \"1.89\"\nlicense = \"MIT\"\ndescription = \"Opt-in image and short video decoders for jterm_engine\"\npublish = false\n\n[features]\nffmpeg = [\"dep:rustix\"]\n\n[target.\"cfg(target_os = \\\"linux\\\")\".dependencies.rustix]\nversion = \"1\"\nfeatures = [\"fs\"]\noptional = true\n\n[dependencies]\nvp8-decoder = \"=0.1.3\"\n\n[dependencies.jterm_engine]\nversion = \"0.1.0\"\npath = \"../jterm_engine\"\n\n[dependencies.image]\nversion = \"0.25.10\"\ndefault-features = false\nfeatures = [\"gif\", \"jpeg\", \"png\", \"webp\"]\n\n[dependencies.gif]\nversion = \"0.14.2\"\ndefault-features = false\nfeatures = [\"std\"]\n\n[dev-dependencies]\nbase64 = \"0.23\"\n\n[workspace]\n\n[[example]]\nname = \"probe\"\nrequired-features = [\"ffmpeg\"]\n\n[[example]]\nname = \"latency\"\nrequired-features = [\"ffmpeg\"]\n",
+        "contents": "[package]\nname = \"jterm_media\"\nversion = \"0.1.0\"\nedition = \"2021\"\nrust-version = \"1.89\"\nlicense = \"MIT\"\ndescription = \"Opt-in image and short video decoders for jterm_engine\"\npublish = false\n\n[features]\nffmpeg = [\"dep:rustix\"]\n\n[target.\"cfg(target_os = \\\"linux\\\")\".dependencies.rustix]\nversion = \"1\"\nfeatures = [\"event\", \"fs\", \"process\"]\noptional = true\n\n[dependencies]\nimage-webp = \"0.2.4\"\npng = \"0.18.1\"\nvp8-decoder = \"=0.1.3\"\nzune-jpeg = \"0.5.15\"\n\n[dependencies.jterm_engine]\nversion = \"0.1.0\"\npath = \"../jterm_engine\"\n\n[dependencies.image]\nversion = \"0.25.10\"\ndefault-features = false\nfeatures = [\"gif\", \"jpeg\", \"png\", \"webp\"]\n\n[dependencies.gif]\nversion = \"0.14.2\"\ndefault-features = false\nfeatures = [\"std\"]\n\n[dev-dependencies]\nbase64 = \"0.23\"\n\n[workspace]\n\n[[example]]\nname = \"probe\"\nrequired-features = [\"ffmpeg\"]\n\n[[example]]\nname = \"latency\"\nrequired-features = [\"ffmpeg\"]\n",
         "dest": "cargo/vendor/jterm_media",
         "dest-filename": "Cargo.toml"
     },
@@ -1682,7 +1682,7 @@
     },
     {
         "type": "inline",
-        "contents": "[package]\nname = \"jterm_remote_client\"\nversion = \"0.1.0\"\nedition = \"2021\"\nrust-version = \"1.89\"\ndescription = \"Toolkit-independent JWM native viewer and helper protocol\"\nlicense = \"MIT\"\npublish = false\n\n[dependencies]\nserde_json = \"1\"\n\n[dependencies.serde]\nversion = \"1\"\nfeatures = [\"derive\", \"rc\"]\n\n[workspace]\n",
+        "contents": "[package]\nname = \"jterm_remote_client\"\nversion = \"0.1.0\"\nedition = \"2021\"\nrust-version = \"1.89\"\ndescription = \"Toolkit-independent JWM native viewer and helper protocol\"\nlicense = \"MIT\"\npublish = false\n\n[dependencies]\nserde_json = \"1\"\n\n[dependencies.serde]\nversion = \"1\"\nfeatures = [\"derive\", \"rc\"]\n\n[target.\"cfg(unix)\".dependencies.rustix]\nversion = \"1.1\"\nfeatures = [\"event\", \"fs\"]\n\n[workspace]\n",
         "dest": "cargo/vendor/jterm_remote_client",
         "dest-filename": "Cargo.toml"
     },
@@ -2550,19 +2550,6 @@
     {
         "type": "archive",
         "archive-type": "tar-gzip",
-        "url": "https://static.crates.io/crates/rustc_version/rustc_version-0.4.1.crate",
-        "sha256": "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92",
-        "dest": "cargo/vendor/rustc_version-0.4.1"
-    },
-    {
-        "type": "inline",
-        "contents": "{\"package\": \"cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92\", \"files\": {}}",
-        "dest": "cargo/vendor/rustc_version-0.4.1",
-        "dest-filename": ".cargo-checksum.json"
-    },
-    {
-        "type": "archive",
-        "archive-type": "tar-gzip",
         "url": "https://static.crates.io/crates/rustix/rustix-1.1.6.crate",
         "sha256": "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa",
         "dest": "cargo/vendor/rustix-1.1.6"
@@ -2623,19 +2610,6 @@
         "type": "inline",
         "contents": "{\"package\": \"94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49\", \"files\": {}}",
         "dest": "cargo/vendor/scopeguard-1.2.0",
-        "dest-filename": ".cargo-checksum.json"
-    },
-    {
-        "type": "archive",
-        "archive-type": "tar-gzip",
-        "url": "https://static.crates.io/crates/semver/semver-1.0.28.crate",
-        "sha256": "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd",
-        "dest": "cargo/vendor/semver-1.0.28"
-    },
-    {
-        "type": "inline",
-        "contents": "{\"package\": \"8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd\", \"files\": {}}",
-        "dest": "cargo/vendor/semver-1.0.28",
         "dest-filename": ".cargo-checksum.json"
     },
     {
