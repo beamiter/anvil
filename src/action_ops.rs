@@ -309,6 +309,26 @@ impl AppModel {
             });
     }
 
+    pub(crate) fn copy_history_directory(&self, directory: &str, captured: Option<u64>) {
+        let allowed = self.tabs.get(self.active).is_some_and(|tab| {
+            !tab.private_title
+                && tab.panes.get(tab.active_pane).is_some_and(|pane| {
+                    captured == Some(pane.id) && pane.terminal.widget().is_mapped()
+                })
+        }) && self.workspace_stack.visible_child_name().as_deref()
+            == Some("terminal")
+            && palette::history_age::copyable_directory(directory);
+        if allowed {
+            self.window.clipboard().set_text(directory);
+            self.show_live_toast(&self.workspace_toast, "Recorded directory copied.");
+        } else {
+            self.show_live_toast(
+                &self.workspace_toast,
+                "The recorded directory is unavailable or private.",
+            );
+        }
+    }
+
     pub(crate) fn copy_current_directory(&self, target: Option<u64>) {
         let directory = self.tabs.get(self.active).and_then(|tab| {
             let pane = tab.panes.get(tab.active_pane)?;

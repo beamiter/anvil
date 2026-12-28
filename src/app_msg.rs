@@ -428,6 +428,7 @@ pub(crate) enum AppMsg {
     OpenCliTab(Action, Option<u64>),
     QuickSelect(Option<u64>),
     CopyCurrentDirectory(Option<u64>),
+    CopyHistoryDirectory(String, Option<u64>),
     AsciiOrganismHello(Option<u64>),
     InspectAsciiOrganism(Option<u64>),
     SetVteCompanionExpanded(Option<u64>, bool),

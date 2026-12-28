@@ -7,6 +7,8 @@
 //! module is the pure data + ranking layer so it can be tested independently
 //! and reused by other surfaces such as the inline Ctrl-R popover.
 
+#[path = "../vendor/history_age.rs"]
+pub(crate) mod history_age;
 use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 use std::collections::{HashMap, HashSet};
@@ -49,6 +51,7 @@ pub(crate) enum PaletteMode {
     /// Never reinterpret invalid filters as a broader search.
     InvalidExitHistory,
     InvalidCwdHistory,
+    InvalidAgeHistory,
     DuplicateHistoryFilter,
     /// `?` prefix: AI natural-language → shell command. The remaining text
     /// becomes the user prompt; gather returns a single "Ask AI" entry.
@@ -72,6 +75,7 @@ impl PaletteMode {
                 | Self::LiteralHistory
                 | Self::InvalidExitHistory
                 | Self::InvalidCwdHistory
+                | Self::InvalidAgeHistory
                 | Self::DuplicateHistoryFilter
         ) || self.saved_only()
     }
@@ -84,6 +88,8 @@ pub(crate) struct Query {
     pub mode: PaletteMode,
     pub text: String,
     pub cwd: Option<String>,
+    pub age: history_age::Window,
+    pub opened_at: Option<u64>,
 }
 
 impl Query {
@@ -92,6 +98,8 @@ impl Query {
             mode,
             text: text.trim_start().to_string(),
             cwd: None,
+            age: Default::default(),
+            opened_at: history_age::now_ms(),
         }
     }
 
@@ -139,14 +147,27 @@ impl Query {
         Self::new(default_mode, trimmed)
     }
 
+    pub fn parse_at(raw: &str, mode: PaletteMode, opened_at: Option<u64>) -> Self {
+        let mut query = Self::parse(raw, mode);
+        query.opened_at = opened_at;
+        query
+    }
+
     // Only leading, complete key:value tokens count. Stop at the first
-    // command word or '='. Each filter consumes at most one token, so a
-    // third recognized key always fails without rescanning the remainder.
+    // command word or '='. Repeated age predicates intersect, while the
+    // original status and directory predicates retain their one-field rule.
     fn saved_filter(mut text: &str) -> Option<Self> {
         let mut cwd = None;
         let mut codes = None;
+        let mut age = history_age::Window::default();
         while let Some((key, rest)) = text.split_once([':', '：']) {
-            if key.eq_ignore_ascii_case("cwd") || key == "目录" {
+            if history_age::is_key(key) {
+                let (value, tail) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+                if !age.add(key, value) {
+                    return Some(Self::new(PaletteMode::InvalidAgeHistory, ""));
+                }
+                text = tail.trim_start();
+            } else if key.eq_ignore_ascii_case("cwd") || key == "目录" {
                 if cwd.is_some() {
                     return Some(Self::new(PaletteMode::DuplicateHistoryFilter, ""));
                 }
@@ -169,7 +190,7 @@ impl Query {
                 break;
             }
         }
-        if cwd.is_none() && codes.is_none() {
+        if cwd.is_none() && codes.is_none() && !age.active() {
             return None;
         }
         let literal = text.strip_prefix('=');
@@ -180,6 +201,8 @@ impl Query {
             },
             text: literal.map(str::trim_start).unwrap_or(text).to_owned(),
             cwd: cwd.map(str::to_owned),
+            age,
+            opened_at: history_age::now_ms(),
         })
     }
 }
@@ -395,6 +418,7 @@ struct SavedRun {
     // label can be shortened to ~, sanitized, clipped or include an exit badge.
     cwd: Option<String>,
     sublabel: String,
+    end_time_ms: Option<u64>,
 }
 
 impl HistoryItem {
@@ -408,6 +432,17 @@ impl HistoryItem {
             .iter()
             .any(|item| Arc::ptr_eq(&item.command, command))
             .then_some(command)
+    }
+
+    pub(crate) fn directory_for_copy(snapshot: &[Self], accept: &Accept) -> Option<String> {
+        let Accept::TypeCommand(command) = accept else {
+            return None;
+        };
+        let row = snapshot
+            .iter()
+            .find(|item| Arc::ptr_eq(&item.command, command))?;
+        let directory = row.saved.as_ref()?.cwd.as_deref()?;
+        history_age::copyable_directory(directory).then(|| directory.to_owned())
     }
 
     fn new(command: &str) -> Option<Self> {
@@ -431,6 +466,7 @@ impl HistoryItem {
             exit_code: record.exit_code,
             failed: crate::block_view::block_is_failure(&record.command, Some(record.exit_code)),
             sublabel: history_sublabel(&record),
+            end_time_ms: record.end_time_ms,
             cwd: record.cwd,
         });
     }
@@ -438,6 +474,7 @@ impl HistoryItem {
     fn saved_rank(
         &self,
         mode: PaletteMode,
+        age: bool,
         cwd: Option<&memchr::memmem::Finder<'_>>,
     ) -> Option<usize> {
         let saved = self.saved.as_ref()?;
@@ -450,7 +487,7 @@ impl HistoryItem {
                 if let Some(cwd) = cwd {
                     cwd.find(saved.cwd.as_deref()?.as_bytes())?;
                 }
-                codes.is_some() || cwd.is_some()
+                codes.is_some() || cwd.is_some() || age
             }
             _ => false,
         }
@@ -632,6 +669,7 @@ pub(crate) fn gather(
             query.mode,
             PaletteMode::InvalidExitHistory
                 | PaletteMode::InvalidCwdHistory
+                | PaletteMode::InvalidAgeHistory
                 | PaletteMode::DuplicateHistoryFilter
         )
     {
@@ -658,12 +696,19 @@ pub(crate) fn gather(
             history.len()
         };
         let literal_hit = |(rank, item): (usize, &HistoryItem)| {
+            if !query.age.matches(
+                query.opened_at,
+                item.saved.as_ref().and_then(|run| run.end_time_ms),
+            ) {
+                return None;
+            }
             let offset = finder.find(item.command.as_bytes())?;
-            Some(history_entry(
+            Some(history_entry_at(
                 item,
                 (bound - rank) as i64,
                 offset,
                 query.mode,
+                query.opened_at,
             ))
         };
         if saved_only {
@@ -671,7 +716,12 @@ pub(crate) fn gather(
             // in saved history. Restore saved order before applying the limit.
             let mut saved = history
                 .iter()
-                .filter_map(|item| Some((item.saved_rank(query.mode, cwd.as_ref())?, item)))
+                .filter_map(|item| {
+                    Some((
+                        item.saved_rank(query.mode, query.age.active(), cwd.as_ref())?,
+                        item,
+                    ))
+                })
                 .collect::<Vec<_>>();
             saved.sort_unstable_by_key(|&(rank, _)| rank);
             return saved
@@ -829,8 +879,15 @@ pub(crate) fn gather(
         let remaining = limit - out.len();
         let mut hits = Vec::new();
         for (index, item) in history.iter().enumerate() {
+            if !query.age.matches(
+                query.opened_at,
+                item.saved.as_ref().and_then(|run| run.end_time_ms),
+            ) {
+                continue;
+            }
             let recency = if saved_only {
-                let Some(rank) = item.saved_rank(query.mode, cwd.as_ref()) else {
+                let Some(rank) = item.saved_rank(query.mode, query.age.active(), cwd.as_ref())
+                else {
                     continue;
                 };
                 (HISTORY_SNAPSHOT_LIMIT - rank) as i64
@@ -864,15 +921,25 @@ pub(crate) fn gather(
             }
             hits.sort_unstable_by_key(order);
         }
-        out.extend(
-            hits.into_iter()
-                .map(|(score, index)| history_entry(&history[index], score, 0, query.mode)),
-        );
+        out.extend(hits.into_iter().map(|(score, index)| {
+            history_entry_at(&history[index], score, 0, query.mode, query.opened_at)
+        }));
     }
     out
 }
 
+#[cfg(test)]
 fn history_entry(item: &HistoryItem, score: i64, match_start: usize, mode: PaletteMode) -> Entry {
+    history_entry_at(item, score, match_start, mode, None)
+}
+
+fn history_entry_at(
+    item: &HistoryItem,
+    score: i64,
+    match_start: usize,
+    mode: PaletteMode,
+    opened_at: Option<u64>,
+) -> Entry {
     // HistoryItem has already rejected controls and invisible formatting.
     // Keep the executable visible when a literal hit is far down the line.
     let command = &item.command;
@@ -909,6 +976,14 @@ fn history_entry(item: &HistoryItem, score: i64, match_start: usize, mode: Palet
         }
     } else {
         sublabel.to_string()
+    };
+    let sublabel = match history_age::age_label(
+        opened_at,
+        item.saved.as_ref().and_then(|run| run.end_time_ms),
+    ) {
+        Some(age) if sublabel.is_empty() => age,
+        Some(age) => format!("{sublabel} · {age}"),
+        None => sublabel,
     };
     Entry {
         tier: 2,
@@ -992,6 +1067,64 @@ mod tests {
 
     fn history_snapshot(path: Option<&Path>, live: &[String]) -> Vec<HistoryItem> {
         load_history_snapshot(path, live, &AtomicBool::new(false))
+    }
+
+    #[test]
+    fn age_filters_use_the_opening_clock_and_saved_metadata_without_changing_copy_targets() {
+        let now = 10 * 86_400_000;
+        let make = |command: &str, ended_at| {
+            HistoryItem::from_record((
+                0,
+                command_history::CommandHistoryRecord {
+                    command: command.into(),
+                    cwd: Some("/work/项目 folder".into()),
+                    exit_code: 1,
+                    end_time_ms: ended_at,
+                },
+            ))
+            .unwrap()
+        };
+        let rows = vec![
+            make("recent", Some(now - 3_600_000)),
+            make("week", Some(now - 7 * 86_400_000)),
+            make("unknown", None),
+            make("future", Some(now + 1)),
+        ];
+        let map = KeybindingMap::from_defaults();
+        for (query, expected) in [
+            ("@within:24h", vec!["recent"]),
+            ("@近：8天 older:1d", vec!["week"]),
+            ("@within:2d within:24h exit:1", vec!["recent"]),
+        ] {
+            let query = Query::parse_at(query, PaletteMode::All, Some(now));
+            let matches = gather(&query, &map, &rows, &[], 20);
+            let values: Vec<_> = matches
+                .iter()
+                .filter_map(|row| HistoryItem::command_for_copy(&rows, &row.accept))
+                .collect();
+            assert_eq!(values, expected);
+            let directory = HistoryItem::directory_for_copy(&rows, &matches[0].accept);
+            assert_eq!(directory.as_deref(), Some("/work/项目 folder"));
+            assert!(matches[0]
+                .sublabel
+                .as_deref()
+                .is_some_and(|detail| detail.contains('·')));
+        }
+        for input in [
+            "@within:",
+            "@older:0d",
+            "@within:1q",
+            "@-within:1d",
+            "@within:1dgarbage",
+        ] {
+            let query = Query::parse_at(input, PaletteMode::All, Some(now));
+            assert_eq!(query.mode, PaletteMode::InvalidAgeHistory, "{input}");
+            assert!(gather(&query, &map, &rows, &[], 20).is_empty());
+        }
+        let query = Query::parse_at("@=within:", PaletteMode::All, Some(now));
+        assert_eq!(query.text, "within:");
+        let stale = Accept::TypeCommand(Arc::from("recent"));
+        assert_eq!(HistoryItem::directory_for_copy(&rows, &stale), None);
     }
 
     #[test]

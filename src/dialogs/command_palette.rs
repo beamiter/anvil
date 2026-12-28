@@ -44,6 +44,18 @@ fn history_copy_enabled(bindings: &KeybindingMap) -> bool {
     chord.and_then(|chord| bindings.lookup(&chord)) == Some(Action::Copy)
 }
 
+fn history_directory_shortcut(
+    key: gtk::gdk::Key,
+    state: gtk::gdk::ModifierType,
+    bindings: &KeybindingMap,
+) -> bool {
+    use gtk::gdk::{Key, ModifierType};
+    matches!(key, Key::d | Key::D)
+        && state & gtk::accelerator_get_default_mod_mask() == ModifierType::ALT_MASK
+        && crate::keybindings::chord_from_gdk(key, state)
+            .is_some_and(|chord| bindings.lookup(&chord).is_none())
+}
+
 fn reset_copy_hint(button: &gtk::Button, bindings: &KeybindingMap) {
     button.remove_css_class("dialog-copied-feedback");
     button.set_label(if history_copy_enabled(bindings) {
@@ -158,6 +170,10 @@ pub(crate) enum PaletteMsg {
     Activate(u64, u64, Accept),
     Move(u64, ListMove),
     AcceptSelected(u64, u64),
+    CopyDirectory {
+        generation: u64,
+        revision: u64,
+    },
     CopySelected {
         generation: u64,
         revision: u64,
@@ -174,6 +190,7 @@ pub(crate) enum PaletteOutput {
     OpenCliTab(Action, Option<u64>),
     QuickSelect(Option<u64>),
     CopyCurrentDirectory(Option<u64>),
+    CopyHistoryDirectory(String, Option<u64>),
     AsciiOrganismHello(Option<u64>),
     InspectAsciiOrganism(Option<u64>),
     SetVteCompanionExpanded(Option<u64>, bool),
@@ -312,6 +329,7 @@ pub(crate) struct PaletteModel {
     workflows: Rc<RefCell<Vec<Workflow>>>,
     mode: PaletteMode,
     history_snapshot: Vec<palette_data::HistoryItem>,
+    history_opened_at: Option<u64>,
     opening: PaletteOpeningGeneration,
     sheet: Rc<Cell<Sheet>>,
     filter_input: crate::find_input::FindInput,
@@ -360,7 +378,7 @@ impl Component for PaletteModel {
                     gtk::SearchEntry {
                         set_hexpand: true,
                         set_margin_all: 12,
-                        set_tooltip_text: Some("@ history · @! saved failures · @= or @!= for case-sensitive command text\nFilter each command’s latest saved run by status (@exit:1,101,126-127) or folder (@目录：项目, case-sensitive).\nCombine in either order, e.g. @cwd:\"my project\" exit:101 =cargo test"),
+                        set_tooltip_text: Some("@ history · @! saved failures · @= or @!= for case-sensitive command text\nwithin:7d older:24h · Alt+D copies the selected recorded directory\nFilter each command’s latest saved run by status (@exit:1,101,126-127) or folder (@目录：项目, case-sensitive).\nCombine in either order, e.g. @cwd:\"my project\" exit:101 =cargo test"),
                         connect_search_changed[sender, generation = model.opening.active.clone()] => move |_| {
                             if let Some(generation) = generation.get() {
                                 sender.input(PaletteMsg::Search(generation));
@@ -412,7 +430,7 @@ impl Component for PaletteModel {
                         add_css_class: "dialog-footer-hints",
 
                         gtk::Label {
-                            set_label: "↑↓ Navigate  ·  ↵ Select  ·  Esc Close",
+                            set_label: "↑↓ Navigate  ·  ↵ Select  ·  Alt+D History directory  ·  Esc Close",
                             set_hexpand: true,
                             set_xalign: 0.0,
                         },
@@ -476,6 +494,7 @@ impl Component for PaletteModel {
                     let message = match key {
                         Key::Escape => Some(PaletteMsg::Close(generation)),
                         _ if close_shortcut => Some(PaletteMsg::Close(generation)),
+                        _ if history_directory_shortcut(key,state,&keybindings.borrow()) => Some(PaletteMsg::CopyDirectory {generation,revision:revision.get()}),
                         _ if history_copy_shortcut(key, state) && history_copy_enabled(&keybindings.borrow()) => Some(PaletteMsg::CopySelected {
                             generation, revision: revision.get(), shortcut: true,
                         }),
@@ -526,6 +545,7 @@ impl Component for PaletteModel {
             workflows: init.workflows,
             mode: PaletteMode::All,
             history_snapshot: Vec::new(),
+            history_opened_at: None,
             opening: PaletteOpeningGeneration::default(),
             sheet: Rc::default(),
             filter_input: crate::find_input::FindInput::default(),
@@ -592,6 +612,7 @@ impl Component for PaletteModel {
             PaletteMsg::Search(generation)
             | PaletteMsg::Move(generation, _)
             | PaletteMsg::CopySelected { generation, .. }
+            | PaletteMsg::CopyDirectory { generation, .. }
             | PaletteMsg::Close(generation) => Some(*generation),
             _ => None,
         };
@@ -619,6 +640,7 @@ impl Component for PaletteModel {
                 let generation = self.opening.open();
                 reset_copy_hint(&widgets.copy_command, &self.keybindings.borrow());
                 self.workflow_target = workflow_target;
+                self.history_opened_at = palette_data::history_age::now_ms();
                 self.mode = mode;
                 // History is pane/path specific. Do not briefly expose a stale
                 // prior opening while its replacement loads; actions and the
@@ -793,6 +815,34 @@ impl Component for PaletteModel {
                     scroll_row_into_view(&widgets.list_scroll, &widgets.list_box, &row);
                 }
             }
+            PaletteMsg::CopyDirectory { revision, .. } => {
+                if revision != self.copy_revision.get()
+                    || self.filter_input.resume_preedit()
+                    || widgets.history_status.is_visible()
+                    || self.query != widgets.filter_entry.text().as_str()
+                    || !root.is_mapped()
+                {
+                    return;
+                }
+                let query = Query::parse_at(&self.query, self.mode, self.history_opened_at);
+                if !query.mode.history_only() {
+                    return;
+                }
+                let directory = widgets
+                    .list_box
+                    .selected_row()
+                    .and_then(|row| self.rows.get(row.index() as usize))
+                    .and_then(|row| {
+                        palette_data::HistoryItem::directory_for_copy(
+                            &self.history_snapshot,
+                            &row.accept,
+                        )
+                    });
+                let _ = sender.output(PaletteOutput::CopyHistoryDirectory(
+                    directory.unwrap_or_default(),
+                    self.workflow_target,
+                ));
+            }
             PaletteMsg::CopySelected {
                 revision, shortcut, ..
             } => {
@@ -934,10 +984,11 @@ impl PaletteModel {
         let Some(generation) = self.opening.active() else {
             return;
         };
-        let Some(query) = filter_query(&self.query, self.mode) else {
+        let Some(mut query) = filter_query(&self.query, self.mode) else {
             self.rows.guard().clear();
             return;
         };
+        query.opened_at = self.history_opened_at;
         let entries = palette_data::gather(
             &query,
             &self.keybindings.borrow(),
@@ -988,7 +1039,7 @@ impl PaletteModel {
                 "Filter too long. Shorten it to {MAX_FILTER_BYTES} UTF-8 bytes or fewer."
             ));
         } else if empty {
-            let query = Query::parse(&self.query, self.mode);
+            let query = Query::parse_at(&self.query, self.mode, self.history_opened_at);
             if query.mode.history_only() {
                 show_empty = !widgets.history_status.is_visible();
             }
@@ -1006,6 +1057,7 @@ impl PaletteModel {
                 }
                 PaletteMode::FailedHistory => "No matching failed commands in saved history",
                 PaletteMode::InvalidExitHistory => "Use exit codes from 0 to 255 without spaces, e.g. @exit:1,101,126-127 (max 64 characters)",
+                PaletteMode::InvalidAgeHistory => palette_data::history_age::HINT,
                 PaletteMode::InvalidCwdHistory => "Enter a folder after @cwd: or @目录： and quote spaces, e.g. @cwd:\"my project\" cargo",
                 PaletteMode::DuplicateHistoryFilter => "Use each filter once, e.g. @cwd:project exit:1,101 =cargo test",
                 PaletteMode::FilteredHistory { literal: true, .. } if query.text.is_empty() => {
@@ -1147,6 +1199,7 @@ fn title(mode: PaletteMode) -> &'static str {
         | PaletteMode::LiteralHistory
         | PaletteMode::FilteredHistory { .. }
         | PaletteMode::InvalidCwdHistory
+        | PaletteMode::InvalidAgeHistory
         | PaletteMode::DuplicateHistoryFilter
         | PaletteMode::InvalidExitHistory => "History",
         PaletteMode::FailedHistory | PaletteMode::LiteralFailedHistory => "Failed commands",
@@ -1172,12 +1225,13 @@ fn placeholder(mode: PaletteMode) -> &'static str {
     match mode {
         PaletteMode::All => "Search everything…  (> commands, @ history, : workflows, ? AI)",
         PaletteMode::Commands => "Search commands…  (@ history, : workflows, ? AI)",
-        PaletteMode::History => "Search history…  (@! failures, @= exact, @cwd:project exit:101)",
+        PaletteMode::History => "Search history…  (within:24h, older:7d, cwd:project exit:101)",
         PaletteMode::LiteralHistory => "Find exact text in commands…",
         PaletteMode::FailedHistory => "Search failed commands in saved history…",
         PaletteMode::LiteralFailedHistory => "Find exact text in failed commands…",
         PaletteMode::FilteredHistory { .. }
         | PaletteMode::InvalidExitHistory
+        | PaletteMode::InvalidAgeHistory
         | PaletteMode::InvalidCwdHistory
         | PaletteMode::DuplicateHistoryFilter => "Filter saved commands by directory or exit code…",
         PaletteMode::Ai => "Describe what you want…",

@@ -1721,6 +1721,9 @@ impl SimpleComponent for AppModel {
                 dialogs::command_palette::PaletteOutput::OpenCliTab(action, pane_id) => {
                     AppMsg::OpenCliTab(action, pane_id)
                 }
+                dialogs::command_palette::PaletteOutput::CopyHistoryDirectory(directory, pane_id) => {
+                    AppMsg::CopyHistoryDirectory(directory, pane_id)
+                }
                 dialogs::command_palette::PaletteOutput::CopyCurrentDirectory(pane_id) => {
                     AppMsg::CopyCurrentDirectory(pane_id)
                 }
@@ -3640,6 +3643,7 @@ impl SimpleComponent for AppModel {
             AppMsg::OpenCliTab(action, pane_id) => self.open_cli_tab(action, pane_id, &sender),
             AppMsg::QuickSelect(pane_id) => self.open_quick_select(pane_id),
             AppMsg::CopyCurrentDirectory(pane_id) => self.copy_current_directory(pane_id),
+            AppMsg::CopyHistoryDirectory(directory, pane_id) => self.copy_history_directory(&directory, pane_id),
             AppMsg::AsciiOrganismHello(pane_id) => self.greet_ascii_organism(pane_id),
             AppMsg::InspectAsciiOrganism(pane_id) => self.inspect_ascii_organism(pane_id),
             AppMsg::SetVteCompanionExpanded(pane_id, expanded) => {
