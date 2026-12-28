@@ -14,7 +14,7 @@ use super::{BackendRecordRef, BackendRecords, BlockState, TermView};
 use gtk::prelude::*;
 use jterm_core::output_compare::{compare, OutputSnapshot};
 use relm4::{adw, gtk};
-use std::{cell::Cell, collections::HashSet, rc::Rc, time::Duration};
+use std::{cell::Cell, collections::HashSet, ops::Range, rc::Rc, time::Duration};
 
 const MAX_SOURCE_BYTES: usize = 256 * 1024;
 const MAX_METADATA_BYTES: usize = 4096;
@@ -22,35 +22,67 @@ const NARROW_TITLE: &str = "Compare";
 pub(super) const BACKGROUND_NOTICE: &str =
     "Background output has no command to compare. Choose completed commands instead.";
 
-// GtkTextView initially estimates heights, especially for mixed scripts.
-// Wait for its layout idles and follow only the most recent key. Adjust
-// the viewport without replacing a user selection or changing PRIMARY.
-fn scroll_to_change(output: &gtk::TextView, pending: &Rc<Cell<Option<i32>>>, start: i32) {
-    if pending.replace(Some(start)).is_some() {
-        return;
+#[derive(Default)]
+struct ChangeViewport {
+    // Inclusive first and last highlighted characters, in the current buffer.
+    active: Cell<Option<(i32, i32)>>,
+    pending: Cell<bool>,
+}
+
+impl ChangeViewport {
+    fn wrap(self: &Rc<Self>, output: &gtk::TextView, enabled: bool) {
+        // Reflow can move a visible change several screens down. Leave
+        // readers who have scrolled elsewhere at their own position.
+        let follow = self.active.get().is_some_and(|(first, _)| {
+            let (y, _) = output.line_yrange(&output.buffer().iter_at_offset(first));
+            let rect = output.visible_rect();
+            (rect.y()..rect.y() + rect.height()).contains(&y)
+        });
+        output.set_wrap_mode(if enabled {
+            gtk::WrapMode::WordChar
+        } else {
+            gtk::WrapMode::None
+        });
+        if follow {
+            self.scroll(output);
+        }
     }
-    let pending = pending.clone();
-    // The worker can finish while Adwaita is still mapping the sheet.
-    output.add_tick_callback(move |view, _| {
-        let pending = pending.clone();
-        let output = view.downgrade();
-        gtk::glib::idle_add_local_full(gtk::glib::Priority::LOW, move || {
-            if let (Some(view), Some(offset)) = (
-                output.upgrade().filter(|view| view.is_mapped()),
-                pending.take(),
-            ) {
-                if let Some(scroll) = view.vadjustment() {
-                    let (y, _) = view.line_yrange(&view.buffer().iter_at_offset(offset));
-                    scroll.set_value(f64::from(y) - scroll.page_size() * 0.2);
+
+    // GTK initially estimates heights. Wait for its layout idles and follow
+    // only the most recent change without disturbing selections or PRIMARY.
+    fn scroll(self: &Rc<Self>, output: &gtk::TextView) {
+        if self.pending.replace(true) {
+            return;
+        }
+        let viewport = self.clone();
+        output.add_tick_callback(move |view, _| {
+            let viewport = viewport.clone();
+            let output = view.downgrade();
+            gtk::glib::idle_add_local_full(gtk::glib::Priority::LOW, move || {
+                viewport.pending.set(false);
+                if let (Some(view), Some((first, last))) = (
+                    output.upgrade().filter(|view| view.is_mapped()),
+                    viewport.active.get(),
+                ) {
+                    if let Some(scroll) = view.vadjustment() {
+                        let buffer = view.buffer();
+                        let (top, _) = view.line_yrange(&buffer.iter_at_offset(first));
+                        let (bottom, height) = view.line_yrange(&buffer.iter_at_offset(last));
+                        // Give up leading context before hiding a wrapped edit.
+                        let page = scroll.page_size();
+                        let space = page - f64::from(bottom + height - top);
+                        let context = space.clamp(0.0, page * 0.2).floor();
+                        scroll.set_value(f64::from(top) - context);
+                    }
+                    if let Some(scroll) = view.hadjustment() {
+                        scroll.set_value(0.0);
+                    }
                 }
-                if let Some(scroll) = view.hadjustment() {
-                    scroll.set_value(0.0);
-                }
-            }
+                gtk::glib::ControlFlow::Break
+            });
             gtk::glib::ControlFlow::Break
         });
-        gtk::glib::ControlFlow::Break
-    });
+    }
 }
 
 #[derive(Default)]
@@ -87,20 +119,52 @@ impl CopyFeedback {
     }
 }
 
-// GTK offsets differ between the two views. Switch the text and its index
-// together, retaining one navigation position across both.
+// Only unchanged context can disappear. Keep one index of the edits and
+// shift just the active group when drawing it in the folded buffer.
 struct ComparisonPages {
-    full: (gtk::TextBuffer, Changes),
-    folded: Option<(gtk::TextBuffer, Changes)>,
+    full: gtk::TextBuffer,
+    folded: Option<gtk::TextBuffer>,
+    changes: Changes,
+    selections: SelectionMap,
     folding: Cell<bool>,
 }
 
 impl ComparisonPages {
-    fn visible(&self) -> &(gtk::TextBuffer, Changes) {
+    fn visible(&self) -> &gtk::TextBuffer {
         self.folded
             .as_ref()
             .filter(|_| self.folding.get())
             .unwrap_or(&self.full)
+    }
+
+    fn highlight(
+        &self,
+        index: usize,
+        removed: &gtk::TextTag,
+        added: &gtk::TextTag,
+        apply: bool,
+    ) -> Range<i32> {
+        let buffer = self.visible();
+        let range = self.changes.excerpt(index);
+        let delta = if self.folding.get() {
+            self.selections.edit_shift(&range)
+        } else {
+            0
+        };
+        let mut highlight = range.start + delta..range.end + delta;
+        for run in self.changes.highlights(index) {
+            // Leave any trailing missing-newline note out of the scroll target.
+            highlight.end = run.range.end + delta;
+            let tag = if run.added { added } else { removed };
+            let start = buffer.iter_at_offset(run.range.start + delta);
+            let end = buffer.iter_at_offset(highlight.end);
+            if apply {
+                buffer.apply_tag(tag, &start, &end);
+            } else {
+                buffer.remove_tag(tag, &start, &end);
+            }
+        }
+        highlight
     }
 }
 
@@ -110,6 +174,8 @@ struct ChangeNavigation {
     previous: gtk::Button,
     next: gtk::Button,
     fold: gtk::ToggleButton,
+    wrap: gtk::ToggleButton,
+    viewport: Rc<ChangeViewport>,
     copy_change: gtk::Button,
     copy_all: gtk::Button,
     copy_menu: CopyMenu,
@@ -148,6 +214,18 @@ impl ChangeNavigation {
         header.pack_end(&fold);
         toolbar.add_top_bar(&header);
 
+        let wrap = crate::immediate_button::toggle();
+        wrap.set_label("Wrap long lines");
+        wrap.set_valign(gtk::Align::Start);
+        wrap.set_margin_end(8);
+        wrap.set_tooltip_text(Some(
+            "Wrap long lines (Alt+W). Copies keep the original line breaks.",
+        ));
+        wrap.update_property(&[
+            gtk::accessible::Property::Label("Wrap long lines"),
+            gtk::accessible::Property::KeyShortcuts("Alt+W"),
+        ]);
+
         let copy_change = crate::immediate_button::with_label("Copy change");
         copy_change.set_sensitive(false);
         copy_change.set_tooltip_text(Some(
@@ -173,6 +251,7 @@ impl ChangeNavigation {
             let previous = previous.clone();
             let next = next.clone();
             let fold = fold.clone();
+            let wrap = wrap.clone();
             let copy_change = copy_change.clone();
             let copy_all = copy_all.clone();
             move |_, key, _, state| {
@@ -185,6 +264,7 @@ impl ChangeNavigation {
                     Key::f | Key::F if mods == ModifierType::ALT_MASK && fold.is_visible() => {
                         fold.upcast_ref()
                     }
+                    Key::w | Key::W if mods == ModifierType::ALT_MASK => wrap.upcast_ref(),
                     Key::c | Key::C if mods == ModifierType::ALT_MASK => &copy_change,
                     Key::a | Key::A if mods == ModifierType::ALT_MASK => &copy_all,
                     _ => return false.into(),
@@ -203,6 +283,8 @@ impl ChangeNavigation {
             previous,
             next,
             fold,
+            wrap,
+            viewport: Rc::default(),
             copy_change,
             copy_all,
             copy_menu,
@@ -214,7 +296,7 @@ impl ChangeNavigation {
         &self,
         output: &gtk::TextView,
         changes: Changes,
-        folded: Option<(FoldedContext, Changes)>,
+        folded: Option<FoldedContext>,
         notice: String,
         copies: Option<EditCopies>,
     ) {
@@ -257,18 +339,18 @@ impl ChangeNavigation {
         title.connect_title_notify(update_count.clone());
         // Defer importing a second, potentially large report into GTK
         // until the user first switches views. Reuse the buffer thereafter.
-        let pending_fold = Cell::new(None);
-        let mut selections = SelectionMap::default();
-        let folded = folded.map(|(context, index)| {
-            selections = context.selections;
-            let page = gtk::TextBuffer::new(Some(&buffer.tag_table()));
-            pending_fold.set(Some((page.clone(), context.text)));
-            (page, index)
-        });
-        self.fold.set_visible(folded.is_some());
+        let fold_buffer = folded
+            .as_ref()
+            .map(|_| gtk::TextBuffer::new(Some(&buffer.tag_table())));
+        self.fold.set_visible(fold_buffer.is_some());
+        let (selections, pending_fold) = folded
+            .map(|context| (context.selections, Some(context.text)))
+            .unwrap_or_default();
         let pages = Rc::new(ComparisonPages {
-            full: (buffer, changes),
-            folded,
+            full: buffer,
+            changes,
+            folded: fold_buffer.clone(),
+            selections,
             folding: Cell::new(false),
         });
         // F3 and folding can both arrive before the next scroll tick.
@@ -280,8 +362,8 @@ impl ChangeNavigation {
                 if !button.is_sensitive() || !button.is_mapped() {
                     return;
                 }
-                let (buffer, changes) = pages.visible();
-                let range = changes.excerpt(current.get() as usize);
+                let buffer = &pages.full;
+                let range = pages.changes.excerpt(current.get() as usize);
                 let text = buffer.text(
                     &buffer.iter_at_offset(range.start),
                     &buffer.iter_at_offset(range.end),
@@ -291,39 +373,28 @@ impl ChangeNavigation {
             }
         });
         self.copy_change.set_sensitive(true);
-        let pending = Rc::new(Cell::new(None));
+        let viewport = self.viewport.clone();
         let feedback = self.feedback.clone();
         let active = current.clone();
         let reveal = Rc::new(move |index: i32, fold: Option<bool>| {
-            let (buffer, changes) = pages.visible();
             let old = active.replace(index);
             set_copy_index(index as usize);
             if old != index || fold.is_some() {
                 feedback.clear();
             }
-            for run in changes.highlights(old as usize) {
-                buffer.remove_tag(
-                    if run.added { &added } else { &removed },
-                    &buffer.iter_at_offset(run.range.start),
-                    &buffer.iter_at_offset(run.range.end),
-                );
-            }
+            pages.highlight(old as usize, &removed, &added, false);
             if let Some(fold) = fold {
                 pages.folding.set(fold);
-                selections.switch(&output, &pages.visible().0, fold);
+                pages.selections.switch(&output, pages.visible(), fold);
             }
-            let (buffer, changes) = pages.visible();
-            for run in changes.highlights(index as usize) {
-                buffer.apply_tag(
-                    if run.added { &added } else { &removed },
-                    &buffer.iter_at_offset(run.range.start),
-                    &buffer.iter_at_offset(run.range.end),
-                );
-            }
-            scroll_to_change(&output, &pending, changes.excerpt(index as usize).start);
+            let highlight = pages.highlight(index as usize, &removed, &added, true);
+            viewport
+                .active
+                .set(Some((highlight.start, highlight.end - 1)));
+            viewport.scroll(&output);
             update_count(&title);
             output.announce(
-                &format!("Change {} of {}", index + 1, changes.len()),
+                &format!("Change {} of {total}", index + 1),
                 gtk::AccessibleAnnouncementPriority::Medium,
             );
         });
@@ -349,12 +420,15 @@ impl ChangeNavigation {
                 true.into()
             }
         });
-        self.fold.connect_toggled(move |button| {
-            if let Some((page, text)) = pending_fold.take() {
-                page.set_text(&text);
-            }
-            reveal(current.get(), Some(button.is_active()));
-        });
+        if let Some(page) = fold_buffer {
+            let pending_fold = Cell::new(pending_fold);
+            self.fold.connect_toggled(move |button| {
+                if let Some(text) = pending_fold.take() {
+                    page.set_text(&text);
+                }
+                reveal(current.get(), Some(button.is_active()));
+            });
+        }
     }
 }
 
@@ -669,9 +743,15 @@ pub(super) fn show_records(
     // Put limit notices first. On short sheets a wrapping summary must
     // scroll with the metadata before it can push the actions out of view.
     let details = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    details.append(&status);
+    let summary = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    status.set_hexpand(true);
+    summary.append(&status);
+    summary.append(&navigation.wrap);
+    details.append(&summary);
     details.append(&context);
     let context_scroll = gtk::ScrolledWindow::builder()
+        // An overlay scrollbar can otherwise intercept clicks on Wrap.
+        .overlay_scrolling(false)
         .hscrollbar_policy(gtk::PolicyType::Never)
         .max_content_height(190)
         .propagate_natural_height(true)
@@ -682,7 +762,11 @@ pub(super) fn show_records(
     output.set_editable(false);
     output.set_cursor_visible(false);
     output.set_monospace(true);
-    output.set_wrap_mode(gtk::WrapMode::None);
+    navigation.wrap.connect_toggled({
+        let viewport = navigation.viewport.clone();
+        let output = output.clone();
+        move |button| viewport.wrap(&output, button.is_active())
+    });
     output.set_left_margin(8);
     output.set_right_margin(8);
     body.append(
@@ -721,6 +805,7 @@ pub(super) fn show_records(
         ));
         compact.add_setter(&navigation.title, "title", Some(&title.to_value()));
         compact.add_setter(&copy, "label", Some(&"Copy report".to_value()));
+        compact.add_setter(&navigation.wrap, "label", Some(&"Wrap".to_value()));
         compact.add_setter(
             &navigation.copy_change,
             "label",
@@ -752,6 +837,7 @@ pub(super) fn show_records(
         let all = navigation.copy_all.clone();
         let menu = navigation.copy_menu.button.clone();
         let fold = navigation.fold.clone();
+        let wrap = navigation.wrap.clone();
         let feedback = navigation.feedback.clone();
         move |_| {
             closed.store(true, std::sync::atomic::Ordering::Release);
@@ -761,6 +847,7 @@ pub(super) fn show_records(
             all.set_sensitive(false);
             menu.set_sensitive(false);
             fold.set_sensitive(false);
+            wrap.set_sensitive(false);
         }
     });
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -797,10 +884,7 @@ pub(super) fn show_records(
                 let folded = if changes.is_empty() {
                     None
                 } else {
-                    folding::fold_context(&result.text).map(|context| {
-                        let index = displayed_changes(&context.text);
-                        (context, index)
-                    })
+                    folding::fold_context(&result.text)
                 };
                 let _ = tx.send((result, changes, folded, edits));
             }
@@ -1242,7 +1326,11 @@ mod tests {
             .build();
         window.present();
         wait_for("mapped owner", || owner.is_mapped());
-        let context = "不变的输出 🦀\n".repeat(80);
+        let context = format!(
+            "{}{}\n不变的输出 🦀\n",
+            "不变的输出 🦀\n".repeat(78),
+            "x".repeat(240)
+        );
         let before = format!("{context}old\n{context}gone");
         let after = format!("{context}new\n{context}added");
         let records = std::cell::RefCell::new(std::collections::VecDeque::from([
@@ -1351,6 +1439,28 @@ mod tests {
         };
         let jump =
             |key: Key, mods: Mods| keys.emit_by_name::<bool>("key-pressed", &[&key, &0u32, &mods]);
+        let wrap = descendants::<gtk::ToggleButton>(dialog.upcast_ref())
+            .into_iter()
+            .find(|button| matches!(button.label().as_deref(), Some("Wrap" | "Wrap long lines")))
+            .unwrap();
+        assert!(wrap.is_mapped() && !wrap.is_active());
+        assert_eq!(view.wrap_mode(), gtk::WrapMode::None);
+        assert!(!jump(Key::w, Mods::CONTROL_MASK));
+        assert!(!jump(Key::w, Mods::ALT_MASK | Mods::SHIFT_MASK));
+        visible(1, "-old");
+        let long = buffer
+            .start_iter()
+            .forward_search("xxxx", gtk::TextSearchFlags::empty(), None)
+            .unwrap()
+            .0;
+        let height = view.line_yrange(&long).1;
+        assert!(jump(Key::w, Mods::ALT_MASK));
+        wait_for("long context reflows", || {
+            view.line_yrange(&long).1 > height
+        });
+        assert!(wrap.is_active());
+        assert_eq!(view.wrap_mode(), gtk::WrapMode::WordChar);
+        assert_eq!(view.buffer(), buffer);
         let tagged = |needle: &str, name: &str| {
             let buffer = view.buffer();
             let (iter, _) = buffer
@@ -1387,7 +1497,7 @@ mod tests {
         assert!(change.is_sensitive() && all.is_sensitive() && menu.is_sensitive());
         let bounds = menu.compute_bounds(&window).unwrap();
         assert!(bounds.width() > 0.0 && bounds.x() + bounds.width() <= window.width() as f32 + 0.5);
-        for button in [previous, next, copy, &change, &all] {
+        for button in [previous, next, copy, &change, &all, wrap.upcast_ref()] {
             let bounds = button.compute_bounds(&window).unwrap();
             assert!(
                 bounds.width() > 0.0
@@ -1508,6 +1618,10 @@ mod tests {
         assert!(press(Mods::empty()));
         assert!(fold_key(Mods::ALT_MASK));
         assert!(fold.is_active());
+        assert_eq!(view.wrap_mode(), gtk::WrapMode::WordChar);
+        assert!(gtk::prelude::WidgetExt::activate(&wrap));
+        assert_eq!(view.wrap_mode(), gtk::WrapMode::None);
+        assert!(fold.is_active());
         assert!(jump(Key::KP_Home, Mods::ALT_MASK));
         assert!(tagged("-old", "removed") && tagged("+new", "added"));
         assert!(jump(Key::KP_End, Mods::ALT_MASK));
@@ -1592,7 +1706,7 @@ mod tests {
         }
         dialog.force_close();
         wait_for("comparison closed", || dialog.parent().is_none());
-        assert!(!fold.is_sensitive());
+        assert!(!fold.is_sensitive() && !wrap.is_sensitive());
         owner.clipboard().set_text("keep");
         assert!(!menu.is_sensitive());
         let _ = menu.activate_action("edits.added", None);

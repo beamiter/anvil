@@ -30,8 +30,9 @@ for i, (folder, value, prefix) in enumerate((
     cmd = input()
     print(f'\x1b]133;C;id=run-{i};cmdline_url={cmd};cwd_url=%2Fwork%2F{folder}%20Project\x07context')
     print('result-' + value)
-    for n in range(1, 10):
+    for n in range(1, 9):
         print(f'检查 {n} · 成功 🦀')
+    print('检查 9 · 成功 🦀 ' + '0123456789abcdef' * 16)
     print(prefix + r' extra\path-' + value)
     print('separator')
     print('tail-' + value)
@@ -194,7 +195,7 @@ input()
             # GTK 4.14 lacks AT-SPI selection setters for GtkTextView.
             # Enable caret navigation and select the last shared line
             # from just after its one-character diff prefix.
-            sample = '检查 9 · 成功 🦀'
+            sample = '检查 9 · 成功 🦀 ' + '0123456789abcdef' * 16
             original = accessible_text(report)
             start = original.index(sample)
             down = ['Down'] * original.count('\n', 0, start)
@@ -220,8 +221,16 @@ input()
                     wait_for(f'removed line {before!r}', lambda: clipboard() == (before + '\n').encode())
                 key('alt+Home')
 
+            def toggle_wrap():
+                # Keep the second change active even when reflow moves it.
+                key('F3', 'alt+w', 'alt+c')
+                expected = f'-{old[1]}\n+{new[1]}\n'.encode()
+                wait_for('current change after toggling wrap', lambda: clipboard() == expected)
+                check_range(start)
+
             check_range(start)
             check_change_sides()
+            toggle_wrap()
             key('alt+f')
             wait_for('folded context', lambda: 'unchanged lines folded' in accessible_text(report))
             folded_start = accessible_text(report).index(sample)
@@ -231,6 +240,14 @@ input()
             key('alt+f')
             wait_for('expanded context', lambda: accessible_text(report) == original)
             check_range(start)
+            # Home moves by display line. With wrapping enabled the last
+            # display line starts inside the selected unbroken string.
+            key('shift+Home')
+            wait_for('wrapped line start', lambda: start < text_cursor(report)[0] < start + len(sample))
+            key('shift+End')
+            toggle_wrap()
+            key('End', 'Home', 'alt+Home')
+            wait_for('unwrapped line start', lambda: text_cursor(report) == (start - 1, []))
 
         def compare(previous, current, resize_primary=None, check_fold=False):
             nonlocal entry

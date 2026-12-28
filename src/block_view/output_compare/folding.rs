@@ -37,6 +37,15 @@ impl SelectionMap {
         Some((caret + delta, anchor + delta))
     }
 
+    // An entire edit, including missing-newline notices, is always in
+    // one shared span. All its highlight runs have the same displacement.
+    pub fn edit_shift(&self, range: &std::ops::Range<i32>) -> i32 {
+        let (start, _) = self
+            .translate(range.start, range.end, true)
+            .expect("only unchanged lines can be folded");
+        start - range.start
+    }
+
     pub fn switch(&self, view: &gtk::TextView, target: &gtk::TextBuffer, folding: bool) {
         let buffer = view.buffer();
         let selected = buffer.selection_bounds().and_then(|(start, end)| {
@@ -148,6 +157,37 @@ pub(super) fn fold_context(report: &str) -> Option<FoldedContext> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shifting_edits_matches_reindexing_the_folded_report() {
+        use super::super::displayed_changes;
+
+        // Exercise shifts in both directions, adjacent runs, multi-byte
+        // text and an unterminated last line.
+        let short = " \n".repeat(8);
+        let long = " 共同の行 🦀\n".repeat(80);
+        let text = format!("@@ -1 +1 @@\n-old\n+新\n{short}+more\n{long}-end\n\\ No newline\n+末");
+        let folded = fold_context(&text).unwrap();
+        let full = displayed_changes(&text);
+        let reference = displayed_changes(&folded.text);
+        assert_eq!(full.len(), 3);
+        assert_eq!(full.len(), reference.len());
+        for index in 0..full.len() {
+            let group = full.excerpt(index);
+            let shift = folded.selections.edit_shift(&group);
+            assert_eq!(
+                group.start + shift..group.end + shift,
+                reference.excerpt(index)
+            );
+            let runs = full.highlights(index);
+            let expected = reference.highlights(index);
+            assert_eq!(runs.len(), expected.len());
+            for (run, other) in runs.iter().zip(expected) {
+                assert_eq!(run.range.start + shift..run.range.end + shift, other.range);
+                assert_eq!(run.added, other.added);
+            }
+        }
+    }
 
     #[test]
     fn marker_width_and_final_unterminated_line_fit_the_exact_budget() {

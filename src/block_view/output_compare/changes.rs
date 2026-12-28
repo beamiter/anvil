@@ -9,7 +9,8 @@ use std::ops::Range;
 struct Change {
     chars: Range<i32>,
     bytes: Range<usize>,
-    runs: Range<usize>,
+    // The next group (or the end of the flat array) gives the upper bound.
+    first_run: usize,
 }
 
 pub(super) struct Run {
@@ -42,57 +43,73 @@ impl Changes {
     }
 
     pub fn highlights(&self, index: usize) -> &[Run] {
-        &self.runs[self.groups[index].runs.clone()]
+        let start = self.groups[index].first_run;
+        let end = self
+            .groups
+            .get(index + 1)
+            .map_or(self.runs.len(), |g| g.first_run);
+        &self.runs[start..end]
     }
 }
 
 pub(super) fn displayed_changes(report: &str) -> Changes {
     let mut changes = Changes::default();
-    let (mut chars, mut bytes) = (0, 0);
-    let mut body = false;
-    for line in report.split_inclusive('\n') {
-        let (start, byte_start) = (chars, bytes);
-        chars += line.chars().count() as i32;
-        bytes += line.len();
-        if !body {
-            // Skip the ---/+++ file labels and any capture/alignment notices.
-            body = line.starts_with("@@ -");
-            continue;
-        }
-        // Ignore context before consulting the previous change. Most
-        // lines in a long comparison can be unchanged.
-        let edit = match line.as_bytes() {
-            [b'+', ..] => Some(true),
-            [b'-', ..] => Some(false),
-            [b'\\', b' ', ..] => None,
+    let bytes = report.as_bytes();
+    let mut starts = memchr::memchr_iter(b'\n', bytes).map(|i| i + 1);
+    // Skip the ---/+++ file labels and any capture/alignment notices.
+    if !bytes.starts_with(b"@@ -") && !starts.any(|i| bytes[i..].starts_with(b"@@ -")) {
+        return changes;
+    }
+    let (mut chars, mut counted) = (0, 0);
+    let mut next_start = || starts.next().unwrap_or(bytes.len());
+    let mut end = next_start();
+    while let Some(&prefix) = bytes.get(end) {
+        let start = end;
+        end = next_start();
+        let edit = match prefix {
+            b'+' => Some(true),
+            b'-' => Some(false),
+            b'\\' if bytes.get(start + 1) == Some(&b' ') => None,
             _ => continue,
         };
-        if let Some(added) = edit {
-            if added {
-                changes.added_bytes += line.len() - 1;
-            } else {
-                changes.removed_bytes += line.len() - 1;
-            }
-            match changes.runs.last_mut() {
-                Some(run) if run.added == added && run.range.end == start => run.range.end = chars,
-                _ => changes.runs.push(Run {
-                    range: start..chars,
-                    added,
-                }),
+        // One highlight per consecutive run of the same marker. Each
+        // line contributes one prefix byte to skip in the side copies.
+        let mut lines = 1;
+        if edit.is_some() {
+            while bytes.get(end) == Some(&prefix) {
+                lines += 1;
+                end = next_start();
             }
         }
-        // A missing-newline annotation belongs in the excerpt but
-        // receives no color and doesn't split a replacement in two.
-        let end = changes.runs.len();
-        if let Some(group) = changes.groups.last_mut().filter(|g| g.chars.end == start) {
-            group.runs.end = end;
+        // GTK counts characters. Scan intervening context as a single
+        // slice, and never count a trailing stretch with no more edits.
+        if counted < start {
+            chars += report[counted..start].chars().count() as i32;
+        }
+        let char_start = chars;
+        chars += report[start..end].chars().count() as i32;
+        counted = end;
+        if let Some(added) = edit {
+            if added {
+                changes.added_bytes += end - start - lines;
+            } else {
+                changes.removed_bytes += end - start - lines;
+            }
+            changes.runs.push(Run {
+                range: char_start..chars,
+                added,
+            });
+        }
+        // A missing-newline annotation extends an adjacent excerpt
+        // without adding a highlight or creating a new F3 stop.
+        if let Some(group) = changes.groups.last_mut().filter(|g| g.bytes.end == start) {
             group.chars.end = chars;
-            group.bytes.end = bytes;
+            group.bytes.end = end;
         } else if edit.is_some() {
             changes.groups.push(Change {
-                chars: start..chars,
-                bytes: byte_start..bytes,
-                runs: end - 1..end,
+                chars: char_start..chars,
+                bytes: start..end,
+                first_run: changes.runs.len() - 1,
             });
         }
     }
@@ -234,6 +251,43 @@ mod tests {
 
     fn side_changes(report: &OutputComparison, changes: &Changes) -> [Option<String>; 2] {
         side_copies(report, changes).map(|side| side.map(|copy| copy.all))
+    }
+
+    #[test]
+    fn indexed_runs_preserve_annotations_and_unicode_boundaries() {
+        let prefix = "--- 旧\n+++ 新\n@@ -1 +1 @@\n 共通🦀\n";
+        let removed = "-old\n-界\n";
+        let added = "+new\n+🦀\n";
+        let annotation = "\\ No newline at end of compared text\n";
+        let group = format!("{removed}{annotation}{added}{annotation}");
+        let context = " unchanged\n".repeat(256);
+        let tail = "+末";
+        let report = format!("{prefix}{group}{context}{tail}");
+        let changes = displayed_changes(&report);
+        assert_eq!(changes.len(), 2);
+        let excerpt = |range: Range<i32>| {
+            report
+                .chars()
+                .skip(range.start as usize)
+                .take(range.len())
+                .collect::<String>()
+        };
+        assert_eq!(excerpt(changes.excerpt(0)), group);
+        assert_eq!(excerpt(changes.excerpt(1)), tail);
+        let highlights = |index| {
+            changes
+                .highlights(index)
+                .iter()
+                .map(|run| (run.added, excerpt(run.range.clone())))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            highlights(0),
+            [(false, removed.to_owned()), (true, added.to_owned())]
+        );
+        assert_eq!(highlights(1), [(true, tail.to_owned())]);
+        assert_eq!(changes.added_bytes, "new\n🦀\n末".len());
+        assert_eq!(changes.removed_bytes, "old\n界\n".len());
     }
 
     #[test]

@@ -101,6 +101,8 @@ one block or a background record cannot form a pair.
 The comparison uses retained text and shows any truncation warnings.
 Press `F3` or `Shift+F3` to step through changes. Use `Alt+Home` and
 `Alt+End` to jump to the first and last displayed changes.
+Press `Alt+W` to toggle line wrapping. Wide output wraps to fit the
+window without adding line breaks to copied text.
 Press `Alt+F` to fold or expand long runs of unchanged output. Selected
 text stays selected if it appears in full in both views. A selection
 that includes hidden lines or a fold marker clears when you switch.

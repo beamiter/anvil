@@ -149,6 +149,10 @@ and displayed escapes are preserved. A missing final newline stays missing,
 and its annotation is omitted. A limit notice precedes partial content.
 An unavailable option leaves the clipboard intact.
 
+Use **Wrap long lines** or `Alt+W` to fit wide lines to the comparison window.
+This works in both the full and folded views. Your selection stays in place,
+and copying uses the original line breaks. Press `Alt+W` again to turn wrapping off.
+
 For long output, use **Fold unchanged lines** or `Alt+F` to keep the first
 and last three lines of each long unchanged section. A marker shows the
 number of lines hidden. The full view is the default. Press `Alt+F` again

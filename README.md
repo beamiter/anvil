@@ -155,7 +155,7 @@ jwm-remote terminal serve --apps anvil --allow-lan
 
 用 `has:space` 或 `有：空格` 找出含空格的路径，用 `has:absolute` 或 `有：绝对路径` 匹配以 `/` 开头的路径、带根目录的 Windows 盘符路径和 UNC 路径。它们只检查提取到的拼写，不展开 `~`，也不访问文件。条件可组合或用减号排除。例如 `has:absolute has:space ext:rs` 只看绝对路径中带空格的 Rust 文件。
 
-按 `Alt+A` 或选择 **Copy shell arguments**（紧凑布局为 **Args**），将路径复制成 POSIX Shell 参数。复制当前筛选中的本地路径。`Ctrl+Alt+Enter` 仍用于复制主机名。
+按 `Alt+A` 或选择 **Copy shell arguments**（紧凑布局中为终端图标），将路径复制成 POSIX Shell 参数。复制当前筛选中的本地路径。`Ctrl+Alt+Enter` 仍用于复制主机名。
 有效行列号会被去掉，路径按原始拼写和结果顺序去重，每个参数单独引用，空格、单引号、美元符号和通配符都保留为字面内容。
 例如 `"src/My File.rs:7" src/lib.rs:4` 会得到 `'src/My File.rs' 'src/lib.rs'`。操作只复制，不会回填或执行命令。
 如果路径以 `-` 开头且目标命令支持，请在参数前自行添加 `--`。已有 `Alt+A` 绑定时仍可使用按钮。
@@ -262,6 +262,8 @@ JSON，也可选择 Markdown 或 **Command summary only**。检查预览后再�
 当前改动段里，红底 `-` 行是删除的内容，绿底 `+` 行是新增的内容。
 用 `F3` 或 `Shift+F3` 在改动段之间循环跳转。
 按 `Alt+Home` 跳到第一段，按 `Alt+End` 跳到最后一段。
+按 `Alt+W` 或点 **Wrap long lines** 可让长行随窗口宽度换行。再按一次恢复横向滚动。
+换行只影响显示，选区和复制内容中的原始换行符都会保留。
 输出很长时，按 `Alt+F` 或点 **Fold unchanged lines** 可折叠连续未变行，
 保留每段首尾各三行并标出隐藏行数。再按一次展开。切换时保留当前改动。
 手动选中的文字如果仍完整可见，选区和选择方向也会保留。
@@ -1030,6 +1032,10 @@ Partial comparisons include a limit notice.
 The output can still contain sensitive text. Choose **Copy displayed
 comparison** (**Copy report** in a narrow window) for the full displayed
 report and its context.
+
+Press `Alt+W` or choose **Wrap long lines** to fit wide output to the window.
+Press it again to scroll horizontally. Wrapping preserves your selection and
+keeps the original line breaks in copied text.
 
 For long comparisons, press `Alt+F` or choose **Fold unchanged lines**.
 Each folded section shows the first and last three unchanged lines and a
