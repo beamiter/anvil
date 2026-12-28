@@ -2655,17 +2655,26 @@ fn sync_finished_block_selection(
         });
     let hint = finished_selection_hint(selected.len(), can_recall, active_command_is_rerunnable);
     for block in finished {
+        let widget = block.widget();
+        let is_selected = selected.contains(&block.id);
+        if widget.has_css_class("block-selected") != is_selected {
+            if is_selected {
+                widget.add_css_class("block-selected");
+            } else {
+                widget.remove_css_class("block-selected");
+            }
+        }
+
+        // Only the old and new active edges own a hint, a review button
+        // and persistent actions. Do not disturb focus or send accessibility
+        // updates to every other retained card on each arrow-key repeat.
+        let is_active = active == Some(block.id);
+        if !is_active && !widget.has_css_class("block-selection-active") {
+            continue;
+        }
         block
             .selection_feedback_generation
             .set(block.selection_feedback_generation.get().wrapping_add(1));
-        let is_selected = selected.contains(&block.id);
-        if is_selected {
-            block.widget().add_css_class("block-selected");
-        } else {
-            block.widget().remove_css_class("block-selected");
-        }
-
-        let is_active = active == Some(block.id);
         if is_active {
             *block.selection_hint_steady.borrow_mut() = hint.clone();
             block.selection_hint.set_text(&hint);
@@ -2688,11 +2697,11 @@ fn sync_finished_block_selection(
             }
         }
         if is_active {
-            block.widget().add_css_class("block-selection-active");
+            widget.add_css_class("block-selection-active");
             blocks::reveal_block_actions(&block.action_box, true);
         } else {
-            block.widget().remove_css_class("block-selection-active");
-            blocks::sync_block_actions(block.widget(), &block.action_box);
+            widget.remove_css_class("block-selection-active");
+            blocks::sync_block_actions(widget, &block.action_box);
         }
     }
 }
@@ -31283,7 +31292,17 @@ started_at_ms=1700000000000;cmdline_url=echo%20stamped\x07",
             },
             &cards.borrow()[1],
         );
-        super::sync_finished_block_selection(&cards.borrow(), &selected, &active_id);
+        {
+            let cards = cards.borrow();
+            let inactive = &cards[0];
+            let generation = inactive.selection_feedback_generation.get();
+            let hidden_title = inactive.review_btn.label();
+            super::sync_finished_block_selection(&cards, &selected, &active_id);
+            assert!(inactive.widget().has_css_class("block-selected"));
+            assert!(!inactive.widget().has_css_class("block-selection-active"));
+            assert_eq!(inactive.review_btn.label(), hidden_title);
+            assert_eq!(inactive.selection_feedback_generation.get(), generation);
+        }
         fn pump() {
             let context = gtk::glib::MainContext::default();
             let until = Instant::now() + Duration::from_millis(150);
