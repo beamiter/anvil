@@ -159,7 +159,7 @@ impl Fixture {
         gtk::init().expect("GTK display");
         let mut config = Config::safe_defaults();
         config.terminal_mode = mode;
-        let view = TermView::new_with_spawner(
+        let mut view = TermView::new_with_spawner(
             &config,
             &mode,
             &["sh".into()],
@@ -173,6 +173,10 @@ impl Fixture {
             |_, _, _, _| crate::pty::OwnedPty::from_live_openpty(Some(true)),
         )
         .expect("nonexecuting find PTY");
+        // Navigation and replay need the complete fixture, even when GTK
+        // is descheduled mid-scan. The deadline tests below explicitly
+        // select the boundary or opt back into the real clock.
+        view.test_completed_find_elapsed = Some(Duration::ZERO);
         for id in 1..=CARD_COUNT {
             let (command, output) = match id {
                 1 => ("printf needle-A", "unrelated command output\r\n"),
