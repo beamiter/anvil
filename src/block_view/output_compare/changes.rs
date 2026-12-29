@@ -82,6 +82,35 @@ fn char_len(text: &str) -> i32 {
     (prefix + text[prefix..].chars().count()) as i32
 }
 
+// Keep the multi-line scan out of the single-edit and context path.
+// Return the number of unconsumed bytes and the count of extra markers.
+#[inline(never)]
+fn rest_of_run(prefix: u8, mut tail: &[u8]) -> (usize, usize) {
+    let mut lines = 0;
+    while let Some(body) = tail.strip_prefix(&[prefix]) {
+        lines += 1;
+        // Consume pairs of blank or single-byte lines together. For the
+        // latter, both bodies must be non-LF so no marker gets swallowed.
+        tail = match body {
+            [b'\n', p, b'\n', rest @ ..] if *p == prefix => {
+                lines += 1;
+                rest
+            }
+            [b'\n', rest @ ..] => rest,
+            [_, b'\n', p, b, b'\n', rest @ ..] if *p == prefix && *b != b'\n' => {
+                lines += 1;
+                rest
+            }
+            [_, b'\n', rest @ ..]
+            | [_, _, b'\n', rest @ ..]
+            | [_, _, _, b'\n', rest @ ..]
+            | [_, _, _, _, b'\n', rest @ ..] => rest,
+            _ => memchr::memchr(b'\n', body).map_or(&[][..], |i| &body[i + 1..]),
+        };
+    }
+    (tail.len(), lines)
+}
+
 pub(super) fn displayed_changes(report: &str) -> Changes {
     debug_assert!(i32::try_from(report.len()).is_ok());
     let mut changes = Changes::default();
@@ -132,11 +161,10 @@ pub(super) fn displayed_changes(report: &str) -> Changes {
         // One highlight per consecutive run of the same marker. Each
         // line contributes one prefix byte to skip in the side copies.
         let mut lines = 1;
-        if edit.is_some() {
-            while bytes.get(end) == Some(&prefix) {
-                lines += 1;
-                end = next_start(end);
-            }
+        if edit.is_some() && bytes.get(end) == Some(&prefix) {
+            let (remaining, more) = rest_of_run(prefix, &bytes[end..]);
+            end = bytes.len() - remaining;
+            lines += more;
         }
         // GTK counts characters. Scan intervening context as a single
         // slice, and never count a trailing stretch with no more edits.
@@ -608,5 +636,33 @@ mod tests {
         let [added, removed] = side_changes(&report, &changes);
         assert!(added.unwrap().ends_with(&escaped));
         assert!(removed.unwrap().ends_with(&before));
+    }
+
+    #[test]
+    fn dense_short_rows_preserve_blank_lines_markers_and_partial_tails() {
+        let mut report = compare(snapshot("old\n"), snapshot("new\n"));
+        let rows = ["", "-", "+", "--", "π", "界", "🦀", "short", "longer text"];
+        for left in rows {
+            for right in rows {
+                let head = "@@ -1,3 +1,3 @@\n";
+                let removed = format!("-old\n-{left}\n-{right}\n");
+                let added = format!("+new\n+{right}\n+{left}");
+                report.text = format!("{head}{removed}{added}");
+                let changes = displayed_changes(&report.text);
+                let start = head.len() as i32;
+                let split = start + removed.chars().count() as i32;
+                let end = split + added.chars().count() as i32;
+                assert_eq!(changes.len(), 1);
+                let runs = changes.highlights(0);
+                assert_eq!(runs.len(), 2);
+                assert_eq!(runs[0].range, start..split);
+                assert_eq!(runs[1].range, split..end);
+                let before = format!("old\n{left}\n{right}\n");
+                let after = format!("new\n{right}\n{left}");
+                assert_eq!(changes.removed_bytes, before.len());
+                assert_eq!(changes.added_bytes, after.len());
+                assert_eq!(side_changes(&report, &changes), [Some(after), Some(before)]);
+            }
+        }
     }
 }
