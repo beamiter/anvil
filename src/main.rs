@@ -90,6 +90,7 @@ mod eva_companion_clip;
 mod eva_companion_paint;
 mod eva_task_attention;
 mod jsh_ops;
+mod jvide_tab;
 mod jvide_title;
 #[path = "../vendor/jwm-remote/gtk.rs"]
 mod jwm_remote_gtk;

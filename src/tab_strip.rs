@@ -121,6 +121,7 @@ pub(crate) struct TabRowInit {
     pub(crate) target_index: usize,
     pub(crate) title: String,
     pub(crate) real_title: String,
+    pub(crate) custom_title: bool,
     pub(crate) active: bool,
     pub(crate) bell: bool,
     pub(crate) activity: bool,
@@ -186,6 +187,7 @@ pub(crate) struct TabRow {
     pub(crate) id: u64,
     target_index: usize,
     title: String,
+    custom_title: bool,
     active: bool,
     bell: bool,
     activity: bool,
@@ -266,6 +268,8 @@ impl FactoryComponent for TabRow {
                 set_css_classes: &self.button_classes(),
                 #[watch]
                 set_tooltip_text: Some(&self.title),
+                #[watch]
+                update_property: &[gtk::accessible::Property::Label(&self.title)],
                 connect_clicked[sender, id = self.id] => move |_| {
                     let _ = sender.output(TabRowOutput::Select(id));
                 },
@@ -282,14 +286,19 @@ impl FactoryComponent for TabRow {
                         set_css_classes: &self.connection_classes(),
                     },
 
-                    gtk::Label {
+                    crate::jvide_tab::TabTitle::new() {
                         #[watch]
-                        set_label: &self.title,
-                        #[watch]
-                        set_ellipsize: crate::workspace_shell::title_ellipsize(&self.title),
-                        set_single_line_mode: true,
-                        set_xalign: 0.0,
-                        set_hexpand: true,
+                        set_custom_title: self.custom_title,
+
+                        append = &gtk::Label {
+                            #[watch]
+                            set_label: &self.title,
+                            #[watch]
+                            set_ellipsize: crate::workspace_shell::title_ellipsize(&self.title),
+                            set_single_line_mode: true,
+                            set_xalign: 0.0,
+                            set_hexpand: true,
+                        },
                     },
 
                     #[name(close_icon)]
@@ -622,6 +631,7 @@ impl TabRow {
             id: init.id,
             target_index: init.target_index,
             title: init.title,
+            custom_title: init.custom_title,
             active: init.active,
             bell: init.bell,
             activity: init.activity,
@@ -646,6 +656,7 @@ impl TabRow {
         self.id == init.id
             && self.target_index == init.target_index
             && self.title == init.title
+            && self.custom_title == init.custom_title
             && self.action_state.borrow().real_title == init.real_title
             && self.active == init.active
             && self.bell == init.bell
@@ -665,6 +676,7 @@ impl TabRow {
         *self.action_state.borrow_mut() = TabRowActionState::from_init(&init);
         self.target_index = init.target_index;
         self.title = init.title;
+        self.custom_title = init.custom_title;
         self.active = init.active;
         self.bell = init.bell;
         self.activity = init.activity;
@@ -899,6 +911,7 @@ mod tests {
             target_index: 2,
             title: "shell".to_string(),
             real_title: "shell".to_string(),
+            custom_title: false,
             active: false,
             bell: false,
             activity: false,
@@ -918,6 +931,8 @@ mod tests {
         let mut row = TabRow::from_init(init());
         let mut updated = init();
         updated.drag_coordinator = row.drag_coordinator.clone();
+        updated.custom_title = true;
+        assert!(!row.matches_init(&updated));
         updated.target_index = 4;
         updated.title = "remote".to_string();
         updated.real_title = "remote".to_string();

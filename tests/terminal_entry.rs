@@ -8,6 +8,8 @@ mod onboarding;
 #[path = "../vendor/welcome_scene.rs"]
 mod welcome_scene;
 
+#[path = "../src/jvide_tab.rs"]
+mod jvide_tab;
 #[path = "../src/jvide_title.rs"]
 mod jvide_title;
 #[path = "../src/terminal_vim.rs"]

@@ -701,10 +701,9 @@ With a matching [JVide](https://github.com/beamiter/JVide), run
 `jvide --tui src/main.rs:12` in a local interactive shell. The tab, desktop title,
 workspace header and open session menu follow the selected pane's filename and
 unsaved marker `[+]` as you edit. The menu keeps its selection when the name
-changes. Narrow tabs, split headers and menu rows shorten long JVide titles
-in the middle so you can still distinguish filename extensions. Leaving Vim
-restores the shell title. Private tabs keep file details out of the rename
-field as well.
+changes. Split headers and menu rows shorten long filenames in the middle.
+Leaving Vim restores the shell title. Private tabs keep file details out
+of the rename field as well.
 Clearing a custom tab name restores the current file title right away.
 Anvil advertises `JTERM_JVIDE_TUI=title-v1` to local interactive shells only,
 excluding remote launches, scripts and Flatpak host crossings. Set
@@ -721,6 +720,12 @@ unsaved edits in another public local file. If neither marker applies,
 `JVide [RO] · main.rs` means Vim has set `readonly` or `nomodifiable`.
 In `~/.vimrc.before`, use `let g:jvide_terminal_title_readonly = 0` to hide
 `[RO]` or `let g:jvide_terminal_title_others = 0` to hide `[*]`.
+
+When a marked title no longer fits in a top or sidebar tab, Anvil keeps the
+marker and the end of the filename visible where space allows, for example
+`[RO] …main.rs`. Very narrow tabs can show just `+`, `*`, `RO` or `R`.
+Widen the tab to restore the full title. Hover, search and screen readers
+use the complete public title at every width.
 
 Anvil checks automatic JVide titles before displaying them. For a dotfile,
 a credential such as `id_ed25519` or a key such as `client.pem`, the label

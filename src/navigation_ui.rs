@@ -540,6 +540,7 @@ impl AppModel {
                 target_index: index,
                 title: tab.display_title().to_string(),
                 real_title: tab.title.clone(),
+                custom_title: tab.custom_title,
                 active: index == self.active,
                 bell: tab.bell,
                 activity: tab.activity,
