@@ -96,6 +96,9 @@ fn jvide_title_masks_only_the_display_label() {
         ("JVide [+] · 结算.py", "JVide [+] · 结算.py"),
         ("JVide [*] · 预览.py", "JVide [*] · 预览.py"),
         ("JVide [*] · credentials", "JVide"),
+        ("JVide [RO] · 参考.py", "JVide [RO] · 参考.py"),
+        ("JVide [RO] · client.key", "JVide"),
+        ("JVide [RO] · dir/name", "JVide"),
         ("Shell", "Shell"),
     ] {
         let osc = format!("\x1b]2;{raw}\x07");
@@ -118,6 +121,7 @@ fn jvide_title_is_temporary_even_when_pty_reads_split_utf8() {
         ("\x1b]2;JVide · 项目.rs\x07", "JVide · 项目.rs"),
         ("\x1b]2;JVide [+] · 项目.rs\x07", "JVide [+] · 项目.rs"),
         ("\x1b]2;JVide [*] · 预览.rs\x07", "JVide [*] · 预览.rs"),
+        ("\x1b]2;JVide [RO] · 预览.rs\x07", "JVide [RO] · 预览.rs"),
         // :! can set a new title. Rebuild the editor's pair from the outer
         // shell title so neither the next excursion nor exit inherits it.
         ("\x1b[23;2t\x1b[?1049l", "Shell"),

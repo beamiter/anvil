@@ -2,13 +2,15 @@
 //! shared title cleaner strips controls, and never inspect custom tab names.
 //! A matching label does not identify an editor, a session or a local path.
 
-// [+] means the current file changed. [*] is a clean foreground
-// file with edits elsewhere. Both carry only the foreground basename.
+// [+] marks edits here, [*] edits elsewhere and [RO] a read-only file.
+// Each label carries only the foreground basename.
 pub(crate) fn parts(label: &str) -> Option<(&'static str, &str)> {
     if let Some(name) = label.strip_prefix("JVide [+] · ") {
         Some(("[+] ", name))
     } else if let Some(name) = label.strip_prefix("JVide [*] · ") {
         Some(("[*] ", name))
+    } else if let Some(name) = label.strip_prefix("JVide [RO] · ") {
+        Some(("[RO] ", name))
     } else {
         Some(("", label.strip_prefix("JVide · ")?))
     }
@@ -56,8 +58,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_invalid_jvide_filenames_lose_their_name_and_edit_marker() {
-        for prefix in ["JVide · ", "JVide [+] · ", "JVide [*] · "] {
+    fn readonly_marker_requires_the_exact_public_format() {
+        assert_eq!(parts("JVide [RO] · 预览.rs"), Some(("[RO] ", "预览.rs")));
+        for other in ["JVide [ro] · file", "JVide [RO+] · file", "JVide [RO] file"] {
+            assert_eq!(parts(other), None);
+        }
+    }
+
+    #[test]
+    fn only_invalid_jvide_filenames_lose_their_name_and_marker() {
+        for prefix in ["JVide · ", "JVide [+] · ", "JVide [*] · ", "JVide [RO] · "] {
             for name in [
                 "",
                 " ",

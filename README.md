@@ -715,16 +715,18 @@ editor terminal, the new local shell drops inherited markers for the outer PTY.
 JVide can then follow the new window's title and colors. SSH sessions,
 explicit child settings and commands keep their own environment.
 
-With a recent JVide, `[+]` marks edits in the current file. If you switch
-to a clean file, `[*]` means another local file still has unsaved changes.
-The title only names the current file. To hide the second marker, add
-`let g:jvide_terminal_title_others = 0` to `~/.vimrc.before`.
+JVide shows only the current filename and one status marker. `[+]` means
+this file has unsaved edits. When the current file is clean, `[*]` signals
+unsaved edits in another public local file. If neither marker applies,
+`JVide [RO] · main.rs` means Vim has set `readonly` or `nomodifiable`.
+In `~/.vimrc.before`, use `let g:jvide_terminal_title_readonly = 0` to hide
+`[RO]` or `let g:jvide_terminal_title_others = 0` to hide `[*]`.
 
 Anvil checks automatic JVide titles before displaying them. For a dotfile,
 a credential such as `id_ed25519` or a key such as `client.pem`, the label
 shows only `JVide`. A path, hidden formatting character or filename longer
 than 48 Unicode characters in the received title also hides the name and
-edit marker. This filter leaves other programs' titles and manual names alone.
+status marker. This filter leaves other programs' titles and manual names alone.
 
 When a local interactive shell starts, Anvil sets `JTERM_JVIDE_BACKGROUND`
 to `light` or `dark` based on the pane's background color. With the default
