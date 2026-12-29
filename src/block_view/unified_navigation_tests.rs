@@ -187,14 +187,21 @@ fn unified_navigation_preserves_native_ownership_and_follows_live() {
     assert!(bar.copy.is_sensitive());
     assert!(bar.bookmark.is_sensitive());
     assert!(!bar.bookmark.has_css_class("bookmarked"));
+    // Activating Bookmark while keyboard-focused in the navigation bar toggles
+    // the bookmark and cleanly restores keyboard focus to the terminal.
+    assert!(bar.bookmark.grab_focus() && owns_focus(&window, &bar.bookmark));
     bar.bookmark.emit_clicked();
     settle();
     assert!(view.is_record_bookmarked(2));
     assert!(bar.bookmark.has_css_class("bookmarked"));
+    assert!(owns_focus(&window, view.vte()));
+    // Clicking Bookmark while another editor owns focus does not steal focus.
+    assert!(outside.grab_focus() && owns_focus(&window, &outside));
     bar.bookmark.emit_clicked();
     settle();
     assert!(!view.is_record_bookmarked(2));
     assert!(!bar.bookmark.has_css_class("bookmarked"));
+    assert!(owns_focus(&window, &outside));
     assert!(bar.compare.is_sensitive());
     bar.compare.emit_clicked();
     assert!(actions.borrow().contains(&Action::CompareCommandOutput));
@@ -221,6 +228,7 @@ fn unified_navigation_preserves_native_ownership_and_follows_live() {
     adjustment.set_value(bottom - 15.0);
     settle();
     assert!(view.user_scrolled_up.get());
+    assert!(bar.live.has_css_class("reading"));
     assert_eq!(
         view.navigated_record_id.get(),
         None,

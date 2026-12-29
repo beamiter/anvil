@@ -171,6 +171,47 @@ fn toggle_gutter_selection(current: Option<u64>, clicked: u64) -> Option<u64> {
     }
 }
 
+fn format_live_button_caption(has_unread: bool, unread: u32) -> String {
+    if !has_unread || unread == 0 {
+        return "Live".to_string();
+    }
+    if unread > 99 {
+        "Live · +99+".to_string()
+    } else {
+        format!("Live · +{unread}")
+    }
+}
+
+fn format_reading_status_tooltip(rows_above_live: u64, unread: u32) -> String {
+    let rows_word = if rows_above_live == 1 { "row" } else { "rows" };
+    match unread {
+        0 => format!("{rows_above_live} {rows_word} above live input"),
+        1 => format!("{rows_above_live} {rows_word} above live input · 1 new command"),
+        count => format!("{rows_above_live} {rows_word} above live input · {count} new commands"),
+    }
+}
+
+fn is_bare_escape_key(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
+    let significant = state
+        & (gtk::gdk::ModifierType::CONTROL_MASK
+            | gtk::gdk::ModifierType::ALT_MASK
+            | gtk::gdk::ModifierType::SUPER_MASK
+            | gtk::gdk::ModifierType::SHIFT_MASK);
+    key == gtk::gdk::Key::Escape && significant.is_empty()
+}
+
+fn focus_is_inside_bar(bar_row: &gtk::Box) -> bool {
+    let Some(root) = bar_row.root() else {
+        return false;
+    };
+    let Some(window) = root.downcast_ref::<gtk::Window>() else {
+        return false;
+    };
+    gtk::prelude::GtkWindowExt::focus(window).is_some_and(|focus| {
+        focus == *bar_row.upcast_ref::<gtk::Widget>() || focus.is_ancestor(bar_row)
+    })
+}
+
 fn format_selected_command_summary(
     record: &super::CompletedCommandRecord,
     position: usize,
@@ -266,6 +307,7 @@ pub(super) struct NavigationBar {
     bookmark_label: gtk::Label,
     pub(super) compare: gtk::Button,
     pub(super) live: gtk::Button,
+    live_label: gtk::Label,
     text_labels: Vec<gtk::Label>,
     width: Rc<Cell<i32>>,
     split: Rc<Cell<bool>>,
@@ -421,6 +463,10 @@ impl NavigationBar {
             "Return to live input",
             Action::ReturnToLive,
         );
+        let live_label = text_labels
+            .last()
+            .expect("Live button creates a caption label")
+            .clone();
         live.add_css_class("unified-navigation-live");
         let root = gtk::Overlay::new();
         root.set_child(Some(&row));
@@ -460,6 +506,7 @@ impl NavigationBar {
             bookmark_label,
             compare,
             live,
+            live_label,
             text_labels,
             width,
             split: Rc::new(Cell::new(false)),
@@ -552,9 +599,11 @@ impl NavigationBar {
         if reading {
             self.row.add_css_class("reading");
             self.status.add_css_class("reading");
+            self.live.add_css_class("reading");
         } else {
             self.row.remove_css_class("reading");
             self.status.remove_css_class("reading");
+            self.live.remove_css_class("reading");
         }
         if has_unread {
             self.status.add_css_class("has-unread");
@@ -563,14 +612,13 @@ impl NavigationBar {
             self.status.remove_css_class("has-unread");
             self.live.remove_css_class("has-unread");
         }
+        self.live_label
+            .set_text(&format_live_button_caption(has_unread, unread));
         self.status.set_tooltip_text(Some(&position.map_or_else(
             || "Waiting for terminal geometry".to_string(),
             |position| {
                 if position.reading {
-                    format!(
-                        "{} rows above live input · {unread} completed commands while reading",
-                        position.rows_above_live
-                    )
+                    format_reading_status_tooltip(position.rows_above_live, unread)
                 } else {
                     "Following live terminal output".to_string()
                 }
@@ -777,13 +825,15 @@ impl TermView {
                     return;
                 };
                 let moved = last_value.replace(adjustment.value()) != adjustment.value();
-                if moved
-                    && view
+                if moved {
+                    view.set_hovered_record_id(None);
+                    if view
                         .unified_navigation
                         .as_ref()
                         .is_some_and(|bar| bar.programmatic.get() == 0)
-                {
-                    view.set_navigated_record_id(None);
+                    {
+                        view.set_navigated_record_id(None);
+                    }
                 }
                 view.sync_unified_scroll_state();
             });
@@ -808,11 +858,37 @@ impl TermView {
             button.connect_clicked(move |_| dispatch(action));
         }
         let weak = Rc::downgrade(view);
+        let bar_row_for_bookmark = bar.row.clone();
         bar.bookmark.connect_clicked(move |_| {
             if let Some(view) = weak.upgrade() {
+                let restore_terminal = focus_is_inside_bar(&bar_row_for_bookmark);
                 let _ = view.toggle_current_unified_bookmark();
+                if restore_terminal {
+                    view.grab_focus();
+                }
             }
         });
+        // Pressing bare Escape while any NavigationBar control owns keyboard
+        // focus clears the toolbar selection cursor and returns focus to the
+        // terminal surface without touching ordinary terminal Escape handling.
+        {
+            let keys = gtk::EventControllerKey::new();
+            keys.set_propagation_phase(gtk::PropagationPhase::Bubble);
+            let weak = Rc::downgrade(view);
+            keys.connect_key_pressed(move |_, key, _, state| {
+                if !is_bare_escape_key(key, state) {
+                    return gtk::glib::Propagation::Proceed;
+                }
+                if let Some(view) = weak.upgrade() {
+                    view.clear_unified_navigation_cursor();
+                    view.grab_focus();
+                    return gtk::glib::Propagation::Stop;
+                }
+                gtk::glib::Propagation::Proceed
+            });
+            bar.row.add_controller(keys);
+        }
+        let focus_widget = view.active.borrow().focus_widget();
         // Non-intrusive left-rail click-to-select: observes single clicks
         // strictly inside the narrow left gutter (`x < content_x`) without
         // claiming press events, so native drag-selection from column 0,
@@ -870,7 +946,58 @@ impl TermView {
                     }
                 }
             });
-            view.active.borrow().focus_widget().add_controller(gesture);
+            focus_widget.add_controller(gesture);
+        }
+        // Subtle left-rail hover highlight & pointer cue strictly inside the
+        // narrow gutter (`0 <= x < content_x`). Preserves text-beam, hyperlink,
+        // inline-image, and AltScreen cursors by saving/restoring only when
+        // transitioning across the gutter boundary.
+        let saved_gutter_cursor: Rc<RefCell<Option<Option<gtk::gdk::Cursor>>>> =
+            Rc::new(RefCell::new(None));
+        {
+            let motion = gtk::EventControllerMotion::new();
+            motion.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let weak_motion = Rc::downgrade(view);
+            let cursor_for_motion = saved_gutter_cursor.clone();
+            motion.connect_motion(move |controller, x, y| {
+                let Some(view) = weak_motion.upgrade() else {
+                    return;
+                };
+                let Some(widget) = controller.widget() else {
+                    return;
+                };
+                let hovered = (!view.fullscreen.get()
+                    && view.bstate.get() != BlockState::AltScreen
+                    && view.mouse_reporting_mode.get() == super::MouseReporting::OFF)
+                    .then(|| {
+                        view.render_backend
+                            .unified_zone_at_point(&widget, x, y, true)
+                    })
+                    .flatten();
+                view.set_hovered_record_id(hovered);
+                if hovered.is_some() {
+                    let mut saved = cursor_for_motion.borrow_mut();
+                    if saved.is_none() {
+                        *saved = Some(widget.cursor());
+                        widget.set_cursor_from_name(Some("pointer"));
+                    }
+                } else if let Some(previous) = cursor_for_motion.borrow_mut().take() {
+                    widget.set_cursor(previous.as_ref());
+                }
+            });
+            let weak_leave = Rc::downgrade(view);
+            let cursor_for_leave = saved_gutter_cursor.clone();
+            motion.connect_leave(move |controller| {
+                if let Some(view) = weak_leave.upgrade() {
+                    view.set_hovered_record_id(None);
+                }
+                if let (Some(widget), Some(previous)) =
+                    (controller.widget(), cursor_for_leave.borrow_mut().take())
+                {
+                    widget.set_cursor(previous.as_ref());
+                }
+            });
+            focus_widget.add_controller(motion);
         }
         let weak = Rc::downgrade(view);
         view.jump_fab.connect_clicked(move |_| {
@@ -879,8 +1006,16 @@ impl TermView {
             }
         });
         let weak = Rc::downgrade(view);
+        let cursor_for_alt = saved_gutter_cursor;
+        let widget_for_alt = focus_widget.downgrade();
         view.connect_alt_screen_transition(move |_| {
             if let Some(view) = weak.upgrade() {
+                view.set_hovered_record_id(None);
+                if let (Some(widget), Some(previous)) =
+                    (widget_for_alt.upgrade(), cursor_for_alt.borrow_mut().take())
+                {
+                    widget.set_cursor(previous.as_ref());
+                }
                 if let Some(bar) = &view.unified_navigation {
                     bar.request_refresh();
                 }
@@ -933,6 +1068,7 @@ impl TermView {
                 .set_value((adjustment.upper() - adjustment.page_size()).max(adjustment.lower()));
         }
         self.set_navigated_record_id(None);
+        self.set_hovered_record_id(None);
         self.user_scrolled_up.set(false);
         self.unread_count.set(0);
         self.jump_fab.set_visible(false);
@@ -1210,5 +1346,44 @@ mod tests {
         assert_eq!(toggle_gutter_selection(None, 7), Some(7));
         assert_eq!(toggle_gutter_selection(Some(7), 7), None);
         assert_eq!(toggle_gutter_selection(Some(7), 9), Some(9));
+    }
+
+    #[test]
+    fn reading_live_caption_tooltip_and_bare_escape_match_expected_states() {
+        assert_eq!(format_live_button_caption(false, 0), "Live");
+        assert_eq!(format_live_button_caption(false, 5), "Live");
+        assert_eq!(format_live_button_caption(true, 0), "Live");
+        assert_eq!(format_live_button_caption(true, 4), "Live · +4");
+        assert_eq!(format_live_button_caption(true, 120), "Live · +99+");
+
+        assert_eq!(
+            format_reading_status_tooltip(1, 0),
+            "1 row above live input"
+        );
+        assert_eq!(
+            format_reading_status_tooltip(12, 1),
+            "12 rows above live input · 1 new command"
+        );
+        assert_eq!(
+            format_reading_status_tooltip(12, 3),
+            "12 rows above live input · 3 new commands"
+        );
+
+        assert!(is_bare_escape_key(
+            gtk::gdk::Key::Escape,
+            gtk::gdk::ModifierType::empty()
+        ));
+        assert!(is_bare_escape_key(
+            gtk::gdk::Key::Escape,
+            gtk::gdk::ModifierType::LOCK_MASK
+        ));
+        assert!(!is_bare_escape_key(
+            gtk::gdk::Key::Escape,
+            gtk::gdk::ModifierType::CONTROL_MASK
+        ));
+        assert!(!is_bare_escape_key(
+            gtk::gdk::Key::Return,
+            gtk::gdk::ModifierType::empty()
+        ));
     }
 }

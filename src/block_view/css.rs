@@ -457,6 +457,16 @@ fn block_css(config: &Config) -> String {
             outline: 2px solid {accent};
             outline-offset: -2px;
         }}
+        .unified-navigation button.unified-navigation-live.reading:not(:disabled) {{
+            color: {accent};
+            background-color: rgba({acc_r},{acc_g},{acc_b},0.09);
+            border-color: rgba({acc_r},{acc_g},{acc_b},0.28);
+            font-weight: 600;
+        }}
+        .unified-navigation button.unified-navigation-live.reading:not(:disabled):hover {{
+            background-color: rgba({acc_r},{acc_g},{acc_b},0.18);
+            border-color: rgba({acc_r},{acc_g},{acc_b},0.42);
+        }}
         .unified-navigation button.unified-navigation-live.has-unread {{
             color: {accent};
             background-color: rgba({acc_r},{acc_g},{acc_b},0.16);
@@ -2268,6 +2278,12 @@ mod tests {
         );
         assert!(bookmarked_hover.contains("background-color"));
 
+        let live_reading = rule_body(
+            &css,
+            ".unified-navigation button.unified-navigation-live.reading:not(:disabled)",
+        );
+        assert!(live_reading.contains("background-color") && live_reading.contains("border-color"));
+
         let compare_hover = rule_body(
             &css,
             ".unified-navigation button.compare-ready:not(:disabled):hover",
@@ -2289,9 +2305,20 @@ mod tests {
             "window.anvil-font-sync .workspace-center.unified-workspace popover button:focus-visible"
         ));
         assert!(popups_css.contains("outline:2px solid #4199ff"));
+        assert!(popups_css.contains(".workspace-dialog .card"));
+        assert!(popups_css.contains(".workspace-dialog .block-status-ok"));
+        assert!(popups_css.contains(".workspace-dialog .block-status-bad"));
+        assert!(popups_css.contains(".workspace-dialog .block-status-interrupted"));
+        assert!(popups_css.contains(".workspace-dialog button.dialog-bookmark-active"));
+        assert!(popups_css.contains(".workspace-dialog togglebutton:checked"));
 
         let palette_css = include_str!("../terminal_palette.css");
         assert!(palette_css.contains(".workspace-center .unified-navigation.reading"));
+        assert!(palette_css
+            .contains(".workspace-center .unified-navigation .unified-navigation-status.reading"));
+        assert!(palette_css.contains(
+            ".workspace-center .unified-navigation button.unified-navigation-live.reading:not(:disabled)"
+        ));
         assert!(palette_css
             .contains(".workspace-center .unified-navigation button:not(:disabled):hover"));
     }

@@ -4590,6 +4590,7 @@ pub struct TermView {
     /// finished-block lookup — stays `None` for the pane's whole life. Holds
     /// the record this view last navigated to, so next/previous can advance.
     navigated_record_id: Rc<Cell<Option<u64>>>,
+    hovered_record_id: Rc<Cell<Option<u64>>>,
     selection_anchor_id: Rc<Cell<Option<u64>>>,
     bookmarks: Rc<BookmarkState>,
     /// Blocks removed by the most recent Clear Blocks, kept as data so an
@@ -15249,6 +15250,7 @@ impl TermView {
             Rc::new(RefCell::new(std::collections::HashSet::new()));
         let selected_block_id: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
         let navigated_record_id: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
+        let hovered_record_id: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
         let selection_anchor_id: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
         // Completed-record bookmarks are pane-local runtime state. They remain
         // outside both persisted history formats (Block rkyv and Unified zone
@@ -15549,6 +15551,7 @@ impl TermView {
                             Rc::new(RefCell::new(unified_chrome::ZoneChromeAuthority::new(None))),
                             config_for_cb.clone(),
                             navigated_record_id.clone(),
+                            hovered_record_id.clone(),
                             block_bookmarks.clone(),
                             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
                             retained_floor_observer.clone(),
@@ -15568,6 +15571,7 @@ impl TermView {
                             ))),
                             config_for_cb.clone(),
                             navigated_record_id.clone(),
+                            hovered_record_id.clone(),
                             block_bookmarks.clone(),
                             retained_floor_observer.clone(),
                             #[cfg(anvil_shared_terminal)]
@@ -17368,6 +17372,7 @@ impl TermView {
             selected_block_ids,
             selected_block_id,
             navigated_record_id,
+            hovered_record_id,
             selection_anchor_id,
             bookmarks: block_bookmarks,
             cleared_stash: RefCell::new(Vec::new()),
@@ -19027,6 +19032,7 @@ impl TermView {
         // bookmarks, selection, and unread state all reference their IDs or
         // indices, so clearing only the widgets would corrupt the next block.
         self.bookmarks.clear();
+        self.hovered_record_id.set(None);
         self.active.borrow().unified_chrome_surface.queue_draw();
         if let Some(bar) = &self.unified_navigation {
             bar.request_refresh();
@@ -19595,6 +19601,12 @@ impl TermView {
 
     pub(super) fn set_navigated_record_id(&self, id: Option<u64>) {
         if self.navigated_record_id.replace(id) != id {
+            self.active.borrow().unified_chrome_surface.queue_draw();
+        }
+    }
+
+    pub(super) fn set_hovered_record_id(&self, id: Option<u64>) {
+        if self.hovered_record_id.replace(id) != id {
             self.active.borrow().unified_chrome_surface.queue_draw();
         }
     }

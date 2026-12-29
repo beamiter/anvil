@@ -313,7 +313,14 @@ pub(super) fn install_with_context(
             let previous = slot.borrow_mut().take();
             if let Some(previous) = previous { previous.force_close(); }
             let Some(parent) = card_widget.upgrade() else { return; };
-            let dialog = adw::Dialog::builder().title("Review blocks").content_width(640).content_height(560).build();
+            let dialog = adw::Dialog::builder()
+                .title("Review blocks")
+                .width_request(260)
+                .height_request(280)
+                .content_width(640)
+                .content_height(560)
+                .build();
+            dialog.add_css_class("workspace-dialog");
             let toolbar = adw::ToolbarView::new();
             toolbar.add_top_bar(&adw::HeaderBar::new());
             let body = gtk::Box::new(Orientation::Vertical, 12);

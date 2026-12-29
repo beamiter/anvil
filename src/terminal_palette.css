@@ -24,6 +24,19 @@
   background: mix(@PAPER@, @INK@, 0.11);
   border-bottom-color: alpha(@INK@, 0.34);
 }
+.workspace-center .unified-navigation .unified-navigation-status.reading {
+  color: @INK@;
+  background: alpha(@INK@, 0.10);
+  border-color: alpha(@INK@, 0.24);
+}
+.workspace-center .unified-navigation button.unified-navigation-live.reading:not(:disabled) {
+  background: alpha(@INK@, 0.09);
+  border-color: alpha(@INK@, 0.28);
+}
+.workspace-center .unified-navigation button.unified-navigation-live.reading:not(:disabled):hover {
+  background: alpha(@INK@, 0.16);
+  border-color: alpha(@INK@, 0.40);
+}
 .workspace-center .unified-navigation button:disabled {
   color: alpha(@INK@, 0.38);
   opacity: 1;

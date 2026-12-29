@@ -26,6 +26,7 @@ const NONCE_HEX_LEN: usize = 32;
 #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
 const GUTTER_X: f64 = 2.5;
 const GUTTER_WIDTH: f64 = 2.5;
+const HOVERED_GUTTER_WIDTH: f64 = 2.85;
 const SELECTED_GUTTER_WIDTH: f64 = 3.0;
 const BADGE_PAD_X: f64 = 7.0;
 const BADGE_PAD_Y: f64 = 2.0;
@@ -1191,14 +1192,24 @@ struct ZoneVisualStyle {
     rail_width: f64,
     divider_color: gtk::gdk::RGBA,
     divider_alpha: f64,
+    bottom_hairline: Option<(gtk::gdk::RGBA, f64)>,
     wash_color: Option<(gtk::gdk::RGBA, f64)>,
     badge_color: gtk::gdk::RGBA,
+}
+
+/// Whether `index` is the last visible row of its zone in the painted viewport,
+/// used to close selected or hovered zone framing with a subtle bottom hairline.
+fn is_zone_bottom_edge(zone_ids: &[u64], index: usize) -> bool {
+    zone_ids
+        .get(index)
+        .is_some_and(|id| zone_ids.get(index + 1) != Some(id))
 }
 
 fn zone_visual_style(
     record: &ZoneChromeRecord,
     completed: bool,
     selected: bool,
+    hovered: bool,
     colors: &ChromeColors,
 ) -> ZoneVisualStyle {
     let outcome_color = if !completed || record.is_background {
@@ -1228,7 +1239,20 @@ fn zone_visual_style(
             rail_width: SELECTED_GUTTER_WIDTH,
             divider_color: colors.accent,
             divider_alpha: 0.62,
+            bottom_hairline: Some((colors.accent, 0.42)),
             wash_color: Some((colors.info, 0.11)),
+            badge_color,
+        };
+    }
+    if hovered && completed {
+        return ZoneVisualStyle {
+            rail_color: colors.accent,
+            rail_alpha: 0.80,
+            rail_width: HOVERED_GUTTER_WIDTH,
+            divider_color: colors.accent,
+            divider_alpha: 0.42,
+            bottom_hairline: Some((colors.accent, 0.28)),
+            wash_color: Some((colors.accent, 0.05)),
             badge_color,
         };
     }
@@ -1259,6 +1283,7 @@ fn zone_visual_style(
         rail_width: GUTTER_WIDTH,
         divider_color: outcome_color,
         divider_alpha,
+        bottom_hairline: None,
         wash_color: None,
         badge_color,
     }
@@ -1451,6 +1476,7 @@ pub(super) struct UnifiedChrome {
     surface: gtk::DrawingArea,
     authority: Rc<RefCell<ZoneChromeAuthority>>,
     selected_record_id: Rc<Cell<Option<u64>>>,
+    hovered_record_id: Rc<Cell<Option<u64>>>,
     bookmarks: Rc<super::BookmarkState>,
     #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
     projection: Rc<Cell<Option<ViewportProjection>>>,
@@ -1479,11 +1505,13 @@ impl UnifiedChrome {
     }
 
     #[cfg(anvil_shared_terminal)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn for_shared(
         surface: &gtk::DrawingArea,
         authority: Rc<RefCell<ZoneChromeAuthority>>,
         config: Rc<RefCell<super::Config>>,
         selected_record_id: Rc<Cell<Option<u64>>>,
+        hovered_record_id: Rc<Cell<Option<u64>>>,
         bookmarks: Rc<super::BookmarkState>,
         #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
         retained_floor_observer: RetainedFloorObserver,
@@ -1501,6 +1529,7 @@ impl UnifiedChrome {
             surface: surface.clone(),
             authority: authority.clone(),
             selected_record_id,
+            hovered_record_id,
             bookmarks,
             #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
             projection: projection.clone(),
@@ -1525,6 +1554,7 @@ impl UnifiedChrome {
         authority: Rc<RefCell<ZoneChromeAuthority>>,
         config: Rc<RefCell<super::Config>>,
         selected_record_id: Rc<Cell<Option<u64>>>,
+        hovered_record_id: Rc<Cell<Option<u64>>>,
         bookmarks: Rc<super::BookmarkState>,
         retained_floor_observer: RetainedFloorObserver,
         #[cfg(anvil_shared_terminal)] shared: Option<&Rc<super::SharedActiveTerminal>>,
@@ -1537,6 +1567,7 @@ impl UnifiedChrome {
             surface: surface.clone(),
             authority: authority.clone(),
             selected_record_id: selected_record_id.clone(),
+            hovered_record_id: hovered_record_id.clone(),
             bookmarks: bookmarks.clone(),
             projection: projection.clone(),
             calibration_anchor: calibration_anchor.clone(),
@@ -1554,6 +1585,7 @@ impl UnifiedChrome {
         let authority_for_draw = authority.clone();
         let config_for_draw = config;
         let selected_for_draw = selected_record_id;
+        let hovered_for_draw = hovered_record_id;
         let bookmarks_for_draw = bookmarks;
         let cache_for_draw = cache.clone();
         let projection_for_draw = projection.clone();
@@ -1681,7 +1713,9 @@ impl UnifiedChrome {
                 (ChromeColors::from_config(&cfg), badge_font_family(&cfg))
             };
             let selected_id = selected_for_draw.get();
-            for line in &lines {
+            let hovered_id = hovered_for_draw.get();
+            let line_zone_ids: Vec<u64> = lines.iter().map(|line| line.zone_id).collect();
+            for (index, line) in lines.iter().enumerate() {
                 let Some(record) = authority.record(line.zone_id) else {
                     continue;
                 };
@@ -1699,7 +1733,8 @@ impl UnifiedChrome {
                 let y = content_y + row_y;
                 let completed = authority.is_completed(line.zone_id);
                 let selected = selected_id == Some(line.zone_id);
-                let style = zone_visual_style(record, completed, selected, &colors);
+                let hovered = completed && hovered_id == Some(line.zone_id);
+                let style = zone_visual_style(record, completed, selected, hovered, &colors);
                 if let Some((wash, alpha)) = style.wash_color {
                     cr.set_source_rgba(
                         f64::from(wash.red()),
@@ -1723,6 +1758,23 @@ impl UnifiedChrome {
                 );
                 cr.rectangle(content_x + GUTTER_X, y, style.rail_width, cell_height + 0.5);
                 let _ = cr.fill();
+                if let Some((hairline, alpha)) = style.bottom_hairline {
+                    if is_zone_bottom_edge(&line_zone_ids, index) {
+                        cr.set_source_rgba(
+                            f64::from(hairline.red()),
+                            f64::from(hairline.green()),
+                            f64::from(hairline.blue()),
+                            alpha,
+                        );
+                        cr.rectangle(
+                            content_x + GUTTER_X,
+                            y + cell_height - 1.0,
+                            (f64::from(width) - content_x - GUTTER_X).max(0.0),
+                            1.0,
+                        );
+                        let _ = cr.fill();
+                    }
+                }
             }
 
             for line in lines.iter().filter(|line| line.is_head) {
@@ -1743,7 +1795,8 @@ impl UnifiedChrome {
                 let y = content_y + row_y;
                 let completed = authority.is_completed(line.zone_id);
                 let selected = selected_id == Some(line.zone_id);
-                let style = zone_visual_style(record, completed, selected, &colors);
+                let hovered = completed && hovered_id == Some(line.zone_id);
+                let style = zone_visual_style(record, completed, selected, hovered, &colors);
                 cr.set_source_rgba(
                     f64::from(style.divider_color.red()),
                     f64::from(style.divider_color.green()),
@@ -2009,6 +2062,7 @@ impl UnifiedChrome {
         let terminal = Rc::downgrade(terminal);
         let records = self.authority.clone();
         let selected_record_id = self.selected_record_id.clone();
+        let hovered_record_id = self.hovered_record_id.clone();
         let bookmarks = self.bookmarks.clone();
         self.surface
             .set_draw_func(move |surface, cr, width, height| {
@@ -2030,6 +2084,7 @@ impl UnifiedChrome {
                     (ChromeColors::from_config(&cfg), badge_font_family(&cfg))
                 };
                 let selected_id = selected_record_id.get();
+                let hovered_id = hovered_record_id.get();
                 let records = records.borrow();
                 let geometry = BadgeLayout {
                     width,
@@ -2041,7 +2096,9 @@ impl UnifiedChrome {
                 let Some(transcript) = terminal.transcript() else {
                     return;
                 };
-                for row in transcript.painted_zone_rows() {
+                let rows = transcript.painted_zone_rows();
+                let row_zone_ids: Vec<u64> = rows.iter().map(|row| row.id).collect();
+                for (index, row) in rows.iter().enumerate() {
                     let row_y = y + row.row as f64 * ch;
                     if row_y >= f64::from(height) || row_y + ch <= 0.0 {
                         continue;
@@ -2051,7 +2108,8 @@ impl UnifiedChrome {
                     };
                     let completed = row.completed && records.is_completed(row.id);
                     let selected = selected_id == Some(row.id);
-                    let style = zone_visual_style(record, completed, selected, &colors);
+                    let hovered = completed && hovered_id == Some(row.id);
+                    let style = zone_visual_style(record, completed, selected, hovered, &colors);
                     let x_gutter = (x - style.rail_width - 1.5).max(1.0);
                     if let Some((wash, alpha)) = style.wash_color {
                         cr.set_source_rgba(
@@ -2076,6 +2134,23 @@ impl UnifiedChrome {
                     );
                     cr.rectangle(x_gutter, row_y, style.rail_width, ch + 0.5);
                     let _ = cr.fill();
+                    if let Some((hairline, alpha)) = style.bottom_hairline {
+                        if is_zone_bottom_edge(&row_zone_ids, index) {
+                            cr.set_source_rgba(
+                                f64::from(hairline.red()),
+                                f64::from(hairline.green()),
+                                f64::from(hairline.blue()),
+                                alpha,
+                            );
+                            cr.rectangle(
+                                x_gutter,
+                                row_y + ch - 1.0,
+                                (f64::from(width) - x_gutter).max(0.0),
+                                1.0,
+                            );
+                            let _ = cr.fill();
+                        }
+                    }
                     if !row.heading {
                         continue;
                     }
@@ -2367,7 +2442,7 @@ mod wave3_chrome_tests {
     #[test]
     fn bookmark_rail_indicator_stays_centered_on_rail_and_inside_shared_gutter() {
         let content_x = 8.0;
-        for rail_width in [GUTTER_WIDTH, SELECTED_GUTTER_WIDTH] {
+        for rail_width in [GUTTER_WIDTH, HOVERED_GUTTER_WIDTH, SELECTED_GUTTER_WIDTH] {
             let x_gutter = (content_x - rail_width - 1.5).max(1.0);
             let (cx, cy, radius) =
                 bookmark_rail_indicator_geometry(x_gutter, rail_width, 40.0, 20.0);
@@ -2399,6 +2474,54 @@ mod wave3_chrome_tests {
         assert!(!point_in_left_rail_gutter(-1.0, 8.0));
         assert!(!point_in_left_rail_gutter(0.0, 0.0));
         assert!(!point_in_left_rail_gutter(f64::NAN, 8.0));
+    }
+
+    #[test]
+    fn hover_visual_style_is_distinct_subordinate_to_selection_and_skips_pending() {
+        let colors = ChromeColors::from_config(&super::super::Config::safe_defaults());
+        let ok = ZoneChromeRecord {
+            id: 5,
+            exit_code: Some(0),
+            duration_ms: Some(120),
+            is_background: false,
+            lifecycle_health: super::super::BlockLifecycleHealth::Healthy,
+        };
+        let idle = zone_visual_style(&ok, true, false, false, &colors);
+        let hovered = zone_visual_style(&ok, true, false, true, &colors);
+        let selected = zone_visual_style(&ok, true, true, false, &colors);
+        let both = zone_visual_style(&ok, true, true, true, &colors);
+        let pending_hovered = zone_visual_style(&ok, false, false, true, &colors);
+
+        assert!(idle.wash_color.is_none());
+        assert!(idle.bottom_hairline.is_none());
+        assert!(hovered.rail_width > idle.rail_width && hovered.rail_width < selected.rail_width);
+        assert!(
+            hovered.divider_alpha > idle.divider_alpha
+                && hovered.divider_alpha < selected.divider_alpha
+        );
+        assert!(hovered.wash_color.is_some());
+        assert!(hovered.bottom_hairline.is_some());
+        assert!(selected.bottom_hairline.is_some());
+        assert_eq!(
+            both, selected,
+            "selected framing takes precedence over hover"
+        );
+        assert!(
+            pending_hovered.wash_color.is_none() && pending_hovered.bottom_hairline.is_none(),
+            "in-progress prompt zones never paint hover selection cues"
+        );
+    }
+
+    #[test]
+    fn zone_bottom_edge_detects_single_multi_and_adjacent_zones() {
+        let rows = [1, 1, 2, 3, 3, 3];
+        assert!(!is_zone_bottom_edge(&rows, 0));
+        assert!(is_zone_bottom_edge(&rows, 1));
+        assert!(is_zone_bottom_edge(&rows, 2));
+        assert!(!is_zone_bottom_edge(&rows, 3));
+        assert!(!is_zone_bottom_edge(&rows, 4));
+        assert!(is_zone_bottom_edge(&rows, 5));
+        assert!(!is_zone_bottom_edge(&rows, 6));
     }
 }
 

@@ -47,6 +47,8 @@ fn present_snapshot(
 
     let dialog = adw::Dialog::builder()
         .title(DIALOG_TITLE)
+        .width_request(260)
+        .height_request(260)
         .content_width(640)
         .content_height(480)
         .build();

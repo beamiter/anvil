@@ -157,6 +157,11 @@ fn set_announced_status(label: &gtk::Label, message: &str) {
 fn sync_bookmark_button(button: &gtk::ToggleButton, bookmarked: bool) {
     button.set_icon_name("user-bookmarks-symbolic");
     button.set_active(bookmarked);
+    if bookmarked {
+        button.add_css_class("dialog-bookmark-active");
+    } else {
+        button.remove_css_class("dialog-bookmark-active");
+    }
     let label = bookmark_action_label(bookmarked);
     button.set_tooltip_text(Some(label));
     // Ctrl+Shift+B targets the selected result, which can differ from the

@@ -295,3 +295,74 @@ window.anvil-font-sync #reference-tools-menu button.reference-tool-row,
 .workspace-dialog .boxed-list > row:last-child {
   border-bottom:0;
 }
+.workspace-dialog .card {
+  background:#1c293a;
+  color:#e1e9f6;
+  border:1px solid #394960;
+  border-radius:10px;
+  box-shadow:none;
+}
+.workspace-dialog .block-status-ok {
+  color:#45e0a8;
+  background-color:rgba(69,224,168,0.15);
+  border:1px solid rgba(69,224,168,0.32);
+}
+.workspace-dialog .block-status-bad {
+  color:#ff7a84;
+  background-color:rgba(255,122,132,0.16);
+  border:1px solid rgba(255,122,132,0.36);
+}
+.workspace-dialog .block-status-interrupted {
+  color:#f2c572;
+  background-color:rgba(242,197,114,0.15);
+  border:1px solid rgba(242,197,114,0.34);
+}
+.workspace-dialog .block-status-background {
+  color:#79d0e8;
+  background-color:rgba(121,208,232,0.15);
+  border:1px solid rgba(121,208,232,0.34);
+}
+.workspace-dialog .block-status-unknown {
+  color:#a8bad6;
+  background-color:rgba(168,186,214,0.14);
+  border:1px solid rgba(168,186,214,0.28);
+}
+.workspace-dialog button.toggle,
+.workspace-dialog togglebutton {
+  background:#19283c;
+  border:1px solid #344864;
+  color:#b8c8df;
+}
+.workspace-dialog button.toggle:not(:disabled):hover,
+.workspace-dialog togglebutton:not(:disabled):hover {
+  background:#223656;
+  border-color:#4b6ca0;
+  color:#eef4ff;
+}
+.workspace-dialog button.toggle:checked,
+.workspace-dialog togglebutton:checked {
+  background:#283d6f;
+  border-color:#5c7ef0;
+  color:#eef4ff;
+  font-weight:600;
+}
+.workspace-dialog button.toggle:checked:not(:disabled):hover,
+.workspace-dialog togglebutton:checked:not(:disabled):hover {
+  background:#314b86;
+  border-color:#7898ff;
+}
+.workspace-dialog button.dialog-bookmark-active,
+.workspace-dialog togglebutton.dialog-bookmark-active:checked {
+  color:#f2c572;
+  background:rgba(242,197,114,0.16);
+  border-color:rgba(242,197,114,0.44);
+}
+.workspace-dialog button.dialog-bookmark-active:not(:disabled):hover,
+.workspace-dialog togglebutton.dialog-bookmark-active:checked:not(:disabled):hover {
+  color:#ffd98e;
+  background:rgba(242,197,114,0.26);
+  border-color:rgba(242,197,114,0.60);
+}
+.workspace-dialog .linked > button {
+  border:1px solid #344864;
+}
