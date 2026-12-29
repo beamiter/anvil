@@ -1040,6 +1040,14 @@ window.anvil-font-sync toastoverlay toast button:hover {
   border-radius:8px;
   background:#0a111d;
 }
+/* Allow for the overlay's hover border in both the gutter and text. */
+.workspace-inspector .local-preview-code-frame textview {
+  padding-bottom:14px;
+}
+.workspace-inspector .local-preview-code-frame scrollbar.horizontal slider {
+  min-width:24px;
+  min-height:6px;
+}
 .workspace-inspector textview.local-preview-gutter,
 .workspace-inspector textview.local-preview-gutter text {
   background:#0e1726;
