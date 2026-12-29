@@ -185,6 +185,16 @@ fn unified_navigation_preserves_native_ownership_and_follows_live() {
     ));
     settle();
     assert!(bar.copy.is_sensitive());
+    assert!(bar.bookmark.is_sensitive());
+    assert!(!bar.bookmark.has_css_class("bookmarked"));
+    bar.bookmark.emit_clicked();
+    settle();
+    assert!(view.is_record_bookmarked(2));
+    assert!(bar.bookmark.has_css_class("bookmarked"));
+    bar.bookmark.emit_clicked();
+    settle();
+    assert!(!view.is_record_bookmarked(2));
+    assert!(!bar.bookmark.has_css_class("bookmarked"));
     assert!(bar.compare.is_sensitive());
     bar.compare.emit_clicked();
     assert!(actions.borrow().contains(&Action::CompareCommandOutput));
@@ -330,6 +340,7 @@ fn unified_navigation_preserves_native_ownership_and_follows_live() {
             &bar.find,
             &bar.browse,
             &bar.copy,
+            &bar.bookmark,
             &bar.compare,
             &bar.live,
         ]

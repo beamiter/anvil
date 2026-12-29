@@ -1288,11 +1288,92 @@ fn rounded_rect_path(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, r
     cr.close_path();
 }
 
+pub(super) fn badge_font_family(config: &super::Config) -> String {
+    let desc = crate::font::terminal_font_description(&config.font_desc, config);
+    desc.family()
+        .and_then(|families| {
+            families
+                .split(',')
+                .map(str::trim)
+                .find(|family| !family.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "Monospace".to_owned())
+}
+
+/// Geometry `(center_x, center_y, radius)` for the subtle bookmark indicator
+/// dot painted on the left semantic rail at a bookmarked zone's head row.
+/// Keeps the indicator centered on the rail and strictly inside the left gutter
+/// so bookmarks stay visually scannable even when right-side badges are crowded.
+fn bookmark_rail_indicator_geometry(
+    x_gutter: f64,
+    rail_width: f64,
+    row_y: f64,
+    cell_height: f64,
+) -> (f64, f64, f64) {
+    let radius = (rail_width * 0.78).clamp(1.8, 2.3);
+    let cx = x_gutter + rail_width * 0.5;
+    let cy = row_y + cell_height * 0.5;
+    (cx, cy, radius)
+}
+
+fn paint_bookmark_rail_indicator(
+    cr: &gtk::cairo::Context,
+    x_gutter: f64,
+    rail_width: f64,
+    row_y: f64,
+    cell_height: f64,
+    color: gtk::gdk::RGBA,
+) {
+    let (cx, cy, radius) =
+        bookmark_rail_indicator_geometry(x_gutter, rail_width, row_y, cell_height);
+    cr.set_source_rgba(
+        f64::from(color.red()),
+        f64::from(color.green()),
+        f64::from(color.blue()),
+        0.28,
+    );
+    cr.new_sub_path();
+    cr.arc(cx, cy, radius + 0.55, 0.0, std::f64::consts::TAU);
+    let _ = cr.fill();
+
+    cr.set_source_rgba(
+        f64::from(color.red()),
+        f64::from(color.green()),
+        f64::from(color.blue()),
+        0.98,
+    );
+    cr.new_sub_path();
+    cr.arc(cx, cy, radius, 0.0, std::f64::consts::TAU);
+    let _ = cr.fill();
+}
+
+/// Resolve the 0-based visible row index for widget-local `y` given `content_y`
+/// and positive `cell_height`.
+pub(super) fn painted_row_at_y(y: f64, content_y: f64, cell_height: f64) -> Option<usize> {
+    if !y.is_finite() || !content_y.is_finite() || !cell_height.is_finite() || cell_height <= 0.0 {
+        return None;
+    }
+    let offset = y - content_y;
+    if offset < 0.0 {
+        return None;
+    }
+    usize::try_from(offset.div_euclid(cell_height) as i64).ok()
+}
+
+/// Whether `x` falls strictly inside the narrow left semantic rail gutter
+/// (`0.0 <= x < content_x`), leaving text cells and selection untouched.
+pub(super) fn point_in_left_rail_gutter(x: f64, content_x: f64) -> bool {
+    x.is_finite() && content_x.is_finite() && content_x > 0.0 && (0.0..content_x).contains(&x)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_badge(
     cr: &gtk::cairo::Context,
     geometry: BadgeLayout,
     y: f64,
     color: gtk::gdk::RGBA,
+    font_family: &str,
     record: &ZoneChromeRecord,
     bookmarked: bool,
     mut blank_from: impl FnMut(i64) -> bool,
@@ -1305,7 +1386,7 @@ fn paint_badge(
         columns,
     } = geometry;
     cr.select_font_face(
-        "sans-serif",
+        font_family,
         gtk::cairo::FontSlant::Normal,
         gtk::cairo::FontWeight::Bold,
     );
@@ -1595,7 +1676,10 @@ impl UnifiedChrome {
                 return;
             }
 
-            let colors = ChromeColors::from_config(&config_for_draw.borrow());
+            let (colors, font_family) = {
+                let cfg = config_for_draw.borrow();
+                (ChromeColors::from_config(&cfg), badge_font_family(&cfg))
+            };
             let selected_id = selected_for_draw.get();
             for line in &lines {
                 let Some(record) = authority.record(line.zone_id) else {
@@ -1682,6 +1766,16 @@ impl UnifiedChrome {
                 }
 
                 let bookmarked = bookmarks_for_draw.contains(line.zone_id);
+                if bookmarked {
+                    paint_bookmark_rail_indicator(
+                        cr,
+                        content_x + GUTTER_X,
+                        style.rail_width,
+                        y,
+                        cell_height,
+                        colors.warning,
+                    );
+                }
                 paint_badge(
                     cr,
                     BadgeLayout {
@@ -1693,6 +1787,7 @@ impl UnifiedChrome {
                     },
                     y,
                     style.badge_color,
+                    &font_family,
                     record,
                     bookmarked,
                     |start_col| {
@@ -1930,7 +2025,10 @@ impl UnifiedChrome {
                 let x = f64::from(origin.x()) + f64::from(left);
                 let y = f64::from(origin.y()) + f64::from(top);
                 let ch = f64::from(ch.max(1));
-                let colors = ChromeColors::from_config(&config.borrow());
+                let (colors, font_family) = {
+                    let cfg = config.borrow();
+                    (ChromeColors::from_config(&cfg), badge_font_family(&cfg))
+                };
                 let selected_id = selected_record_id.get();
                 let records = records.borrow();
                 let geometry = BadgeLayout {
@@ -1991,11 +2089,22 @@ impl UnifiedChrome {
                     let _ = cr.fill();
                     if completed {
                         let bookmarked = bookmarks.contains(row.id);
+                        if bookmarked {
+                            paint_bookmark_rail_indicator(
+                                cr,
+                                x_gutter,
+                                style.rail_width,
+                                row_y,
+                                ch,
+                                colors.warning,
+                            );
+                        }
                         paint_badge(
                             cr,
                             geometry,
                             row_y,
                             style.badge_color,
+                            &font_family,
                             record,
                             bookmarked,
                             |start| row.blank_tail.is_some_and(|clear| clear as i64 <= start),
@@ -2171,6 +2280,35 @@ impl UnifiedChrome {
         )
     }
 
+    #[cfg(anvil_shared_terminal)]
+    pub(super) fn is_completed_zone(&self, id: u64) -> bool {
+        let authority = self.authority.borrow();
+        authority.record(id).is_some() && authority.is_completed(id)
+    }
+
+    #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
+    pub(super) fn completed_zone_at_y(&self, terminal: &Terminal, y: f64) -> Option<u64> {
+        let projection = self.projection.get()?;
+        let current_epoch = self.row_epoch.get();
+        (projection.row_epoch == current_epoch).then_some(())?;
+        let adjustment = terminal.vadjustment()?;
+        let cell_height_px = terminal.char_height().max(1);
+        let content_y = gtk::prelude::ScrollableExt::border(terminal)
+            .map_or(0.0, |border| f64::from(border.top()));
+        let band = i64::try_from(painted_row_at_y(y, content_y, cell_height_px as f64)?).ok()?;
+        let authority = self.authority.borrow();
+        completed_zone_at_band_from(
+            &authority,
+            projection,
+            current_epoch,
+            adjustment.lower(),
+            adjustment.upper(),
+            adjustment.value(),
+            band,
+            cell_height_px,
+        )
+    }
+
     pub(super) fn set_alt_screen(&self, alt_screen: bool) {
         self.surface.set_visible(!alt_screen);
         if alt_screen {
@@ -2184,6 +2322,83 @@ impl UnifiedChrome {
         } else {
             self.surface.queue_draw();
         }
+    }
+}
+
+#[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
+#[allow(clippy::too_many_arguments)]
+fn completed_zone_at_band_from(
+    authority: &ZoneChromeAuthority,
+    projection: ViewportProjection,
+    current_epoch: u64,
+    lower: f64,
+    upper: f64,
+    value: f64,
+    band: i64,
+    cell_height_px: i64,
+) -> Option<u64> {
+    (projection.row_epoch == current_epoch).then_some(())?;
+    let bounds = trusted_ring_bounds_from(projection, lower, upper, value, cell_height_px)?;
+    let ring_row = adjustment_row_at_probe_band(value, band, cell_height_px)?
+        .checked_add(projection.row_offset)?;
+    (bounds.retained_start <= ring_row && ring_row < bounds.retained_end_exclusive).then_some(())?;
+    let id = authority.zone_containing_row(current_epoch, ring_row)?;
+    authority.is_completed(id).then_some(id)
+}
+
+#[cfg(test)]
+mod wave3_chrome_tests {
+    use super::*;
+
+    #[test]
+    fn badge_font_family_uses_configured_primary_family_and_falls_back_to_monospace() {
+        let mut config = super::super::Config::safe_defaults();
+        config.icon_font = Some("none".into());
+        config.font_desc = "JetBrains Mono 13".into();
+        assert_eq!(badge_font_family(&config), "JetBrains Mono");
+
+        config.font_desc = "Fira Code, Noto Sans Mono 11".into();
+        assert_eq!(badge_font_family(&config), "Fira Code");
+
+        config.font_desc = "14".into();
+        assert_eq!(badge_font_family(&config), "Monospace");
+    }
+
+    #[test]
+    fn bookmark_rail_indicator_stays_centered_on_rail_and_inside_shared_gutter() {
+        let content_x = 8.0;
+        for rail_width in [GUTTER_WIDTH, SELECTED_GUTTER_WIDTH] {
+            let x_gutter = (content_x - rail_width - 1.5).max(1.0);
+            let (cx, cy, radius) =
+                bookmark_rail_indicator_geometry(x_gutter, rail_width, 40.0, 20.0);
+            assert!((cx - (x_gutter + rail_width * 0.5)).abs() < 1e-9);
+            assert!((cy - 50.0).abs() < 1e-9);
+            assert!(radius >= 1.8 && radius <= 2.3);
+            assert!(
+                cx + radius + 0.55 < content_x,
+                "bookmark dot and halo must stay strictly left of text column 0 (cx={cx}, r={radius})"
+            );
+            assert!(cx - radius - 0.55 >= 0.0);
+        }
+    }
+
+    #[test]
+    fn painted_row_and_left_rail_gutter_reject_text_cells_and_invalid_geometry() {
+        assert_eq!(painted_row_at_y(10.0, 10.0, 20.0), Some(0));
+        assert_eq!(painted_row_at_y(29.9, 10.0, 20.0), Some(0));
+        assert_eq!(painted_row_at_y(30.0, 10.0, 20.0), Some(1));
+        assert_eq!(painted_row_at_y(9.9, 10.0, 20.0), None);
+        assert_eq!(painted_row_at_y(20.0, 10.0, 0.0), None);
+        assert_eq!(painted_row_at_y(f64::NAN, 10.0, 20.0), None);
+
+        assert!(point_in_left_rail_gutter(0.0, 8.0));
+        assert!(point_in_left_rail_gutter(5.0, 8.0));
+        assert!(point_in_left_rail_gutter(7.99, 8.0));
+        assert!(!point_in_left_rail_gutter(8.0, 8.0));
+        assert!(!point_in_left_rail_gutter(40.0, 8.0));
+        assert!(!point_in_left_rail_gutter(-1.0, 8.0));
+        assert!(!point_in_left_rail_gutter(0.0, 0.0));
+        assert!(!point_in_left_rail_gutter(f64::NAN, 8.0));
     }
 }
 
@@ -3716,5 +3931,38 @@ mod tests {
             lifecycle_health: super::super::BlockLifecycleHealth::Healthy,
         };
         assert_eq!(ok.badge_candidates(false), vec!["✓ · 420ms", "✓"]);
+    }
+
+    #[test]
+    fn completed_zone_at_band_resolves_only_completed_zones_in_current_epoch() {
+        let mut authority = ZoneChromeAuthority::new(Some(NONCE));
+        authority.begin_zone(10);
+        authority.record_completed(record(10));
+        authority.observe_head(10, 1, 5);
+        authority.begin_zone(11);
+        authority.observe_head(11, 1, 8);
+        let projection = ViewportProjection {
+            row_offset: 5,
+            ring_lower: 5,
+            row_epoch: 1,
+        };
+        assert_eq!(
+            completed_zone_at_band_from(&authority, projection, 1, 0.0, 20.0, 0.0, 0, 16),
+            Some(10)
+        );
+        assert_eq!(
+            completed_zone_at_band_from(&authority, projection, 1, 0.0, 20.0, 0.0, 2, 16),
+            Some(10)
+        );
+        // Zone 11 is still pending (not completed), so hit-testing fails closed.
+        assert_eq!(
+            completed_zone_at_band_from(&authority, projection, 1, 0.0, 20.0, 0.0, 3, 16),
+            None
+        );
+        // Stale epoch must return None.
+        assert_eq!(
+            completed_zone_at_band_from(&authority, projection, 2, 0.0, 20.0, 0.0, 0, 16),
+            None
+        );
     }
 }

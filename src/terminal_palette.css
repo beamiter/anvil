@@ -20,6 +20,21 @@
   color: @INK@;
   border-color: alpha(@INK@, 0.2);
 }
+.workspace-center .unified-navigation.reading {
+  background: mix(@PAPER@, @INK@, 0.11);
+  border-bottom-color: alpha(@INK@, 0.34);
+}
+.workspace-center .unified-navigation button:disabled {
+  color: alpha(@INK@, 0.38);
+  opacity: 1;
+  filter: none;
+}
+.workspace-center .unified-navigation button:not(:disabled):hover {
+  background: alpha(@INK@, 0.11);
+}
+.workspace-center .unified-navigation button:not(:disabled):active {
+  background: alpha(@INK@, 0.18);
+}
 .workspace-center .chat-result-card,
 .workspace-center .chat-result-card .chat-context,
 .workspace-center .block-reference-elapsed,

@@ -135,13 +135,40 @@ fn command_preview(command: &str) -> String {
 }
 
 const MAX_COPY_COMMAND_BYTES: usize = 256 * 1024;
+const UNIFIED_NAV_CONTROL_COUNT: u32 = 8;
 
-fn command_is_copyable(command: &str, truncated: bool) -> bool {
+pub(super) fn command_is_copyable(command: &str, truncated: bool) -> bool {
     !truncated
         && !command.trim().is_empty()
         && command.len() <= MAX_COPY_COMMAND_BYTES
         && jterm_core::review_input::safe_multiline_display(command, MAX_COPY_COMMAND_BYTES)
             == command
+}
+
+fn bookmark_toggle_glyph(bookmarked: bool) -> &'static str {
+    if bookmarked {
+        "★"
+    } else {
+        "☆"
+    }
+}
+
+fn bookmark_toggle_tooltip(has_selected: bool, bookmarked: bool) -> &'static str {
+    if bookmarked {
+        "Remove bookmark from this command"
+    } else if has_selected {
+        "Bookmark this command"
+    } else {
+        "Choose a completed command with Previous, Next or Browse to bookmark it"
+    }
+}
+
+fn toggle_gutter_selection(current: Option<u64>, clicked: u64) -> Option<u64> {
+    if current == Some(clicked) {
+        None
+    } else {
+        Some(clicked)
+    }
 }
 
 fn format_selected_command_summary(
@@ -218,6 +245,8 @@ struct Summary {
     selected: Option<String>,
     copyable: bool,
     comparable: bool,
+    bookmark_revision: u64,
+    bookmarked: bool,
 }
 
 #[derive(Clone)]
@@ -233,6 +262,8 @@ pub(super) struct NavigationBar {
     pub(super) find: gtk::Button,
     pub(super) browse: gtk::Button,
     pub(super) copy: gtk::Button,
+    pub(super) bookmark: gtk::Button,
+    bookmark_label: gtk::Label,
     pub(super) compare: gtk::Button,
     pub(super) live: gtk::Button,
     text_labels: Vec<gtk::Label>,
@@ -255,13 +286,13 @@ impl Drop for NavigationGuard {
 
 impl NavigationBar {
     pub(super) fn new() -> Self {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         row.add_css_class("unified-navigation");
         row.set_accessible_role(gtk::AccessibleRole::Toolbar);
         row.update_property(&[gtk::accessible::Property::Label(
             "Unified terminal navigation",
         )]);
-        let summary_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let summary_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         summary_row.set_hexpand(true);
         summary_row.set_valign(gtk::Align::Center);
         row.append(&summary_row);
@@ -284,18 +315,18 @@ impl NavigationBar {
         summary_row.append(&command);
 
         // GTK can measure an unconstrained FlowBox at one button per line,
-        // reserving seven rows even in a wide window. Only splits need wrapping.
+        // reserving eight rows even in a wide window. Only splits need wrapping.
         let controls = gtk::FlowBox::new();
         controls.set_accessible_role(gtk::AccessibleRole::Group);
         controls.set_selection_mode(gtk::SelectionMode::None);
         controls.set_activate_on_single_click(false);
         controls.set_focusable(false);
         // GTK 4.14 can give alternating buttons zero or negative widths in a
-        // non-homogeneous FlowBox, even with all seven on the same line.
+        // non-homogeneous FlowBox, even with all actions on the same line.
         controls.set_homogeneous(true);
-        controls.set_min_children_per_line(7);
-        controls.set_max_children_per_line(7);
-        controls.set_column_spacing(2);
+        controls.set_min_children_per_line(UNIFIED_NAV_CONTROL_COUNT);
+        controls.set_max_children_per_line(UNIFIED_NAV_CONTROL_COUNT);
+        controls.set_column_spacing(1);
         controls.set_row_spacing(2);
         controls.set_halign(gtk::Align::End);
         controls.set_valign(gtk::Align::Center);
@@ -310,8 +341,8 @@ impl NavigationBar {
             // tooltip is refreshed below using the user's actual shortcuts.
             button.set_tooltip_text(Some(&default_shortcut_tooltip(label, action)));
             button.update_property(&[gtk::accessible::Property::Label(label)]);
-            // Equal slots multiply this gap by seven. Keep the labelled row
-            // narrow enough to resize through 360 px before captions hide.
+            // Equal slots multiply this gap across the row. Keep the labelled
+            // row narrow enough to resize through 360 px before captions hide.
             let contents = gtk::Box::new(gtk::Orientation::Horizontal, 1);
             contents.set_halign(gtk::Align::Center);
             contents.set_valign(gtk::Align::Center);
@@ -360,6 +391,24 @@ impl NavigationBar {
             "Copy the current command",
             Action::CopyCurrentCommand,
         );
+        let bookmark = gtk::Button::new();
+        bookmark.add_css_class("flat");
+        bookmark.add_css_class("unified-navigation-bookmark");
+        bookmark.set_focusable(true);
+        bookmark.set_focus_on_click(false);
+        bookmark.set_tooltip_text(Some(bookmark_toggle_tooltip(false, false)));
+        bookmark.update_property(&[gtk::accessible::Property::Label(
+            "Bookmark the current command",
+        )]);
+        let bookmark_label = gtk::Label::new(Some(bookmark_toggle_glyph(false)));
+        bookmark_label.set_halign(gtk::Align::Center);
+        bookmark_label.set_valign(gtk::Align::Center);
+        bookmark.set_child(Some(&bookmark_label));
+        let bookmark_item = gtk::FlowBoxChild::new();
+        bookmark_item.set_focusable(false);
+        bookmark_item.set_accessible_role(gtk::AccessibleRole::Group);
+        bookmark_item.set_child(Some(&bookmark));
+        controls.append(&bookmark_item);
         let compare = button(
             "view-dual-symbolic",
             "",
@@ -407,6 +456,8 @@ impl NavigationBar {
             find,
             browse,
             copy,
+            bookmark,
+            bookmark_label,
             compare,
             live,
             text_labels,
@@ -534,6 +585,7 @@ impl NavigationBar {
             zones.records.back().map(|r| r.id),
         );
         let selected_id = view.navigated_record_id.get();
+        let bookmark_revision = view.bookmarks.revision();
         let mut summary = self.summary.borrow_mut();
         let records_changed = summary.records != Some(stamp);
         if records_changed {
@@ -544,7 +596,8 @@ impl NavigationBar {
                 .filter(|record| navigable_record(record))
                 .count();
         }
-        if records_changed || summary.selected_id != selected_id {
+        let selection_changed = summary.selected_id != selected_id;
+        if records_changed || selection_changed {
             summary.selected_id = selected_id;
             let selected = selected_id.and_then(|id| {
                 let mut navigable_index = 0usize;
@@ -575,13 +628,30 @@ impl NavigationBar {
                 view.set_navigated_record_id(None);
             }
         }
+        if records_changed || selection_changed || summary.bookmark_revision != bookmark_revision {
+            summary.bookmark_revision = bookmark_revision;
+            summary.bookmarked = summary.selected.is_some()
+                && selected_id.is_some_and(|id| view.bookmarks.contains(id));
+        }
+        let has_selected = summary.selected.is_some();
         self.previous.set_sensitive(summary.count > 0);
         self.next
-            .set_sensitive(summary.count > 0 && (reading || summary.selected.is_some()));
-        self.live
-            .set_sensitive(reading || summary.selected.is_some());
+            .set_sensitive(summary.count > 0 && (reading || has_selected));
+        self.live.set_sensitive(reading || has_selected);
         self.copy.set_sensitive(summary.copyable);
-        self.compare.set_sensitive(summary.selected.is_some());
+        self.bookmark.set_sensitive(has_selected);
+        self.bookmark_label
+            .set_text(bookmark_toggle_glyph(summary.bookmarked));
+        if summary.bookmarked {
+            self.bookmark.add_css_class("bookmarked");
+        } else {
+            self.bookmark.remove_css_class("bookmarked");
+        }
+        self.bookmark.set_tooltip_text(Some(bookmark_toggle_tooltip(
+            has_selected,
+            summary.bookmarked,
+        )));
+        self.compare.set_sensitive(has_selected);
         if summary.comparable {
             self.compare.add_css_class("compare-ready");
         } else {
@@ -636,7 +706,7 @@ impl NavigationBar {
         self.compare.set_tooltip_text(Some(&format_tip(
             if summary.comparable {
                 "Compare output with the previous run of this command in the same folder"
-            } else if summary.selected.is_some() {
+            } else if has_selected {
                 "Compare output with the previous run (no earlier matching run in this folder yet)"
             } else {
                 "Choose a completed command with Previous, Next or Browse to compare output"
@@ -650,8 +720,11 @@ impl TermView {
     pub(crate) fn set_unified_navigation_split(&self, split: bool) {
         if let Some(bar) = &self.unified_navigation {
             if bar.split.replace(split) != split {
-                bar.controls
-                    .set_min_children_per_line(if split { 1 } else { 7 });
+                bar.controls.set_min_children_per_line(if split {
+                    1
+                } else {
+                    UNIFIED_NAV_CONTROL_COUNT
+                });
                 bar.request_refresh();
             }
         }
@@ -733,6 +806,71 @@ impl TermView {
         ] {
             let dispatch = dispatch.clone();
             button.connect_clicked(move |_| dispatch(action));
+        }
+        let weak = Rc::downgrade(view);
+        bar.bookmark.connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade() {
+                let _ = view.toggle_current_unified_bookmark();
+            }
+        });
+        // Non-intrusive left-rail click-to-select: observes single clicks
+        // strictly inside the narrow left gutter (`x < content_x`) without
+        // claiming press events, so native drag-selection from column 0,
+        // double/triple-click selection, and app mouse reporting stay untouched.
+        {
+            let gesture = gtk::GestureClick::new();
+            gesture.set_button(1);
+            gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let pressed_zone = Rc::new(Cell::new(None));
+            let weak_press = Rc::downgrade(view);
+            let pressed_for_press = pressed_zone.clone();
+            gesture.connect_pressed(move |gesture, n_press, x, y| {
+                let Some(view) = weak_press.upgrade() else {
+                    pressed_for_press.set(None);
+                    return;
+                };
+                let target = (n_press == 1
+                    && !view.fullscreen.get()
+                    && view.bstate.get() != BlockState::AltScreen
+                    && view.mouse_reporting_mode.get() == super::MouseReporting::OFF)
+                    .then(|| {
+                        gesture.widget().and_then(|widget| {
+                            view.render_backend
+                                .unified_zone_at_point(&widget, x, y, true)
+                        })
+                    })
+                    .flatten();
+                pressed_for_press.set(target);
+            });
+            let weak_release = Rc::downgrade(view);
+            gesture.connect_released(move |gesture, n_press, x, y| {
+                let Some(start_zone) = pressed_zone.take() else {
+                    return;
+                };
+                let Some(view) = weak_release.upgrade() else {
+                    return;
+                };
+                if n_press != 1
+                    || view.fullscreen.get()
+                    || view.bstate.get() == BlockState::AltScreen
+                    || view.mouse_reporting_mode.get() != super::MouseReporting::OFF
+                    || view.has_copyable_selection()
+                {
+                    return;
+                }
+                let released_zone = gesture.widget().and_then(|widget| {
+                    view.render_backend
+                        .unified_zone_at_point(&widget, x, y, true)
+                });
+                if released_zone == Some(start_zone) {
+                    let next = toggle_gutter_selection(view.navigated_record_id.get(), start_zone);
+                    view.set_navigated_record_id(next);
+                    if let Some(bar) = &view.unified_navigation {
+                        bar.request_refresh();
+                    }
+                }
+            });
+            view.active.borrow().focus_widget().add_controller(gesture);
         }
         let weak = Rc::downgrade(view);
         view.jump_fab.connect_clicked(move |_| {
@@ -851,17 +989,13 @@ impl TermView {
         }
     }
 
-    pub(crate) fn copy_current_unified_command(&self) -> Result<(), &'static str> {
+    pub(super) fn copy_unified_record_command(&self, id: u64) -> Result<(), &'static str> {
         if self.unified_navigation.is_none() {
             return Err("Current-command copy is available in Unified mode.");
         }
         if self.fullscreen.get() || self.bstate.get() == BlockState::AltScreen {
             return Err("The full-screen application owns this terminal.");
         }
-        let id = self
-            .navigated_record_id
-            .get()
-            .ok_or("Choose a command with Previous, Next or Browse first.")?;
         let command = {
             let BackendRecords::Metadata(zones) = self.render_backend.records() else {
                 unreachable!();
@@ -882,6 +1016,35 @@ impl TermView {
         };
         self.root.clipboard().set_text(&command);
         Ok(())
+    }
+
+    pub(crate) fn copy_current_unified_command(&self) -> Result<(), &'static str> {
+        if self.unified_navigation.is_none() {
+            return Err("Current-command copy is available in Unified mode.");
+        }
+        if self.fullscreen.get() || self.bstate.get() == BlockState::AltScreen {
+            return Err("The full-screen application owns this terminal.");
+        }
+        let id = self
+            .navigated_record_id
+            .get()
+            .ok_or("Choose a command with Previous, Next or Browse first.")?;
+        self.copy_unified_record_command(id)
+    }
+
+    pub(crate) fn toggle_current_unified_bookmark(&self) -> Result<bool, &'static str> {
+        if self.unified_navigation.is_none() {
+            return Err("Current-command bookmarking is available in Unified mode.");
+        }
+        if self.fullscreen.get() || self.bstate.get() == BlockState::AltScreen {
+            return Err("The full-screen application owns this terminal.");
+        }
+        let id = self
+            .navigated_record_id
+            .get()
+            .ok_or("Choose a command with Previous, Next or Browse first.")?;
+        self.toggle_record_bookmark(id)
+            .ok_or("That command is no longer retained. Choose another command in Browse.")
     }
 }
 
@@ -1029,5 +1192,23 @@ mod tests {
             &"a".repeat(MAX_COPY_COMMAND_BYTES + 1),
             false
         ));
+    }
+
+    #[test]
+    fn bookmark_toggle_presentation_and_gutter_selection_stay_consistent() {
+        assert_eq!(bookmark_toggle_glyph(false), "☆");
+        assert_eq!(bookmark_toggle_glyph(true), "★");
+        assert!(bookmark_toggle_tooltip(false, false).contains("Previous, Next or Browse"));
+        assert_eq!(
+            bookmark_toggle_tooltip(true, false),
+            "Bookmark this command"
+        );
+        assert_eq!(
+            bookmark_toggle_tooltip(true, true),
+            "Remove bookmark from this command"
+        );
+        assert_eq!(toggle_gutter_selection(None, 7), Some(7));
+        assert_eq!(toggle_gutter_selection(Some(7), 7), None);
+        assert_eq!(toggle_gutter_selection(Some(7), 9), Some(9));
     }
 }

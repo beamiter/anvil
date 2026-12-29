@@ -421,7 +421,7 @@ fn block_css(config: &Config) -> String {
             color: {dim_fg};
             background-color: {block_bg_hex};
             border-bottom: 1px solid rgba({fg_r},{fg_g},{fg_b},0.12);
-            padding: 3px 8px;
+            padding: 3px 6px;
             font-size: 0.90em;
             transition: background-color 140ms ease, border-color 140ms ease;
         }}
@@ -436,19 +436,21 @@ fn block_css(config: &Config) -> String {
             color: {fg_hex};
             min-width: 24px;
             min-height: 24px;
-            padding: 2px 4px;
+            padding: 2px 2px;
             border-radius: 6px;
             border: 1px solid transparent;
             transition: background-color 110ms ease, color 110ms ease, border-color 110ms ease;
         }}
         .unified-navigation button:disabled {{
-            color: rgba({fg_r},{fg_g},{fg_b},0.32);
+            color: rgba({fg_r},{fg_g},{fg_b},0.36);
+            opacity: 1;
+            filter: none;
         }}
-        .unified-navigation button:hover {{
+        .unified-navigation button:not(:disabled):hover {{
             color: {fg_hex};
             background-color: rgba({fg_r},{fg_g},{fg_b},0.11);
         }}
-        .unified-navigation button:active {{
+        .unified-navigation button:not(:disabled):active {{
             background-color: rgba({fg_r},{fg_g},{fg_b},0.18);
         }}
         .unified-navigation button:focus-visible {{
@@ -461,11 +463,29 @@ fn block_css(config: &Config) -> String {
             border-color: rgba({acc_r},{acc_g},{acc_b},0.42);
             font-weight: 600;
         }}
-        .unified-navigation button.unified-navigation-live.has-unread:hover {{
+        .unified-navigation button.unified-navigation-live.has-unread:not(:disabled):hover {{
             background-color: rgba({acc_r},{acc_g},{acc_b},0.26);
+        }}
+        .unified-navigation button.unified-navigation-bookmark {{
+            font-weight: 600;
+        }}
+        .unified-navigation button.unified-navigation-bookmark.bookmarked:not(:disabled) {{
+            color: {warn_hex};
+            background-color: rgba({warn_r},{warn_g},{warn_b},0.16);
+            border-color: rgba({warn_r},{warn_g},{warn_b},0.42);
+        }}
+        .unified-navigation button.unified-navigation-bookmark.bookmarked:not(:disabled):hover {{
+            color: {warn_hex};
+            background-color: rgba({warn_r},{warn_g},{warn_b},0.26);
+            border-color: rgba({warn_r},{warn_g},{warn_b},0.56);
         }}
         .unified-navigation button.compare-ready:not(:disabled) {{
             color: {accent};
+        }}
+        .unified-navigation button.compare-ready:not(:disabled):hover {{
+            color: {accent};
+            background-color: rgba({acc_r},{acc_g},{acc_b},0.16);
+            border-color: rgba({acc_r},{acc_g},{acc_b},0.38);
         }}
         .unified-navigation-status {{
             color: {ok_hex};
@@ -2215,5 +2235,64 @@ mod tests {
             "/home/al/project"
         );
         assert_eq!(shorten_path_with_home("/a/b/c/d", None), "…/c/d");
+    }
+
+    #[test]
+    fn unified_navigation_css_states_and_theme_cohesion() {
+        let config = Config::safe_defaults();
+        let css = block_css(&config);
+
+        let disabled = rule_body(&css, ".unified-navigation button:disabled");
+        assert!(disabled.contains("opacity: 1") && disabled.contains("filter: none"));
+
+        let hover = rule_body(&css, ".unified-navigation button:not(:disabled):hover");
+        assert!(hover.contains("background-color"));
+        let active = rule_body(&css, ".unified-navigation button:not(:disabled):active");
+        assert!(active.contains("background-color"));
+
+        let focus = rule_body(&css, ".unified-navigation button:focus-visible");
+        assert!(focus.contains("outline: 2px solid") && focus.contains("outline-offset: -2px"));
+
+        let bookmarked = rule_body(
+            &css,
+            ".unified-navigation button.unified-navigation-bookmark.bookmarked:not(:disabled)",
+        );
+        assert!(
+            bookmarked.contains(&rgba_to_hex(&config.palette[3]))
+                && bookmarked.contains("background-color")
+                && bookmarked.contains("border-color")
+        );
+        let bookmarked_hover = rule_body(
+            &css,
+            ".unified-navigation button.unified-navigation-bookmark.bookmarked:not(:disabled):hover",
+        );
+        assert!(bookmarked_hover.contains("background-color"));
+
+        let compare_hover = rule_body(
+            &css,
+            ".unified-navigation button.compare-ready:not(:disabled):hover",
+        );
+        assert!(
+            compare_hover.contains("background-color") && compare_hover.contains("border-color")
+        );
+
+        let shell_css = include_str!("../workspace_shell.css");
+        assert!(shell_css
+            .contains(".workspace-center.unified-workspace searchbar button:focus-visible"));
+        assert!(shell_css.contains(".workspace-center.unified-workspace searchbar button:disabled"));
+        assert!(shell_css.contains(
+            ".workspace-center.unified-workspace .shell-block-composer button:focus-visible"
+        ));
+
+        let popups_css = include_str!("../workspace_popups.css");
+        assert!(popups_css.contains(
+            "window.anvil-font-sync .workspace-center.unified-workspace popover button:focus-visible"
+        ));
+        assert!(popups_css.contains("outline:2px solid #4199ff"));
+
+        let palette_css = include_str!("../terminal_palette.css");
+        assert!(palette_css.contains(".workspace-center .unified-navigation.reading"));
+        assert!(palette_css
+            .contains(".workspace-center .unified-navigation button:not(:disabled):hover"));
     }
 }

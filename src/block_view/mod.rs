@@ -5612,6 +5612,19 @@ trait RenderBackend {
     fn record_scroll_value(&self, _block_id: u64) -> Option<f64> {
         None
     }
+    /// Resolve the completed Unified command zone painted at `(x, y)` in
+    /// `widget` coordinates. When `gutter_only` is true, match strictly inside
+    /// the narrow left semantic rail gutter (`x < content_x`) so text cells and
+    /// selection remain untouched.
+    fn unified_zone_at_point(
+        &self,
+        _widget: &gtk::Widget,
+        _x: f64,
+        _y: f64,
+        _gutter_only: bool,
+    ) -> Option<u64> {
+        None
+    }
     /// Reveal the currently running command's prompt/start when the backend
     /// owns multi-command scrollback (Unified). Returns `None` for per-command
     /// live surfaces (Block mode) so Block keeps its own scroll behavior.
@@ -11071,6 +11084,56 @@ impl RenderBackend for UnifiedBackend {
             UnifiedSurface::Legacy(_) => self
                 .chrome
                 .proven_zone_scroll_value(&self.legacy_surface().vte, block_id),
+        }
+    }
+
+    fn unified_zone_at_point(
+        &self,
+        widget: &gtk::Widget,
+        x: f64,
+        y: f64,
+        gutter_only: bool,
+    ) -> Option<u64> {
+        match &self.surface {
+            #[cfg(anvil_shared_terminal)]
+            UnifiedSurface::Shared(terminal) => {
+                let screen = terminal.screen();
+                let point =
+                    widget.compute_point(screen, &gtk::graphene::Point::new(x as f32, y as f32))?;
+                let (left, top, _, ch) = terminal.cell_metrics();
+                if gutter_only
+                    && !unified_chrome::point_in_left_rail_gutter(
+                        f64::from(point.x()),
+                        f64::from(left),
+                    )
+                {
+                    return None;
+                }
+                let row_index = unified_chrome::painted_row_at_y(
+                    f64::from(point.y()),
+                    f64::from(top),
+                    f64::from(ch.max(1)),
+                )?;
+                let transcript = terminal.transcript()?;
+                let row = transcript
+                    .painted_zone_rows()
+                    .into_iter()
+                    .find(|row| row.row == row_index)?;
+                (row.completed && self.chrome.is_completed_zone(row.id)).then_some(row.id)
+            }
+            #[cfg(any(anvil_vte_oracle, anvil_legacy_renderer))]
+            UnifiedSurface::Legacy(_) => {
+                // Legacy VTE draws the rail inside `content_x`, so keep left-click
+                // pass-through strictly untouched there and resolve zones only for
+                // right-click context actions.
+                if gutter_only {
+                    return None;
+                }
+                let vte = &self.legacy_surface().vte;
+                let point =
+                    widget.compute_point(vte, &gtk::graphene::Point::new(x as f32, y as f32))?;
+                self.chrome.completed_zone_at_y(vte, f64::from(point.y()))
+            }
         }
     }
 
@@ -18293,6 +18356,117 @@ impl TermView {
                 vbox.append(&item);
             }
 
+            // Unified mode: when right-clicking inside a completed command zone,
+            // surface direct zone actions without disturbing native selection.
+            if view.unified_navigation.is_some() {
+                if let Some(record_id) = view.render_backend.unified_zone_at_point(
+                    view.block_scroll.upcast_ref(),
+                    x,
+                    y,
+                    false,
+                ) {
+                    let zone_actions = {
+                        let records = view.render_backend.records();
+                        if let BackendRecords::Metadata(zones) = &records {
+                            zones
+                                .records
+                                .iter()
+                                .find(|record| record.id == record_id && !record.is_background)
+                                .map(|record| {
+                                    let copyable = unified_navigation::command_is_copyable(
+                                        &record.cmd,
+                                        record.command_source
+                                            == CommandTextSource::ScreenAfterTruncation,
+                                    );
+                                    let comparable = output_compare::has_comparable_previous_run(
+                                        &zones.records,
+                                        record_id,
+                                    );
+                                    let reinputtable =
+                                        unified_reinput_command(&zones.records, record_id).is_ok();
+                                    (copyable, comparable, reinputtable)
+                                })
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((copyable, comparable, reinputtable)) = zone_actions {
+                        vbox.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+                        {
+                            let item = menu_item("Copy Command");
+                            item.set_sensitive(copyable);
+                            shortcut_hints::decorate(
+                                &item,
+                                &view.menu_keybindings,
+                                crate::keybindings::Action::CopyCurrentCommand,
+                            );
+                            let popover_c = popover.clone();
+                            let view = Rc::downgrade(&view);
+                            item.connect_clicked(move |_| {
+                                popover_c.popdown();
+                                if let Some(view) = view.upgrade() {
+                                    let _ = view.copy_unified_record_command(record_id);
+                                }
+                            });
+                            vbox.append(&item);
+                        }
+                        {
+                            let bookmarked = view.bookmarks.contains(record_id);
+                            let item = menu_item(if bookmarked {
+                                "Remove Bookmark"
+                            } else {
+                                "Bookmark Command"
+                            });
+                            let popover_c = popover.clone();
+                            let view = Rc::downgrade(&view);
+                            item.connect_clicked(move |_| {
+                                popover_c.popdown();
+                                if let Some(view) = view.upgrade() {
+                                    let _ = view.toggle_record_bookmark(record_id);
+                                }
+                            });
+                            vbox.append(&item);
+                        }
+                        {
+                            let item = menu_item("Compare with Previous Run");
+                            item.set_sensitive(comparable);
+                            shortcut_hints::decorate(
+                                &item,
+                                &view.menu_keybindings,
+                                crate::keybindings::Action::CompareCommandOutput,
+                            );
+                            let popover_c = popover.clone();
+                            let view = Rc::downgrade(&view);
+                            item.connect_clicked(move |_| {
+                                popover_c.popdown();
+                                if let Some(view) = view.upgrade() {
+                                    let _ = view.compare_search_result(record_id, None);
+                                }
+                            });
+                            vbox.append(&item);
+                        }
+                        {
+                            let item = menu_item("Reinput Command");
+                            item.set_sensitive(reinputtable);
+                            shortcut_hints::decorate(
+                                &item,
+                                &view.menu_keybindings,
+                                crate::keybindings::Action::ReinputSelectedCommands,
+                            );
+                            let popover_c = popover.clone();
+                            let view = Rc::downgrade(&view);
+                            item.connect_clicked(move |_| {
+                                popover_c.popdown();
+                                if let Some(view) = view.upgrade() {
+                                    let _ = view.reinput_unified_record(record_id);
+                                }
+                            });
+                            vbox.append(&item);
+                        }
+                    }
+                }
+            }
+
             // Unified's records are not selectable cards; the same scroll area
             // serves both backends.
             if view.render_backend.supports_block_mutation()
@@ -18718,6 +18892,31 @@ impl TermView {
     /// Recall every selected command, in terminal order, into the editable live
     /// prompt. Multiple blocks open an ordered review first. Insertion refuses
     /// shells without bracketed paste rather than dropping selected lines.
+    pub(super) fn reinput_unified_record(&self, id: u64) -> Option<&'static str> {
+        if self.fullscreen.get() || self.bstate.get() == BlockState::AltScreen {
+            return Some("Exit the fullscreen program before reinputting commands.");
+        }
+        let command = {
+            let records = self.render_backend.records();
+            let BackendRecords::Metadata(store) = &records else {
+                return Some("Choose a command with Previous, Next or Browse first.");
+            };
+            match unified_reinput_command(&store.records, id) {
+                Ok(cmd) => cmd.to_string(),
+                Err(notice) => return Some(notice),
+            }
+        };
+        let recalled = recall_command_text_at_prompt(
+            &self.verified_submission,
+            &command,
+            self.bracketed_paste.get(),
+        );
+        if recalled == SelectedRecall::Recalled {
+            let _ = self.return_to_live();
+        }
+        selected_recall_notice(recalled)
+    }
+
     pub fn reinput_selected_commands(&self) -> Option<&'static str> {
         if self.fullscreen.get() {
             return Some("Exit the fullscreen program before reinputting commands.");
@@ -18726,25 +18925,7 @@ impl TermView {
             let Some(id) = self.navigated_record_id.get() else {
                 return Some("Choose a command with Previous, Next or Browse first.");
             };
-            let command = {
-                let records = self.render_backend.records();
-                let BackendRecords::Metadata(store) = &records else {
-                    return Some("Choose a command with Previous, Next or Browse first.");
-                };
-                match unified_reinput_command(&store.records, id) {
-                    Ok(cmd) => cmd.to_string(),
-                    Err(notice) => return Some(notice),
-                }
-            };
-            let recalled = recall_command_text_at_prompt(
-                &self.verified_submission,
-                &command,
-                self.bracketed_paste.get(),
-            );
-            if recalled == SelectedRecall::Recalled {
-                let _ = self.return_to_live();
-            }
-            return selected_recall_notice(recalled);
+            return self.reinput_unified_record(id);
         }
         let finished = self.finished_blocks.borrow();
         if self.selected_block_ids.borrow().len() > 1 {
@@ -18846,6 +19027,10 @@ impl TermView {
         // bookmarks, selection, and unread state all reference their IDs or
         // indices, so clearing only the widgets would corrupt the next block.
         self.bookmarks.clear();
+        self.active.borrow().unified_chrome_surface.queue_draw();
+        if let Some(bar) = &self.unified_navigation {
+            bar.request_refresh();
+        }
         self.visible_indices.borrow_mut().clear();
         self.selected_block_ids.borrow_mut().clear();
         self.selected_block_id.set(None);
@@ -19440,6 +19625,9 @@ impl TermView {
             set_finished_block_bookmarked(block, authoritative);
         }
         self.active.borrow().unified_chrome_surface.queue_draw();
+        if let Some(bar) = &self.unified_navigation {
+            bar.request_refresh();
+        }
         Some(authoritative)
     }
 
@@ -19458,6 +19646,9 @@ impl TermView {
             set_finished_block_bookmarked(block, authoritative);
         }
         self.active.borrow().unified_chrome_surface.queue_draw();
+        if let Some(bar) = &self.unified_navigation {
+            bar.request_refresh();
+        }
         Some(authoritative)
     }
 
