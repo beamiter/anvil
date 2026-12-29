@@ -443,7 +443,9 @@ fn stream_cell_output<T: Read + std::os::fd::AsRawFd>(
     stream: OutputStream,
     sender: mpsc::SyncSender<WorkerEvent>,
 ) {
-    let mut buffer = [0u8; 4096];
+    // A full display budget, one overflow byte and Done fit in one tick
+    // when the pipe delivers full reads. Never wait to fill a short read.
+    let mut buffer = [0u8; 16 * 1024];
     // This stream alone can exhaust the shared display budget. Forward one
     // extra byte to signal truncation, then keep draining without queueing
     // discarded data behind the UI timer. The UI still decides interleaving.
@@ -1113,9 +1115,12 @@ struct OutputPane {
     buffer: gtk::TextBuffer,
     scroll: gtk::ScrolledWindow,
     follow: Rc<Cell<bool>>,
+    wrap_chars: gtk::TextTag,
 }
 
 impl OutputPane {
+    const WORD_WRAP_LIMIT: usize = 8192;
+
     fn new(title: &str, is_error: bool) -> Self {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 3);
         root.set_visible(false);
@@ -1129,6 +1134,10 @@ impl OutputPane {
         root.append(&label);
 
         let buffer = gtk::TextBuffer::new(None);
+        let wrap_chars = gtk::TextTag::builder()
+            .wrap_mode(gtk::WrapMode::Char)
+            .build();
+        buffer.tag_table().add(&wrap_chars);
         let view = gtk::TextView::with_buffer(&buffer);
         view.set_editable(false);
         view.set_cursor_visible(false);
@@ -1170,6 +1179,7 @@ impl OutputPane {
             buffer,
             scroll,
             follow,
+            wrap_chars,
         }
     }
 
@@ -1191,7 +1201,33 @@ impl OutputPane {
         self.follow
             .set(!self.scroll.is_mapped() || laying_out || Self::at_end(&adj));
         self.root.set_visible(true);
+        let first = self.buffer.char_count();
+        let line = self.buffer.line_count() - 1;
         self.buffer.insert(&mut self.buffer.end_iter(), text);
+
+        // Pango's word fallback can stall for seconds on a single large
+        // token. Every overlong line intersects this grid of new characters,
+        // including a line extended across ticks. GTK takes paragraph
+        // wrapping from the first character, so no text is added or split.
+        for offset in (first..self.buffer.char_count()).step_by(Self::WORD_WRAP_LIMIT) {
+            // Reuse the line number when extending a long line in tiny
+            // pieces instead of walking from its start to the old end.
+            let mut start = if offset == first {
+                self.buffer
+                    .iter_at_line(line)
+                    .expect("existing output line")
+            } else {
+                self.buffer.iter_at_offset(offset)
+            };
+            start.set_line_offset(0);
+            if !start.has_tag(&self.wrap_chars)
+                && start.chars_in_line() > Self::WORD_WRAP_LIMIT as i32
+            {
+                let mut end = start;
+                end.forward_char();
+                self.buffer.apply_tag(&self.wrap_chars, &start, &end);
+            }
+        }
     }
 }
 
@@ -1278,6 +1314,30 @@ fn output_pane_follows_the_tail_until_the_reader_scrolls_up() {
         adj.upper() < before && at_end()
     });
     window.close();
+
+    // A split long token and one embedded in a single batch should both
+    // wrap by character. Neighbouring paragraphs and copied text stay intact.
+    let pane = OutputPane::new("stdout", false);
+    let word = "界".repeat(OutputPane::WORD_WRAP_LIMIT);
+    pane.append(&format!("first line\n{word}"));
+    assert!(!pane
+        .buffer
+        .iter_at_line(1)
+        .unwrap()
+        .has_tag(&pane.wrap_chars));
+    pane.append(&format!("x\nshort\n{word}y\nlast"));
+    for line in 0..5 {
+        let start = pane.buffer.iter_at_line(line).unwrap();
+        assert_eq!(start.has_tag(&pane.wrap_chars), matches!(line, 1 | 3));
+    }
+    let (start, end) = pane.buffer.bounds();
+    assert_eq!(
+        pane.buffer.text(&start, &end, true).as_str(),
+        format!("first line\n{word}x\nshort\n{word}y\nlast")
+    );
+    pane.clear();
+    pane.append("new run");
+    assert!(!pane.buffer.start_iter().has_tag(&pane.wrap_chars));
 }
 
 type Completion = Box<dyn FnOnce(CellOutcome)>;
@@ -1819,6 +1879,38 @@ mod tests {
         assert!(read_notebook_file(&link).is_err());
         assert_eq!(read_notebook_file(&real).unwrap(), "# real\n");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn full_reads_leave_room_for_completion_in_one_output_tick() {
+        // A regular file supplies full reads independent of kernel pipe size
+        // and producer scheduling. Do not depend on a wall-clock deadline.
+        let dir = notebook_test_dir("output-burst");
+        let path = dir.join("output");
+        let bytes = vec![b'x'; MAX_OUTPUT_BYTES + 1];
+        std::fs::write(&path, &bytes).unwrap();
+        let pipe = CellPipeControl::default()
+            .wrap(std::fs::File::open(path).unwrap())
+            .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let (tx, rx) = mpsc::sync_channel(MAX_OUTPUT_EVENTS_PER_TICK);
+        let reader = std::thread::spawn(move || stream_cell_output(pipe, OutputStream::Stdout, tx));
+        let events: Vec<_> = rx.into_iter().collect();
+        reader.join().unwrap();
+        assert!(
+            events.len() < MAX_OUTPUT_EVENTS_PER_TICK,
+            "reserve a Done slot"
+        );
+        let mut forwarded = Vec::new();
+        for event in events {
+            let WorkerEvent::Output(OutputStream::Stdout, chunk) = event else {
+                panic!("unexpected event from stdout reader");
+            };
+            forwarded.extend(chunk);
+        }
+        assert_eq!(forwarded, bytes);
     }
 
     #[test]

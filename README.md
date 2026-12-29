@@ -2555,6 +2555,11 @@ reports the exit status without displaying the excess data. Scroll up to
 read earlier output while a cell runs. Scroll back to the bottom to follow
 new output again.
 
+The viewer normally wraps at word boundaries. On very long lines (over
+8,192 characters in the text buffer) it wraps between characters to keep
+large unbroken output responsive. Wrapping does not insert newlines into
+the text you select and copy.
+
 The installer provides a walkthrough at:
 
 ```text
