@@ -1,0 +1,466 @@
+//! Read-only content for the local Codex sidebar. Called after the terminal
+//! verifies the gesture, foreground process, file and restored reader frame.
+//! Keep in sync across Anvil, Forge, Ember, Frost and Aether.
+use jterm_core::codex_preview::Action;
+use std::fs::File;
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+
+const TEXT_LIMIT: usize = 192 * 1024;
+const PIXELS: usize = 4 * 1024 * 1024;
+
+pub(crate) struct Document {
+    pub label: String,
+    pub pages: usize,
+    pub content: Content,
+}
+
+pub(crate) enum Content {
+    Text(String),
+    Image {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+}
+
+// The core also returns System for Folder and Vim for source, CSV and ZIP.
+// Use the initiating intent, never just the type of the resolved target.
+pub(crate) fn native_open(action: Action) -> bool {
+    matches!(
+        action,
+        Action::Open
+            | Action::Click {
+                row: 0,
+                double: true,
+                ..
+            }
+            | Action::Click {
+                row: 1..,
+                double: false,
+                ..
+            }
+    )
+}
+
+fn extension(path: &Path) -> String {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+pub(crate) fn is_html(path: &Path) -> bool {
+    matches!(extension(path).as_str(), "html" | "htm" | "xhtml")
+}
+
+fn kind(ext: &str) -> Option<&'static str> {
+    Some(match ext {
+        "png" | "apng" | "jpeg" | "jpg" | "jpe" | "jfif" | "gif" | "webp" | "bmp" | "ico"
+        | "icns" | "tiff" | "tif" | "avif" | "jp2" | "ppm" | "pgm" | "pbm" | "pnm" | "tga"
+        | "psd" | "xbm" | "xpm" | "pcx" | "dds" | "svg" | "svgz" => "image",
+        "pdf" => "pdf",
+        "docx" | "pptx" | "xlsx" | "odt" | "ods" | "odp" | "epub" => "office",
+        "zip" | "jar" | "apk" | "whl" | "cbz" | "tar" | "tgz" | "gz" | "bz2" | "xz" | "tbz"
+        | "tbz2" | "txz" => "archive",
+        "json" | "jsonl" | "ndjson" | "ipynb" | "csv" | "tsv" => "data",
+        "mp4" | "m4v" | "webm" | "mov" | "mkv" | "avi" | "flv" | "mpeg" | "mpg" | "ogv" | "3gp"
+        | "wmv" | "m2ts" | "vob" => "video",
+        "mp3" | "mp2" | "wav" | "flac" | "opus" | "ogg" | "oga" | "aac" | "aiff" | "aif"
+        | "m4a" | "m4b" | "weba" | "wma" | "mka" | "ac3" => "audio",
+        "ttf" | "otf" | "ttc" => "font",
+        _ => return None,
+    })
+}
+
+pub(crate) fn prefers_document(path: &Path) -> bool {
+    kind(&extension(path)).is_some()
+}
+
+pub(crate) fn artifact(uri: &str) -> Result<PathBuf, &'static str> {
+    let name = jterm_core::artifact_uri::artifact_path(uri)?;
+    let path = Path::new("/mnt/data").join(name.as_ref());
+    if !prefers_document(&path)
+        && !matches!(
+            extension(&path).as_str(),
+            "txt"
+                | "md"
+                | "markdown"
+                | "log"
+                | "doc"
+                | "xls"
+                | "ppt"
+                | "mdx"
+                | "yaml"
+                | "yml"
+                | "toml"
+                | "xml"
+                | "css"
+                | "html"
+                | "htm"
+                | "xhtml"
+                | "rs"
+                | "py"
+                | "js"
+                | "jsx"
+                | "ts"
+                | "tsx"
+                | "sql"
+                | "diff"
+                | "patch"
+                | "go"
+                | "c"
+                | "cpp"
+                | "h"
+                | "hpp"
+                | "java"
+                | "sh"
+                | "rb"
+                | "swift"
+                | "kt"
+                | "vue"
+                | "svelte"
+                | "lua"
+                | "zig"
+        )
+    {
+        return Err("此文件类型不支持单击预览。");
+    }
+    // The actual read and any subsequent desktop open each recheck every
+    // component. Never canonicalize an artifact through a symlink.
+    Ok(path)
+}
+
+// Hold each directory until the next component is pinned. O_PATH avoids even
+// invoking device open handlers. A read always uses the checked descriptor.
+fn regular(path: &Path) -> io::Result<File> {
+    let invalid = || io::Error::other("Expected a local regular file without symlinks");
+    if !path.is_absolute()
+        || path.as_os_str().len() > 4096
+        || path.to_str().is_none_or(|s| {
+            s.ends_with('/')
+                || s.ends_with("/.")
+                || s.chars().any(|c| {
+                    c.is_control()
+                        || jterm_core::review_input::is_terminal_visual_spoofing_character(c)
+                })
+        })
+    {
+        return Err(invalid());
+    }
+    let mut held = File::open("/")?;
+    for part in path.components().skip(1) {
+        let Component::Normal(name) = part else {
+            return Err(invalid());
+        };
+        let next = PathBuf::from(format!("/proc/self/fd/{}", held.as_raw_fd())).join(name);
+        held = File::options()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+            .open(next)?;
+        if held.metadata()?.is_symlink() {
+            return Err(invalid());
+        }
+    }
+    if !held.metadata()?.is_file() {
+        return Err(invalid());
+    }
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(format!("/proc/self/fd/{}", held.as_raw_fd()))
+}
+
+/// Only the explicit button may hand the original local path to the desktop.
+/// No shell, URL handler, or renderer fallback. Keep preview and PTY alive.
+pub(crate) fn open_default(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let file = regular(path).map_err(|e| e.to_string())?;
+    let permissions = file.metadata().map_err(|e| e.to_string())?.permissions();
+    if extension(path) == "desktop" || permissions.mode() & 0o111 != 0 {
+        return Err("Desktop launchers and executable files cannot be opened here".into());
+    }
+    let mut child = Command::new("/usr/bin/xdg-open")
+        .arg(path)
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Could not start xdg-open: {e}"))?;
+    std::thread::Builder::new()
+        .name("codex-default-app".into())
+        .spawn(move || {
+            let _ = child.wait();
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn visible(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.replace("\r\n", "\n").chars() {
+        if !matches!(c, '\n' | '\t')
+            && (c.is_control()
+                || jterm_core::review_input::is_terminal_visual_spoofing_character(c)
+                || matches!(c, '\u{2028}' | '\u{2029}'))
+        {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+        if out.len() > TEXT_LIMIT {
+            out.push_str("\n… [preview truncated]");
+            break;
+        }
+    }
+    out
+}
+
+fn source(file: File, size: u64) -> io::Result<Document> {
+    use std::fmt::Write;
+    let mut bytes = Vec::new();
+    file.take(TEXT_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+    let truncated = bytes.len() > TEXT_LIMIT;
+    bytes.truncate(TEXT_LIMIT);
+    let valid = match std::str::from_utf8(&bytes) {
+        Ok(text) => Some(text),
+        Err(e) if truncated && e.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..e.valid_up_to()]).ok()
+        }
+        _ => None,
+    };
+    let (label, text) = if let Some(text) = valid.filter(|s| !s.contains('\0')) {
+        let display = visible(text);
+        let label = if truncated {
+            "Source · partial"
+        } else if display != text.replace("\r\n", "\n") {
+            "Source · escaped"
+        } else {
+            "Source"
+        };
+        (label, display)
+    } else {
+        let mut out = String::new();
+        for (i, row) in bytes[..bytes.len().min(4096)].chunks(16).enumerate() {
+            let _ = write!(out, "{:08x}   ", i * 16);
+            for b in row {
+                let _ = write!(out, "{b:02x} ");
+            }
+            out.push('\n');
+        }
+        return Ok(Document {
+            label: format!("Hex · {size} B · first 4 KiB"),
+            pages: 1,
+            content: Content::Text(out),
+        });
+    };
+    Ok(Document {
+        label: label.into(),
+        pages: 1,
+        content: Content::Text(text),
+    })
+}
+
+fn decode(bytes: &[u8], page: usize) -> Option<Document> {
+    let end = bytes.iter().take(256).position(|b| *b == b'\n')?;
+    let mut header = std::str::from_utf8(&bytes[..end]).ok()?.splitn(4, ' ');
+    let pages: usize = header.next()?.parse().ok()?;
+    let width: u32 = header.next()?.parse().ok()?;
+    let height: u32 = header.next()?.parse().ok()?;
+    let label = visible(header.next()?);
+    if page >= pages || pages > 10000 || label.is_empty() {
+        return None;
+    }
+    let data = &bytes[end + 1..];
+    let content = match (width, height) {
+        (0, 0) if data.len() <= TEXT_LIMIT * 4 => {
+            Content::Text(visible(std::str::from_utf8(data).ok()?))
+        }
+        (1..=4096, 1..=4096)
+            if width * height <= PIXELS as u32 && data.len() == (width * height * 4) as usize =>
+        {
+            Content::Image {
+                width,
+                height,
+                rgba: data.to_vec(),
+            }
+        }
+        _ => return None,
+    };
+    Some(Document {
+        label,
+        pages,
+        content,
+    })
+}
+
+/// Worker thread only. The helper receives stdin, never the path. Keep both
+/// input size and the protocol bounded even for corrupt files or codecs.
+pub(crate) fn load(path: &Path, page: usize) -> Result<Document, String> {
+    let file = regular(path).map_err(|e| e.to_string())?;
+    let size = file.metadata().map_err(|e| e.to_string())?.len();
+    let ext = extension(path);
+    let Some(kind) = kind(&ext) else {
+        if page != 0 {
+            return Err("Invalid page".into());
+        }
+        return source(file, size).map_err(|e| e.to_string());
+    };
+    if page == 0 && (kind == "data" || ext == "svg") {
+        // Preserve a useful source preview if the optional renderer is
+        // unavailable, the file is large or the edit is incomplete.
+        use std::io::Seek;
+        let mut original = file.try_clone().map_err(|e| e.to_string())?;
+        return render(file, size, kind, &ext, page).or_else(|_| {
+            original.rewind().map_err(|e| e.to_string())?;
+            source(original, size).map_err(|e| e.to_string())
+        });
+    }
+    render(file, size, kind, &ext, page)
+}
+
+fn render(file: File, size: u64, kind: &str, ext: &str, page: usize) -> Result<Document, String> {
+    let limit = match kind {
+        "video" | "audio" => 1024,
+        "data" => 4,
+        _ => 64,
+    };
+    if size > limit * 1024 * 1024 || page >= 10000 {
+        return Err(format!(
+            "Outside preview limits ({limit} MiB, 10,000 pages)"
+        ));
+    }
+    let mut child = Command::new("/usr/bin/python3")
+        .args([
+            "-I",
+            "-B",
+            "-c",
+            include_str!("codex_document.py"),
+            kind,
+            ext,
+        ])
+        .arg(page.to_string())
+        .current_dir("/")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LANG", "C.UTF-8")
+        .stdin(file)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Preview requires system Python 3: {e}"))?;
+    let mut bytes = Vec::new();
+    let result = child
+        .stdout
+        .take()
+        .unwrap()
+        .take((PIXELS * 4 + 257) as u64)
+        .read_to_end(&mut bytes);
+    let status = child.wait().map_err(|e| e.to_string())?;
+    result.map_err(|e| e.to_string())?;
+    if status.success() {
+        if let Some(document) = decode(&bytes, page) {
+            return Ok(document);
+        }
+    }
+    let hint = match kind {
+        "pdf" => "PDF · check poppler-utils or password protection",
+        "audio" | "video" => "Media · check FFmpeg and codecs",
+        "image" | "font" => "Image or font · check Pillow or GdkPixbuf loaders",
+        _ => "Unsupported, damaged or oversized document",
+    };
+    Err(format!("Preview unavailable. {hint}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn intent_is_separate_from_the_resolved_file_type() {
+        let click = |row, double| Action::Click {
+            row,
+            col: 1,
+            double,
+        };
+        for gesture in [Action::Open, click(0, true), click(10, false)] {
+            assert!(native_open(gesture));
+        }
+        for gesture in [
+            Action::Edit,
+            Action::EditSelection,
+            Action::Folder,
+            click(10, true),
+            click(0, false),
+        ] {
+            assert!(!native_open(gesture));
+        }
+        assert!(is_html(Path::new("x.XHTML")));
+        assert!(!is_html(Path::new("x.tsx")));
+        assert!(prefers_document(Path::new("x.Xlsx")));
+        assert_eq!(
+            artifact("sandbox:/mnt/data/a%20b.pdf#page=2").unwrap(),
+            Path::new("/mnt/data/a b.pdf")
+        );
+        for bad in [
+            "file:///etc/passwd",
+            "sandbox:/mnt/data/%2e%2e/a.pdf",
+            "sandbox:/mnt/data/a.desktop",
+        ] {
+            assert!(artifact(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn protocol_rejects_partial_pixels_and_stale_pages() {
+        assert!(decode(b"2 1 1 PDF\n1234", 1).is_some());
+        for invalid in [
+            b"2 1 1 PDF\n123".as_slice(),
+            b"1 1 1 PDF\n1234",
+            b"2 99999 1 PDF\n",
+            b"2 0 0 T\n\xff",
+        ] {
+            assert!(decode(invalid, 1).is_none());
+        }
+    }
+
+    #[test]
+    fn pinned_local_reader_never_follows_links_or_launchers() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("codex-doc-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let file = root.join("asset.txt");
+        fs::write(&file, "line\r\n\u{202e}\x1b").unwrap();
+        let doc = load(&file, 0).unwrap();
+        let Content::Text(text) = doc.content else {
+            panic!()
+        };
+        assert_eq!(text, "line\n\\u{202e}\\u{1b}");
+        assert_ne!(doc.label, "Source");
+        let alias = root.join("alias");
+        symlink(&root, &alias).unwrap();
+        for bad in [
+            alias.clone(),
+            alias.join("asset.txt"),
+            root.clone(),
+            PathBuf::from("relative"),
+            PathBuf::from("/dev/null"),
+        ] {
+            assert!(regular(&bad).is_err(), "{bad:?}");
+        }
+        let launcher = root.join("test.desktop");
+        fs::write(&launcher, "").unwrap();
+        assert!(open_default(&launcher).is_err());
+        fs::write(&file, vec![b'a'; TEXT_LIMIT + 1]).unwrap();
+        let doc = load(&file, 0).unwrap();
+        assert_eq!(doc.label, "Source · partial");
+        fs::write(&file, [0, 1, 2]).unwrap();
+        assert!(load(&file, 0).unwrap().label.starts_with("Hex"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+}

@@ -44,6 +44,7 @@ use jterm_core::codex_conversation;
 mod block_view;
 mod bottom_bar_ui;
 mod cli;
+mod codex_document;
 mod codex_presentation;
 #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
 use jterm_core::codex_preview;

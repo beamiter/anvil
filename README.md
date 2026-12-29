@@ -2824,10 +2824,12 @@ Node installations managed by NVM when a desktop launcher supplies a minimal
 按 `Ctrl+X` 再按 `c` 回到主输入框。
 打开多张图片后，用 `←` 和 `→` 切换，按 `Esc` 关闭当前预览。调整窗口大小时，图片会随侧栏重新定位。
 
-本机前台运行 Codex CLI 时，鼠标移到回复中的 `sandbox:/mnt/data/…` 路径上会显示手形指针。单击路径即可用系统默认应用打开图片、报告、表格或 ZIP 文件，无需按 Ctrl。拖选文字不会打开文件。文件必须仍在本机的 `/mnt/data` 目录内，远程会话和指向目录外的符号链接不会触发打开。
+本机前台运行 Codex CLI 时，鼠标移到回复中的 `sandbox:/mnt/data/…` 路径上会显示手形指针。单击路径即可在原生侧栏查看图片、报告、表格或 ZIP 文件，无需按 Ctrl。拖选文字不会打开文件。文件必须仍在本机的 `/mnt/data` 目录内，远程会话和符号链接不支持本地预览。
 
 在本地全屏 Codex 中，单击文件链接即可预览。按 `Ctrl+X` 再按 `s` 聚焦侧栏。当底栏同时显示 `c copy path` 和 `p show path` 时，可以使用下表中的快捷键。
 按 `Ctrl+X` 再按 `z` 放大预览。在 Codex CLI 0.179.0 中，即使窗口仅有 20–24 列，只要放大后底部两行分别显示 `esc close` 和 `c copy path …`，快捷键仍可用。窗口更窄时请先加宽。没有路径视图的旧版（如 0.172.0-alpha.2）保留原生按键。
+
+**原生侧栏预览**　在 Codex 的文件栏按 `o`、双击标签文件名或单击底部的 **o open with…**。可以查找文字、缩放图片、翻阅 PDF 或切换工作表。点击 **Open in default app** 或在原生预览中按 `Ctrl+O`，可用系统默认应用打开原文件。预览失败时也能使用此按钮。按 `Esc` 或点关闭按钮返回。[支持的格式、可选依赖和限制](docs/codex-native-preview.md)
 
 **HTML 网页预览**　在源码侧栏按 `o` 或双击标签上的文件名，在独立的 WebKitGTK 窗口中渲染本地 `.html`、`.htm` 或 `.xhtml`。单击文件链接只看源码，不运行脚本。按 `Ctrl+R` 或 `F5` 刷新。按 `Esc` 依次收起查找栏和预览窗口，`Ctrl+W` 可直接关闭窗口。原会话和源码仍保留。
 
@@ -2848,7 +2850,7 @@ Node installations managed by NVM when a desktop launcher supplies a minimal
 | 操作 | 效果 |
 | --- | --- |
 | `h` | 按页查看文件、摘录、工具和导航快捷键。8 秒内再按一次翻页，停顿 8 秒后从第一页开始。 |
-| `o` 或双击标签上的文件名 | HTML 打开网页预览。源码、Markdown 和配置文件用 Vim9 打开。TSX、图片、音视频、PDF 和办公文档交给系统默认应用。 |
+| `o` 或双击标签上的文件名 | HTML 打开网页预览。其他文件在原生侧栏预览，可选 **Open in default app**。 |
 | `e` | 用 Vim9 编辑源码，包括 HTML、TSX 和 SVG。其他媒体仍用系统应用打开。 |
 | 双击可见行号 | 用 Vim9 直接编辑该行。单击保留原本的预览操作。 |
 | `f` | 打开文件所在目录。 |

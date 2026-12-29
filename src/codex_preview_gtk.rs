@@ -1,9 +1,11 @@
 //! Route explicit gestures on the live Codex file preview only. The runtime
 //! observer exists just for this transaction, never for ordinary PTY output.
+use crate::codex_document;
 use crate::codex_preview::{
     foreground_codex, open_system, sandbox, Action, Collection, Feedback, Poll, Preview, Queue,
     Resume, Target, ZoomProfile,
 };
+use crate::local_preview::preview_codex_file;
 use crate::quick_select_dialog::Alternate;
 use gtk::{gdk, glib, prelude::*};
 use jterm_gtk_view::{Color, EmbeddedTerminal, Pty, TerminalPane};
@@ -423,7 +425,11 @@ fn install<P: Pty>(
                             && !press.moved(&hit.point)
                             && press.uri == hit.uri
                         {
-                            if let Err(message) = sandbox::open(&hit.uri) {
+                            if let Err(message) =
+                                codex_document::artifact(&hit.uri).and_then(|path| {
+                                    preview_codex_file(pane.screen().upcast_ref(), path)
+                                })
+                            {
                                 if let Some(root) = root.upgrade() {
                                     notice(&root, &state, message);
                                 }
@@ -672,6 +678,14 @@ fn start<P: Pty>(
         let mut collected = false;
         if let Some(target) = staged.take() {
             message = Some(match target {
+                Some(Target::Vim(path, _) | Target::System(path))
+                    if codex_document::native_open(action) && !codex_document::is_html(&path) =>
+                {
+                    if let Err(message) = preview_codex_file(pane.screen().upcast_ref(), path) {
+                        notice(&root, &owner, message);
+                    }
+                    return None;
+                }
                 Some(Target::Vim(path, start)) => {
                     crate::vim9_ide::open_codex_file(&root, pane.screen(), path, start);
                     return None;
