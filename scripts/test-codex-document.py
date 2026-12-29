@@ -502,6 +502,132 @@ class Documents(unittest.TestCase):
             self.assertIn(records[-1][1], last)
             self.assertTrue(last.endswith("END-201"))
 
+    def test_column_groups_keep_all_fields_before_advancing_rows(self):
+        header = ["ID"] + [f"C{i}" for i in range(2, 36)]
+        rows = [[f"R{i}"] + [f"V{i}-{j}" for j in range(2, 36)] for i in range(1, 202)]
+        for ext, sep in (("csv", ","), ("tsv", "\t"), ("tab", "\t"), ("psv", "|")):
+            data = "\n".join(sep.join(row) for row in [header, *rows]).encode()
+            for page in range(6):
+                pages, label, body = decode("records", ext, data, page)
+                self.assertEqual(pages, 6)
+                block, group = divmod(page, 3)
+                start = 16 * group
+                end = min(35, start + 16)
+                self.assertIn(f"cols {start + 1}–{end} / 35", label)
+                projected = [row[:1] + row[start:end] if group else row[:end]
+                             for row in [header, *rows[block * 200:block * 200 + 200]]]
+                lines = body.splitlines()
+                self.assertEqual([[v.strip() for v in line.split("│")] for line in lines[:1] + lines[2:]],
+                                 projected)
+
+    def test_late_ragged_fields_and_quoted_pipe_exports(self):
+        raw = "ID|Note\n" + 'a|"A|B\n中文"\n' * 200 + "b|" + "|" * 15 + "tail\n"
+        data = raw.encode("utf-16")
+        pages, label, body = decode("records", "psv", data)
+        self.assertEqual(pages, 4)
+        self.assertIn("cols 1–16 / 17", label)
+        self.assertIn("A|B ↵ 中文", body)
+        last = decode("records", "psv", data, 3)[2]
+        self.assertEqual(last.splitlines()[-1].split(" │ "), ["b ", "tail"])
+        with self.assertRaises(subprocess.CalledProcessError) as stale:
+            decode("records", "psv", data, 4)
+        self.assertEqual(stale.exception.returncode, 42)
+        with self.assertRaises(subprocess.CalledProcessError) as broken:
+            decode("records", "psv", (raw + '"unfinished').encode(), 4)
+        self.assertNotEqual(broken.exception.returncode, 42)
+
+    def test_sparse_excel_columns_do_not_shift_or_expand_styled_tails(self):
+        sheet = """<sheet>
+          <row><c r="A1"><v>Key</v></c><c r="Q1"><v>Cost</v></c>
+          <c><v>Note</v></c><c r="XFD1" s="1"/></row>
+          <row><c><v>k1</v></c><c r="R2" t="inlineStr"><is><t>末列</t></is></c></row>
+          <row><c r="Q3" t="s"><v>0</v></c></row></sheet>"""
+        book = archive(**{"xl/sharedStrings.xml": "<sst><si><t>shared</t></si></sst>",
+                          "xl/worksheets/sheet1.xml": sheet, "xl/worksheets/sheet2.xml": "<sheet/>"})
+        pages, label, body = decode("office", "xlsx", book, 1)
+        self.assertEqual(pages, 3)
+        self.assertIn("cols 17–18 / 18 + col 1", label)
+        lines = body.splitlines()
+        self.assertEqual([[v.strip() for v in line.split("│")] for line in lines[:1] + lines[2:]],
+                         [["Key", "Cost", "Note"], ["k1", "", "末列"], ["", "shared", ""]])
+        self.assertIn("sheet 2/2", decode("office", "xlsm", book, 2)[1])
+
+    def test_ods_project_repeated_columns_only_after_finding_used_extent(self):
+        data = archive(**{"content.xml": """<table>
+          <table-row><cell>Key</cell><cell number-columns-repeated="32">Header</cell></table-row>
+          <table-row number-rows-repeated="201"><cell number-columns-repeated="32"/>
+            <cell string-value="right"/><cell number-columns-repeated="1000000"/></table-row>
+          <table-row number-rows-repeated="999000"><cell number-columns-repeated="1000000"/></table-row>
+        </table>"""})
+        pages, label, text = decode("office", "ods", data, 5)
+        self.assertEqual(pages, 6)
+        self.assertIn("201–201 / 201 · cols 33–33 / 33", label)
+        self.assertEqual(text.splitlines()[-1].strip(), "│ right")
+        with self.assertRaises(subprocess.CalledProcessError) as oversized:
+            decode("office", "ods", archive(**{
+                "content.xml": '<table><table-row><cell number-columns-repeated="160001">x</cell></table-row></table>'
+            }), 7)
+        self.assertNotEqual(oversized.exception.returncode, 42)
+
+    def test_sqlite_projects_only_physical_columns_and_orders_by_off_page_key(self):
+        import sqlite3
+        if not hasattr(sqlite3.Connection, "deserialize") or sqlite3.sqlite_version_info < (3, 37):
+            self.skipTest("SQLite snapshot support unavailable")
+        db = sqlite3.connect(":memory:")
+        try:
+            db.execute('CREATE TABLE a (name, hidden AS (upper(name)), ' +
+                       ', '.join(f'v{i}' for i in range(2, 17)) +
+                       ', "id""x" INTEGER PRIMARY KEY) WITHOUT ROWID')
+            db.execute('CREATE INDEX backwards ON a(name DESC)')
+            db.execute('CREATE TABLE b (empty)')
+            db.executemany('INSERT INTO a(name,"id""x") VALUES (?, ?)',
+                           ((f"k{i:03}", i) for i in range(201, 0, -1)))
+            data = db.serialize()
+        finally:
+            db.close()
+        pages, label, body = decode("database", "sqlite", data)
+        self.assertEqual(pages, 5)
+        self.assertIn("cols 1–16 / 17", label)
+        self.assertNotIn("hidden", body)
+        self.assertEqual([line.split()[0] for line in body.splitlines()[4:]],
+                         [f"k{i:03}" for i in range(1, 201)])
+        last = decode("database", "db", data, 3)[2]
+        self.assertIn('name │ id"x', last)
+        self.assertTrue(last.endswith("k201 │ 201"))
+        self.assertIn("table 2/2", decode("database", "db", data, 4)[1])
+
+    def test_empty_excel_values_do_not_extend_a_sheet_to_xfd(self):
+        rows = "".join(f"<row><c><v>{i}</v></c></row>" for i in range(1, 1802))
+        book = archive(**{
+            "xl/worksheets/sheet1.xml": '<sheet><row><c><v>ID</v></c><c r="XFC1"><v/></c>'
+                                        '<c r="XFD1" t="inlineStr"><is><t/></is></c></row>'
+                                        + rows + '</sheet>',
+            "xl/worksheets/sheet2.xml": '<sheet><row><c><v>Key</v></c><c r="Q1"><v/></c>'
+                                        '<c><v>0</v></c></row></sheet>',
+        })
+        pages, label, text = decode("office", "xlsx", book, 9)
+        self.assertEqual(pages, 12)
+        self.assertIn("1801–1801 / 1801", label)
+        self.assertTrue(text.endswith("1801"))
+        pages, label, text = decode("office", "xlsx", book, 11)
+        self.assertIn("cols 17–18 / 18", label)
+        self.assertEqual([s.strip() for s in text.split("│")], ["Key", "", "0"])
+
+    def test_excel_shared_string_zero_is_an_index_not_a_value(self):
+        for value, expected in [("", 1), ("0", 1024)]:
+            book = archive(**{
+                "xl/sharedStrings.xml": f"<sst><si><t>{value}</t></si></sst>",
+                "xl/worksheets/sheet1.xml": '<sheet><row><c><v>ID</v></c>'
+                                            '<c r="XFD1" t="s"><v>0</v></c></row></sheet>',
+            })
+            pages, label, body = decode("office", "xlsx", book, expected - 1)
+            self.assertEqual(pages, expected)
+            if value:
+                self.assertIn("cols 16369–16384 / 16384", label)
+                self.assertTrue(body.endswith("│ 0"))
+            else:
+                self.assertEqual(body, "ID")
+
     def test_ods_values_without_visible_paragraphs_are_not_empty_rows(self):
         ods = archive(**{"content.xml": """
         <table xmlns:o="office" xmlns:t="table">

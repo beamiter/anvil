@@ -75,7 +75,9 @@ fn kind(ext: &str) -> Option<&'static str> {
         "stl" | "obj" | "ply" => "model",
         "npy" | "npz" => "array",
         "ics" | "ifb" | "vcf" | "vcard" => "organizer",
-        "csv" | "tsv" | "jsonl" | "ndjson" | "log" | "srt" | "vtt" | "lrc" => "records",
+        "csv" | "tsv" | "tab" | "psv" | "jsonl" | "ndjson" | "log" | "srt" | "vtt" | "lrc" => {
+            "records"
+        }
         "db" | "db3" | "sqlite" | "sqlite3" => "database",
         "eml" => "message",
         "mp4" | "m4v" | "webm" | "mov" | "mkv" | "avi" | "flv" | "mpeg" | "mpg" | "ogv" | "3gp"
@@ -529,6 +531,8 @@ mod tests {
         assert!(utf16_source(b"\xfe\xff\0", false).is_none());
         for name in [
             "case.SQLite3",
+            "data.PSV",
+            "data.tab",
             "export.EML",
             "test.XLSM",
             "data.plist",

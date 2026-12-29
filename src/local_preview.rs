@@ -620,6 +620,12 @@ fn flash_copied_then(
 
 fn build_meta_chip(text: &str, accent: bool) -> gtk4::Label {
     let chip = gtk4::Label::new(Some(text));
+    // Keep row and column coordinates visible in a narrow inspector. The
+    // full single-line label still serves as the tooltip.
+    if let Some((rows, columns)) = text.split_once(" · cols ") {
+        chip.set_text(&format!("{rows}\ncols {columns}"));
+        chip.set_xalign(0.0);
+    }
     chip.set_ellipsize(gtk4::pango::EllipsizeMode::End);
     chip.set_tooltip_text(Some(text));
     chip.add_css_class("local-preview-chip");

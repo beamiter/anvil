@@ -190,7 +190,7 @@ def table(rows, limit=200):
         # Bound work before replacing newlines on repeated spreadsheet cells.
         return s[:49].replace("\n", " ↵ ").replace("\r", " ").replace("\t", " ")
 
-    data = [[cell(v) for v in row[:16]] for row in itertools.islice(rows, limit + 1)]
+    data = [[cell(v) for v in row] for row in itertools.islice(rows, limit + 1)]
     clipped = len(data) > limit
     data = data[:limit]
     # emit() caps text by UTF-8 bytes. Shorten long cells before that cap
@@ -231,8 +231,8 @@ def data_file():
             raw = data.decode("utf-8-sig")
         except UnicodeDecodeError:
             raw = data.decode("gb18030")
-    if ext in ("csv", "tsv"):
-        delimiter = "\t"
+    if ext in ("csv", "tsv", "tab", "psv"):
+        delimiter = "|" if ext == "psv" else "\t"
         if ext == "csv":
             # Compare logical rows. Sniffer counts physical lines on some
             # Python versions, misreading quoted multiline exports as commas.
@@ -251,12 +251,26 @@ def data_file():
             delimiter = tied[0] if len(tied) == 1 else max(tied, key=lambda c: raw.count(c + '"'))
         # A half-written quoted record must not swallow the remaining rows
         # and turn a failed refresh into a seemingly shorter document.
-        reader = csv.reader(io.StringIO(raw, newline=""), delimiter=delimiter, strict=True)
-        # Work in CSV records, including quoted newlines, not physical lines.
+        stream = io.StringIO(raw, newline="")
+        reader = csv.reader(stream, delimiter=delimiter, strict=True)
+        # Determine shape from every logical record, including ragged exports.
+        # Validate through EOF before treating a page as stale on refresh.
         header = next(reader, [])
-        rows, pages, span = window(reader, 200)
-        return emit(ext.upper() + span + " · up to 16 columns",
-                    table([header, *rows], limit=201), pages)
+        count, width = 0, len(header)
+        for count, row in enumerate(reader, 1):
+            width = max(width, len(row))
+            if count > 200 * 10000:
+                raise ValueError("too many rows")
+        _, offset, columns, pages, span = table_page([(count, width)])
+        stream.seek(0)
+        records = csv.reader(stream, delimiter=delimiter, strict=True)
+        rows = itertools.islice(records, offset + 1, offset + 201)
+
+        def project(row):
+            return [row[i] if i < len(row) else "" for i in columns]
+
+        body = table(itertools.chain([project(header)], map(project, rows)), limit=201)
+        return emit(ext.upper() + span, body, pages)
     if ext in ("log", "srt", "vtt", "lrc"):
         if "\0" in raw:
             raise ValueError("binary input")
@@ -295,18 +309,30 @@ def data_file():
         emit("Source · unformatted", raw)
 
 
-def table_page(counts):
-    """Flatten the table and row windows into one keyboard page sequence."""
-    sizes = [max(1, (n + 199) // 200) for n in counts]
-    pages = sum(sizes)
+def table_page(shapes):
+    """Visit all column groups in a 200-row block before advancing rows."""
+    sizes = []
+    for rows, width in shapes:
+        groups = max(1, (width + 15) // 16)
+        sizes.append((max(1, (rows + 199) // 200) * groups, groups))
+    pages = sum(size for size, _ in sizes)
     check_page(pages)
     remaining = page
-    for index, size in enumerate(sizes):
+    for index, (size, groups) in enumerate(sizes):
         if remaining < size:
-            offset = remaining * 200
-            total = counts[index]
+            total, width = shapes[index]
+            block, group = divmod(remaining, groups)
+            offset, start = block * 200, group * 16
+            end = min(width, start + 16)
+            # Retain the first column for orientation, in addition to (not
+            # instead of) all 16 data columns of a continuation page.
+            columns = ([0] if group else []) + list(range(start, end))
             span = f" · {offset + 1}–{min(total, offset + 200)} / {total}" if total else ""
-            return index, offset, pages, span
+            if groups > 1:
+                span += f" · cols {start + 1}–{end} / {width}"
+                if group:
+                    span += " + col 1"
+            return index, offset, columns, pages, span
         remaining -= size
 
 
@@ -341,13 +367,17 @@ def database():
             raise ValueError("too many tables")
         # Count only physical tables and never evaluate a view or generated
         # column. Use the same table scan for each window, even with indexes.
-        counts = [db.execute(f"SELECT count(*) FROM main.{quote(t)} NOT INDEXED").fetchone()[0]
-                  for t in tables]
-        index, offset, pages, span = table_page(counts)
+        def physical_columns(table_name):
+            return [row for row in db.execute(f"PRAGMA main.table_xinfo({quote(table_name)})")
+                    if row[6] == 0]
+
+        shapes = [(db.execute(f"SELECT count(*) FROM main.{quote(t)} NOT INDEXED").fetchone()[0],
+                   len(physical_columns(t))) for t in tables]
+        index, offset, selected, pages, span = table_page(shapes)
         name = quote(tables[index])
         # Exclude generated and hidden columns. Do not run views or functions.
-        info = [row for row in db.execute(f"PRAGMA main.table_xinfo({name})") if row[6] == 0]
-        columns = [row[1] for row in info[:16]]
+        info = physical_columns(tables[index])
+        columns = [info[i][1] for i in selected]
         order = ""
         if without_rowid[tables[index]]:
             # SQLite may choose a covering index despite NOT INDEXED for
@@ -453,31 +483,56 @@ def office(file_type=ext):
     def text(el):
         return "".join(t.text or "" for t in el.iter() if tag(t) == "t")
 
-    def sheet_rows(root):
-        shared = []
-        if "xl/sharedStrings.xml" in z.namelist():
-            shared = [text(si) for si in xml("xl/sharedStrings.xml") if tag(si) == "si"]
-        for row in root.iter():
-            if tag(row) != "row":
+    def sheet_cells(row):
+        # Excel omits empty cells. Use references when present, otherwise
+        # continue after the preceding column. Skip style-only trailing cells.
+        col = -1
+        for cell in row:
+            if tag(cell) != "c":
                 continue
-            cells = []
-            for cell in row:
-                if tag(cell) != "c":
-                    continue
+            ref = cell.get("r")
+            if ref:
+                match = re.fullmatch(r"([A-Z]{1,3})[0-9]+", ref)
+                if not match:
+                    raise ValueError("invalid cell reference")
                 col = 0
-                for letter in cell.get("r", "")[:4]:
-                    if not "A" <= letter <= "Z":
-                        break
+                for letter in match[1]:
                     col = col * 26 + ord(letter) - 64
-                if col > 16 or len(cells) >= 16:
-                    break
-                cells.extend([""] * max(0, col - len(cells) - 1))
-                val = next((v.text or "" for v in cell if tag(v) == "v"), "")
-                if cell.get("t") == "s":
-                    val = shared[int(val)]
-                elif cell.get("t") == "inlineStr":
-                    val = text(cell)
-                cells.append(val)
+                col -= 1
+            else:
+                col += 1
+            if col >= 16384:
+                raise ValueError("invalid column")
+            # Use the resolved value, including shared string index 0. A
+            # formatted but empty XFD cell must not add 1024 column groups.
+            value = next((v.text or "" for v in cell if tag(v) == "v"), "")
+            if cell.get("t") == "s" and value:
+                value = shared[int(value)]
+            elif cell.get("t") == "inlineStr":
+                value = text(cell)
+            if value or any(tag(item) == "f" for item in cell):
+                yield col, value
+
+    def sheet_shape(root):
+        count = width = 0
+        for row in root.iter():
+            if tag(row) == "row":
+                count += 1
+                for col, _ in sheet_cells(row):
+                    width = max(width, col + 1)
+        return max(0, count - 1), width
+
+    def sheet_rows(root, columns, offset):
+        positions = {col: i for i, col in enumerate(columns)}
+        rows = (row for row in root.iter() if tag(row) == "row")
+        header = next(rows, None)
+        if header is None:
+            return
+        for row in itertools.chain([header], itertools.islice(rows, offset, offset + 200)):
+            cells = [""] * len(columns)
+            for col, value in sheet_cells(row):
+                if col in positions:
+                    cells[positions[col]] = value
             yield cells
 
     # Package filenames can be unrelated to the displayed order after a
@@ -521,7 +576,7 @@ def office(file_type=ext):
         members = set(parts)
         return [links[key] for key in refs if links.get(key) in members] or parts
 
-    def ods_runs(root):
+    def ods_runs(root, columns=()):
         def attr(el, name, default=""):
             return next((v for k, v in el.items() if k.rsplit("}", 1)[-1] == name), default)
 
@@ -534,7 +589,8 @@ def office(file_type=ext):
             repeat = int(attr(row, "number-rows-repeated", "1"))
             if not 1 <= repeat <= 1048576:
                 raise ValueError("invalid row count")
-            cells = []
+            cells = [""] * len(columns)
+            start = width = 0
             for c in row:
                 n = int(attr(c, "number-columns-repeated", "1"))
                 if n < 1:
@@ -543,16 +599,28 @@ def office(file_type=ext):
                 if not value.strip():
                     value = (attr(c, "value") or attr(c, "date-value") or attr(c, "boolean-value")
                              or attr(c, "time-value") or attr(c, "string-value"))
-                cells.extend([value] * min(n, 16 - len(cells)))
-                if len(cells) >= 16:
-                    break
-            if not any(cells):
+                # Calculate the extent before projecting. A row with data only
+                # beyond column 16 is not blank. Never expand repeated cells.
+                if value:
+                    width = start + n
+                    for i, col in enumerate(columns):
+                        if start <= col < width:
+                            cells[i] = value
+                start += n
+            if not width:
                 blank += repeat
                 continue
             if blank:
-                yield blank, [""]
+                yield blank, 0, [""]
                 blank = 0
-            yield repeat, cells
+            yield repeat, width, cells
+
+    def ods_shape(sheet):
+        count = width = 0
+        for repeat, end, _ in ods_runs(sheet):
+            count += repeat
+            width = max(width, end)
+        return max(0, count - 1), width
 
     def spreadsheet(parts):
         if len(parts) > 10000:
@@ -562,21 +630,20 @@ def office(file_type=ext):
             # Bound aggregate inflation and reject duplicate relationships.
             if len(set(parts)) != len(parts) or sum(z.getinfo(p).file_size for p in parts) > 32 * MIB:
                 raise ValueError("invalid or oversized workbook")
-            counts = [sum(tag(row) == "row" for row in xml(p).iter()) for p in parts]
+            shapes = [sheet_shape(xml(p)) for p in parts]
         else:
-            counts = [sum(n for n, _ in ods_runs(sheet)) for sheet in parts]
-        index, offset, pages, span = table_page([max(0, n - 1) for n in counts])
+            shapes = [ods_shape(sheet) for sheet in parts]
+        index, offset, columns, pages, span = table_page(shapes)
         part = parts[index]
         if ext == "xlsx":
             name = sheet_names.get(part)
-            records = sheet_rows(xml(part))
-            heading = next(records, [])
-            data = itertools.islice(records, offset, offset + 200)
+            data = sheet_rows(xml(part), columns, offset)
+            heading = next(data, [])
         else:
             name = next((v for k, v in part.items() if k.rsplit("}", 1)[-1] == "name"), "")
             heading, data = [], []
             pos = 0
-            for n, cells in ods_runs(part):
+            for n, _, cells in ods_runs(part, columns):
                 if pos == 0:
                     heading = cells
                 lo, hi = max(pos, offset + 1), min(pos + n, offset + 201)
@@ -588,7 +655,7 @@ def office(file_type=ext):
         body = table(itertools.chain([heading], data), limit=201)
         if name:
             body = f"{name[:128]!r}\n\n{body}"
-        emit(f"{file_type.upper()} · sheet {index + 1}/{len(parts)}" + span + " · up to 16 columns",
+        emit(f"{file_type.upper()} · sheet {index + 1}/{len(parts)}" + span,
              body, pages)
 
     with zipfile.ZipFile(source) as z:
@@ -598,6 +665,9 @@ def office(file_type=ext):
                            key=lambda s: int(s[len(stem):-4]))
             parts = ordered_parts(parts)
             if ext == "xlsx":
+                shared = []
+                if "xl/sharedStrings.xml" in z.namelist():
+                    shared = [text(si) for si in xml("xl/sharedStrings.xml") if tag(si) == "si"]
                 return spreadsheet(parts)
             check_page(len(parts))
             root = xml(parts[page])
