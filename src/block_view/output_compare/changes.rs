@@ -72,15 +72,41 @@ pub(super) fn displayed_changes(report: &str) -> Changes {
         return changes;
     }
     let (mut chars, mut counted) = (0, 0);
-    let mut next_start = || starts.next().unwrap_or(bytes.len());
-    let mut end = next_start();
+    let mut end = starts.next().unwrap_or(bytes.len());
+    // Empty lines and one-byte edits are common in dense reports.
+    // Avoid a separate memchr call for each of these tiny rows.
+    let next_start = |start: usize| match &bytes[start..] {
+        [b'\n', ..] => start + 1,
+        [_, b'\n', ..] => start + 2,
+        [_, _, b'\n', ..] => start + 3,
+        line => memchr::memchr(b'\n', line).map_or(bytes.len(), |i| start + i + 1),
+    };
     while let Some(&prefix) = bytes.get(end) {
         let start = end;
-        end = next_start();
+        end = next_start(end);
         let edit = match prefix {
             b'+' => Some(true),
             b'-' => Some(false),
             b'\\' if bytes.get(start + 1) == Some(&b' ') => None,
+            b' ' if bytes.get(end) == Some(&b' ') => {
+                // Skip runs of context in bulk. Only markers at the
+                // start of a line can introduce an edit or a note.
+                let Some(offset) = memchr::memchr3(b'+', b'-', b'\\', &bytes[end..]) else {
+                    break;
+                };
+                let marker = end + offset;
+                end = if bytes[marker - 1] == b'\n' {
+                    marker
+                } else {
+                    // Paths and flags can contain a marker on every row.
+                    // Fall back to scanning line starts for this context run.
+                    memchr::memchr_iter(b'\n', &bytes[marker..])
+                        .map(|i| marker + i + 1)
+                        .find(|&i| bytes.get(i) != Some(&b' '))
+                        .unwrap_or(bytes.len())
+                };
+                continue;
+            }
             _ => continue,
         };
         // One highlight per consecutive run of the same marker. Each
@@ -89,7 +115,7 @@ pub(super) fn displayed_changes(report: &str) -> Changes {
         if edit.is_some() {
             while bytes.get(end) == Some(&prefix) {
                 lines += 1;
-                end = next_start();
+                end = next_start(end);
             }
         }
         // GTK counts characters. Scan intervening context as a single
@@ -319,6 +345,27 @@ mod tests {
         assert_eq!(highlights(1), [(true, tail.to_owned())]);
         assert_eq!(changes.added_bytes, "new\n🦀\n末".len());
         assert_eq!(changes.removed_bytes, "old\n界\n".len());
+    }
+
+    #[test]
+    fn context_markers_never_become_edits_or_shift_unicode_copies() {
+        let mut report = compare(snapshot("old"), snapshot("new"));
+        let head = "@@ -1 +1 @@\n-a\n+b\n";
+        let context = " \n \n 界+++\n \n \n -minus\n \n \n 🦀\\ note\n \n \n";
+        let last = "-\n+末";
+        report.text = format!("{head}{context}{last}");
+        let changes = displayed_changes(&report.text);
+        assert_eq!(changes.len(), 2);
+        let start = (head.chars().count() + context.chars().count()) as i32;
+        assert_eq!(
+            changes.excerpt(1),
+            start..start + last.chars().count() as i32
+        );
+        assert_eq!(&report.text[changes.groups[1].byte_range()], last);
+        assert_eq!(
+            side_changes(&report, &changes),
+            [Some("b\n末".into()), Some("a\n\n".into())]
+        );
     }
 
     #[test]
