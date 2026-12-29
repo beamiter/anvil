@@ -714,28 +714,33 @@ editor terminal, the new local shell drops inherited markers for the outer PTY.
 JVide can then follow the new window's title and colors. SSH sessions,
 explicit child settings and commands keep their own environment.
 
-JVide shows the current filename and at most one status marker. `[+]` means
+JVide shows the current filename and a compact status marker. `[+]` means
 this file has unsaved edits. When the current file is clean, `[*]` signals
 unsaved edits in another public local file. If neither marker applies,
 `JVide [RO] · main.rs` means Vim has set `readonly` or `nomodifiable`.
 In `~/.vimrc.before`, use `let g:jvide_terminal_title_readonly = 0` to hide
-`[RO]` or `let g:jvide_terminal_title_others = 0` to hide `[*]`.
+`[RO]` or `let g:jvide_terminal_title_others = 0` to hide the star.
 
-When none of these markers applies, `JVide [E] · main.rs` indicates a
-terminal error in this file and `[W]` indicates a warning. JVide checks
-the current quickfix list and the active window's location list for terminal
-diagnostics. Errors take precedence over warnings in the same file. To hide
-both markers, set `let g:jvide_terminal_title_diagnostics = 0` in `~/.vimrc.before`.
+An imported terminal error adds `E` to the current file's marker. A warning
+adds `W` if there are no errors. For example, editing `JVide [E] · main.rs`
+changes the title to `JVide [E+] · main.rs`. With edits only in another
+file, the marker becomes `[E*]`. Warnings work the same way with `[W+]`
+and `[W*]`. Saving leaves the imported result in place. JVide reads the
+current quickfix and location lists and keeps `[RO]` when shown. To hide
+the diagnostic letter, set `let g:jvide_terminal_title_diagnostics = 0`
+in `~/.vimrc.before`.
 
 When a marked title no longer fits in a top or sidebar tab, Anvil keeps the
 marker and the end of the filename visible where space allows, for example
-`[RO] …main.rs`. Very narrow tabs can show just `+`, `*`, `RO`, `R`, `E` or `W`.
+`[RO] …main.rs`. A narrow tab shortens `[E+]` to `E+`. If only one symbol
+fits, the tab keeps `+` or `*`.
 Widen the tab to restore the full title. Hover over an automatic tab title
 to see the complete public title and what the marker means. Search and
 screen readers use the complete public title at every width.
 
 On automatic JVide titles, a short line under the marker highlights errors
-in red, warnings in amber and unsaved edits in blue, including `[SH*]`.
+in red and warnings in amber, even while editing. Unsaved edits without
+diagnostics use blue, including `[SH*]`.
 The line adapts to the tab's foreground color. Screen readers also get a
 description of the marker. Manual and hidden titles keep their usual display.
 
@@ -769,8 +774,10 @@ the marker has extra text. Hide the shell to restore the editor title.
 To hide both shell markers, set `let g:jvide_terminal_title_shell = 0`
 in `~/.vimrc.before`. Disabling `g:jvide_terminal_title_others` hides the star.
 
-Press `s` in a JVide diagnostics list to resume the exact shell that produced
-it. From the editor, use `Space vj` to return, `Space vg` to refresh or
+With direct mouse reporting and enough room, click **导入报错** on the
+embedded shell to import its output. Click **原终端** below the list to
+continue in the same shell. **刷新** reads the output again. You can also
+press `s` in the list. From the editor, use `Space vj` to return, `Space vg` to refresh or
 `Space vx` to clear imported quickfix results. Use `vJ`, `vG` or `vX` after
 `Space` for the current window's location list.
 

@@ -11,22 +11,18 @@ pub(crate) fn shell(label: &str) -> Option<bool> {
     }
 }
 
-// [+] marks edits here, [*] edits elsewhere and [RO] a read-only file.
-// [E] and [W] refer to terminal diagnostics for the foreground file.
+// + marks edits here, * edits elsewhere and RO a read-only file.
+// E and W refer to terminal diagnostics for the foreground file.
+// Match complete markers only. A filename can itself contain a separator.
 pub(crate) fn parts(label: &str) -> Option<(&'static str, &str)> {
-    if let Some(name) = label.strip_prefix("JVide [+] · ") {
-        Some(("[+] ", name))
-    } else if let Some(name) = label.strip_prefix("JVide [*] · ") {
-        Some(("[*] ", name))
-    } else if let Some(name) = label.strip_prefix("JVide [RO] · ") {
-        Some(("[RO] ", name))
-    } else if let Some(name) = label.strip_prefix("JVide [E] · ") {
-        Some(("[E] ", name))
-    } else if let Some(name) = label.strip_prefix("JVide [W] · ") {
-        Some(("[W] ", name))
-    } else {
-        Some(("", label.strip_prefix("JVide · ")?))
-    }
+    const MARKS: &[&str] = &[
+        "", "[+] ", "[*] ", "[RO] ", "[E] ", "[W] ", "[E+] ", "[E*] ", "[W+] ", "[W*] ",
+    ];
+    let tail = label.strip_prefix("JVide ")?;
+    MARKS.iter().find_map(|&mark| {
+        let file = tail.strip_prefix(mark)?.strip_prefix("· ")?;
+        Some((mark, file))
+    })
 }
 
 pub(crate) fn for_display(reported: &str) -> &str {
@@ -122,6 +118,11 @@ mod tests {
         assert_eq!(parts("JVide [RO] · 预览.rs"), Some(("[RO] ", "预览.rs")));
         assert_eq!(parts("JVide [E] · 预览.rs"), Some(("[E] ", "预览.rs")));
         assert_eq!(parts("JVide [W] · 预览.rs"), Some(("[W] ", "预览.rs")));
+        for mark in ["[E+] ", "[E*] ", "[W+] ", "[W*] "] {
+            let title = format!("JVide {mark}· 订单 · [E].rs");
+            assert_eq!(parts(&title), Some((mark, "订单 · [E].rs")));
+            assert_eq!(for_display(&title), title);
+        }
         for other in [
             "JVide [ro] · file",
             "JVide [RO+] · file",
@@ -129,6 +130,11 @@ mod tests {
             "JVide [e] · file",
             "JVide [w] · file",
             "JVide [EW] · file",
+            "JVide [E+*] · file",
+            "JVide [+E] · file",
+            "JVide [w*] · file",
+            "JVide [W *] · file",
+            "JVide [E+]· file",
             "JVide [+] [E] · file",
             "JVide [W] [RO] · file",
             "JVide [E] file",
@@ -146,6 +152,10 @@ mod tests {
             "JVide [RO] · ",
             "JVide [E] · ",
             "JVide [W] · ",
+            "JVide [E+] · ",
+            "JVide [E*] · ",
+            "JVide [W+] · ",
+            "JVide [W*] · ",
             "JVide [SH] · ",
             "JVide [SH*] · ",
         ] {
@@ -179,6 +189,10 @@ mod tests {
             "JVide [RO] · ",
             "JVide [E] · ",
             "JVide [W] · ",
+            "JVide [E+] · ",
+            "JVide [E*] · ",
+            "JVide [W+] · ",
+            "JVide [W*] · ",
         ] {
             for name in [
                 "",

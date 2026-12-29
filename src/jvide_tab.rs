@@ -41,6 +41,10 @@ impl<'a> Status<'a> {
             "[RO] " => "Read-only file",
             "[E] " => "Terminal error in this file",
             "[W] " => "Terminal warning in this file",
+            "[E+] " => "Terminal error in this file · Unsaved changes here",
+            "[W+] " => "Terminal warning in this file · Unsaved changes here",
+            "[E*] " => "Terminal error in this file · Unsaved changes in another file",
+            "[W*] " => "Terminal warning in this file · Unsaved changes in another file",
             "[SH]" => "Embedded shell",
             "[SH*]" => "Embedded shell · Unsaved changes in a file",
             _ => "",
@@ -53,8 +57,8 @@ impl<'a> Status<'a> {
     fn accent(self, ink: gdk::RGBA) -> Option<gdk::RGBA> {
         let light_text = 0.2126 * ink.red() + 0.7152 * ink.green() + 0.0722 * ink.blue() > 0.5;
         let (light, dark) = match self.mark {
-            "[E] " => (0xff90a0, 0xb72542),
-            "[W] " => (0xffc56b, 0x965000),
+            "[E] " | "[E+] " | "[E*] " => (0xff90a0, 0xb72542),
+            "[W] " | "[W+] " | "[W*] " => (0xffc56b, 0x965000),
             "[+] " | "[*] " | "[SH*]" => (0x8bc0ff, 0x215cc5),
             _ => return None,
         };
@@ -92,6 +96,10 @@ fn marker_for_width(
         "[RO] " => &["[RO]", "RO", "R"],
         "[E] " => &["[E]", "E"],
         "[W] " => &["[W]", "W"],
+        "[E+] " => &["[E+]", "E+"],
+        "[W+] " => &["[W+]", "W+"],
+        "[E*] " => &["[E*]", "E*"],
+        "[W*] " => &["[W*]", "W*"],
         "[SH]" => &["[SH]", "SH", "S"],
         "[SH*]" => &["[SH*]", "SH*", "S*", "*"],
         _ => return None,
@@ -106,7 +114,17 @@ fn marker_for_width(
             best.get_or_insert((choice, size));
         }
     }
-    best
+    // Never drop the severity just to make the extension fit. Only fall
+    // back to the edit symbol when even the two-glyph form won't fit.
+    best.or_else(|| {
+        let edit = match mark {
+            "[E+] " | "[W+] " => "+",
+            "[E*] " | "[W*] " => "*",
+            _ => return None,
+        };
+        let size = measure(edit);
+        (size <= width).then_some((edit, size))
+    })
 }
 
 fn compact(label: &gtk::Label, status: Status<'_>, width: i32) -> Option<Compact> {
@@ -279,6 +297,19 @@ mod tests {
             ("[RO]", "Read-only file"),
             ("[E]", "Terminal error in this file"),
             ("[W]", "Terminal warning in this file"),
+            ("[E+]", "Terminal error in this file · Unsaved changes here"),
+            (
+                "[W+]",
+                "Terminal warning in this file · Unsaved changes here",
+            ),
+            (
+                "[E*]",
+                "Terminal error in this file · Unsaved changes in another file",
+            ),
+            (
+                "[W*]",
+                "Terminal warning in this file · Unsaved changes in another file",
+            ),
         ] {
             let title = format!("JVide {marker} · 源码.rs");
             assert_eq!(
@@ -312,7 +343,12 @@ mod tests {
             assert_eq!(status_description(title, false), None);
             assert_eq!(status_tooltip(title, false), None);
         }
-        for title in ["JVide [E] · .env", "JVide [W] · dir/file"] {
+        for title in [
+            "JVide [E] · .env",
+            "JVide [W] · dir/file",
+            "JVide [E+] · id_rsa",
+            "JVide [W*] · .env",
+        ] {
             assert_eq!(status_description(title, false), None);
             assert_eq!(status_tooltip(title, false).as_deref(), Some("JVide"));
         }
@@ -328,6 +364,13 @@ mod tests {
             assert!(error.red() > error.green() && error.green() < warning.green());
             assert!(warning.red() > warning.green() && warning.green() > warning.blue());
             assert!(edit.blue() > edit.red());
+            for change in ["+", "*"] {
+                assert_eq!(accent(&format!("JVide [E{change}] · f"), ink), Some(error));
+                assert_eq!(
+                    accent(&format!("JVide [W{change}] · f"), ink),
+                    Some(warning)
+                );
+            }
             for title in ["JVide [+] · f", "JVide [*] · f"] {
                 assert_eq!(accent(title, ink), Some(edit));
             }
@@ -359,6 +402,13 @@ mod tests {
         assert_eq!(fit("[W] ", 6, 5), Some("W"));
         assert_eq!(fit("[E] ", 1, 5), Some("E"));
         assert_eq!(fit("[W] ", 1, 5), Some("W"));
+        for mark in ["[E+] ", "[W+] ", "[E*] ", "[W*] "] {
+            assert_eq!(fit(mark, 9, 5), Some(&mark[..4]));
+            assert_eq!(fit(mark, 7, 5), Some(&mark[1..3]));
+            assert_eq!(fit(mark, 3, 2), Some(&mark[1..3]));
+            assert_eq!(fit(mark, 1, 5), Some(&mark[2..3]));
+            assert_eq!(fit(mark, 0, 0), None);
+        }
         assert_eq!(fit("[SH]", 1, 0), Some("S"));
         assert_eq!(fit("[SH*]", 0, 0), None);
         assert_eq!(fit("[SH*]", 1, 0), Some("*"));
@@ -395,7 +445,9 @@ mod tests {
                 .downcast_ref::<gtk::gsk::ColorNode>()
                 .map(|_| first.bounds())
         };
-        for marker in ["[+]", "[*]", "[RO]", "[E]", "[W]"] {
+        for marker in [
+            "[+]", "[*]", "[RO]", "[E]", "[W]", "[E+]", "[W+]", "[E*]", "[W*]",
+        ] {
             let title = format!("JVide {marker} · 订单明细归档记录长文件名.rs");
             label.set_text(&title);
             let width = pixels(&format!("{marker} …WW.rs"));
@@ -416,10 +468,14 @@ mod tests {
                 .map(|i| (i.offset() + i.length()) as usize)
                 .unwrap();
             assert!(file.text()[end..].ends_with(".rs"));
-            if matches!(marker, "[E]" | "[W]") {
-                let letter = &marker[1..2];
-                let tiny = fit(pixels(letter)).unwrap();
-                assert_eq!(tiny.marker.text(), letter);
+            if marker.starts_with("[E") || marker.starts_with("[W") {
+                let pair = &marker[1..marker.len() - 1];
+                let bare = fit(pixels(pair)).unwrap();
+                assert_eq!(bare.marker.text(), pair);
+                assert!(bare.file.is_none());
+                let symbol = &pair[pair.len() - 1..];
+                let tiny = fit(pixels(symbol)).unwrap();
+                assert_eq!(tiny.marker.text(), symbol);
                 assert!(tiny.file.is_none());
                 let status = Status::read(&title, false).unwrap();
                 assert!(compact(&label, status, pango::SCALE).is_none());

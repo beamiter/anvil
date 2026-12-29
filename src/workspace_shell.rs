@@ -3766,6 +3766,8 @@ mod tests {
             "JVide [RO] · 结算.py",
             "JVide [E] · 结算.py",
             "JVide [W] · 结算.py",
+            "JVide [E+] · 结算.py",
+            "JVide [W*] · 结算.py",
             "JVide [SH]",
             "JVide [SH*]",
         ] {
