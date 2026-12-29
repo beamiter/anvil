@@ -312,9 +312,12 @@ pub(crate) fn owns_keyboard(window: &adw::ApplicationWindow) -> bool {
         .is_some_and(|dialog| dialog.has_css_class("quick-select"))
 }
 
+fn owner_is_attached(owner: &gtk::Widget, child: &impl IsA<gtk::Widget>) -> bool {
+    owner.is_mapped() && owner.root() == child.root()
+}
+
 fn owner_is_current(owner: &gtk::Widget, child: &impl IsA<gtk::Widget>) -> bool {
-    owner.is_mapped()
-        && owner.root() == child.root()
+    owner_is_attached(owner, child)
         && owner
             .root()
             .and_downcast::<gtk::Window>()
@@ -1171,9 +1174,12 @@ pub(crate) fn present(
                 let Some(dialog) = dialog.upgrade() else {
                     return;
                 };
+                // Wayland can still be handing keyboard focus back from the
+                // shortcut popover. Copy and refresh require an active window,
+                // but this check only decides whether the pane is still here.
                 if !owner
                     .upgrade()
-                    .is_some_and(|pane| owner_is_current(&pane, &dialog))
+                    .is_some_and(|pane| owner_is_attached(&pane, &dialog))
                 {
                     close_picker(&dialog, &closing);
                 }
