@@ -33,24 +33,31 @@ pub(crate) fn for_display(reported: &str) -> &str {
     if shell(reported).is_some() {
         return reported;
     }
-    // Never accept a filename or command after a shell marker. Reject
-    // lookalikes that could become a marker when the host cleans the title.
+    if let Some((_, name)) = parts(reported) {
+        return if public_file(name) { reported } else { "JVide" };
+    }
+    // OSC titles can retain bidi marks that the tab cleaner removes later.
+    // An inline sanitizer may already have replaced them with U+FFFD.
+    // Never let either path turn a malformed prefix into a JVide status.
     let mut visible = reported
         .chars()
         .filter(|c| {
-            !c.is_control() && !jterm_core::review_input::is_terminal_visual_spoofing_character(*c)
+            *c != char::REPLACEMENT_CHARACTER
+                && !c.is_control()
+                && !jterm_core::review_input::is_terminal_visual_spoofing_character(*c)
         })
         .skip_while(|c| c.is_whitespace());
-    if "JVide [SH".chars().all(|c| visible.next() == Some(c)) {
-        return "JVide";
-    }
-    let Some((_, name)) = parts(reported.trim_start()) else {
+    if !"JVide ".chars().all(|c| visible.next() == Some(c)) {
         return reported;
-    };
-    if public_file(name) {
-        reported
-    } else {
+    }
+    // Inspect only the longest possible prefix. Shell markers never accept
+    // a filename or a command, even when the marker itself is well formed.
+    let mut prefix = String::from("JVide ");
+    prefix.extend(visible.take("[RO] · ".chars().count()));
+    if prefix.starts_with("JVide [SH") || parts(&prefix).is_some() {
         "JVide"
+    } else {
+        reported
     }
 }
 
@@ -127,6 +134,39 @@ mod tests {
             "JVide [E] file",
         ] {
             assert_eq!(parts(other), None);
+        }
+    }
+
+    #[test]
+    fn cleaning_a_title_cannot_create_a_status_prefix() {
+        for prefix in [
+            "JVide · ",
+            "JVide [+] · ",
+            "JVide [*] · ",
+            "JVide [RO] · ",
+            "JVide [E] · ",
+            "JVide [W] · ",
+            "JVide [SH] · ",
+            "JVide [SH*] · ",
+        ] {
+            for (at, _) in prefix.char_indices() {
+                for hidden in [
+                    '\u{202e}',
+                    '\u{200b}',
+                    '\u{fff9}',
+                    char::REPLACEMENT_CHARACTER,
+                ] {
+                    let mut title = format!("{prefix}.env");
+                    title.insert(at, hidden);
+                    assert_eq!(for_display(&title), "JVide", "{title:?}");
+                }
+            }
+        }
+        for title in ["JVide [\u{200b}W] · app.rs", "JVide [E]\n · id_rsa"] {
+            assert_eq!(for_display(title), "JVide");
+        }
+        for other in ["shell [\u{202e}E] · .env", "JVide [\u{202e}e] · script"] {
+            assert_eq!(for_display(other), other);
         }
     }
 

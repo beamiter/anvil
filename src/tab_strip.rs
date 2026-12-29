@@ -273,7 +273,12 @@ impl FactoryComponent for TabRow {
                         .unwrap_or(&self.title)
                 ),
                 #[watch]
-                update_property: &[gtk::accessible::Property::Label(&self.title)],
+                update_property: &[
+                    gtk::accessible::Property::Label(&self.title),
+                    gtk::accessible::Property::Description(
+                        crate::jvide_tab::status_description(&self.title, self.custom_title).unwrap_or("")
+                    ),
+                ],
                 connect_clicked[sender, id = self.id] => move |_| {
                     let _ = sender.output(TabRowOutput::Select(id));
                 },

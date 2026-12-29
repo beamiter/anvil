@@ -734,6 +734,11 @@ Widen the tab to restore the full title. Hover over an automatic tab title
 to see the complete public title and what the marker means. Search and
 screen readers use the complete public title at every width.
 
+On automatic JVide titles, a short line under the marker highlights errors
+in red, warnings in amber and unsaved edits in blue, including `[SH*]`.
+The line adapts to the tab's foreground color. Screen readers also get a
+description of the marker. Manual and hidden titles keep their usual display.
+
 Anvil checks automatic JVide titles before displaying them. For a dotfile,
 a credential such as `id_ed25519` or a key such as `client.pem`, the label
 shows only `JVide`. A path, hidden formatting character or filename longer
