@@ -2,6 +2,15 @@
 //! shared title cleaner strips controls, and never inspect custom tab names.
 //! A matching label does not identify an editor, a session or a local path.
 
+// A shell title carries only whether there are unsaved file edits.
+pub(crate) fn shell(label: &str) -> Option<bool> {
+    match label {
+        "JVide [SH]" => Some(false),
+        "JVide [SH*]" => Some(true),
+        _ => None,
+    }
+}
+
 // [+] marks edits here, [*] edits elsewhere and [RO] a read-only file.
 // [E] and [W] refer to terminal diagnostics for the foreground file.
 pub(crate) fn parts(label: &str) -> Option<(&'static str, &str)> {
@@ -21,6 +30,20 @@ pub(crate) fn parts(label: &str) -> Option<(&'static str, &str)> {
 }
 
 pub(crate) fn for_display(reported: &str) -> &str {
+    if shell(reported).is_some() {
+        return reported;
+    }
+    // Never accept a filename or command after a shell marker. Reject
+    // lookalikes that could become a marker when the host cleans the title.
+    let mut visible = reported
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !jterm_core::review_input::is_terminal_visual_spoofing_character(*c)
+        })
+        .skip_while(|c| c.is_whitespace());
+    if "JVide [SH".chars().all(|c| visible.next() == Some(c)) {
+        return "JVide";
+    }
     let Some((_, name)) = parts(reported.trim_start()) else {
         return reported;
     };
@@ -60,6 +83,32 @@ pub(crate) fn public_file(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_titles_never_carry_a_payload() {
+        for (title, dirty) in [("JVide [SH]", false), ("JVide [SH*]", true)] {
+            assert_eq!(shell(title), Some(dirty));
+            assert_eq!(parts(title), None);
+            assert_eq!(for_display(title), title);
+        }
+        for title in [
+            "JVide [SH] · main.rs",
+            "JVide [SH*] /private/key",
+            "JVide [SH+] · .env",
+            "JVide [SH**]",
+            " JVide [SH]",
+            "JVide [SH*] ",
+            "JVide [S\u{202e}H]",
+            "JVide [SH]\ncommand",
+        ] {
+            assert_eq!(shell(title), None);
+            assert_eq!(for_display(title), "JVide");
+        }
+        for title in ["JVide [sh]", "Job JVide [SH]", "JVide · [SH]"] {
+            assert_eq!(shell(title), None);
+            assert_eq!(for_display(title), title);
+        }
+    }
 
     #[test]
     fn markers_require_the_exact_public_format() {

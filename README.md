@@ -755,6 +755,20 @@ the two directories, Enter opens a new window and Esc cancels. Press `s` in
 the chooser to open a local shell inside Vim at the selected directory.
 `F8` hides or restores that shell while keeping unsaved edits in place.
 
+While the embedded shell is visible, the tab shows `JVide [SH]` or
+`JVide [SH*]` if a public local file has unsaved edits. Narrow tabs shorten
+these to `SH` or `SH*`, then `S` or `S*`. With room for one character, the
+star takes priority. Hover over the tab for the full title and explanation.
+These titles carry no command, path or alias. Anvil shows only `JVide` if
+the marker has extra text. Hide the shell to restore the editor title.
+To hide both shell markers, set `let g:jvide_terminal_title_shell = 0`
+in `~/.vimrc.before`. Disabling `g:jvide_terminal_title_others` hides the star.
+
+Press `s` in a JVide diagnostics list to resume the exact shell that produced
+it. From the editor, use `Space vj` to return, `Space vg` to refresh or
+`Space vx` to clear imported quickfix results. Use `vJ`, `vG` or `vX` after
+`Space` for the current window's location list.
+
 Session restore keeps the mode of each local pane, including split panes.
 Changing the new-tab default leaves saved panes in their original modes.
 An explicit `anvil --mode shell` overrides the mode for this window, including

@@ -14,6 +14,14 @@ pub(crate) fn status_tooltip(title: &str, custom: bool) -> Option<String> {
     if custom {
         return None;
     }
+    if let Some(dirty) = crate::jvide_title::shell(title) {
+        let hint = if dirty {
+            "Embedded shell · Unsaved changes in a file"
+        } else {
+            "Embedded shell"
+        };
+        return Some(format!("{title}\n{hint}"));
+    }
     let (mark, file) = crate::jvide_title::parts(title)?;
     let hint = match mark {
         "[+] " => "Unsaved changes in this file",
@@ -43,6 +51,8 @@ fn marker_for_width(
         "[RO] " => &["[RO]", "RO", "R"],
         "[E] " => &["[E]", "E"],
         "[W] " => &["[W]", "W"],
+        "[SH]" => &["[SH]", "SH", "S"],
+        "[SH*]" => &["[SH*]", "SH*", "S*", "*"],
         _ => return None,
     };
     let mut best = None;
@@ -67,15 +77,28 @@ fn compact(label: &gtk::Label) -> Option<Compact> {
         return None;
     }
     let title = label.text();
-    let (mark, file) = crate::jvide_title::parts(&title)?;
-    if mark.is_empty() || !crate::jvide_title::public_file(file) {
-        return None;
-    }
+    let (mark, file) = match crate::jvide_title::shell(&title) {
+        Some(true) => ("[SH*]", None),
+        Some(false) => ("[SH]", None),
+        None => {
+            let (mark, file) = crate::jvide_title::parts(&title)?;
+            if mark.is_empty() || !crate::jvide_title::public_file(file) {
+                return None;
+            }
+            (mark, Some(file))
+        }
+    };
     let width = full.width();
     let marker = label.create_pango_layout(None);
     let measure = |text: &str| {
         marker.set_text(text);
         marker.size().0
+    };
+    let Some(file) = file else {
+        // Shell titles never carry a filename. Keep the star even at one glyph.
+        let (text, _) = marker_for_width(mark, width, 0, measure)?;
+        marker.set_text(text);
+        return Some(Compact { marker, file: None });
     };
     let gap = measure(" ");
     let ellipsis = measure("…");
@@ -193,8 +216,20 @@ mod tests {
             );
             assert_eq!(status_tooltip(&title, true), None);
         }
+        for (title, hint) in [
+            ("JVide [SH]", "Embedded shell"),
+            ("JVide [SH*]", "Embedded shell · Unsaved changes in a file"),
+        ] {
+            assert_eq!(
+                status_tooltip(title, false),
+                Some(format!("{title}\n{hint}"))
+            );
+            assert_eq!(status_tooltip(title, true), None);
+        }
         for title in [
             "Private",
+            "JVide [SH] · src/file.rs",
+            "JVide [sh]",
             "JVide · file",
             "JVide [E] [W] · file",
             "Shell [E] · file",
@@ -223,6 +258,11 @@ mod tests {
         assert_eq!(fit("[W] ", 6, 5), Some("W"));
         assert_eq!(fit("[E] ", 1, 5), Some("E"));
         assert_eq!(fit("[W] ", 1, 5), Some("W"));
+        assert_eq!(fit("[SH]", 1, 0), Some("S"));
+        assert_eq!(fit("[SH*]", 0, 0), None);
+        assert_eq!(fit("[SH*]", 1, 0), Some("*"));
+        assert_eq!(fit("[SH*]", 2, 0), Some("S*"));
+        assert_eq!(fit("[SH*]", 3, 0), Some("SH*"));
         assert_eq!(fit("[+] ", 0, 5), None);
         assert_eq!(fit("", 8, 5), None);
     }
@@ -274,10 +314,23 @@ mod tests {
             assert_eq!(label.text(), title);
             assert!(fit(pixels(&title) + 2).is_none());
         }
+        for (title, forms) in [
+            ("JVide [SH]", &["[SH]", "SH", "S"][..]),
+            ("JVide [SH*]", &["[SH*]", "SH*", "S*", "*"][..]),
+        ] {
+            label.set_text(title);
+            for &form in forms {
+                let short = fit(pixels(form)).unwrap();
+                assert_eq!(short.marker.text(), form);
+                assert!(short.file.is_none());
+            }
+            assert_eq!(label.text(), title);
+            assert!(fit(pixels(title) + 2).is_none());
+        }
         slot.set_custom_title(true);
-        assert!(fit(48).is_none());
+        assert!(fit(pixels("SH*")).is_none());
         slot.set_custom_title(false);
-        assert!(fit(48).is_some());
+        assert!(fit(pixels("SH*")).is_some());
         label.set_text("Private");
         assert!(fit(20).is_none());
         label.set_text("Shell · something else");
