@@ -1539,6 +1539,33 @@ mod tests {
                     && bounds.x() + bounds.width() <= window.width() as f32 + 0.5
             );
         }
+        // Test resizing before the selection and folding checks below.
+        // Delayed X11 SelectionClear events from replacing the buffer can
+        // otherwise race the PRIMARY owner installed for this check.
+        let primary = view.primary_clipboard();
+        primary.set_text("outside during resize");
+        let outside = primary.content().unwrap();
+        // Exercise a long count without building thousands of extra edits.
+        // Resizing must restore the real count and keep this same title.
+        title.set_subtitle("Change 2048 of 2048");
+        wait_for("four-digit count fits", heading_fits);
+        window.set_default_size(900, 640);
+        wait_for("wide title returns to the header", || {
+            title.title() == "Compare command output"
+                && title.subtitle() == "Change 1 of 2"
+                && title.ancestor(adw::HeaderBar::static_type()).is_some()
+                && heading_fits()
+        });
+        window.set_default_size(320, 400);
+        wait_for("compact heading has its own row", || {
+            title.title() == "Compare output"
+                && title.ancestor(adw::HeaderBar::static_type()).is_none()
+                && heading_fits()
+        });
+        assert_eq!(dialog.focus().as_ref(), Some(view.upcast_ref()));
+        assert_eq!(primary.content().as_ref(), Some(&outside));
+        assert!(metadata.selection_bounds().is_none());
+        assert!(!buffer.has_selection());
         buffer.select_range(&buffer.start_iter(), &buffer.iter_at_offset(3));
         owner.clipboard().set_text("untouched");
         for mods in [
@@ -1701,7 +1728,6 @@ mod tests {
                 .forward_search(needle, gtk::TextSearchFlags::empty(), None)
                 .unwrap()
         };
-        let primary = view.primary_clipboard();
         for backwards in [true, false] {
             let (start, end) = range(&buffer, retained);
             if backwards {
@@ -1738,25 +1764,6 @@ mod tests {
             assert!(!view.buffer().has_selection());
             assert_eq!(primary.content().as_ref(), Some(&outside));
         }
-        // Exercise a long count without building thousands of extra edits.
-        // Resizing must restore the real count and keep this same title.
-        title.set_subtitle("Change 2048 of 2048");
-        wait_for("four-digit count fits", heading_fits);
-        window.set_default_size(900, 640);
-        wait_for("wide title returns to the header", || {
-            title.title() == "Compare command output"
-                && title.subtitle() == "Change 1 of 2"
-                && title.ancestor(adw::HeaderBar::static_type()).is_some()
-                && heading_fits()
-        });
-        window.set_default_size(320, 400);
-        wait_for("compact heading has its own row", || {
-            title.title() == "Compare output"
-                && title.ancestor(adw::HeaderBar::static_type()).is_none()
-                && heading_fits()
-        });
-        assert_eq!(dialog.focus().as_ref(), Some(view.upcast_ref()));
-        assert_eq!(primary.content().as_ref(), Some(&outside));
         dialog.force_close();
         wait_for("comparison closed", || dialog.parent().is_none());
         assert!(!fold.is_sensitive() && !wrap.is_sensitive());
