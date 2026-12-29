@@ -62,6 +62,14 @@ impl Changes {
     }
 }
 
+fn char_len(text: &str) -> i32 {
+    if text.is_ascii() {
+        text.len() as i32
+    } else {
+        text.chars().count() as i32
+    }
+}
+
 pub(super) fn displayed_changes(report: &str) -> Changes {
     debug_assert!(i32::try_from(report.len()).is_ok());
     let mut changes = Changes::default();
@@ -121,15 +129,10 @@ pub(super) fn displayed_changes(report: &str) -> Changes {
         // GTK counts characters. Scan intervening context as a single
         // slice, and never count a trailing stretch with no more edits.
         if counted < start {
-            chars += report[counted..start].chars().count() as i32;
+            chars += char_len(&report[counted..start]);
         }
         let char_start = chars;
-        let text = &report[start..end];
-        chars += if text.is_ascii() {
-            text.len()
-        } else {
-            text.chars().count()
-        } as i32;
+        chars += char_len(&report[start..end]);
         counted = end;
         if let Some(added) = edit {
             if added {
