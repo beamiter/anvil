@@ -1430,6 +1430,8 @@ Quick Select 支持用减号排除引号内的整段文字。例如 `ext:pdf -�
 
 同一个文件报了多次错时，用 `去重：路径 后缀：rs` 为每个 Rust 文件保留第一条匹配记录，包括原始行列号。要区分同一文件的不同报错位置，改用 `去重：位置`。还可以按 `主机`、`父目录` 或 `文件名` 去重。用 `有：路径` 或 `有：文件名` 保留所有可复制对应字段的记录。
 
+用 `重复：路径 后缀：rs` 查看同一个 Rust 文件下的多条匹配记录，包含第一条。加上 `去重：路径` 即可只列出有多条记录的文件，每个文件保留一条。用 `有：主机 -重复：主机` 查找只出现一次的主机。重复次数按筛选后不同的原始记录计算，同一条原文在屏幕和历史中出现多次仍只算一次。
+
 Use `unique:path ext:rs` to keep the first matching result per Rust file.
 For example, if `src/lib.rs:5` and `src/lib.rs:9` both match, **Copy all**
 keeps `src/lib.rs:5` with its line number. Add `line:9` and the second
@@ -1441,6 +1443,19 @@ field. For example, `unique:host -has:port` keeps one original result for
 each host without an explicit port. To keep all rows with a copyable path
 or filename, use `has:path` or `has:name`. Negating `unique:` or combining
 different keys disables copying until corrected.
+
+Use `repeated:path` to show **all** matching rows whose path occurs at
+least twice. For example, given `src/lib.rs:5`, `src/main.rs:3` and
+`src/lib.rs:9`, it keeps both locations in `src/lib.rs`. Adding `line:9`
+leaves no repeated path. Adding `unique:path` instead keeps just
+`src/lib.rs:5`. Identical original values already count as one row.
+
+Choose one field for `repeated:` from the same five fields as `unique:`.
+Quick Select applies ordinary filters first, counts repetitions next,
+and picks unique rows last, regardless of term order. You can combine
+different fields, e.g. `repeated:name unique:path`. An exclusion such as
+`-repeated:host` keeps singletons and rows without a host. Add `has:host`
+to require a host. Conflicting repetition filters disable copying.
 
 Use space-separated keywords in any order. For example, `type:path src .rs`
 matches only paths containing both `src` and `.rs`. Line anchors such as

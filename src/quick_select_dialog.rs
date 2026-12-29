@@ -624,6 +624,7 @@ pub(crate) fn present(
               has:location or 有：位置\n\
               has:host -has:port or 有：主机 -有：端口\n\
               unique:host or 去重：路径\n\
+              repeated:name or 重复：路径 去重：路径\n\
               path:src/* -路径：src/generated/*\n\
               type:path name:main.* line:7-20 col:3\n\
               scheme:https,ssh -协议：http\n\

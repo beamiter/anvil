@@ -240,6 +240,7 @@ enum FilterError {
     DirectoryPath,
     Property,
     Unique,
+    Repeated,
     Path,
     Line,
     Column,
@@ -247,7 +248,7 @@ enum FilterError {
     Host,
 }
 
-/// Use the exact same key for selecting one representative and exporting
+/// Use the exact same key for grouping, counting matches and exporting
 /// a column. Paths preserve their spelling, hosts and locations normalize.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Projection {
@@ -278,6 +279,23 @@ impl Projection {
             Self::Location => item.local_location(),
             Self::Host => item.host(),
         }
+    }
+
+    fn retain_repeated(self, items: &[Item], visible: &mut Vec<usize>, exclude: bool) {
+        // Count in the filtered snapshot, including the first row of each
+        // group. Two missing fields never constitute a match.
+        let mut counts = std::collections::HashMap::with_capacity(visible.len());
+        for &id in visible.iter() {
+            if let Some(value) = self.value(&items[id]) {
+                *counts.entry(value).or_insert(0usize) += 1;
+            }
+        }
+        visible.retain(|&id| {
+            let repeated = self
+                .value(&items[id])
+                .is_some_and(|value| counts[value] > 1);
+            repeated != exclude
+        });
     }
 }
 
@@ -530,6 +548,7 @@ impl QuickSelect {
         // labels before complementing a group so a typo can never widen a copy.
         let mut allowed = ALL_KINDS;
         let mut unique = None;
+        let mut repeated = None;
         let mut origins = Origin::Grid as u16 | Origin::History as u16;
         let mut schemes = SchemeFilter::default();
         let mut words = Vec::new();
@@ -584,6 +603,18 @@ impl QuickSelect {
                     return;
                 }
                 unique = Some(key);
+                continue;
+            }
+            if matches!(field, "repeated" | "重复") {
+                let Some(key) = Projection::parse(list) else {
+                    self.error = Some(FilterError::Repeated);
+                    return;
+                };
+                if repeated.is_some_and(|previous| previous != (key, exclude)) {
+                    self.error = Some(FilterError::Repeated);
+                    return;
+                }
+                repeated = Some((key, exclude));
                 continue;
             }
             if matches!(field, "has" | "有") {
@@ -783,6 +814,10 @@ impl QuickSelect {
                 .then_some(id)
             }));
 
+        if let Some((key, exclude)) = repeated {
+            key.retain_repeated(&self.items, &mut self.visible, exclude);
+        }
+
         // Deduplicate only after every predicate has run. A filtered-out
         // row must never hide the first matching row with the same key.
         if let Some(key) = unique {
@@ -819,6 +854,7 @@ impl QuickSelect {
             FilterError::DirectoryPath => Some("Invalid directory path"),
             FilterError::Property => Some("Invalid property"),
             FilterError::Unique => Some("Invalid grouping"),
+            FilterError::Repeated => Some("Invalid repetition filter"),
             FilterError::Path => Some("Invalid path"),
             FilterError::Type => Some("Invalid type"),
             FilterError::Source => Some("Invalid source"),
@@ -845,6 +881,7 @@ impl QuickSelect {
             }
             FilterError::Property => Some("Try has:path, has:line, has:location, has:host or -has:port"),
             FilterError::Unique => Some("Choose one field for unique: path, name, parent, location or host"),
+            FilterError::Repeated => Some("Use one repeated filter, e.g. repeated:path or -repeated:host"),
             FilterError::DirectoryPath => Some("Try parent:src or tree:src -tree:src/build"),
             FilterError::Directory => {
                 Some("Try dir:src or -目录：test* · Match one directory name at any depth")
@@ -1066,6 +1103,116 @@ mod tests {
                 "{query}"
             );
         }
+    }
+
+    #[test]
+    fn repeated_paths_count_filtered_rows_before_choosing_representatives() {
+        let mut picker = QuickSelect::new();
+        picker.scan("src/a.rs:1 src/B.rs:2 src/a.rs:3 src/b.rs:4");
+        picker.scan_archive("src/B.rs:5 src/a.rs:1", std::iter::empty());
+        // Identical original values in the grid and history are one row.
+        assert_eq!(picker.len(), 5);
+        for query in ["REPEATED:PATH", "重复：路径 repeated:path"] {
+            picker.filter(query);
+            assert_eq!(
+                picker.copy_all().as_deref(),
+                Some("src/a.rs:1\nsrc/B.rs:2\nsrc/a.rs:3\nsrc/B.rs:5")
+            );
+            assert_eq!(picker.copy_row(3), None);
+            assert_eq!(picker.copy_at(1).as_deref(), Some("src/B.rs:2"));
+        }
+        for query in [
+            "repeated:path line:2-5 unique:path",
+            "去重：路径 行号：2-5 重复：路径",
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.copy_all().as_deref(), Some("src/B.rs:2"));
+        }
+        picker.filter("source:grid repeated:path");
+        assert_eq!(picker.copy_all().as_deref(), Some("src/a.rs:1\nsrc/a.rs:3"));
+        picker.filter("source:history repeated:path");
+        assert_eq!(picker.copy_all(), None);
+        assert!(!picker.filter_invalid());
+    }
+
+    #[test]
+    fn repeated_host_exclusion_keeps_missing_keys_and_matches_copy_spelling() {
+        let mut picker = QuickSelect::new();
+        picker
+            .scan("src/a.rs:1 https://API.test:443/a src/b.rs:2 https://db.test ssh://api.test/b");
+        picker.filter("重复：主机");
+        assert_eq!(
+            picker.copy_json().as_deref(),
+            Some(r#"["https://API.test:443/a","ssh://api.test/b"]"#)
+        );
+        assert_eq!(picker.copy_hosts().as_deref(), Some("api.test"));
+        picker.filter("-repeated:host");
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("src/a.rs:1\nsrc/b.rs:2\nhttps://db.test")
+        );
+        picker.filter("有：主机 -重复：主机");
+        assert_eq!(picker.copy_all().as_deref(), Some("https://db.test"));
+        picker.filter("repeated:host -has:port");
+        assert_eq!(picker.copy_all(), None);
+    }
+
+    #[test]
+    fn repeated_file_fields_preserve_spelling_and_original_positions() {
+        let mut picker = QuickSelect::new();
+        picker.scan("src/İ.cs(8,3) other/İ.cs:2 src/İ.cs:8:3 src/B.cs:5");
+        picker.filter("重复：位置");
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("src/İ.cs(8,3)\nsrc/İ.cs:8:3")
+        );
+        assert_eq!(picker.copy_locations().as_deref(), Some("src/İ.cs:8:3"));
+        picker.filter("重复：文件名 unique:path");
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("src/İ.cs(8,3)\nother/İ.cs:2")
+        );
+        picker.filter("repeated:parent");
+        assert_eq!(picker.copy_paths().as_deref(), Some("src/İ.cs\nsrc/B.cs"));
+        picker.filter("repeated:location -“(8,3)”");
+        assert_eq!(picker.copy_locations(), None);
+    }
+
+    #[test]
+    fn malformed_repetition_blocks_copy_and_a_quoted_label_remains_literal() {
+        let mut picker = QuickSelect::new();
+        picker.scan("src/lib.rs:1 src/lib.rs:2 https://example.org/repeated:path");
+        for query in [
+            "repeated:",
+            "-重复：文件",
+            "重复：路径，位置",
+            "repeated:path 重复：主机",
+            "重复：路径 -repeated:path",
+            "type:url type:path repeated:unknown",
+        ] {
+            picker.filter("repeated:path");
+            assert_eq!(picker.len(), 2);
+            picker.filter(query);
+            assert_eq!(
+                picker.filter_error(),
+                Some("Invalid repetition filter"),
+                "{query}"
+            );
+            assert!(picker.filter_invalid());
+            assert!(picker.filter_hint().unwrap().contains("repeated:"));
+            assert_eq!(picker.copy_row(0), None);
+            assert_eq!(picker.copy_json(), None);
+            assert_eq!(picker.copy_args(), None);
+            assert_eq!(
+                picker.projection_availability(),
+                (false, false, false, false, false)
+            );
+        }
+        picker.filter("“repeated:path”");
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("https://example.org/repeated:path")
+        );
     }
 
     #[test]
