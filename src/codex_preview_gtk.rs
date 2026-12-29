@@ -266,11 +266,52 @@ fn painted(view: &gtk::TextView) -> glib::GString {
 // verified path page. The second is the return to the original file panel.
 struct Flight {
     preview: Preview,
+    waiting: Option<OpenWait>,
     revision: u64,
     queue: Queue,
     // Only cache the panel check. Every key still needs a live job and
     // matching input revision. No painted buffer or path is retained.
     verified: Option<(u64, i32)>,
+}
+
+// Only the current request owns its progress toast. Dropping the request
+// (including a focus change) must not dismiss an error shown in its place.
+struct OpenWait {
+    since: Instant,
+    toast: Option<adw::Toast>,
+}
+
+impl OpenWait {
+    fn new(action: Action) -> Option<Self> {
+        codex_document::native_open(action).then(|| Self {
+            since: Instant::now(),
+            toast: None,
+        })
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        self.toast.is_none() && now.duration_since(self.since) >= Duration::from_millis(600)
+    }
+
+    fn show(&mut self, root: &gtk::Box) {
+        if let Some(overlay) = root
+            .ancestor(adw::ToastOverlay::static_type())
+            .and_downcast::<adw::ToastOverlay>()
+        {
+            let toast = adw::Toast::new("Waiting for Codex to confirm the file path…");
+            toast.set_timeout(0);
+            overlay.add_toast(toast.clone());
+            self.toast = Some(toast);
+        }
+    }
+}
+
+impl Drop for OpenWait {
+    fn drop(&mut self) {
+        if let Some(toast) = self.toast.take() {
+            toast.dismiss();
+        }
+    }
 }
 
 impl Flight {
@@ -616,6 +657,7 @@ fn start<P: Pty>(
     };
     state.flight.replace(Some(Flight {
         revision: pane.input_revision(),
+        waiting: OpenWait::new(action),
         preview,
         queue: Queue::default(),
         verified: None,
@@ -664,6 +706,15 @@ fn start<P: Pty>(
         if flight.preview.expired() {
             report(&flight.preview, true);
             return None;
+        }
+        if let Some(wait) = flight
+            .waiting
+            .as_mut()
+            .filter(|wait| wait.due(Instant::now()))
+        {
+            if foreground_codex(pid).is_some_and(|group| flight.preview.matches_foreground(group)) {
+                wait.show(&root);
+            }
         }
         let send = |preview: &Preview, byte| {
             pane.write_input(vec![byte])
@@ -826,6 +877,30 @@ fn start<P: Pty>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_slow_native_opens_show_progress() {
+        for action in [Action::Edit, Action::Folder, Action::Add, Action::Reference] {
+            assert!(OpenWait::new(action).is_none());
+        }
+        for action in [
+            Action::Open,
+            Action::Click {
+                row: 0,
+                col: 2,
+                double: true,
+            },
+            Action::Click {
+                row: 30,
+                col: 8,
+                double: false,
+            },
+        ] {
+            let wait = OpenWait::new(action).unwrap();
+            assert!(!wait.due(wait.since + Duration::from_millis(599)));
+            assert!(wait.due(wait.since + Duration::from_millis(600)));
+        }
+    }
 
     #[test]
     fn open_failures_only_suggest_escaping_after_the_path_request() {
