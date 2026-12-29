@@ -34,26 +34,29 @@ fn button_text(button: &gtk::Button) -> Option<gtk::glib::GString> {
 }
 
 fn button<'a>(widgets: &'a [gtk::Widget], label: &str) -> &'a gtk::Button {
+    let compact_icon = match label {
+        "Copy locations" => Some("mark-location-symbolic"),
+        "Copy shell arguments" => Some("utilities-terminal-symbolic"),
+        _ => None,
+    };
     widgets
         .iter()
         .find_map(|w| {
             // On reopen the compact breakpoint may already have removed
             // the "Copy " prefix when the dialog first becomes mapped.
             w.downcast_ref::<gtk::Button>().filter(|button| {
-                (label == "Copy locations"
-                    && button
+                compact_icon.is_some_and(|icon| {
+                    button
                         .child()
                         .and_downcast::<gtk::Image>()
-                        .is_some_and(|image| {
-                            image.icon_name().as_deref() == Some("mark-location-symbolic")
-                        }))
-                    || button_text(button).is_some_and(|text| {
-                        (label == "Copy file names" && text == "Names")
-                            || text == label
-                            || label
-                                .strip_prefix("Copy ")
-                                .is_some_and(|short| text.eq_ignore_ascii_case(short))
-                    })
+                        .is_some_and(|image| image.icon_name().as_deref() == Some(icon))
+                }) || button_text(button).is_some_and(|text| {
+                    (label == "Copy file names" && text == "Names")
+                        || text == label
+                        || label
+                            .strip_prefix("Copy ")
+                            .is_some_and(|short| text.eq_ignore_ascii_case(short))
+                })
             })
         })
         .unwrap()
@@ -138,6 +141,7 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
         .unwrap();
     let copy = button(&widgets, "Copy");
     let paths = button(&widgets, "Copy paths");
+    let args = button(&widgets, "Copy shell arguments");
     let names = button(&widgets, "Copy file names");
     let locations = button(&widgets, "Copy locations");
     let dirs = button(&widgets, "Copy dirs");
@@ -336,6 +340,10 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     assert_eq!(button_text(names).as_deref(), Some("Names"));
     assert_eq!(button_text(dirs).as_deref(), Some("Dirs"));
     assert_eq!(button_text(hosts).as_deref(), Some("Hosts"));
+    assert!(args.child().is_some_and(|child| child.is::<gtk::Image>()));
+    assert!(args
+        .tooltip_text()
+        .is_some_and(|text| text.contains("Alt+A")));
     assert!(locations
         .child()
         .is_some_and(|child| child.is::<gtk::Image>()));
@@ -352,10 +360,32 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
         minimum <= dialog.width_request(),
         "compact content needs {minimum}px"
     );
+    assert_eq!(dialog.width_request(), 250);
+    for action in [paths, names, dirs, hosts, button(&widgets, "JSON"), all] {
+        let label = action.child().and_downcast::<gtk::Label>().unwrap();
+        assert!(!label.layout().is_ellipsized(), "clipped {}", label.text());
+    }
+    // Simulate a wider font without changing the display's GTK settings.
+    let caption = names.child().and_downcast::<gtk::Label>().unwrap();
+    let original = caption.attributes();
+    let large = gtk::pango::AttrList::new();
+    large.insert(gtk::pango::AttrFloat::new_scale(2.0));
+    caption.set_attributes(Some(&large));
+    let scaled_minimum = dialog
+        .child()
+        .unwrap()
+        .measure(gtk::Orientation::Horizontal, -1)
+        .0;
+    caption.set_attributes(original.as_ref());
+    assert!(
+        scaled_minimum <= dialog.width_request(),
+        "scaled captions need {scaled_minimum}px"
+    );
     for widget in [
         query.upcast_ref::<gtk::Widget>(),
         copy.upcast_ref(),
         paths.upcast_ref(),
+        args.upcast_ref(),
         names.upcast_ref(),
         locations.upcast_ref(),
         dirs.upcast_ref(),
@@ -398,6 +428,7 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     for action in [
         copy,
         paths,
+        args,
         names,
         locations,
         dirs,

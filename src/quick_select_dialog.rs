@@ -726,6 +726,10 @@ pub(crate) fn present(
     let location_icon = gtk::Image::from_icon_name("mark-location-symbolic");
     compact.add_setter(&locations, "child", Some(&location_icon.to_value()));
     let caption = ["caption"].to_value();
+    // Match the adjacent icons' horizontal padding. With regular padding
+    // the five controls need 262px on GTK 4.14 with DejaVu Sans.
+    let compact_padding = ["image-button"].to_value();
+    let shrink = gtk::pango::EllipsizeMode::End.to_value();
     for (button, short, description) in [
         (&paths, "Paths", "Copy file paths"),
         (&names, "Names", "Copy file names"),
@@ -734,12 +738,14 @@ pub(crate) fn present(
         (&json, "JSON", "Copy filtered matches as JSON"),
         (&all, "All", "Copy all filtered matches"),
     ] {
-        // GTK can add text-button padding even for a custom label.
-        // Use compact captions so all five actions fit without ellipses.
+        // Allow unusually wide fonts to shrink the caption as a last resort.
+        // The full accessible name and tooltip stay on the button.
         let label = gtk::Label::new(button.label().as_deref());
         compact.add_setter(&label, "css-classes", Some(&caption));
+        compact.add_setter(&label, "ellipsize", Some(&shrink));
         button.set_child(Some(&label));
         button.remove_css_class("text-button");
+        compact.add_setter(button, "css-classes", Some(&compact_padding));
         button.update_property(&[gtk::accessible::Property::Label(description)]);
         compact.add_setter(&label, "label", Some(&short.to_value()));
     }
