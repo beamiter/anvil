@@ -419,6 +419,9 @@ fn load_document(path: PathBuf, page: usize) -> std::io::Result<PreviewSnapshot>
 struct PreviewPanel {
     open_default: gtk4::Button,
     page: Cell<usize>,
+    // Only the latest destination is retained while one decoder is running.
+    // The rendered page stays committed until we have a usable result.
+    requested_page: Cell<Option<usize>>,
     page_label: gtk4::Label,
     page_count: Cell<usize>,
     submit_on_load: Cell<bool>,
@@ -1127,7 +1130,6 @@ impl PreviewPanel {
         root.append(&path_label);
         root.append(&meta);
         root.append(&status);
-        root.append(&read_status);
         let open_error = wrapped_label("");
         open_error.add_css_class("local-preview-banner");
         open_error.add_css_class("local-preview-banner-error");
@@ -1135,6 +1137,8 @@ impl PreviewPanel {
         root.append(&open_error);
         root.append(&approval);
         root.append(&tools);
+        // Keep the page buttons under the pointer when the loading banner appears.
+        root.append(&read_status);
         root.append(&outline_scroll);
         root.append(&source_tools);
         root.append(&find_tools);
@@ -1152,6 +1156,7 @@ impl PreviewPanel {
             open_serial: Cell::new(0),
             open_error,
             page: Cell::new(0),
+            requested_page: Cell::new(None),
             codex: target.mode == ReadMode::Codex,
             document: remote.is_none() && target.use_document_reader(),
             page_controls: pages,
@@ -1329,8 +1334,8 @@ impl PreviewPanel {
                 }
                 let number = entry.text().trim().parse::<usize>().ok();
                 if let Some(n) = number.filter(|n| (1..=panel.page_count.get()).contains(n)) {
-                    if n - 1 != panel.page.get() {
-                        panel.read_page(n - 1);
+                    if n - 1 != panel.navigation_page() {
+                        panel.request_page(n - 1);
                     }
                     if !panel.loading.get() {
                         panel.reset_page_number();
@@ -1367,8 +1372,8 @@ impl PreviewPanel {
             let weak = Rc::downgrade(&panel);
             button.connect_clicked(move |button| {
                 if let Some(panel) = weak.upgrade().filter(|_| button.is_sensitive()) {
-                    if let Some(page) = panel.page.get().checked_add_signed(direction) {
-                        panel.read_page(page);
+                    if let Some(page) = panel.navigation_page().checked_add_signed(direction) {
+                        panel.request_page(page);
                     }
                 }
             });
@@ -2523,6 +2528,8 @@ impl PreviewPanel {
                 let _reader = ReleaseReader;
                 if document {
                     let result = load_document(target.path, page);
+                    // The UI may start a coalesced follow-up as soon as it receives this.
+                    drop(_reader);
                     let _ = tx.send(result);
                     return;
                 }
@@ -2648,8 +2655,30 @@ impl PreviewPanel {
             .is_some_and(|text| text.is_focus())
     }
 
+    fn navigation_page(&self) -> usize {
+        self.requested_page.get().unwrap_or_else(|| self.page.get())
+    }
+
+    fn request_page(self: &Rc<Self>, page: usize) {
+        if !self.active.get() || !self.read_approved.get() || page >= self.page_count.get() {
+            return;
+        }
+        if !self.loading.get() {
+            self.read_page(page);
+        }
+        if self.loading.get() {
+            self.requested_page.set(Some(page));
+            self.update_page_controls(page, self.page_count.get());
+            self.show_read_status(&format!("Loading page {}…", page + 1));
+        } else {
+            // Another panel may have taken the reader between two requests.
+            self.update_page_controls(self.page.get(), self.page_count.get());
+            self.reset_page_number();
+        }
+    }
+
     fn reset_page_number(&self) {
-        self.set_page_number(self.page.get());
+        self.set_page_number(self.navigation_page());
     }
 
     fn set_page_number(&self, page: usize) {
@@ -2702,7 +2731,7 @@ impl PreviewPanel {
         if mods != ModifierType::ALT_MASK {
             return false;
         }
-        let page = self.page.get();
+        let page = self.navigation_page();
         let next = match key {
             Key::Home | Key::KP_Home => 0,
             Key::End | Key::KP_End => count - 1,
@@ -2710,9 +2739,9 @@ impl PreviewPanel {
             Key::Page_Down | Key::KP_Page_Down => (page + 1).min(count - 1),
             _ => return false,
         };
-        self.reset_page_number();
+        self.set_page_number(next);
         if page != next {
-            self.read_page(next);
+            self.request_page(next);
         }
         true
     }
@@ -2729,9 +2758,8 @@ impl PreviewPanel {
         self.page_count.set(pages);
         self.page_number
             .set_width_chars(pages.to_string().len().max(3) as i32);
-        // Keep an in-progress edit intact if the first result arrives
-        // between the user's digits and Enter.
-        if self.loaded.get() || !self.editing_page() || self.page_number.text().is_empty() {
+        // A read can finish while the user is typing a new jump.
+        if !self.editing_page() || self.page_number.text().is_empty() {
             self.set_page_number(page);
             if self.editing_page() {
                 self.select_page_number();
@@ -2754,6 +2782,7 @@ impl PreviewPanel {
 
     fn finish(self: &Rc<Self>, result: std::io::Result<PreviewSnapshot>) {
         let submit = self.submit_on_load.replace(false);
+        let requested = self.requested_page.take();
         self.loading.set(false);
         self.reload.set_sensitive(true);
         self.open_default
@@ -2766,7 +2795,9 @@ impl PreviewPanel {
         } = match result {
             Ok(preview) => preview,
             Err(error) => {
-                if !self.loaded.get() && self.page_controls.is_visible() {
+                if requested.is_some() {
+                    self.update_page_controls(self.page.get(), self.page_count.get());
+                } else if !self.loaded.get() && self.page_controls.is_visible() {
                     self.update_page_controls(0, 1);
                 }
                 self.reset_page_number();
@@ -2799,6 +2830,16 @@ impl PreviewPanel {
                 return;
             }
         };
+        // Skip superseded frames. A shortened document may have fallen back
+        // to its cover, in which case the old destination is no longer valid.
+        if let Some(next) = requested.filter(|&n| n != page && pages >= self.page_count.get()) {
+            drop(preview);
+            self.request_page(next);
+            return;
+        }
+        if pages < self.page_count.get() {
+            self.set_page_number(page);
+        }
         let changed_page = self.page.replace(page) != page;
         if changed_page {
             self.seek.set(None);
@@ -4426,6 +4467,55 @@ mod tests {
         });
         assert_eq!(doc.page_number.text().as_str(), "3");
         assert_eq!(window.width(), 280);
+
+        // Do not pump the main loop between gestures. The second request
+        // must move relative to the pending destination, not the screen.
+        assert_eq!(doc.page_count.get(), 3);
+        assert!(doc.close.grab_focus());
+        assert!(doc.page_shortcut(gtk4::gdk::Key::Page_Up, alt));
+        doc.previous_page.emit_clicked();
+        assert_eq!(doc.page.get(), 2);
+        assert_eq!(doc.navigation_page(), 0);
+        assert!(!doc.previous_page.is_sensitive());
+        wait("two rapid previous pages", &|| !doc.loading.get());
+        assert_eq!(doc.page.get(), 0);
+        assert!(doc.requested_page.get().is_none());
+
+        // A jump back to the visible page cancels queued forward movement.
+        // Keep a new, unsubmitted draft intact while the read completes.
+        doc.next_page.emit_clicked();
+        assert!(doc.page_shortcut(gtk4::gdk::Key::End, alt));
+        assert_eq!(doc.navigation_page(), 2);
+        assert!(doc.page_shortcut(gtk4::gdk::Key::j, ctrl));
+        doc.page_number.set_text("1");
+        doc.page_number.emit_activate();
+        assert_eq!(doc.navigation_page(), 0);
+        doc.page_number.set_text("2");
+        wait("reverse page jump", &|| !doc.loading.get());
+        assert_eq!(doc.page.get(), 0);
+        assert_eq!(doc.page_number.text().as_str(), "2");
+        doc.page_number.emit_activate();
+        wait("submit preserved draft", &|| !doc.loading.get());
+        assert_eq!(doc.page.get(), 1);
+
+        // A failed read cannot commit a queued page or replay it on retry.
+        assert!(doc.close.grab_focus());
+        let csv = fixture.join("sample.csv");
+        std::fs::remove_file(&csv).unwrap();
+        assert!(doc.page_shortcut(gtk4::gdk::Key::Home, alt));
+        assert!(doc.page_shortcut(gtk4::gdk::Key::End, alt));
+        wait("missing document", &|| !doc.loading.get());
+        assert_eq!(doc.page.get(), 1);
+        assert!(doc.requested_page.get().is_none());
+        assert!(doc.next_page.is_sensitive() && doc.previous_page.is_sensitive());
+        assert_eq!(doc.page_number.text().as_str(), "2");
+        std::fs::write(&csv, "item,count\nNew,1\n").unwrap();
+        doc.read();
+        assert!(doc.page_shortcut(gtk4::gdk::Key::End, alt));
+        wait("shrink during navigation", &|| !doc.loading.get());
+        assert_eq!((doc.page.get(), doc.page_count.get()), (0, 1));
+        assert!(!doc.page_controls.is_visible());
+        assert!(doc.requested_page.get().is_none());
 
         // A CBZ can switch from a searchable listing to a picture.
         let cbz = |page, content| PreviewSnapshot {
