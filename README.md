@@ -1428,6 +1428,20 @@ Quick Select 支持用减号排除引号内的整段文字。例如 `ext:pdf -�
 
 用 `有：位置`（`has:location`）只看 **Copy locations** 能复制的本地源码位置。`有：行号 -有：位置` 可找出带行号、但不能转换为本地位置的条目，例如网页上的行号锚点。用 `有：主机 -有：端口` 挑出未写明有效端口的主机。
 
+同一个文件报了多次错时，用 `去重：路径 后缀：rs` 为每个 Rust 文件保留第一条匹配记录，包括原始行列号。要区分同一文件的不同报错位置，改用 `去重：位置`。还可以按 `主机`、`父目录` 或 `文件名` 去重。用 `有：路径` 或 `有：文件名` 保留所有可复制对应字段的记录。
+
+Use `unique:path ext:rs` to keep the first matching result per Rust file.
+For example, if `src/lib.rs:5` and `src/lib.rs:9` both match, **Copy all**
+keeps `src/lib.rs:5` with its line number. Add `line:9` and the second
+result wins, regardless of filter order.
+
+Choose one key from `path`, `name`, `parent`, `location` or `host`. Each key
+uses the corresponding copy action's spelling and skips rows that lack that
+field. For example, `unique:host -has:port` keeps one original result for
+each host without an explicit port. To keep all rows with a copyable path
+or filename, use `has:path` or `has:name`. Negating `unique:` or combining
+different keys disables copying until corrected.
+
 Use space-separated keywords in any order. For example, `type:path src .rs`
 matches only paths containing both `src` and `.rs`. Line anchors such as
 `lib.rs#L7-L9` and visible `sandbox:/mnt/data/…` paths are copied as displayed.
@@ -2517,6 +2531,12 @@ characters marked) and has no Run action. Copy keeps the original source
 except for cells containing a NUL byte, where it is disabled to prevent a
 partial copy. In cell output, `␀` marks a NUL byte so the text on both sides
 remains visible. Each NUL counts as one byte against the output limit.
+
+Each cell displays up to 256 KiB of raw output shared across stdout and
+stderr. If the limit cuts a UTF-8 character in half, the viewer shows a
+replacement character before the truncation notice. The command can keep
+running and writing output after the limit. Anvil drains the pipes and
+reports the exit status without displaying the excess data.
 
 The installer provides a walkthrough at:
 
