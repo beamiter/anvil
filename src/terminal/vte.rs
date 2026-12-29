@@ -172,7 +172,12 @@ pub(crate) fn spawn_shell(
             return;
         }
     };
-    let envv_owned = crate::agent_cli::vte_environment(envv_owned);
+    let mut envv_owned = crate::agent_cli::vte_environment(envv_owned);
+    if !vim_environment.is_empty() {
+        crate::terminal_vim::detach_parent(&mut envv_owned, &host_environment, |entry| {
+            entry.as_bytes()
+        });
+    }
     let envv: Vec<&str> = envv_owned.iter().map(String::as_str).collect();
     let spawn_working_directory = if crate::host::is_flatpak() {
         None

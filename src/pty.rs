@@ -1040,6 +1040,11 @@ impl OwnedPty {
             &child_environment_options(),
             bridged_extra,
         )?);
+        if !host_bridge && crate::terminal_vim::interactive_child(&argv_owned) {
+            crate::terminal_vim::detach_parent(&mut c_environment, bridged_extra, |entry| {
+                entry.as_bytes()
+            });
+        }
         let token_channel = if host_bridge || !enable_shell_token {
             None
         } else {

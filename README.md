@@ -710,6 +710,11 @@ Anvil advertises `JTERM_JVIDE_TUI=title-v1` to local interactive shells only,
 excluding remote launches, scripts and Flatpak host crossings. Set
 `let g:jvide_terminal_title = 0` in `~/.vimrc.before` to opt out.
 
+When you start `anvil --terminal` from tmux, screen, Zellij or an
+editor terminal, the new local shell drops inherited markers for the outer PTY.
+JVide can then follow the new window's title and colors. SSH sessions,
+explicit child settings and commands keep their own environment.
+
 With a recent JVide, `[+]` marks edits in the current file. If you switch
 to a clean file, `[*]` means another local file still has unsaved changes.
 The title only names the current file. To hide the second marker, add

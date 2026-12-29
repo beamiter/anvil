@@ -529,7 +529,9 @@ impl SharedTerminal {
                     .map(|(name, value)| (name.as_str(), value.as_str())),
             )
             .collect::<Vec<_>>();
-        Self::captured_runtime_environment(&extra)
+        let mut block = Self::captured_runtime_environment(&extra)?;
+        crate::terminal_vim::detach_parent(&mut block, &extra, |entry| entry.as_bytes());
+        Ok(block)
     }
 
     #[cfg(target_os = "linux")]
