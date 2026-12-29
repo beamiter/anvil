@@ -251,13 +251,25 @@ pub(crate) fn open_default(path: &Path) -> Result<OpenRequest, String> {
 }
 
 fn visible(text: &str) -> String {
-    let mut out = String::new();
-    for c in text.replace("\r\n", "\n").chars() {
+    visible_text(text).0
+}
+
+// Normalizing a CRLF is not an escape. Track actual substitutions while
+// writing the preview instead of normalizing the whole input twice.
+fn visible_text(text: &str) -> (String, bool) {
+    let mut out = String::with_capacity(text.len().min(TEXT_LIMIT));
+    let mut escaped = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' && chars.peek() == Some(&'\n') {
+            continue;
+        }
         if !matches!(c, '\n' | '\t')
             && (c.is_control()
                 || jterm_core::review_input::is_terminal_visual_spoofing_character(c)
                 || matches!(c, '\u{2028}' | '\u{2029}'))
         {
+            escaped = true;
             out.extend(c.escape_unicode());
         } else {
             out.push(c);
@@ -267,7 +279,10 @@ fn visible(text: &str) -> String {
             break;
         }
     }
-    out
+    if out.capacity() - out.len() > 4096 {
+        out.shrink_to_fit();
+    }
+    (out, escaped)
 }
 
 fn utf16_source(bytes: &[u8], truncated: bool) -> Option<String> {
@@ -276,28 +291,37 @@ fn utf16_source(bytes: &[u8], truncated: bool) -> Option<String> {
         [0xfe, 0xff] => u16::from_be_bytes,
         _ => return None,
     };
-    if bytes.len() % 2 != 0 {
+    // Never silently discard an unmatched byte or repair a malformed
+    // surrogate pair. A size-limited read can stop between two code units.
+    let (mut units, []) = bytes[2..].as_chunks::<2>() else {
         return None;
+    };
+    if truncated
+        && units
+            .last()
+            .is_some_and(|&pair| matches!(convert(pair), 0xd800..=0xdbff))
+    {
+        units = &units[..units.len() - 1];
     }
-    let mut units: Vec<_> = bytes[2..]
-        .chunks_exact(2)
-        .map(|b| convert([b[0], b[1]]))
-        .collect();
-    if truncated && matches!(units.last(), Some(0xd800..=0xdbff)) {
-        units.pop();
+    let mut text = String::with_capacity(units.len());
+    for c in char::decode_utf16(units.iter().copied().map(convert)) {
+        let c = c.ok()?;
+        if c == '\0' {
+            return None;
+        }
+        text.push(c);
     }
-    String::from_utf16(&units)
-        .ok()
-        .filter(|s| !s.contains('\0'))
+    Some(text)
 }
 
 fn source(file: File, size: u64) -> io::Result<Document> {
     use std::fmt::Write;
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(size.min(TEXT_LIMIT as u64) as usize + 1);
     file.take(TEXT_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
     let truncated = bytes.len() > TEXT_LIMIT;
     bytes.truncate(TEXT_LIMIT);
     if let Some(text) = utf16_source(&bytes, truncated) {
+        drop(bytes);
         return Ok(Document {
             label: if truncated {
                 "UTF-16 · partial"
@@ -317,10 +341,10 @@ fn source(file: File, size: u64) -> io::Result<Document> {
         _ => None,
     };
     let (label, text) = if let Some(text) = valid.filter(|s| !s.contains('\0')) {
-        let display = visible(text);
+        let (display, escaped) = visible_text(text);
         let label = if truncated {
             "Source · partial"
-        } else if display != text.replace("\r\n", "\n") {
+        } else if escaped {
             "Source · escaped"
         } else {
             "Source"
@@ -521,6 +545,23 @@ mod tests {
         ] {
             assert!(artifact(bad).is_err());
         }
+    }
+
+    #[test]
+    fn source_decoding_preserves_scalars_and_rejects_broken_pairs() {
+        for encode in [u16::to_le_bytes, u16::to_be_bytes] {
+            let mut bytes: Vec<_> = "\u{feff}中🦀".encode_utf16().flat_map(encode).collect();
+            assert_eq!(utf16_source(&bytes, false).as_deref(), Some("中🦀"));
+            bytes.truncate(bytes.len() - 2);
+            assert!(utf16_source(&bytes, false).is_none());
+            assert_eq!(utf16_source(&bytes, true).as_deref(), Some("中"));
+            bytes.extend(encode(0x41));
+            assert!(utf16_source(&bytes, true).is_none());
+        }
+        assert!(utf16_source(b"\xff\xfe\0\0", false).is_none());
+        assert!(utf16_source(b"\xfe\xff\xdc\0", true).is_none());
+        assert_eq!(visible_text("a\r\nb\n"), ("a\nb\n".into(), false));
+        assert_eq!(visible_text("\r\r\n"), ("\\u{d}\n".into(), true));
     }
 
     #[test]
