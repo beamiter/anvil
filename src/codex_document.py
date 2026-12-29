@@ -521,5 +521,582 @@ def office(file_type=ext):
         emit(ext.upper() + " · text", "\n".join(lines), len(parts))
 
 
+def geography():
+    import json
+    import math
+    raw = read_bounded(source, 4 * MIB)
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = raw.decode("utf-16")
+    else:
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = raw.decode("gb18030")
+
+    paths = []
+    points = []
+
+    def add(coords, *, closed=False):
+        row = []
+        for pair in coords:
+            x, y = pair[:2]
+            if not (-180 <= x <= 180 and -90 <= y <= 90):
+                raise ValueError("invalid geographic coordinate")
+            if len(points) >= 50000:
+                raise ValueError("too many coordinates")
+            points.append((x, y))
+            row.append((x, y))
+        if row:
+            if closed and row[-1] != row[0]:
+                row.append(row[0])
+            paths.append((row, closed))
+
+    def geometry(item):
+        if item is None:
+            return
+        t = item["type"]
+        if t == "Feature":
+            geometry(item["geometry"])
+        elif t in ("GeometryCollection", "FeatureCollection"):
+            for child in item["geometries" if t == "GeometryCollection" else "features"]:
+                geometry(child)
+        elif t == "Point":
+            add([item["coordinates"]])
+        elif t == "MultiPoint":
+            for point in item["coordinates"]:
+                add([point])
+        elif t == "LineString":
+            add(item["coordinates"])
+        elif t in ("Polygon", "MultiLineString"):
+            for row in item["coordinates"]:
+                add(row, closed=t == "Polygon")
+        elif t == "MultiPolygon":
+            for polygon in item["coordinates"]:
+                for row in polygon:
+                    add(row, closed=True)
+        else:
+            raise ValueError("unknown geometry")
+
+    if ext == "geojson":
+        value = json.loads(text)
+        text = json.dumps(value, ensure_ascii=False, indent=2)
+        try:
+            geometry(value)
+        except (TypeError, KeyError, IndexError, ValueError, RecursionError):
+            # Preserve the text view for unsupported CRS or oversized shapes.
+            points.clear()
+    else:
+        import xml.etree.ElementTree as ET
+        # Only inline coordinates. No external DTDs, network links or tiles.
+        if "\0" in text or "<!DOCTYPE" in text:
+            raise ValueError("unsupported XML")
+        root = ET.fromstring(text)
+        def tag(node):
+            return node.tag.rsplit("}", 1)[-1]
+
+        if tag(root) != ext:
+            raise ValueError("wrong root")
+        for elem in root.iter():
+            if ext == "gpx":
+                if tag(elem) == "wpt":
+                    add([(float(elem.get("lon")), float(elem.get("lat")))])
+                elif tag(elem) in ("trkseg", "rte"):
+                    add((float(pt.get("lon")), float(pt.get("lat"))) for pt in elem
+                        if tag(pt) in ("trkpt", "rtept"))
+            elif tag(elem) in ("Point", "LineString", "LinearRing"):
+                for child in elem:
+                    if tag(child) == "coordinates" and child.text:
+                        add((tuple(map(float, pair.split(",")[:2])) for pair in child.text.split()),
+                            closed=tag(elem) == "LinearRing")
+
+    if not points or page:
+        return emit(ext.upper() + " · source", text, 2 if points else 1)
+
+    from PIL import Image, ImageDraw, ImageFont
+    # Cut through the widest empty arc so a track crossing ±180° stays short.
+    xs, ys = zip(*points)
+    ordered = sorted(set(xs))
+    gaps = [(b - a, b) for a, b in zip(ordered, ordered[1:])]
+    start = max(gaps + [(360 + ordered[0] - ordered[-1], ordered[0])])[1]
+    longitudes = [x + 360 if x < start else x for x in xs]
+    lon = (min(longitudes) + max(longitudes)) / 2
+    lat = (min(ys) + max(ys)) / 2
+    factor = max(0.001, math.cos(math.radians(lat)))
+    span = max((max(longitudes) - min(longitudes)) * factor, max(ys) - min(ys), 1e-8)
+
+    def project(p):
+        x, y = p
+        dx = (x + 360 if x < start else x) - lon
+        return (round(512 + dx * factor * 800 / span), round(470 - (y - lat) * 800 / span))
+
+    pic = Image.new("RGBA", (1024, 1024), "#0e1c2d")
+    draw = ImageDraw.Draw(pic)
+    for n in range(0, 1024, 80):
+        draw.line((n + 32, 0, n + 32, 910), "#20364c", 2)
+        draw.line((0, n + 70, 1024, n + 70), "#20364c", 2)
+    for row, closed in paths:
+        if len(row) > 1:
+            xy = [project(p) for p in row]
+            draw.line(xy, "#0a1728", 16)
+            draw.line(xy, "#9bafff" if closed else "#42ddd2", 9)
+    for row, closed in paths:
+        if not closed:
+            for p, color in ((row[0], "#edfbff"), (row[-1], "#ffaf56")):
+                x, y = project(p)
+                draw.ellipse((x - 15, y - 15, x + 15, y + 15), color, "#0a1728", 4)
+    draw.polygon([(948, 74), (926, 141), (948, 127), (970, 141)], "#d0e4f8")
+    draw.rectangle((0, 910, 1024, 1024), "#152a40")
+    try:
+        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 36)
+    except OSError:
+        font = ImageFont.load_default()
+    draw.text((948, 42), "N", font=font, fill="#d0e4f8", anchor="mm")
+    center = f"{lat:.5f}, {(lon + 180) % 360 - 180:.5f}"
+    draw.text((512, 967), center, font=font, fill="#e0f1fc", anchor="mm")
+    pic = pic.resize((768, 768), Image.Resampling.LANCZOS)
+    unit = "point" if len(points) == 1 else "points"
+    emit(f"{ext.upper()} · {len(points)} {unit} · 2 = source", pic.tobytes(), 2, *pic.size)
+
+
+def array_preview():
+    import ast
+    import math
+    import struct
+    import zipfile
+
+    limit = 32 * MIB
+    raw = read_bounded(source, limit)
+    pages = 1
+    lines = []
+    if ext == "npz":
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            entries = z.infolist()
+            if len(entries) > 10000 or sum(item.file_size for item in entries) > limit:
+                raise ValueError("array archive too large")
+            arrays = [item for item in entries if item.filename.endswith(".npy")]
+            pages = len(arrays)
+            if not pages:
+                raise ValueError("empty array archive")
+            # Validate the first array before reporting that a stale page vanished.
+            item = arrays[page if 0 <= page < pages else 0]
+            if item.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                raise ValueError("unsupported array compression")
+            with z.open(item) as stream:
+                raw = read_bounded(stream, limit)
+            lines.append(f"array: {item.filename[:-4][:160]!r}")
+
+    if raw[:6] != b"\x93NUMPY" or raw[6:8] not in (b"\x01\0", b"\x02\0", b"\x03\0"):
+        raise ValueError("invalid NumPy signature")
+    start = 10 if raw[6] == 1 else 12
+    size = int.from_bytes(raw[8:start], "little")
+    offset = start + size
+    if not 1 <= size <= 10240 or offset > len(raw) or raw[offset - 1] != 10:
+        raise ValueError("invalid array header")
+    # Parse only the literal metadata. Object payloads can contain executable
+    # pickle instructions and are never interpreted, even inside an NPZ.
+    header = ast.literal_eval(raw[start:offset].decode("utf-8" if raw[6] == 3 else "latin1"))
+    if not isinstance(header, dict) or set(header) != {"shape", "descr", "fortran_order"}:
+        raise ValueError("invalid array metadata")
+    shape, dtype, column_major = header["shape"], header["descr"], header["fortran_order"]
+    if (not isinstance(shape, tuple) or len(shape) > 64 or type(column_major) is not bool
+            or any(type(n) is not int or not 0 <= n < 2 ** 63 for n in shape)):
+        raise ValueError("invalid array dimensions")
+    count = math.prod(shape)
+    label = "NumPy · " + ext.upper()
+    lines += [f"shape: {shape}", f"order: {'Fortran' if column_major else 'C'}"]
+    if isinstance(dtype, list) or (isinstance(dtype, str) and re.fullmatch(r"[<>=|]?[OUSVMm].*", dtype)):
+        lines += [f"dtype: {repr(dtype)[:128]}", "Metadata only · no values decoded"]
+        return emit(label, "\n".join(lines), pages)
+
+    formats = {"b1": "?", "i1": "b", "i2": "h", "i4": "i", "i8": "q",
+               "u1": "B", "u2": "H", "u4": "I", "u8": "Q",
+               "f2": "e", "f4": "f", "f8": "d", "c8": "ff", "c16": "dd"}
+    if not isinstance(dtype, str) or not dtype or dtype[0] not in "<>=|" or dtype[1:] not in formats:
+        raise ValueError("unsupported array dtype")
+    unpack = struct.Struct(("=" if dtype[0] == "|" else dtype[0]) + formats[dtype[1:]])
+    if len(raw) - offset != count * unpack.size:
+        raise ValueError("array size mismatch")
+    name = {"b": "bool", "i": "int", "u": "uint", "f": "float", "c": "complex"}[dtype[1]]
+    bits = "" if name == "bool" else str(8 * unpack.size)
+    lines.append(f"dtype: {name}{bits} ({dtype})")
+
+    def value(i):
+        fields = unpack.unpack_from(raw, offset + i * unpack.size)
+        if len(fields) == 2:
+            return f"{complex(*fields):.8g}"
+        return f"{fields[0]:.8g}" if name == "float" else str(fields[0])
+
+    if count and len(shape) == 2:
+        rows, cols = shape
+        lines.append(f"Top left: {min(rows, 8)} × {min(cols, 8)}")
+        for r in range(min(rows, 8)):
+            lines.append("  ".join(value(c * rows + r if column_major else r * cols + c)
+                                   for c in range(min(cols, 8))))
+    else:
+        lines.append(f"First {min(count, 64)} of {count} values in storage order")
+        for start in range(0, min(count, 64), 8):
+            lines.append("  ".join(value(i) for i in range(start, min(count, start + 8))))
+    emit(label, "\n".join(lines), pages)
+
+
+def organizer():
+    import quopri
+
+    cards = ext in ("vcf", "vcard")
+    kinds = {"VCARD": "Contact"} if cards else {
+        "VEVENT": "Event", "VTODO": "Task", "VJOURNAL": "Journal", "VFREEBUSY": "Availability"}
+    labels = {
+        "FN": "Name", "N": "Name", "NICKNAME": "Nickname", "ORG": "Organization",
+        "TITLE": "Title", "ROLE": "Role", "TEL": "Phone", "EMAIL": "Email",
+        "ADR": "Address", "BDAY": "Birthday", "TZ": "Time zone", "NOTE": "Notes",
+    } if cards else {
+        "SUMMARY": "Summary", "DTSTART": "Start", "DTEND": "End", "DUE": "Due",
+        "DURATION": "Duration", "LOCATION": "Location", "STATUS": "Status",
+        "ORGANIZER": "Organizer", "ATTENDEE": "Attendee", "RRULE": "Repeat",
+        "FREEBUSY": "Busy", "DESCRIPTION": "Description",
+    }
+
+    # Unfold before decoding. Some writers split UTF-8 code points across lines.
+    raw = read_bounded(source, 4 * MIB).removeprefix(b"\xef\xbb\xbf")
+    raw = re.sub(rb"\r?\n[ \t]", b"", raw)
+    lines = io.BytesIO(raw)
+
+    def properties():
+        for line in lines:
+            # A quoted parameter such as CN="Team: East" may contain a colon.
+            head = re.match(rb'((?:[^":]|"[^"]*")*):', line[:4096])
+            if not head:
+                continue
+            parts = re.findall(rb'(?:[^;"]|"[^"]*")+', head[1])
+            if not parts:
+                continue
+            key = parts[0].rsplit(b".", 1)[-1].upper().decode("ascii", "replace")
+            params = {}
+            for param in parts[1:]:
+                name, _, value = param.partition(b"=")
+                params[name.upper()] = value.strip(b'"')
+            value = line[head.end():].rstrip(b"\r\n")
+            encoding = params.get(b"ENCODING", b"").upper()
+            if encoding == b"QUOTED-PRINTABLE":
+                # Legacy vCard 2.1 also permits soft breaks without a leading space.
+                segments = [value]
+                while segments[-1].endswith(b"="):
+                    segments.append(next(lines, b"").rstrip(b"\r\n"))
+                if key not in labels:
+                    continue
+                value = quopri.decodestring(b"\n".join(segments))
+            if key in ("BEGIN", "END"):
+                yield key, {}, value.upper().decode("ascii")
+            elif key in labels and encoding not in (b"B", b"BASE64"):
+                charset = params.get(b"CHARSET", b"").upper()
+                codec = "gb18030" if charset in (b"GBK", b"GB2312", b"GB18030") else "utf-8"
+                yield key, params, value.decode(codec, "replace")
+
+    def display(key, params, value):
+        if key in ("DTSTART", "DTEND", "DUE", "BDAY"):
+            date = re.fullmatch(r"(\d{4})(\d\d)(\d\d)(?:T(\d\d)(\d\d)(\d\d)(Z)?)?", value)
+            if date:
+                value = f"{date[1]}-{date[2]}-{date[3]}"
+                if date[4]:
+                    value += f" {date[4]}:{date[5]}:{date[6]}"
+                    zone = "UTC" if date[7] else params.get(b"TZID", b"").decode("utf-8", "replace")
+                    if zone:
+                        value += f" ({zone})"
+                elif key == "DTEND":
+                    value += " (exclusive)"
+        if key in ("ORGANIZER", "ATTENDEE", "EMAIL", "TEL"):
+            value = re.sub(r"^(?:mailto|tel):", "", value, flags=re.I)
+            if params.get(b"CN"):
+                value = params[b"CN"].decode("utf-8", "replace") + " <" + value + ">"
+        if key in ("ORG", "ADR", "N"):
+            value = " · ".join(filter(None, re.split(r"(?<!\\);", value)))
+        return re.sub(r"\\([nN,;\\])", lambda m: "\n" if m[1] in "nN" else m[1], value)
+
+    # Only collect allowlisted fields from the requested component. Never
+    # include nested alarms, photos, attachments, external links or scripts.
+    stack, fields = [], {}
+    parent = [] if cards else ["VCALENDAR"]
+    count = 0
+    for key, params, value in properties():
+        if key == "BEGIN":
+            if stack == parent and value in kinds:
+                if count == page:
+                    title = kinds[value]
+                count += 1
+            if len(stack) >= 16:
+                raise ValueError("nesting too deep")
+            stack.append(value)
+        elif key == "END":
+            if not stack or stack.pop() != value:
+                raise ValueError("mismatched component")
+        elif count == page + 1 and stack and stack[:-1] == parent and stack[-1] in kinds:
+            fields.setdefault(key, []).append(display(key, params, value))
+    if stack or not count:
+        raise ValueError("missing or incomplete component")
+    check_page(count)
+    body = [f"{label}: {text}" for key, label in labels.items()
+            if key != "N" or not fields.get("FN")
+            for text in fields.get(key, ()) if text]
+    family = "vCard" if cards else "iCalendar"
+    emit(f"{family} · {title}", "\n".join(body) or title, count)
+
+
+def model():
+    """Offline mesh inspection. Read geometry only, never materials or textures."""
+    import math
+    import struct
+    from array import array
+    from PIL import Image, ImageDraw, ImageOps
+
+    data = read_bounded(source, 16 * MIB)
+    vertices, faces = [], []
+    edges = 0
+
+    def require(ok):
+        if not ok:
+            raise ValueError("invalid or oversized mesh")
+
+    def numbers(fields):
+        values = tuple(map(float, fields))
+        require(all(math.isfinite(x) and abs(x) <= 1e100 for x in values))
+        return values
+
+    def vertex(point):
+        require(len(vertices) < 60000)
+        vertices.append(point)
+
+    def face(indices):
+        nonlocal edges
+        edges += len(indices)
+        require(len(faces) < 20000 and edges <= 80000 and 3 <= len(indices) <= 128)
+        require(all(0 <= i < len(vertices) for i in indices))
+        faces.append(indices)
+
+    def lines():
+        stream = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8-sig")
+        for line in stream:
+            require(len(line) <= 16384 and "\0" not in line)
+            if ext == "obj":
+                line = line.partition("#")[0]
+            fields = line.split()
+            if fields:
+                yield fields
+
+    rows = lines()
+    if ext == "obj":
+        # OBJ indices are one-based. Negative indices refer to vertices
+        # already declared at this point, not to the end of the file.
+        counts = {"vt": 0, "vn": 0}
+
+        def index(token):
+            parts = token.split("/")
+            require(1 <= len(parts) <= 3 and parts[0] and parts[-1])
+            for n, part in enumerate(parts):
+                if part:
+                    require(re.fullmatch(r"[+-]?[0-9]{1,9}", part))
+                    size = (len(vertices), counts["vt"], counts["vn"])[n]
+                    i = int(part)
+                    require(i and -size <= i <= size)
+                    if n == 0:
+                        position = i - 1 if i > 0 else size + i
+            return position
+
+        for command, *args in rows:
+            if command == "v":
+                require(len(args) in (3, 4, 6, 7))
+                vertex(numbers(args)[:3])
+            elif command in counts:
+                require(len(args) == 3 if command == "vn" else 1 <= len(args) <= 3)
+                numbers(args)
+                counts[command] += 1
+                require(counts[command] <= 60000)
+            elif command == "f":
+                require(len(args) <= 128)
+                face([index(token) for token in args])
+            else:
+                require(command in ("o", "g", "s", "mtllib", "usemtl"))
+    elif ext == "stl":
+        # Binary headers can start with "solid". Match their exact length.
+        count = struct.unpack_from("<I", data, 80)[0] if len(data) >= 84 else 0
+        if len(data) == 84 + 50 * count:
+            require(1 <= count <= 20000)
+            for item in struct.iter_unpack("<12f2x", memoryview(data)[84:]):
+                numbers(item)
+                for n in (3, 6, 9):
+                    vertex(item[n:n + 3])
+                face(range(len(vertices) - 3, len(vertices)))
+        else:
+            require(next(rows)[0] == "solid")
+            for row in rows:
+                if row[0] == "endsolid":
+                    break
+                require(len(row) == 5 and row[:2] == ["facet", "normal"])
+                numbers(row[2:])
+                require(next(rows) == ["outer", "loop"])
+                for _ in range(3):
+                    v = next(rows)
+                    require(len(v) == 4 and v[0] == "vertex")
+                    vertex(numbers(v[1:]))
+                require(next(rows) == ["endloop"] and next(rows) == ["endfacet"])
+                face(range(len(vertices) - 3, len(vertices)))
+            else:
+                raise ValueError("incomplete STL")
+            require(next(rows, None) is None)
+    elif ext == "ply":
+        # ASCII PLY with scalar vertex attributes and polygon vertex indices.
+        header = (r for r in rows if r[0] not in ("comment", "obj_info"))
+        require(next(header) == ["ply"] and next(header) == ["format", "ascii", "1.0"])
+        integers = "char uchar short ushort int uint int8 uint8 int16 uint16 int32 uint32".split()
+        scalars = integers + ["float", "double", "float32", "float64"]
+        row = next(header)
+        require(len(row) == 3 and row[:2] == ["element", "vertex"])
+        nv = int(row[2])
+        props = []
+        for row in header:
+            if row[0] != "property":
+                break
+            require(len(props) < 32 and len(row) == 3 and row[1] in scalars and row[2] not in props)
+            props.append(row[2])
+        xyz = [props.index(k) for k in "xyz"]
+        require(len(row) == 3 and row[:2] == ["element", "face"])
+        nf = int(row[2])
+        require(3 <= nv <= 60000 and 1 <= nf <= 20000)
+        row = next(header)
+        require(len(row) == 5 and row[:2] == ["property", "list"]
+                and row[2] in integers and row[3] in integers
+                and row[4] in ("vertex_index", "vertex_indices"))
+        require(next(header) == ["end_header"])
+        for _ in range(nv):
+            v = next(rows)
+            require(len(v) == len(props))
+            values = numbers(v)
+            vertex(tuple(values[i] for i in xyz))
+        for _ in range(nf):
+            row = next(rows)
+            require(int(row[0]) == len(row) - 1 <= 128)
+            face(list(map(int, row[1:])))
+        require(next(rows, None) is None)
+    else:
+        raise ValueError("unsupported mesh")
+
+    require(faces)
+    # Center and normalize before projection. Unused vertices must not
+    # make the entire model disappear from the viewport.
+    used = set(itertools.chain.from_iterable(faces))
+    bounds = [(min(vertices[i][k] for i in used), max(vertices[i][k] for i in used))
+              for k in range(3)]
+    extent = max(hi - lo for lo, hi in bounds)
+    require(extent > 0)
+    center = [(lo + hi) / 2 for lo, hi in bounds]
+    views = (
+        ("Iso", lambda x, y, z: ((x + y) / math.sqrt(2), (x - y - 2*z) / math.sqrt(6),
+                                  (x - y + z) / math.sqrt(3))),
+        ("Front", lambda x, y, z: (x, -z, -y)),
+        ("Right", lambda x, y, z: (y, -z, x)),
+        ("Top", lambda x, y, z: (x, -y, z)),
+    )
+    title, project = views[page if 0 <= page < len(views) else 0]
+    pts = {i: project(*((v - c) / extent for v, c in zip(vertices[i], center))) for i in used}
+    surfaces = []
+    for indices in faces:
+        # Newell's normal works for polygons as well as triangles. Light
+        # both windings since many exported meshes are not consistently wound.
+        nx = ny = nz = 0
+        a, b, c = pts[indices[-1]]
+        for i in indices:
+            x, y, z = pts[i]
+            nx += (b - y) * (c + z)
+            ny += (c - z) * (a + x)
+            nz += (a - x) * (b + y)
+            a, b, c = x, y, z
+        length = math.hypot(nx, ny, nz)
+        if not length:
+            continue
+        length = math.copysign(length, nz)
+        nx, ny, nz = nx / length, ny / length, nz / length
+        light = max(0, .10 - .44 * nx - .65 * ny + .44 * nz)
+        shine = max(0, -.29 * nx - .42 * ny + .86 * nz) ** 22
+        rgb = (29 + 64 * light + 110 * shine, 78 + 134 * light + 45 * shine,
+               136 + 102 * light + 27 * shine)
+        color = bytes(min(255, round(c)) for c in rgb) + b"\xff"
+        surfaces.append((indices, int.from_bytes(color, sys.byteorder), nz))
+    require(surfaces)
+    check_page(len(views))
+
+    # Scan-convert polygons with per-pixel orthographic depth testing.
+    # Twice the output resolution gives smooth edges after downsampling.
+    w, h = 1920, 1680
+    xs, ys, _ = zip(*pts.values())
+    span = max((max(xs) - min(xs)) / (w * .83), (max(ys) - min(ys)) / (h * .81))
+    require(span > 0)
+    cx, cy = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
+    screen = {i: ((x - cx) / span + w/2, (y - cy) / span + h/2, z)
+              for i, (x, y, z) in pts.items()}
+    bg = Image.radial_gradient("L").resize((w, h))
+    canvas = ImageOps.colorize(bg, "#203952", "#0c1626").convert("RGBA")
+    pixels = memoryview(bytearray(canvas.tobytes())).cast("I")
+    depth = array("f", [-2]) * (w * h)
+    steps = samples = 0
+    for indices, color, normal_z in surfaces:
+        if normal_z < 1e-10:
+            continue
+        points = [screen[i] for i in indices]
+        first = math.ceil(min(p[1] for p in points))
+        last = math.ceil(max(p[1] for p in points))
+        if first == last:
+            continue
+        buckets = [[] for _ in range(last - first)]
+        prev = points[-1]
+        for point in points:
+            (x, y, z), (u, v, d) = (prev, point) if prev[1] <= point[1] else (point, prev)
+            prev = point
+            low, high = math.ceil(y), math.ceil(v)
+            if low == high:
+                continue
+            steps += high - low
+            require(steps <= 2000000)
+            for line in range(low, high):
+                t = (line - y) / (v - y)
+                buckets[line - first].append((x + t * (u - x), z + t * (d - z)))
+        for line, hits in enumerate(buckets, first):
+            hits.sort()
+            for (x, z), (u, d) in zip(hits[::2], hits[1::2]):
+                start, end = math.ceil(x), math.ceil(u)
+                if start == end:
+                    continue
+                samples += end - start
+                require(samples <= 20000000)
+                dz = (d - z) / (u - x)
+                z += (start - x) * dz
+                for j in range(line*w + start, line*w + end):
+                    if z > depth[j]:
+                        pixels[j] = color
+                        depth[j] = z
+                    z += dz
+    canvas = Image.frombytes("RGBA", (w, h), pixels.tobytes())
+    draw = ImageDraw.Draw(canvas)
+    if not samples:
+        # A planar mesh viewed exactly edge-on still has a silhouette.
+        for indices, _, _ in surfaces:
+            poly = [screen[i][:2] for i in indices]
+            draw.line(poly + poly[:1], "#79caee", width=5)
+    # Axis key drawn with simple strokes, independent of installed fonts.
+    ox, oy = 146, h - 146
+    glyphs = [[(-8,-10),(8,10),(0,0),(-8,10),(8,-10)],
+              [(-8,-10),(0,0),(8,-10),(0,0),(0,10)],
+              [(-8,-10),(8,-10),(-8,10),(8,10)]]
+    for i, color in enumerate(("#ff8686", "#71e6ae", "#89bbff")):
+        x, y, _ = project(*(int(i == j) for j in range(3)))
+        if math.hypot(x, y) > .1:
+            draw.line([(ox, oy), (ox + 91*x, oy + 91*y)], color, width=5)
+            draw.line([(ox + 119*x + a, oy + 119*y + b) for a, b in glyphs[i]], color, width=4)
+    draw.ellipse((ox-6, oy-6, ox+6, oy+6), "#edf5ff")
+    canvas = canvas.resize((w // 2, h // 2), getattr(Image, "Resampling", Image).LANCZOS)
+    noun = "face" if len(faces) == 1 else "faces"
+    emit(f"{ext.upper()} · {title} · {len(faces):,} {noun}", canvas.tobytes(), len(views), *canvas.size)
+
+
 {"image": image, "pdf": pdf, "video": media, "audio": media, "font": font,
- "records": data_file, "database": database, "message": message, "data": data_file, "archive": archive, "office": office}[kind]()
+ "records": data_file, "database": database, "message": message, "data": data_file,
+ "archive": archive, "office": office, "map": geography, "model": model,
+ "array": array_preview, "organizer": organizer}[kind]()

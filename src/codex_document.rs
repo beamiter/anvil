@@ -70,7 +70,11 @@ fn kind(ext: &str) -> Option<&'static str> {
         | "tbz2" | "txz" | "ipa" | "aab" | "vsix" | "xpi" | "nupkg" | "war" | "ear" | "kmz" => {
             "archive"
         }
-        "json" | "geojson" | "topojson" | "ipynb" | "plist" => "data",
+        "json" | "topojson" | "ipynb" | "plist" => "data",
+        "geojson" | "gpx" | "kml" => "map",
+        "stl" | "obj" | "ply" => "model",
+        "npy" | "npz" => "array",
+        "ics" | "ifb" | "vcf" | "vcard" => "organizer",
         "csv" | "tsv" | "jsonl" | "ndjson" | "log" | "srt" | "vtt" | "lrc" => "records",
         "db" | "db3" | "sqlite" | "sqlite3" => "database",
         "eml" => "message",
@@ -399,7 +403,7 @@ pub(crate) fn load(path: &Path, page: usize) -> Result<Document, String> {
     // Notebook source previews must never fall back to serialized outputs.
     if page == 0
         && ext != "ipynb"
-        && (matches!(kind, "data" | "records" | "database" | "message") || ext == "svg")
+        && (matches!(kind, "data" | "records" | "database" | "message" | "map") || ext == "svg")
     {
         // Preserve a useful source preview if the optional renderer is
         // unavailable, the file is large or the edit is incomplete.
@@ -416,9 +420,9 @@ pub(crate) fn load(path: &Path, page: usize) -> Result<Document, String> {
 fn render(file: File, size: u64, kind: &str, ext: &str, page: usize) -> Result<Document, String> {
     let limit = match kind {
         "video" | "audio" => 1024,
-        "data" | "message" => 4,
-        "records" => 16,
-        "database" => 32,
+        "data" | "message" | "map" | "organizer" => 4,
+        "records" | "model" => 16,
+        "database" | "array" => 32,
         _ => 64,
     };
     if size > limit * 1024 * 1024 || page >= 10000 {
@@ -466,6 +470,9 @@ fn render(file: File, size: u64, kind: &str, ext: &str, page: usize) -> Result<D
         "pdf" => "PDF · check poppler-utils or password protection",
         "audio" | "video" => "Media · check FFmpeg and codecs",
         "image" | "font" => "Image or font · check Pillow or GdkPixbuf loaders",
+        "model" => "Check Pillow and mesh limits (20,000 faces, ASCII PLY)",
+        "array" => "Unsupported, damaged or oversized NumPy array",
+        "organizer" => "Unsupported or incomplete calendar or contact",
         _ => "Unsupported, damaged or oversized document",
     };
     Err(format!("Preview unavailable. {hint}"))
@@ -526,9 +533,51 @@ mod tests {
             "test.XLSM",
             "data.plist",
             "a.vsix",
+            "route.GPX",
+            "area.geojson",
+            "places.kml",
+            "part.obj",
+            "part.STL",
+            "part.ply",
+            "matrix.npy",
+            "arrays.npz",
+            "event.ics",
+            "free.ifb",
+            "team.vcf",
+            "team.vcard",
         ] {
             assert!(prefers_document(Path::new(name)));
         }
+    }
+
+    #[test]
+    fn local_artifact_keeps_the_original_path_across_views() {
+        let dir = std::env::temp_dir().join(format!("codex-view-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("Team calendar.ics");
+        let first = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:One\nEND:VEVENT\n";
+        fs::write(
+            &file,
+            format!("{first}BEGIN:VEVENT\nSUMMARY:Two\nEND:VEVENT\nEND:VCALENDAR"),
+        )
+        .unwrap();
+        let (page, doc) = load_current(&file, 1).unwrap();
+        assert_eq!((page, doc.pages), (1, 2));
+        assert!(matches!(doc.content, Content::Text(body) if body.contains("Two")));
+        fs::write(&file, format!("{first}END:VCALENDAR")).unwrap();
+        assert_eq!(load_current(&file, 1).unwrap().0, 0);
+        fs::write(&file, first).unwrap();
+        assert!(load_current(&file, 1).is_err());
+        for ext in [
+            "gpx", "kml", "obj", "stl", "ply", "npz", "npy", "ics", "ifb", "vcf", "vcard",
+        ] {
+            let name = format!("sample.{ext}");
+            assert_eq!(
+                artifact(&format!("sandbox:/mnt/data/{name}")).unwrap(),
+                Path::new("/mnt/data").join(name)
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

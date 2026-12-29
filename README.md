@@ -2847,6 +2847,8 @@ Node installations managed by NVM when a desktop launcher supplies a minimal
 
 **原生侧栏预览**　在 Codex 的文件栏按 `o`、双击标签文件名或单击底部的 **o open with…**。可以查找文字、缩放图片、翻阅 PDF 或切换工作表和 SQLite 表。按 `Alt+PageUp`、`Alt+PageDown` 翻页，按 `Alt+Home`、`Alt+End` 到首末页，也可按 `Ctrl+J` 选中页码，输入数字后按回车跳转。按 `Ctrl+R` 刷新，原页已不存在时回到首页。CSV 和 TSV 每页显示 200 条数据并重复表头，长日志、JSONL 和压缩包目录也可翻页。点击 **Open in default app** 或在原生预览中按 `Ctrl+O`，可用系统默认应用打开原文件。预览失败时也能使用此按钮。按 `Esc` 或点关闭按钮返回。[支持的格式、可选依赖和限制](docs/codex-native-preview.md)
 
+侧栏还可以用翻页键切换 OBJ、STL 和 ASCII PLY 的四个视角，或在 GPX、KML 和 GeoJSON 的离线图形与原文之间切换。NPY、NPZ 可查看数组形状、类型和数值样本，ICS、IFB 与 vCard 文件按日程或联系人翻页。
+
 **HTML 网页预览**　在源码侧栏按 `o` 或双击标签上的文件名，在独立的 WebKitGTK 窗口中渲染本地 `.html`、`.htm` 或 `.xhtml`。单击文件链接只看源码，不运行脚本。按 `Ctrl+R` 或 `F5` 刷新。按 `Esc` 依次收起查找栏和预览窗口，`Ctrl+W` 可直接关闭窗口。原会话和源码仍保留。
 
 **页内查找**　按 `Ctrl+F` 或点击放大镜查找渲染后的文字，默认忽略大小写。按 `F3` 或在查找框中按 `Enter` 跳到下一处，加按 `Shift` 返回上一处，首尾循环。查找栏打开时，按 `Ctrl+I`（**Aa**）区分大小写，按 `Ctrl+B`（**Ab…**）限定词首。两项可组合。查找 `alpha` 时，词首模式会命中 `alphabet`，跳过 `xalpha`。

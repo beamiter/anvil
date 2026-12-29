@@ -42,6 +42,185 @@ def decode(kind, ext, data, page=0):
 
 
 class Documents(unittest.TestCase):
+    def test_offline_maps_have_a_source_page_and_wrap_the_dateline(self):
+        obj = {"type": "LineString", "coordinates": [[179, 1], [-179, 0]]}
+        data = json.dumps(obj).encode()
+        pages, label, rgba = decode("map", "geojson", data)
+        self.assertEqual(pages, 2)
+        self.assertIn("2 points", label)
+        self.assertEqual(len(rgba), 768 * 768 * 4)
+        # Across the dateline the line spans two degrees by one degree.
+        # A naive extent would make it nearly horizontal.
+        def pixel(x, y):
+            start = 4 * (y * 768 + x)
+            return rgba[start:start + 3]
+        self.assertTrue(pixel(84, 203)[0] > 190)
+        self.assertTrue(pixel(684, 503)[0] > 190)
+        self.assertEqual(json.loads(decode("map", "geojson", data, 1)[2]), obj)
+        empty = b'{"type":"FeatureCollection","features":[]}'
+        self.assertEqual(json.loads(decode("map", "geojson", empty)[2]), json.loads(empty))
+
+    def test_tracks_and_landmarks_parse_inline_coordinates_only(self):
+        gpx = b'<gpx xmlns="urn:gpx"><trk><trkseg><trkpt lon="2" lat="3"/></trkseg></trk></gpx>'
+        kml = b'<kml><Point><coordinates>2,3,123</coordinates></Point></kml>'
+        for ext, data in (("gpx", gpx), ("kml", kml)):
+            self.assertIn("1 point", decode("map", ext, data)[1])
+            self.assertEqual(decode("map", ext, data, 1)[2], data.decode())
+        for bad in (b'<!DOCTYPE gpx><gpx/>', b'<gpx><wpt lon="nan" lat="0"/></gpx>', b'<gpx>'):
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                decode("map", "gpx", bad, 1)
+            self.assertNotEqual(failure.exception.returncode, 42)
+
+    @staticmethod
+    def npy(dtype, shape, payload, fortran=False, version=1):
+        fields = {"descr": dtype, "fortran_order": fortran, "shape": shape}
+        width = 2 if version == 1 else 4
+        header = repr(fields).encode()
+        header += b" " * (-(8 + width + len(header) + 1) % 64) + b"\n"
+        return b"\x93NUMPY" + bytes([version, 0]) + len(header).to_bytes(width, "little") + header + payload
+
+    def test_numpy_array_pages_preserve_order_and_endianness(self):
+        import struct
+
+        first = self.npy(">i2", (2, 3), struct.pack(">6h", 1, 4, 2, 5, 3, 6), True)
+        second = self.npy("<f4", (), struct.pack("<f", -1.25), version=2)
+        empty = self.npy("|u1", (0, 2), b"", version=3)
+        data = archive(**{"matrix.npy": first, "scalar.npy": second, "empty.npy": empty})
+        pages, label, body = decode("array", "npz", data)
+        self.assertEqual(pages, 3)
+        self.assertIn("NPZ", label)
+        for token in ("matrix", "(2, 3)", "int16", "Fortran", "1  2  3\n4  5  6"):
+            self.assertIn(token, body)
+        self.assertIn("-1.25", decode("array", "npz", data, 1)[2])
+        self.assertIn("0 of 0", decode("array", "npz", data, 2)[2])
+        self.assertIn("float32", decode("array", "npy", second)[2])
+        with self.assertRaises(subprocess.CalledProcessError) as failure:
+            decode("array", "npz", data, 3)
+        self.assertEqual(failure.exception.returncode, 42)
+
+    def test_numpy_bounds_and_inert_object_payloads(self):
+        obj = self.npy("|O", (1,), b"untrusted object payload")
+        body = decode("array", "npy", obj)[2]
+        self.assertIn("Metadata only", body)
+        self.assertNotIn("untrusted", body)
+        data = self.npy("|u1", (100,), bytes(range(100)))
+        self.assertIn("64 of 100", decode("array", "npy", data)[2])
+        for bad in (data[:-1], data + b"extra", data.replace(b"(100,", b"(-20,"),
+                    data.replace(b"False", b"1 + 2"), data[:8] + b"\xff\xff" + data[10:]):
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                decode("array", "npz", archive(**{"bad.npy": bad}), 1)
+            self.assertNotEqual(failure.exception.returncode, 42)
+        with self.assertRaises(subprocess.CalledProcessError):
+            decode("array", "npz", archive(**{"large.npy": b"\0" * (32 * 1024 * 1024 + 1)}))
+
+    def test_calendar_pages_preserve_time_zones_folding_and_escaped_text(self):
+        raw = ("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:研讨会\\,上\r\n 海\r\n"
+               'DTSTART;TZID="Asia/Shanghai":20270915T090000\r\nDTEND:20270915T020000Z\r\n'
+               'ORGANIZER;CN="小组: 华东":mailto:team@example.org\r\n'
+               "DESCRIPTION:第一行\\n第二行\\;确认\r\nATTACH:https://example.org/private\r\n"
+               "BEGIN:VALARM\r\nDESCRIPTION:secret\r\nEND:VALARM\r\nEND:VEVENT\r\n"
+               "BEGIN:VEVENT\r\nSUMMARY:假期\r\nDTSTART;VALUE=DATE:20271001\r\n"
+               "DTEND;VALUE=DATE:20271003\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n").encode()
+        raw = raw.replace("研".encode(), b"\xe7\r\n\t\xa0\x94")
+        pages, _, text = decode("organizer", "ics", raw)
+        self.assertEqual(pages, 2)
+        for part in ("研讨会,上海", "2027-09-15 09:00:00 (Asia/Shanghai)", "02:00:00 (UTC)",
+                     "第一行\n第二行;确认", "小组: 华东 <team@example.org>"):
+            self.assertIn(part, text)
+        for part in ("private", "secret", "假期"):
+            self.assertNotIn(part, text)
+        last = decode("organizer", "ics", raw, 1)[2]
+        self.assertIn("假期", last)
+        self.assertIn("2027-10-03 (exclusive)", last)
+        self.assertNotIn("研讨会", last)
+
+    def test_contact_pages_decode_text_but_ignore_photos_and_links(self):
+        raw = ("BEGIN:VCARD\nVERSION:3.0\nFN:杨青\nORG:设计部;二组\nitem1.TEL;TYPE=CELL:tel:123\n"
+               "EMAIL:yang@example.org\nPHOTO;ENCODING=b:secret\n hidden\nURL:https://example.org/private\n"
+               "END:VCARD\nBEGIN:VCARD\nVERSION:2.1\n"
+               "FN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:=E6=9E=97=\n=E6=B5=B7\nEND:VCARD\n").encode()
+        for ext in ("vcf", "vcard"):
+            pages, _, text = decode("organizer", ext, raw)
+            self.assertEqual(pages, 2)
+            for part in ("杨青", "设计部 · 二组", "Phone: 123", "yang@example.org"):
+                self.assertIn(part, text)
+            for part in ("secret", "hidden", "private", "林海"):
+                self.assertNotIn(part, text)
+            self.assertEqual(decode("organizer", ext, raw, 1)[2], "Name: 林海")
+
+    def test_organizer_distinguishes_incomplete_and_out_of_range(self):
+        raw = b"BEGIN:VCALENDAR\nBEGIN:VFREEBUSY\nFREEBUSY:20270501T090000Z/PT1H\nEND:VFREEBUSY\nEND:VCALENDAR\n"
+        self.assertIn("20270501T090000Z/PT1H", decode("organizer", "ifb", raw)[2])
+        with self.assertRaises(subprocess.CalledProcessError) as failure:
+            decode("organizer", "ifb", raw, 1)
+        self.assertEqual(failure.exception.returncode, 42)
+        for bad in (raw[:-14], raw.replace(b"END:VFREEBUSY", b"END:VEVENT"),
+                    b"BEGIN:VCARD\nFN:Unfinished", raw + b"x" * (4 * 1024 * 1024)):
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                decode("organizer", "ifb", bad, 1)
+            self.assertNotEqual(failure.exception.returncode, 42)
+
+    def test_mesh_views_and_depth_are_independent_of_face_order(self):
+        # Two crossing planes. Neither face is entirely behind the other.
+        verts = (b"mtllib ignored.mtl\nusemtl ignored\n"
+                 b"v 0 0 0\nv 2 0 0\nv 2 1 0\nv 0 1 0\n"
+                 b"v 0 0 -1\nv 2 0 1\nv 2 1 1\nv 0 1 -1\n"
+                 b"vt 0 0\nvn 0 0 1\n")
+        a = b"f 1/1/1 2/1/1 3/1/1 4/1/1\n"
+        b = b"f -4//1 -3//1 -2//1 -1//1\n"
+        pages, label, iso = decode("model", "obj", verts + a + b)
+        self.assertEqual(pages, 4)
+        self.assertIn("Iso", label)
+        self.assertIn("2 faces", label)
+        self.assertEqual(len(iso), 960 * 840 * 4)
+        self.assertEqual(set(iso[3::4]), {255})
+        _, label, top = decode("model", "obj", verts + a + b, 3)
+        self.assertIn("Top", label)
+        self.assertNotEqual(top, iso)
+        other = decode("model", "obj", verts + b + a, 3)[2]
+        for x in (240, 720):
+            start = 4 * (420 * 960 + x)
+            self.assertEqual(top[start:start + 4], other[start:start + 4])
+        self.assertNotEqual(top[4 * (420 * 960 + 240) + 1], top[4 * (420 * 960 + 720) + 1])
+
+    def test_ascii_and_binary_stl_and_ascii_ply_agree(self):
+        import struct
+        raw = (b"solid triangle\nfacet normal 0 0 1\nouter loop\n"
+               b"vertex 0 0 0\nvertex 2 0 0\nvertex 0 1 0\n"
+               b"endloop\nendfacet\nendsolid triangle\n")
+        binary = b"solid".ljust(80, b" ") + struct.pack(
+            "<I12fH", 1, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0)
+        ply = (b"ply\nformat ascii 1.0\ncomment sample\nelement vertex 3\n"
+               b"property float z\nproperty float x\nproperty float y\n"
+               b"element face 1\nproperty list uchar int vertex_indices\n"
+               b"end_header\n0 0 0\n0 2 0\n0 0 1\n3 0 1 2\n")
+        pages, label, pixels = decode("model", "stl", raw)
+        self.assertEqual(pages, 4)
+        self.assertIn("STL", label)
+        self.assertEqual(decode("model", "stl", binary)[2], pixels)
+        self.assertEqual(decode("model", "ply", ply)[2], pixels)
+
+    def test_mesh_rejects_invalid_data_before_reporting_missing_pages(self):
+        import struct
+        vertices = b"v 0 0 0\nv 1 0 0\nv 0 1 0\n"
+        valid = vertices + b"f 1 2 3\n"
+        bad = [("obj", valid.replace(b"1 0 0", b"nan 0 0")),
+               ("obj", valid + b"call other.obj\n"),
+               ("obj", vertices + b"f 1 2 -4\n"),
+               ("obj", vertices + b"f 0 1 2\n"),
+               ("obj", vertices + b"f " + b"1 2 3 " * 43),
+               ("obj", vertices + b"f 1 2 3\n" * 20001),
+               ("stl", b"\0" * 80 + struct.pack("<I12fH", 1, float("inf"), *([0] * 12))),
+               ("stl", b"solid incomplete\nfacet normal 0 0 0\n"),
+               ("ply", b"ply\nformat ascii 1.0\nelement vertex 60001\n")]
+        for ext, data in bad:
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                decode("model", ext, data, 4)
+            self.assertNotEqual(failure.exception.returncode, 42)
+        with self.assertRaises(subprocess.CalledProcessError) as failure:
+            decode("model", "obj", valid, 4)
+        self.assertEqual(failure.exception.returncode, 42)
+
     def test_tables_and_inert_code(self):
         rows = decode("records", "csv", '字段,Value\n甲,"a,b"\n乙,"2\n3"'.encode())[2]
         self.assertIn("a,b", rows)
@@ -122,7 +301,7 @@ class Documents(unittest.TestCase):
         self.assertIn("301–301 / 301", label)
         for ext in ("lrc", "srt", "vtt"):
             self.assertEqual(decode("records", ext, "字幕".encode("gb18030"))[2], "字幕")
-        self.assertEqual(json.loads(decode("data", "geojson", b'{"type":"Point"}')[2])["type"], "Point")
+        self.assertEqual(json.loads(decode("map", "geojson", b'{"type":"Point"}')[2])["type"], "Point")
 
     def test_archive_pages_reach_late_entries_without_extracting_them(self):
         import tarfile
