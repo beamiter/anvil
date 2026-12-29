@@ -23,7 +23,7 @@ def archive(**parts):
     return buf.getvalue()
 
 
-def decode(kind, ext, data, page=0):
+def decode(kind, ext, data, page=0, *, dimensions=None):
     with tempfile.TemporaryFile() as f:
         f.write(data)
         f.seek(0)
@@ -34,6 +34,8 @@ def decode(kind, ext, data, page=0):
         ).stdout
     header, content = raw.split(b"\n", 1)
     n, w, h, label = header.decode().split(" ", 3)
+    if dimensions is not None and (int(w), int(h)) != dimensions:
+        raise ValueError(f"expected {dimensions}, got {w} × {h}")
     if not int(w):
         content = content.decode()
     elif len(content) != int(w) * int(h) * 4:
@@ -391,6 +393,129 @@ class Documents(unittest.TestCase):
         self.assertIn("<BLOB 3 B>", second)
         with self.assertRaises(subprocess.CalledProcessError):
             decode("database", "db", snapshot[:18] + b"\x02\x02" + snapshot[20:])
+
+    def packed_sample(self, color=(31, 111, 203, 171), size=(17, 23), codec="PNG", **kwargs):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow unavailable")
+        data = io.BytesIO()
+        image = Image.new("RGBA", size, color)
+        if codec == "JPEG":
+            image = image.convert("RGB")
+        image.save(data, codec, **kwargs)
+        return data.getvalue()
+
+    def test_drawing_previews_prefer_saved_composites_and_keep_alpha(self):
+        main = self.packed_sample()
+        thumb = self.packed_sample((20, 10, 30, 255), (2, 4))
+        for ext, name in [("kra", "preview.png"), ("krz", "preview.png"),
+                          ("ora", "Thumbnails/thumbnail.png")]:
+            with self.subTest(ext=ext):
+                data = archive(**{name: thumb, "mergedimage.png": main, "stack.xml": "unread"})
+                total, label, body = decode("drawing", ext, data)
+                self.assertEqual((total, label), (1, f"{ext.upper()} · composite · 17 × 23"))
+                self.assertEqual(body, bytes([31, 111, 203, 171]) * (17 * 23))
+                data = archive(**{name: thumb, "mergedimage.png": b"invalid"})
+                self.assertEqual(decode("drawing", ext, data)[2], bytes([20, 10, 30, 255]) * 8)
+
+    def test_design_and_cad_previews_use_only_known_png_members(self):
+        img = self.packed_sample()
+        for ext, part in [("fcstd", "thumbnails/Thumbnail.png"), ("3mf", "Metadata/thumbnail.png"),
+                          ("3mf", "Metadata/plate_1.png"), ("sketch", "previews/preview.png"),
+                          ("odg", "Thumbnails/thumbnail.png"), ("otg", "Thumbnails/thumbnail.png")]:
+            with self.subTest(ext=ext, part=part):
+                total, label, body = decode("drawing", ext, archive(**{part: img}))
+                self.assertEqual((total, label), (1, f"{ext.upper()} · thumbnail · 17 × 23"))
+                self.assertEqual(body, bytes([31, 111, 203, 171]) * (17 * 23))
+        for name, part in [("../mergedimage.png", img), ("data/mergedimage.png", img),
+                           ("mergedimage.png", self.packed_sample(codec="JPEG")),
+                           ("preview.png", b'<svg><image href="not-loaded.png"/></svg>')]:
+            self.assertIn("no saved preview", decode("drawing", "kra", archive(**{name: part}))[1])
+
+    def test_cbz_natural_order_and_archive_index(self):
+        book = archive(**{
+            "Chapter10/2.png": self.packed_sample((10, 0, 0, 255)),
+            "__MACOSX/1.png": "ignore", ".hidden/1.png": "ignore", "../out.png": "ignore",
+            "Chapter2/10.PNG": self.packed_sample((2, 10, 0, 255)),
+            "Chapter2/1.png": self.packed_sample((2, 1, 0, 255)),
+            "Chapter2/2.png": self.packed_sample((2, 2, 0, 255)),
+            "ComicInfo.xml": "never execute", "other.svg": "not raster",
+        })
+        for pg, first in enumerate([(2, 1), (2, 2), (2, 10), (10, 0)]):
+            pages, label, data = decode("archive", "cbz", book, pg)
+            self.assertEqual(pages, 5)
+            self.assertIn(f"CBZ · {pg + 1}/4 · 17 × 23", label)
+            self.assertEqual(tuple(data[:2]), first)
+        pages, label, names = decode("archive", "cbz", book, 4)
+        self.assertEqual(pages, 5)
+        self.assertIn("ComicInfo.xml", names)
+        self.assertNotIn("never execute", names)
+        self.assertEqual(decode("archive", "zip", book)[0], 1)
+        with self.assertRaises(subprocess.CalledProcessError) as caught:
+            decode("archive", "cbz", book, 5)
+        self.assertEqual(caught.exception.returncode, 42)
+
+    def test_cbz_current_directory_components_do_not_hide_pages(self):
+        package = archive(**{"./卷/./page10.png": self.packed_sample((10, 1, 2, 255)),
+                             "卷/page2.png": self.packed_sample((2, 1, 2, 255)),
+                             ".\\卷\\page1.png": self.packed_sample((1, 1, 2, 255)),
+                             "./卷/.hidden/bad.jpg": b"", "./卷/../bad.jpg": b"",
+                             "./__MACOSX/bad.jpg": b""})
+        for i, expected in enumerate([1, 2, 10]):
+            pages, label, body = decode("archive", "cbz", package, i)
+            self.assertEqual((pages, body[0]), (4, expected))
+        self.assertIn("./卷/./page10.png", decode("archive", "cbz", package, 3)[2])
+
+    def test_cbz_large_index_and_missing_pages_are_distinct_from_damage(self):
+        files = {f"note{i}": "" for i in range(200)}
+        files["broken.jpg"] = "damaged"
+        book = archive(**files)
+        self.assertIn("unavailable", decode("archive", "cbz", book, 0)[1])
+        self.assertIn("1–200 / 201", decode("archive", "cbz", book, 1)[1])
+        self.assertIn("broken.jpg", decode("archive", "cbz", book, 2)[2])
+        self.assertIn("bytes / name", decode("archive", "cbz", archive(readme="text"))[1])
+        with self.assertRaises(subprocess.CalledProcessError) as caught:
+            decode("archive", "cbz", b"not zip", 2)
+        self.assertNotEqual(caught.exception.returncode, 42)
+
+    def test_cbz_isolates_broken_pages_and_bounds_label_and_pixels(self):
+        name = "2\n" + "页" * 180 + ".png"
+        book = archive(**{"1.jpg": b"broken", name: self.packed_sample(size=(4096, 32))})
+        self.assertIn("unavailable", decode("archive", "cbz", book)[1])
+        n, label, data = decode("archive", "cbz", book, 1)
+        self.assertEqual(n, 3)
+        self.assertIn("4096 × 32", label)
+        self.assertNotIn("\n", label)
+        self.assertLess(len(label.encode()), 200)
+        self.assertEqual(len(data), 2048 * 16 * 4)
+
+    def test_cbz_tiff_and_exif_orientation_with_optional_codecs(self):
+        tiff = self.packed_sample(codec="TIFF")
+        self.assertEqual(decode("image", "tiff", tiff)[2], bytes([31, 111, 203, 171]) * (17 * 23))
+        from PIL import Image
+        tags = Image.Exif()
+        tags[274] = 6
+        book = archive(**{"1.tiff": tiff, "2.jpg": self.packed_sample(codec="JPEG", exif=tags)})
+        self.assertEqual(decode("archive", "cbz", book)[2], bytes([31, 111, 203, 171]) * (17 * 23))
+        self.assertEqual(decode("archive", "cbz", book, 1, dimensions=(23, 17))[2],
+                         decode("image", "jpeg", self.packed_sample(codec="JPEG", exif=tags))[2])
+
+    def test_packed_images_reject_links_and_ambiguous_composites(self):
+        import warnings
+        img = self.packed_sample()
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            link = zipfile.ZipInfo("preview.png")
+            link.create_system = 3
+            link.external_attr = 0o120777 << 16
+            z.writestr(link, img)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                z.writestr("mergedimage.png", img)
+                z.writestr("mergedimage.png", img)
+        self.assertIn("no saved preview", decode("drawing", "kra", buf.getvalue())[1])
+        self.assertIn("unavailable", decode("archive", "cbz", buf.getvalue(), 2)[1])
 
     def test_archive_is_only_listed(self):
         package = archive(**{"../not-extracted": "hidden contents"})

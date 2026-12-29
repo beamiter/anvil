@@ -64,6 +64,7 @@ fn kind(ext: &str) -> Option<&'static str> {
         | "icns" | "tiff" | "tif" | "avif" | "jp2" | "ppm" | "pgm" | "pbm" | "pnm" | "tga"
         | "psd" | "xbm" | "xpm" | "pcx" | "dds" | "svg" | "svgz" => "image",
         "pdf" => "pdf",
+        "kra" | "krz" | "ora" | "sketch" | "odg" | "otg" | "fcstd" | "3mf" => "drawing",
         "docx" | "docm" | "dotx" | "dotm" | "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm"
         | "xlsx" | "xlsm" | "xltx" | "xltm" | "odt" | "ods" | "odp" | "epub" => "office",
         "zip" | "jar" | "apk" | "whl" | "cbz" | "tar" | "tgz" | "gz" | "bz2" | "xz" | "tbz"
@@ -422,6 +423,8 @@ pub(crate) fn load(path: &Path, page: usize) -> Result<Document, String> {
 fn render(file: File, size: u64, kind: &str, ext: &str, page: usize) -> Result<Document, String> {
     let limit = match kind {
         "video" | "audio" => 1024,
+        "drawing" => 256,
+        "archive" if ext == "cbz" => 256,
         "data" | "message" | "map" | "organizer" => 4,
         "records" | "model" => 16,
         "database" | "array" => 32,
@@ -531,6 +534,15 @@ mod tests {
         assert!(utf16_source(b"\xfe\xff\0", false).is_none());
         for name in [
             "case.SQLite3",
+            "layers.ORA",
+            "design.kra",
+            "painting.krz",
+            "ui.sketch",
+            "draft.odg",
+            "template.otg",
+            "part.FCStd",
+            "print.3mf",
+            "book.CBZ",
             "data.PSV",
             "data.tab",
             "export.EML",

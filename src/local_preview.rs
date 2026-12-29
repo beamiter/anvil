@@ -2932,6 +2932,17 @@ impl PreviewPanel {
                 self.update_matches();
             }
             PreviewContent::Image(image) => {
+                // Hiding the focused Find entry or text view drops GTK key events.
+                // Move focus before hiding it, only if the user is still here.
+                if matches!(previous.as_deref(), Some("source" | "markdown"))
+                    && self.owns_focus()
+                    && !self.editing_page()
+                    && !self.previous_page.is_focus()
+                    && !self.next_page.is_focus()
+                {
+                    self.close.grab_focus();
+                }
+                self.find.set_active(false);
                 self.is_markdown.set(false);
                 self.markdown_toggle.set_active(false);
                 self.markdown_toggle.set_visible(false);
@@ -4415,6 +4426,28 @@ mod tests {
         });
         assert_eq!(doc.page_number.text().as_str(), "3");
         assert_eq!(window.width(), 280);
+
+        // A CBZ can switch from a searchable listing to a picture.
+        let cbz = |page, content| PreviewSnapshot {
+            preview: LoadedPreview {
+                path: fixture.join("book.cbz"),
+                location: None,
+                content,
+            },
+            label: "CBZ".into(),
+            page,
+            pages: 2,
+        };
+        let listing = local_preview_file::source_text(b"cover.png".to_vec()).unwrap();
+        doc.finish(Ok(cbz(1, PreviewContent::Text(listing))));
+        doc.find.set_active(true);
+        doc.find_query.set_text("cover");
+        assert!(doc.find_query.grab_focus());
+        doc.finish(Ok(cbz(0, read_exact(&fixture.join("sample.png")).unwrap())));
+        assert!(doc.owns_focus() && doc.close.is_focus());
+        assert!(!doc.find.is_active() && !doc.find_tools.is_visible());
+        assert_eq!(doc.find_query.text(), "cover");
+
         state.close(&stack);
         assert!(!doc.active.get());
         window.close();

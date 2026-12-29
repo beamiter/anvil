@@ -88,13 +88,20 @@ def pdf():
     emit("PDF", bytes(rgba), pages, width, height)
 
 
+def enabled_formats(image, names):
+    # Pillow can raise KeyError on an absent optional codec (e.g. AVIF)
+    # before it reaches a supported format later in the list.
+    image.init()
+    return [name for name in names if name in image.OPEN]
+
+
 def image():
     # Never let Pillow auto-select document / external-command plugins.
     if ext not in ("svg", "svgz"):
         try:
             from PIL import Image, ImageOps
             codecs = "PNG JPEG GIF WEBP BMP ICO ICNS TIFF AVIF JPEG2000 PPM TGA PSD XBM XPM PCX DDS"
-            with Image.open(source, formats=codecs.split()) as pic:
+            with Image.open(source, formats=enabled_formats(Image, codecs.split())) as pic:
                 if pic.width * pic.height > 32 * MIB:
                     raise ValueError("image too large")
                 pages = min(getattr(pic, "n_frames", 1), 128)
@@ -435,12 +442,137 @@ def message():
     emit("EML · text", "\n".join(lines))
 
 
+# Only read a saved composite or thumbnail. Never open the document itself
+# in an editor, render a scene, or follow links in a package manifest.
+ART_PREVIEWS = {
+    "kra": ("mergedimage.png", "preview.png"),
+    "krz": ("mergedimage.png", "preview.png"),
+    "ora": ("mergedimage.png", "Thumbnails/thumbnail.png"),
+    "sketch": ("previews/preview@2x.png", "previews/preview.png"),
+    "odg": ("Thumbnails/thumbnail.png",),
+    "otg": ("Thumbnails/thumbnail.png",),
+    "fcstd": ("thumbnails/Thumbnail.png",),
+    "3mf": ("Metadata/thumbnail.png", "Metadata/plate_1.png", "Thumbnails/thumbnail.png"),
+}
+
+
+def packed_image(z, item, comic=False):
+    import stat
+    import zipfile
+    import zlib
+
+    # Never extract. Limit inflation before decoding, not just after it.
+    mode = item.external_attr >> 16
+    if (item.flag_bits & 1 or item.file_size > 32 * MIB
+            or item.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+            or (item.create_system == 3 and stat.S_IFMT(mode) and not stat.S_ISREG(mode))):
+        return None
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        return None
+    try:
+        with z.open(item) as part:
+            data = read_bounded(part, 32 * MIB)
+        formats = ["PNG", "JPEG", "WEBP", "GIF", "BMP", "AVIF", "TIFF"] if comic else ["PNG"]
+        with Image.open(io.BytesIO(data), formats=enabled_formats(Image, formats)) as pic:
+            width, height = pic.size
+            if width * height > 32 * MIB:
+                return None
+            pic.thumbnail((2048, 2048))
+            result = ImageOps.exif_transpose(pic).convert("RGBA")
+            return f"{width} × {height}", result
+    except (OSError, ValueError, SyntaxError, EOFError, RuntimeError, OverflowError,
+            IndexError, KeyError, zipfile.BadZipFile, zlib.error, Image.DecompressionBombError):
+        # A broken thumbnail or comic page must not hide the rest of the file.
+        return None
+
+
+def drawing():
+    import zipfile
+    with zipfile.ZipFile(source) as z:
+        for name in ART_PREVIEWS[ext]:
+            matches = [info for info in z.infolist() if info.filename == name]
+            if len(matches) != 1:
+                continue
+            rendered = packed_image(z, matches[0])
+            if rendered:
+                size, pic = rendered
+                title = "composite" if name == "mergedimage.png" else "thumbnail"
+                return emit(f"{ext.upper()} · {title} · {size}", pic.tobytes(), 1, *pic.size)
+    emit(ext.upper() + " · no saved preview",
+         "No readable embedded PNG preview. Open the original in the default app to view it.")
+
+
+def comic_pages(z):
+    def parts(info):
+        # Some archivers store ./ prefixes. Ignore only current-directory
+        # components, keeping hidden names and parent references distinct.
+        return [p for p in info.filename.replace("\\", "/").split("/") if p != "."]
+
+    def picture(info):
+        if len(info.filename) > 512 or not re.search(
+                r"\.(?:png|jpe?g|webp|gif|bmp|avif|tiff?)$", info.filename, re.I):
+            return False
+        return all(part and not part.startswith(".") and part != "__MACOSX"
+                   for part in parts(info))
+
+    def order(info):
+        # Alternating strings and integers make 2 sort before 10. Python's
+        # stable sort also keeps duplicate entries individually reachable.
+        name = "/".join(parts(info)).casefold()
+        return [int(s) if i % 2 else s for i, s in enumerate(re.split(r"([0-9]+)", name))]
+
+    return sorted(filter(picture, z.infolist()[:10000]), key=order)
+
+
+def comic(z, entries):
+    # Keep the original archive listing after the picture pages, including
+    # metadata. Decode only the selected image, even when jumping to the end.
+    items = comic_pages(z)
+    count = min(10000, len(entries))
+    index_pages = max(1, (count + 199) // 200)
+    pages = len(items) + index_pages
+    if pages > 10000:
+        return archive_list(entries)
+    check_page(pages)
+    if page >= len(items):
+        return archive_list(entries, len(items))
+    item = items[page]
+    label = f"CBZ · {page + 1}/{len(items)}"
+    rendered = packed_image(z, item, comic=True)
+    if not rendered:
+        return emit(label + " · unavailable",
+                    f"Cannot preview {item.filename!r}. Try another page or open the original.", pages)
+    size, pic = rendered
+    # repr escapes newline and control characters in the one-line header.
+    name = repr(item.filename.replace("\\", "/").rsplit("/", 1)[-1])
+    if len(name.encode()) > 128:
+        name = name.encode()[:125].decode("utf-8", "ignore") + "…"
+    emit(f"{label} · {size} · {name}", pic.tobytes(), pages, *pic.size)
+
+
+def archive_list(entries, offset=0):
+    count = min(10000, len(entries))
+    pages = offset + max(1, (count + 199) // 200)
+    check_page(pages)
+    start = (page - offset) * 200
+    end = min(count, start + 200)
+    span = f" · {start + 1}–{end} / {count}" if count > 200 else ""
+    lines = [f"{size:>12,}  {name[:512]!r}" for size, name in entries[start:end]]
+    if len(entries) > 10000:
+        lines.append("… [first 10,000 entries]")
+    emit(ext.upper() + span + " · bytes / name", "\n".join(lines) or "(empty)", pages)
+
+
 def archive():
     import tarfile
     import zipfile
     if ext in ("zip", "jar", "whl", "apk", "cbz", "ipa", "aab", "vsix", "xpi", "nupkg", "war", "ear", "kmz"):
         with zipfile.ZipFile(source) as z:
             entries = [(item.file_size, item.filename) for item in z.infolist()[:10001]]
+            if ext == "cbz":
+                return comic(z, entries)
     else:
         try:
             with tarfile.open(fileobj=source, mode="r|*") as tar:
@@ -453,12 +585,7 @@ def archive():
             opener = {"gz": gzip.GzipFile, "bz2": bz2.BZ2File, "xz": lzma.LZMAFile}[ext]
             with (opener(fileobj=source) if ext == "gz" else opener(source)) as f:
                 return emit(ext.upper() + " · text", f.read(192 * 1024).decode("utf-8"))
-    items, pages, span = window(entries[:10000], 200)
-    lines = [f"{size:>12,}  {name[:512]!r}" for size, name in items]
-    if len(entries) > 10000:
-        lines.append("… [first 10,000 entries]")
-    emit(ext.upper() + span + " · bytes / name", "\n".join(lines) or "(empty)", pages)
-
+    archive_list(entries)
 
 
 def office(file_type=ext):
@@ -1271,5 +1398,5 @@ def model():
 
 {"image": image, "pdf": pdf, "video": media, "audio": media, "font": font,
  "records": data_file, "database": database, "message": message, "data": data_file,
- "archive": archive, "office": office, "map": geography, "model": model,
+ "archive": archive, "drawing": drawing, "office": office, "map": geography, "model": model,
  "array": array_preview, "organizer": organizer}[kind]()

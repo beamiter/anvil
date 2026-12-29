@@ -2885,7 +2885,7 @@ Node installations managed by NVM when a desktop launcher supplies a minimal
 在本地全屏 Codex 中，单击文件链接即可预览。按 `Ctrl+X` 再按 `s` 聚焦侧栏。当底栏同时显示 `c copy path` 和 `p show path` 时，可以使用下表中的快捷键。
 按 `Ctrl+X` 再按 `z` 放大预览。在 Codex CLI 0.179.0 中，即使窗口仅有 20–24 列，只要放大后底部两行分别显示 `esc close` 和 `c copy path …`，快捷键仍可用。窗口更窄时请先加宽。没有路径视图的旧版（如 0.172.0-alpha.2）保留原生按键。
 
-**原生侧栏预览**　在 Codex 的文件栏按 `o`、双击标签文件名或单击底部的 **o open with…**。可以查找文字、缩放图片、翻阅 PDF 或切换工作表和 SQLite 表。按 `Alt+PageUp`、`Alt+PageDown` 翻页，按 `Alt+Home`、`Alt+End` 到首末页，也可按 `Ctrl+J` 选中页码，输入数字后按回车跳转。按 `Ctrl+R` 刷新，原页已不存在时回到首页。CSV、TSV、TAB、PSV、XLSX、ODS 和 SQLite 每页最多显示 200 条记录。宽表每 16 列一页，后续列组重复首列方便对照，翻完所有列再看下一批记录。工作簿和数据库按连续页码切换到下一张表。长日志、JSONL 和压缩包目录也可翻页。点击 **Open in default app** 或在原生预览中按 `Ctrl+O`，可用系统默认应用打开原文件。预览失败时也能使用此按钮。按 `Esc` 或点关闭按钮返回。[支持的格式、可选依赖和限制](docs/codex-native-preview.md)
+**原生侧栏预览**　在 Codex 的文件栏按 `o`、双击标签文件名或单击底部的 **o open with…**。可以查找文字、缩放图片、翻阅 PDF 或切换工作表和 SQLite 表。按 `Alt+PageUp`、`Alt+PageDown` 翻页，按 `Alt+Home`、`Alt+End` 到首末页，也可按 `Ctrl+J` 选中页码，输入数字后按回车跳转。按 `Ctrl+R` 刷新，原页已不存在时回到首页。KRA、KRZ 和 ORA 优先显示合并图。Sketch、ODG、OTG、FCStd 和 3MF 可查看内嵌缩略图。CBZ 按文件名中的数字顺序翻图，末尾保留文件清单。CSV、TSV、TAB、PSV、XLSX、ODS 和 SQLite 每页最多显示 200 条记录。宽表每 16 列一页，后续列组重复首列方便对照，翻完所有列再看下一批记录。工作簿和数据库按连续页码切换到下一张表。长日志、JSONL 和压缩包目录也可翻页。点击 **Open in default app** 或在原生预览中按 `Ctrl+O`，可用系统默认应用打开原文件。预览失败时也能使用此按钮。按 `Esc` 或点关闭按钮返回。[支持的格式、可选依赖和限制](docs/codex-native-preview.md)
 
 侧栏还可以用翻页键切换 OBJ、STL 和 ASCII PLY 的四个视角，或在 GPX、KML 和 GeoJSON 的离线图形与原文之间切换。NPY、NPZ 可查看数组形状、类型和数值样本，ICS、IFB 与 vCard 文件按日程或联系人翻页。
 
