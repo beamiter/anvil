@@ -171,6 +171,7 @@ impl ComparisonPages {
 struct ChangeNavigation {
     keys: gtk::EventControllerKey,
     title: adw::WindowTitle,
+    title_row: adw::Bin,
     previous: gtk::Button,
     next: gtk::Button,
     fold: gtk::ToggleButton,
@@ -189,7 +190,8 @@ impl ChangeNavigation {
 
         let header = adw::HeaderBar::new();
         let title = adw::WindowTitle::new(&dialog.title(), "");
-        header.set_title_widget(Some(&title));
+        let inline = adw::Bin::builder().child(&title).build();
+        header.set_title_widget(Some(&inline));
         let previous = crate::immediate_button::from_icon_name("go-up-symbolic");
         let next = crate::immediate_button::from_icon_name("go-down-symbolic");
         for (button, hint) in [
@@ -213,6 +215,23 @@ impl ChangeNavigation {
         ]);
         header.pack_end(&fold);
         toolbar.add_top_bar(&header);
+
+        // Four buttons leave too little room for the title and a multi-digit
+        // count on small sheets. Move only the heading, keeping one accessible
+        // title and leaving the focused controls in place across resizes.
+        let title_row = adw::Bin::builder().visible(false).build();
+        title_row.connect_visible_notify(move |row| {
+            let (from, to) = if row.get_visible() {
+                (&inline, row)
+            } else {
+                (row, &inline)
+            };
+            if let Some(title) = from.child() {
+                from.set_child(gtk::Widget::NONE);
+                to.set_child(Some(&title));
+            }
+        });
+        toolbar.add_top_bar(&title_row);
 
         let wrap = crate::immediate_button::toggle();
         wrap.set_label("Wrap long lines");
@@ -280,6 +299,7 @@ impl ChangeNavigation {
         Self {
             keys,
             title,
+            title_row,
             previous,
             next,
             fold,
@@ -795,6 +815,7 @@ pub(super) fn show_records(
     // edit-only actions paired, with the metadata-bearing report below.
     for (width, title, change_label, all_label) in [
         (570.0, "Compare output", "Copy change", "Copy all changes"),
+        (400.0, "Compare output", "Copy change", "Copy all changes"),
         (340.0, "Compare output", "Copy change", "Copy edits"),
         (300.0, NARROW_TITLE, "Copy one", "Copy all"),
     ] {
@@ -804,6 +825,9 @@ pub(super) fn show_records(
             adw::LengthUnit::Sp,
         ));
         compact.add_setter(&navigation.title, "title", Some(&title.to_value()));
+        if width <= 400.0 {
+            compact.add_setter(&navigation.title_row, "visible", Some(&true.to_value()));
+        }
         compact.add_setter(&copy, "label", Some(&"Copy report".to_value()));
         compact.add_setter(&navigation.wrap, "label", Some(&"Wrap".to_value()));
         compact.add_setter(
@@ -1487,11 +1511,16 @@ mod tests {
                 bounds.y() >= 0.0 && bounds.y() + bounds.height() <= window.height() as f32 + 0.5
             })
         });
+        let heading_fits = || {
+            let labels = descendants::<gtk::Label>(title.upcast_ref());
+            labels.iter().any(|label| label.label() == title.title())
+                && labels.iter().any(|label| label.label() == title.subtitle())
+                && labels.iter().all(|label| {
+                    label.is_mapped() && label.width() > 0 && !label.layout().is_ellipsized()
+                })
+        };
         wait_for("compact title and count fit", || {
-            title.title() == "Compare output"
-                && descendants::<gtk::Label>(title.upcast_ref())
-                    .iter()
-                    .all(|label| label.is_mapped() && !label.layout().is_ellipsized())
+            title.title() == "Compare output" && heading_fits()
         });
         assert_eq!(copy.label().as_deref(), Some("Copy report"));
         assert!(change.is_sensitive() && all.is_sensitive() && menu.is_sensitive());
@@ -1704,6 +1733,25 @@ mod tests {
             assert!(!view.buffer().has_selection());
             assert_eq!(primary.content().as_ref(), Some(&outside));
         }
+        // Exercise a long count without building thousands of extra edits.
+        // Resizing must restore the real count and keep this same title.
+        title.set_subtitle("Change 2048 of 2048");
+        wait_for("four-digit count fits", heading_fits);
+        window.set_default_size(900, 640);
+        wait_for("wide title returns to the header", || {
+            title.title() == "Compare command output"
+                && title.subtitle() == "Change 1 of 2"
+                && title.ancestor(adw::HeaderBar::static_type()).is_some()
+                && heading_fits()
+        });
+        window.set_default_size(320, 400);
+        wait_for("compact heading has its own row", || {
+            title.title() == "Compare output"
+                && title.ancestor(adw::HeaderBar::static_type()).is_none()
+                && heading_fits()
+        });
+        assert_eq!(dialog.focus().as_ref(), Some(view.upcast_ref()));
+        assert_eq!(primary.content().as_ref(), Some(&outside));
         dialog.force_close();
         wait_for("comparison closed", || dialog.parent().is_none());
         assert!(!fold.is_sensitive() && !wrap.is_sensitive());
