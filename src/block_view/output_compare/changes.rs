@@ -63,11 +63,23 @@ impl Changes {
 }
 
 fn char_len(text: &str) -> i32 {
-    if text.is_ascii() {
-        text.len() as i32
-    } else {
-        text.chars().count() as i32
+    // Avoid a second scan of a long ASCII prefix when a later character
+    // needs multiple bytes. Only skip whole ASCII blocks, so the remaining
+    // slice always starts on a UTF-8 boundary.
+    const BLOCK: usize = 64;
+    // The direct ASCII check is also cheap for short edits and labels.
+    if text.len() < 32 && text.is_ascii() {
+        return text.len() as i32;
     }
+    let mut prefix = 0;
+    let (blocks, _) = text.as_bytes().as_chunks::<BLOCK>();
+    for chunk in blocks {
+        if !chunk.is_ascii() {
+            break;
+        }
+        prefix += BLOCK;
+    }
+    (prefix + text[prefix..].chars().count()) as i32
 }
 
 pub(super) fn displayed_changes(report: &str) -> Changes {
@@ -348,6 +360,25 @@ mod tests {
         assert_eq!(highlights(1), [(true, tail.to_owned())]);
         assert_eq!(changes.added_bytes, "new\n🦀\n末".len());
         assert_eq!(changes.removed_bytes, "old\n界\n".len());
+    }
+
+    #[test]
+    fn character_offsets_survive_multibyte_text_at_ascii_block_edges() {
+        for width in 0..=192 {
+            let ascii = "x".repeat(width);
+            for symbol in ['é', '界', '🦀'] {
+                let context = format!("@@ -1 +1 @@\n {ascii}{symbol}{ascii}\n");
+                let edit = format!("+{ascii}{symbol}{ascii}\n");
+                let start = context.chars().count() as i32;
+                let end = start + edit.chars().count() as i32;
+                let report = format!("{context}{edit}-末");
+                let changes = displayed_changes(&report);
+                let runs = changes.highlights(0);
+                assert_eq!(runs[0].range, start..end);
+                assert_eq!(runs[1].range, end..end + 2);
+                assert_eq!(changes.excerpt(0), start..end + 2);
+            }
+        }
     }
 
     #[test]
