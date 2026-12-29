@@ -70,7 +70,8 @@ fn kind(ext: &str) -> Option<&'static str> {
         | "tbz2" | "txz" | "ipa" | "aab" | "vsix" | "xpi" | "nupkg" | "war" | "ear" | "kmz" => {
             "archive"
         }
-        "json" | "jsonl" | "ndjson" | "ipynb" | "csv" | "tsv" | "plist" => "data",
+        "json" | "geojson" | "topojson" | "ipynb" | "plist" => "data",
+        "csv" | "tsv" | "jsonl" | "ndjson" | "log" | "srt" | "vtt" | "lrc" => "records",
         "db" | "db3" | "sqlite" | "sqlite3" => "database",
         "eml" => "message",
         "mp4" | "m4v" | "webm" | "mov" | "mkv" | "avi" | "flv" | "mpeg" | "mpg" | "ogv" | "3gp"
@@ -373,6 +374,16 @@ fn decode(bytes: &[u8], page: usize) -> Option<Document> {
     })
 }
 
+/// A valid document has fewer pages now. Only this error permits a retry on page one.
+pub(crate) const PAGE_MISSING: &str = "The requested page no longer exists.";
+
+pub(crate) fn load_current(path: &Path, page: usize) -> Result<(usize, Document), String> {
+    match load(path, page) {
+        Err(error) if page > 0 && error == PAGE_MISSING => load(path, 0).map(|doc| (0, doc)),
+        result => result.map(|doc| (page, doc)),
+    }
+}
+
 /// Worker thread only. The helper receives stdin, never the path. Keep both
 /// input size and the protocol bounded even for corrupt files or codecs.
 pub(crate) fn load(path: &Path, page: usize) -> Result<Document, String> {
@@ -381,11 +392,15 @@ pub(crate) fn load(path: &Path, page: usize) -> Result<Document, String> {
     let ext = extension(path);
     let Some(kind) = kind(&ext) else {
         if page != 0 {
-            return Err("Invalid page".into());
+            return Err(PAGE_MISSING.into());
         }
         return source(file, size).map_err(|e| e.to_string());
     };
-    if page == 0 && (matches!(kind, "data" | "database" | "message") || ext == "svg") {
+    // Notebook source previews must never fall back to serialized outputs.
+    if page == 0
+        && ext != "ipynb"
+        && (matches!(kind, "data" | "records" | "database" | "message") || ext == "svg")
+    {
         // Preserve a useful source preview if the optional renderer is
         // unavailable, the file is large or the edit is incomplete.
         use std::io::Seek;
@@ -402,6 +417,7 @@ fn render(file: File, size: u64, kind: &str, ext: &str, page: usize) -> Result<D
     let limit = match kind {
         "video" | "audio" => 1024,
         "data" | "message" => 4,
+        "records" => 16,
         "database" => 32,
         _ => 64,
     };
@@ -438,6 +454,9 @@ fn render(file: File, size: u64, kind: &str, ext: &str, page: usize) -> Result<D
         .read_to_end(&mut bytes);
     let status = child.wait().map_err(|e| e.to_string())?;
     result.map_err(|e| e.to_string())?;
+    if status.code() == Some(42) && page > 0 && bytes.is_empty() {
+        return Err(PAGE_MISSING.into());
+    }
     if status.success() {
         if let Some(document) = decode(&bytes, page) {
             return Ok(document);
@@ -510,6 +529,31 @@ mod tests {
         ] {
             assert!(prefers_document(Path::new(name)));
         }
+    }
+
+    #[test]
+    fn refresh_restarts_only_when_a_valid_document_lost_pages() {
+        let dir = std::env::temp_dir().join(format!("codex-refresh-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("events.csv");
+        fs::write(&file, "id,name\n1,changed\n").unwrap();
+        let (index, doc) = load_current(&file, 2).unwrap();
+        assert_eq!((index, doc.pages), (0, 1));
+        assert!(matches!(doc.content, Content::Text(body) if body.contains("changed")));
+        let damaged = dir.join("broken.zip");
+        fs::write(&damaged, b"PK not a directory").unwrap();
+        assert!(load_current(&damaged, 1).is_err());
+        fs::write(&file, "id,label\n1,\"unfinished\n2,more\n").unwrap();
+        assert!(load_current(&file, 2).is_err());
+        let notebook = dir.join("broken.ipynb");
+        fs::write(
+            &notebook,
+            r#"{"cells":[{"cell_type":"code","outputs":["private"]}]}"#,
+        )
+        .unwrap();
+        assert!(load_current(&notebook, 0).is_err());
+        assert!(load_current(&notebook, 1).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

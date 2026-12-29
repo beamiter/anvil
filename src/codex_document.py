@@ -22,9 +22,32 @@ for key, limit in [(resource.RLIMIT_AS, 512 * MIB), (resource.RLIMIT_CPU, 6),
     resource.setrlimit(key, (limit, limit))
 
 
+def check_page(pages):
+    if not 1 <= pages <= 10000 or page < 0:
+        raise ValueError("invalid page count")
+    if page >= pages:
+        # Distinguish a stale page from an unreadable or damaged document.
+        raise SystemExit(42)
+
+
+def window(records, per_page):
+    # Scan the bounded input once, retaining only the requested page.
+    start = page * per_page
+    items = []
+    count = 0
+    for count, record in enumerate(records, 1):
+        if start < count <= start + per_page:
+            items.append(record)
+        if count > per_page * 10000:
+            raise ValueError("too many pages")
+    pages = max(1, (count + per_page - 1) // per_page)
+    check_page(pages)
+    span = f" · {start + 1}–{start + len(items)} / {count}" if pages > 1 else ""
+    return items, pages, span
+
+
 def emit(label, data, pages=1, width=0, height=0):
-    if not 0 <= page < pages <= 10000:
-        raise ValueError("page")
+    check_page(pages)
     if isinstance(data, str):
         data = data.encode("utf-8", "replace")
         if len(data) > 180 * 1024:
@@ -51,6 +74,7 @@ def run(*args, env=None):
 def pdf():
     info = run("/usr/bin/pdfinfo", "-")
     pages = int(re.search(rb"^Pages:\s+(\d+)", info, re.M)[1])
+    check_page(pages)
     n = str(page + 1)
     data = run("/usr/bin/pdftoppm", "-scale-to", "1600", "-singlefile", "-f", n, "-l", n, "-")
     header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", data)
@@ -74,6 +98,7 @@ def image():
                 if pic.width * pic.height > 32 * MIB:
                     raise ValueError("image too large")
                 pages = min(getattr(pic, "n_frames", 1), 128)
+                check_page(pages)
                 pic.seek(page)
                 label = f"{pic.format} · {pic.width} × {pic.height}"
                 pic.thumbnail((2048, 2048))
@@ -155,7 +180,7 @@ def font():
     emit(ext.upper(), pic.tobytes(), 1, *pic.size)
 
 
-def table(rows):
+def table(rows, limit=200):
     import unicodedata
 
     def width(s):
@@ -165,22 +190,22 @@ def table(rows):
         s = s.replace("\n", " ↵ ").replace("\r", " ").replace("\t", " ")
         return s if len(s) <= 48 else s[:47] + "…"
 
-    data = [[cell(v) for v in row[:16]] for row in itertools.islice(rows, 201)]
-    clipped = len(data) > 200
-    data = data[:200]
+    data = [[cell(v) for v in row[:16]] for row in itertools.islice(rows, limit + 1)]
+    clipped = len(data) > limit
+    data = data[:limit]
     widths = [max(map(width, col)) for col in itertools.zip_longest(*data, fillvalue="")]
     lines = [" │ ".join(s + " " * (w - width(s)) for s, w in zip(row, widths)).rstrip() for row in data]
     if len(lines) > 1:
         lines.insert(1, "─┼─".join("─" * w for w in widths))
     if clipped:
-        lines.append("… [first 200 rows]")
+        lines.append(f"… [first {limit} rows]")
     return "\n".join(lines)
 
 
 def data_file():
     import csv
     import json
-    data = read_bounded(source, 4 * MIB)
+    data = read_bounded(source, (16 if kind == "records" else 4) * MIB)
     if ext == "plist":
         import plistlib
 
@@ -201,23 +226,64 @@ def data_file():
     if ext in ("csv", "tsv"):
         delimiter = "\t"
         if ext == "csv":
-            try:
-                delimiter = csv.Sniffer().sniff(raw[:8192], delimiters=",;\t").delimiter
-            except csv.Error:
-                delimiter = ","
-        reader = csv.reader(io.StringIO(raw, newline=""), delimiter=delimiter)
-        return emit(ext.upper() + " · up to 16 columns", table(reader))
+            # Compare logical rows. Sniffer counts physical lines on some
+            # Python versions, misreading quoted multiline exports as commas.
+            def score(candidate):
+                sample = csv.reader(io.StringIO(raw[:8192], newline=""), delimiter=candidate)
+                widths = [len(row) for row in itertools.islice(sample, 32) if row]
+                if not widths or widths[0] < 2:
+                    return (0, 0)
+                return (widths.count(widths[0]) / len(widths), widths[0])
+
+            scores = {candidate: score(candidate) for candidate in (",", ";", "\t")}
+            best = max(scores.values())
+            tied = [candidate for candidate, rank in scores.items() if rank == best]
+            # Decimal commas may look as consistent as field separators.
+            # A quoted field later in the file can resolve the ambiguity.
+            delimiter = tied[0] if len(tied) == 1 else max(tied, key=lambda c: raw.count(c + '"'))
+        # A half-written quoted record must not swallow the remaining rows
+        # and turn a failed refresh into a seemingly shorter document.
+        reader = csv.reader(io.StringIO(raw, newline=""), delimiter=delimiter, strict=True)
+        # Work in CSV records, including quoted newlines, not physical lines.
+        header = next(reader, [])
+        rows, pages, span = window(reader, 200)
+        return emit(ext.upper() + span + " · up to 16 columns",
+                    table([header, *rows], limit=201), pages)
+    if ext in ("log", "srt", "vtt", "lrc"):
+        if "\0" in raw:
+            raise ValueError("binary input")
+        lines, pages, span = window(io.StringIO(raw, newline=""), 300)
+        return emit(ext.upper() + span, "".join(lines), pages)
+    if ext in ("jsonl", "ndjson"):
+        lines = (line for line in io.StringIO(raw) if line.strip())
+        rows, pages, span = window(lines, 100)
+        try:
+            value = [json.loads(line) for line in rows]
+            body = json.dumps(value, ensure_ascii=False, indent=2)
+        except (ValueError, RecursionError):
+            return emit(ext.upper() + span + " · unformatted", "".join(rows), pages)
+        return emit(ext.upper() + span, body, pages)
+    if ext == "ipynb":
+        # Validate every cell before declaring a page missing. Never fall
+        # back to raw JSON, which would include outputs and attachments.
+        def sources():
+            cells = json.loads(raw)["cells"]
+            if not isinstance(cells, list):
+                raise ValueError("invalid notebook cells")
+            for cell in cells:
+                kind, body = cell["cell_type"], cell["source"]
+                if not isinstance(kind, str) or not isinstance(body, (list, str)):
+                    raise ValueError("invalid notebook source")
+                yield f"[{kind}]\n" + ("".join(body) if isinstance(body, list) else body)
+
+        parts, pages, span = window(sources(), 20)
+        return emit("Notebook · source cells" + span, "\n\n".join(parts), pages)
     try:
-        if ext in ("jsonl", "ndjson"):
-            value = [json.loads(line) for line in raw.splitlines() if line.strip()]
-        else:
-            value = json.loads(raw)
-        if ext == "ipynb":
-            cells = value["cells"]
-            parts = [f"[{c['cell_type']}]\n" + "".join(c["source"]) for c in cells]
-            return emit("Notebook · source cells", "\n\n".join(parts))
+        value = json.loads(raw)
         emit(ext.upper(), json.dumps(value, ensure_ascii=False, indent=2))
     except (ValueError, KeyError, TypeError, RecursionError):
+        if page:
+            raise
         emit("Source · unformatted", raw)
 
 
@@ -247,6 +313,7 @@ def database():
                         if schema == "main" and kind == "table" and not name.lower().startswith("sqlite_"))
         if not tables:
             return emit("SQLite", "(no ordinary tables)")
+        check_page(len(tables))
         name = quote(tables[page])
         # Exclude generated and hidden columns. Do not run views or functions.
         columns = [row[1] for row in db.execute(f"PRAGMA main.table_xinfo({name})") if row[6] == 0][:16]
@@ -306,11 +373,11 @@ def archive():
     import zipfile
     if ext in ("zip", "jar", "whl", "apk", "cbz", "ipa", "aab", "vsix", "xpi", "nupkg", "war", "ear", "kmz"):
         with zipfile.ZipFile(source) as z:
-            entries = [(item.file_size, item.filename) for item in z.infolist()[:501]]
+            entries = [(item.file_size, item.filename) for item in z.infolist()[:10001]]
     else:
         try:
             with tarfile.open(fileobj=source, mode="r|*") as tar:
-                entries = [(item.size, item.name) for item in itertools.islice(tar, 501)]
+                entries = [(item.size, item.name) for item in itertools.islice(tar, 10001)]
         except tarfile.ReadError:
             import bz2
             import gzip
@@ -319,10 +386,12 @@ def archive():
             opener = {"gz": gzip.GzipFile, "bz2": bz2.BZ2File, "xz": lzma.LZMAFile}[ext]
             with (opener(fileobj=source) if ext == "gz" else opener(source)) as f:
                 return emit(ext.upper() + " · text", f.read(192 * 1024).decode("utf-8"))
-    lines = [f"{size:>12,}  {name[:512]!r}" for size, name in entries[:500]]
-    if len(entries) > 500:
-        lines.append("… [first 500 entries]")
-    emit(ext.upper() + " · bytes / name", "\n".join(lines) or "(empty)")
+    items, pages, span = window(entries[:10000], 200)
+    lines = [f"{size:>12,}  {name[:512]!r}" for size, name in items]
+    if len(entries) > 10000:
+        lines.append("… [first 10,000 entries]")
+    emit(ext.upper() + span + " · bytes / name", "\n".join(lines) or "(empty)", pages)
+
 
 
 def office(file_type=ext):
@@ -425,6 +494,7 @@ def office(file_type=ext):
             parts = sorted((s for s in z.namelist() if re.fullmatch(stem + r"\d+\.xml", s)),
                            key=lambda s: int(s[len(stem):-4]))
             parts = ordered_parts(parts)
+            check_page(len(parts))
             root = xml(parts[page])
             if ext == "xlsx":
                 return emit(file_type.upper() + " · sheet · up to 16 columns", table(sheet_rows(root)), len(parts))
@@ -435,12 +505,14 @@ def office(file_type=ext):
         if ext == "epub":
             parts = [s for s in z.namelist() if s.lower().endswith((".xhtml", ".html", ".htm"))]
             parts = ordered_parts(parts)
+            check_page(len(parts))
             root = xml(parts[page])
         else:
             root = xml("content.xml")
             parts = [root]
             if ext in ("ods", "odp"):
                 parts = [el for el in root.iter() if tag(el) == ("table" if ext == "ods" else "page")]
+                check_page(len(parts))
                 root = parts[page]
             if ext == "ods":
                 return emit("ODS · sheet · up to 16 columns", table(ods_rows(root)), len(parts))
@@ -450,4 +522,4 @@ def office(file_type=ext):
 
 
 {"image": image, "pdf": pdf, "video": media, "audio": media, "font": font,
- "database": database, "message": message, "data": data_file, "archive": archive, "office": office}[kind]()
+ "records": data_file, "database": database, "message": message, "data": data_file, "archive": archive, "office": office}[kind]()

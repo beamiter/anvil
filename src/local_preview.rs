@@ -356,21 +356,37 @@ fn builtin_raster(path: &Path) -> bool {
     })
 }
 
-fn load_document(path: PathBuf, page: usize) -> std::io::Result<(LoadedPreview, String, usize)> {
-    use crate::codex_document::{load, Content};
-    let document = match load(&path, page) {
+// The worker returns the page it actually read. A shortened document can
+// return its first page even when we requested a later one.
+struct PreviewSnapshot {
+    preview: LoadedPreview,
+    label: String,
+    page: usize,
+    pages: usize,
+}
+
+impl PreviewSnapshot {
+    fn single(preview: LoadedPreview) -> Self {
+        Self {
+            preview,
+            label: String::new(),
+            page: 0,
+            pages: 1,
+        }
+    }
+}
+
+fn load_document(path: PathBuf, page: usize) -> std::io::Result<PreviewSnapshot> {
+    use crate::codex_document::{load_current, Content};
+    let (page, document) = match load_current(&path, page) {
         Ok(doc) => doc,
         Err(error) if page == 0 && builtin_raster(&path) => {
             let content = read_exact(&path).map_err(|_| std::io::Error::other(error))?;
-            return Ok((
-                LoadedPreview {
-                    path,
-                    content,
-                    location: None,
-                },
-                String::new(),
-                1,
-            ));
+            return Ok(PreviewSnapshot::single(LoadedPreview {
+                path,
+                content,
+                location: None,
+            }));
         }
         Err(error) => return Err(std::io::Error::other(error)),
     };
@@ -388,15 +404,16 @@ fn load_document(path: PathBuf, page: usize) -> std::io::Result<(LoadedPreview, 
             PreviewContent::Text(local_preview_file::source_text(text.into_bytes())?)
         }
     };
-    Ok((
-        LoadedPreview {
+    Ok(PreviewSnapshot {
+        preview: LoadedPreview {
             path,
             content,
             location: None,
         },
-        document.label,
-        document.pages,
-    ))
+        label: document.label,
+        page,
+        pages: document.pages,
+    })
 }
 
 struct PreviewPanel {
@@ -432,6 +449,7 @@ struct PreviewPanel {
     wrap_toggle: gtk4::ToggleButton,
     markdown_toggle: gtk4::ToggleButton,
     outline_toggle: gtk4::ToggleButton,
+    close: gtk4::Button,
     copy_path: gtk4::Button,
     copy_text: gtk4::Button,
     copy_line: gtk4::Button,
@@ -881,7 +899,7 @@ impl PreviewPanel {
             .max_width_chars(5)
             .max_length(5)
             .input_purpose(gtk4::InputPurpose::Digits)
-            .tooltip_text("Enter page number and press Enter · Alt+Home / Alt+End")
+            .tooltip_text("Jump to page (Ctrl+J, then Enter) · First / last (Alt+Home / Alt+End)")
             .build();
         let page_label = gtk4::Label::new(None);
         let pages = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
@@ -1149,6 +1167,7 @@ impl PreviewPanel {
             wrap_toggle,
             markdown_toggle,
             outline_toggle,
+            close: close.clone(),
             copy_path,
             copy_text,
             copy_line,
@@ -2445,6 +2464,11 @@ impl PreviewPanel {
             return;
         }
         self.loading.set(true);
+        // A one-page reload can leave focus on Reload. Move it inside the
+        // preview before GTK disables either action and drops its key events.
+        if self.reload.is_focus() || self.open_default.is_focus() {
+            self.close.grab_focus();
+        }
         self.open_default.set_sensitive(false);
         let document = self.document;
 
@@ -2524,15 +2548,14 @@ impl PreviewPanel {
                         location: target.mode.location().map(SourcePosition::Point),
                     })
                 };
-                let _ = tx.send(result.map(|preview| (preview, String::new(), 1)));
+                let _ = tx.send(result.map(PreviewSnapshot::single));
             })
             .is_err()
         {
             READER_BUSY.store(false, Ordering::Release);
-            self.finish(
-                page,
-                Err(std::io::Error::other("Could not start the preview reader")),
-            );
+            self.finish(Err(std::io::Error::other(
+                "Could not start the preview reader",
+            )));
             return;
         }
 
@@ -2557,7 +2580,7 @@ impl PreviewPanel {
             {
                 panel.invalidate_remote_source();
             } else {
-                panel.finish(page, result);
+                panel.finish(result);
             }
             gtk4::glib::ControlFlow::Break
         });
@@ -2637,11 +2660,16 @@ impl PreviewPanel {
     fn page_shortcut(self: &Rc<Self>, key: gtk4::gdk::Key, mods: gtk4::gdk::ModifierType) -> bool {
         use gtk4::gdk::{Key, ModifierType};
         let count = self.page_count.get();
-        if mods & gtk4::accelerator_get_default_mod_mask() != ModifierType::ALT_MASK
-            || !self.active.get()
-            || count < 2
-            || !self.page_controls.is_mapped()
-        {
+        if !self.active.get() || count < 2 || !self.page_controls.is_mapped() {
+            return false;
+        }
+        let mods = mods & gtk4::accelerator_get_default_mod_mask();
+        if mods == ModifierType::CONTROL_MASK && matches!(key, Key::j | Key::J) {
+            self.page_number.grab_focus();
+            self.page_number.select_region(0, -1);
+            return true;
+        }
+        if mods != ModifierType::ALT_MASK {
             return false;
         }
         let page = self.page.get();
@@ -2690,16 +2718,17 @@ impl PreviewPanel {
         }
     }
 
-    fn finish(
-        self: &Rc<Self>,
-        page: usize,
-        result: std::io::Result<(LoadedPreview, String, usize)>,
-    ) {
+    fn finish(self: &Rc<Self>, result: std::io::Result<PreviewSnapshot>) {
         self.loading.set(false);
         self.reload.set_sensitive(true);
         self.open_default
             .set_sensitive(self.remote.is_none() && self.read_approved.get());
-        let (preview, label, pages) = match result {
+        let PreviewSnapshot {
+            preview,
+            label,
+            page,
+            pages,
+        } = match result {
             Ok(preview) => preview,
             Err(error) => {
                 self.reset_page_number();
@@ -4281,8 +4310,11 @@ mod tests {
         ));
         assert!(doc.page_shortcut(gtk4::gdk::Key::Page_Up, alt));
         assert!(!doc.loading.get());
-        assert!(doc.page_number.grab_focus());
+        let ctrl = gtk4::gdk::ModifierType::CONTROL_MASK;
+        assert!(!doc.page_shortcut(gtk4::gdk::Key::j, ctrl | alt));
+        assert!(doc.page_shortcut(gtk4::gdk::Key::j, ctrl));
         assert!(doc.editing_page());
+        assert_eq!(doc.page_number.selection_bounds(), Some((0, 1)));
         doc.page_number.set_text("0");
         doc.page_number.emit_activate();
         assert!(doc.page_number.has_css_class("error"));
@@ -4300,7 +4332,18 @@ mod tests {
         assert!(doc.previous_page.grab_focus());
         doc.update_page_controls(0, 1);
         assert!(doc.reload.is_focus());
+        doc.read();
+        assert!(doc.close.is_focus());
+        wait("reload after shrink", &|| !doc.loading.get());
+        assert!(doc.close.is_focus());
+        assert!(doc.open_default.grab_focus());
+        doc.read();
+        assert!(doc.close.is_focus());
+        assert!(doc.copy_path.grab_focus());
+        wait("reload with focus moved", &|| !doc.loading.get());
+        assert!(doc.copy_path.is_focus());
         assert!(!doc.page_shortcut(gtk4::gdk::Key::End, alt));
+        assert!(!doc.page_shortcut(gtk4::gdk::Key::j, ctrl));
         assert_eq!(window.width(), 280);
         state.close(&stack);
         assert!(!doc.active.get());
