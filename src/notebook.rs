@@ -444,17 +444,23 @@ fn stream_cell_output<T: Read + std::os::fd::AsRawFd>(
     sender: mpsc::SyncSender<WorkerEvent>,
 ) {
     let mut buffer = [0u8; 4096];
-    let tail = loop {
+    // This stream alone can exhaust the shared display budget. Forward one
+    // extra byte to signal truncation, then keep draining without queueing
+    // discarded data behind the UI timer. The UI still decides interleaving.
+    let mut remaining = MAX_OUTPUT_BYTES + 1;
+    let mut tail = loop {
         match output.read(&mut buffer) {
             Ok(0) => return,
             Err(error) if error.kind() == io::ErrorKind::TimedOut => break Vec::new(),
             Err(_) => return,
+            Ok(_) if remaining == 0 => continue,
             Ok(count) => {
+                let count = count.min(remaining);
                 match output.control.send_output(
                     &sender,
                     WorkerEvent::Output(stream, buffer[..count].to_vec()),
                 ) {
-                    Ok(()) => {}
+                    Ok(()) => remaining -= count,
                     Err(WorkerEvent::Output(_, bytes)) if output.control.check().is_err() => {
                         break bytes
                     }
@@ -466,10 +472,8 @@ fn stream_cell_output<T: Read + std::os::fd::AsRawFd>(
     // A busy UI must not lose the root's already-buffered tail just because
     // its channel was full during retirement. Drain the currently available
     // nonblocking bytes into a bounded final event, then close the descriptor.
-    // One byte beyond the display cap preserves its truncation notification.
-    let mut tail = tail;
-    while tail.len() <= MAX_OUTPUT_BYTES {
-        let limit = buffer.len().min(MAX_OUTPUT_BYTES + 1 - tail.len());
+    while tail.len() < remaining {
+        let limit = buffer.len().min(remaining - tail.len());
         match output.inner.read(&mut buffer[..limit]) {
             Ok(0) | Err(_) => break,
             Ok(count) => tail.extend_from_slice(&buffer[..count]),
@@ -1050,6 +1054,51 @@ impl CellOutputCapture {
         (text, first_truncation)
     }
 
+    // Coalesce each pane's edits within a timer tick, while accounting for
+    // the shared byte budget in channel order before grouping the text.
+    fn read_tick(
+        &mut self,
+        receiver: &mpsc::Receiver<WorkerEvent>,
+    ) -> ([String; 2], Option<CellOutcome>) {
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        let mut done = None;
+        for _ in 0..MAX_OUTPUT_EVENTS_PER_TICK {
+            match receiver.try_recv() {
+                Ok(WorkerEvent::Output(stream, bytes)) => {
+                    let (text, truncated) = self.append(stream, &bytes);
+                    let pane = match stream {
+                        OutputStream::Stdout => &mut stdout,
+                        OutputStream::Stderr => &mut stderr,
+                    };
+                    if pane.is_empty() {
+                        *pane = text;
+                    } else {
+                        pane.push_str(&text);
+                    }
+                    if !truncated {
+                        continue;
+                    }
+                }
+                Ok(WorkerEvent::Done(outcome)) => done = Some(outcome),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    done = Some(CellOutcome::Failed("worker disconnected".to_owned()));
+                }
+            }
+            // Completion and first truncation both seal the captured bytes.
+            // Finish either incomplete character before adding the notice.
+            let [out_tail, err_tail] = self.finish();
+            stdout.push_str(&out_tail);
+            stderr.push_str(&err_tail);
+            if done.is_some() {
+                break;
+            }
+            stderr.push_str("\n[output truncated]\n");
+        }
+        ([stdout, stderr], done)
+    }
+
     fn finish(&mut self) -> [String; 2] {
         self.pending.each_mut().map(|pending| {
             let text = String::from_utf8_lossy(pending).into_owned();
@@ -1290,13 +1339,6 @@ impl CellController {
         }
     }
 
-    fn append_output(&self, stream: OutputStream, text: &str) {
-        match stream {
-            OutputStream::Stdout => self.stdout.append(text),
-            OutputStream::Stderr => self.stderr.append(text),
-        }
-    }
-
     fn finish(&self, outcome: &CellOutcome) {
         self.status.remove_css_class("error");
         self.status.remove_css_class("warning");
@@ -1353,65 +1395,24 @@ impl CellController {
                 return gtk::glib::ControlFlow::Break;
             }
 
-            let mut processed = 0usize;
-            loop {
-                match receiver.try_recv() {
-                    Ok(WorkerEvent::Output(stream, bytes)) => {
-                        let (text, first_truncation) = output.append(stream, &bytes);
-                        if !text.is_empty() {
-                            cell.append_output(stream, &text);
-                        }
-                        if first_truncation {
-                            cell.stderr.append("\n[output truncated]\n");
-                        }
-                        processed += 1;
-                        if processed >= MAX_OUTPUT_EVENTS_PER_TICK {
-                            return gtk::glib::ControlFlow::Continue;
-                        }
-                    }
-                    Ok(WorkerEvent::Done(outcome)) => {
-                        let [stdout, stderr] = output.finish();
-                        if !stdout.is_empty() {
-                            cell.stdout.append(&stdout);
-                        }
-                        if !stderr.is_empty() {
-                            cell.stderr.append(&stderr);
-                        }
-                        let is_current = cell
-                            .active
-                            .borrow()
-                            .as_ref()
-                            .is_some_and(|active| Rc::ptr_eq(active, &handle));
-                        if is_current {
-                            cell.active.borrow_mut().take();
-                        }
-                        cell.finish(&outcome);
-                        if let Some(callback) = completion.take() {
-                            callback(outcome);
-                        }
-                        return gtk::glib::ControlFlow::Break;
-                    }
-                    Err(mpsc::TryRecvError::Empty) => {
-                        return gtk::glib::ControlFlow::Continue;
-                    }
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        let [stdout, stderr] = output.finish();
-                        if !stdout.is_empty() {
-                            cell.stdout.append(&stdout);
-                        }
-                        if !stderr.is_empty() {
-                            cell.stderr.append(&stderr);
-                        }
-                        let outcome = CellOutcome::Failed("worker disconnected".to_owned());
-                        cell.active.borrow_mut().take();
-                        cell.finish(&outcome);
-                        if let Some(callback) = completion.take() {
-                            callback(outcome);
-                        }
-                        return gtk::glib::ControlFlow::Break;
-                    }
+            let ([stdout, stderr], done) = output.read_tick(&receiver);
+            if !stdout.is_empty() {
+                cell.stdout.append(&stdout);
+            }
+            if !stderr.is_empty() {
+                cell.stderr.append(&stderr);
+            }
+            let Some(outcome) = done else {
+                return gtk::glib::ControlFlow::Continue;
+            };
+            if current_cell_handle(&cell.active, &handle) {
+                cell.active.borrow_mut().take();
+                cell.finish(&outcome);
+                if let Some(callback) = completion.take() {
+                    callback(outcome);
                 }
             }
+            gtk::glib::ControlFlow::Break
         });
         true
     }
@@ -2103,6 +2104,45 @@ mod pipe_cleanup_tests {
         assert_eq!(stderr, format!("{err}err-tail").as_bytes());
         assert!(handle.child.lock().unwrap().is_none());
     }
+
+    #[test]
+    fn excess_output_is_drained_without_forwarding_discarded_chunks() {
+        let _serial = PIPE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let handle = CellHandle::new();
+        // Exceed pipe capacity even after the display budget is spent.
+        let payload = "x".repeat(8192);
+        let receiver = spawn_cell_worker(
+            CommandSpec {
+                argv: vec!["sh".into()],
+                source: format!(
+                    "i=0; while [ $i -lt 128 ]; do printf '%s' '{payload}'; \
+                     i=$((i+1)); done; printf done >&2; exit 7"
+                ),
+                cwd: std::env::temp_dir(),
+            },
+            &handle,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut forwarded = 0;
+        let mut stderr = Vec::new();
+        let outcome = loop {
+            match receiver
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("the producer must finish even after truncation")
+            {
+                WorkerEvent::Output(OutputStream::Stdout, bytes) => forwarded += bytes.len(),
+                WorkerEvent::Output(OutputStream::Stderr, bytes) => stderr.extend(bytes),
+                WorkerEvent::Done(outcome) => break outcome,
+            }
+        };
+        assert_eq!(outcome, CellOutcome::Exited(7));
+        assert_eq!(stderr, b"done");
+        assert_eq!(forwarded, MAX_OUTPUT_BYTES + 1);
+        assert!(handle.child.lock().unwrap().is_none());
+    }
+
     #[test]
     fn slow_consumer_keeps_the_roots_buffered_output_tail() {
         let _serial = PIPE_TEST_LOCK
@@ -2357,7 +2397,75 @@ mod pipe_cleanup_tests {
 
 #[cfg(test)]
 mod output_capture_tests {
-    use super::{CellOutputCapture, OutputStream};
+    use super::{
+        mpsc, CellOutcome, CellOutputCapture, OutputStream, WorkerEvent, MAX_OUTPUT_EVENTS_PER_TICK,
+    };
+
+    #[test]
+    fn truncation_flushes_both_tails_before_the_only_notice() {
+        use OutputStream::{Stderr, Stdout};
+        let (sender, receiver) = mpsc::channel();
+        let mut capture = CellOutputCapture::new(5);
+        sender
+            .send(WorkerEvent::Output(Stderr, b"e\xe4".to_vec()))
+            .unwrap();
+        sender
+            .send(WorkerEvent::Output(Stdout, b"a\0\xf0".to_vec()))
+            .unwrap();
+        assert_eq!(
+            capture.read_tick(&receiver),
+            (["a␀".into(), "e".into()], None)
+        );
+        sender
+            .send(WorkerEvent::Output(Stdout, vec![0x9f]))
+            .unwrap();
+        sender
+            .send(WorkerEvent::Output(Stderr, b"more".to_vec()))
+            .unwrap();
+        assert_eq!(
+            capture.read_tick(&receiver),
+            (["�".into(), "�\n[output truncated]\n".into()], None)
+        );
+        sender
+            .send(WorkerEvent::Done(CellOutcome::Exited(7)))
+            .unwrap();
+        assert_eq!(
+            capture.read_tick(&receiver),
+            ([String::new(), String::new()], Some(CellOutcome::Exited(7)))
+        );
+    }
+
+    #[test]
+    fn tick_batches_by_stream_without_crossing_the_event_limit() {
+        let (sender, receiver) = mpsc::channel();
+        let mut capture = CellOutputCapture::new(1024);
+        for _ in 0..MAX_OUTPUT_EVENTS_PER_TICK {
+            sender
+                .send(WorkerEvent::Output(OutputStream::Stdout, vec![b'x']))
+                .unwrap();
+        }
+        sender
+            .send(WorkerEvent::Output(
+                OutputStream::Stderr,
+                b"err\xe4".to_vec(),
+            ))
+            .unwrap();
+        drop(sender);
+        assert_eq!(
+            capture.read_tick(&receiver),
+            (
+                ["x".repeat(MAX_OUTPUT_EVENTS_PER_TICK), String::new()],
+                None
+            )
+        );
+        assert_eq!(
+            capture.read_tick(&receiver),
+            (
+                [String::new(), "err�".into()],
+                Some(CellOutcome::Failed("worker disconnected".into()))
+            )
+        );
+    }
 
     #[test]
     fn embedded_nuls_are_visible_without_hiding_neighbors_or_spending_extra_bytes() {
