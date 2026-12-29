@@ -6,11 +6,21 @@ use std::ops::Range;
 
 // GTK addresses characters. The worker also needs byte ranges to copy the
 // excerpts without walking the intervening (possibly very long) context.
+// The renderer caps the entire report at 512 KiB. Even if every byte
+// started a highlight, both offsets and run indices would fit in u32.
+const _: () = assert!(jterm_core::output_compare::MAX_RENDER_BYTES <= i32::MAX as usize);
+
 struct Change {
     chars: Range<i32>,
-    bytes: Range<usize>,
+    bytes: Range<u32>,
     // The next group (or the end of the flat array) gives the upper bound.
-    first_run: usize,
+    first_run: u32,
+}
+
+impl Change {
+    fn byte_range(&self) -> Range<usize> {
+        self.bytes.start as usize..self.bytes.end as usize
+    }
 }
 
 pub(super) struct Run {
@@ -43,16 +53,17 @@ impl Changes {
     }
 
     pub fn highlights(&self, index: usize) -> &[Run] {
-        let start = self.groups[index].first_run;
+        let start = self.groups[index].first_run as usize;
         let end = self
             .groups
             .get(index + 1)
-            .map_or(self.runs.len(), |g| g.first_run);
+            .map_or(self.runs.len(), |g| g.first_run as usize);
         &self.runs[start..end]
     }
 }
 
 pub(super) fn displayed_changes(report: &str) -> Changes {
+    debug_assert!(i32::try_from(report.len()).is_ok());
     let mut changes = Changes::default();
     let bytes = report.as_bytes();
     let mut starts = memchr::memchr_iter(b'\n', bytes).map(|i| i + 1);
@@ -87,7 +98,12 @@ pub(super) fn displayed_changes(report: &str) -> Changes {
             chars += report[counted..start].chars().count() as i32;
         }
         let char_start = chars;
-        chars += report[start..end].chars().count() as i32;
+        let text = &report[start..end];
+        chars += if text.is_ascii() {
+            text.len()
+        } else {
+            text.chars().count()
+        } as i32;
         counted = end;
         if let Some(added) = edit {
             if added {
@@ -102,14 +118,18 @@ pub(super) fn displayed_changes(report: &str) -> Changes {
         }
         // A missing-newline annotation extends an adjacent excerpt
         // without adding a highlight or creating a new F3 stop.
-        if let Some(group) = changes.groups.last_mut().filter(|g| g.bytes.end == start) {
+        if let Some(group) = changes
+            .groups
+            .last_mut()
+            .filter(|g| g.bytes.end as usize == start)
+        {
             group.chars.end = chars;
-            group.bytes.end = end;
+            group.bytes.end = end as u32;
         } else if edit.is_some() {
             changes.groups.push(Change {
                 chars: char_start..chars,
-                bytes: start..end,
-                first_run: changes.runs.len() - 1,
+                bytes: start as u32..end as u32,
+                first_run: (changes.runs.len() - 1) as u32,
             });
         }
     }
@@ -133,7 +153,7 @@ pub(super) fn all_changes(report: &OutputComparison, changes: &Changes) -> Optio
         if i > 0 {
             text.push('\n');
         }
-        text.push_str(&report.text[change.bytes.clone()]);
+        text.push_str(&report.text[change.byte_range()]);
     }
     Some(text)
 }
@@ -204,28 +224,39 @@ pub(super) fn side_copies(report: &OutputComparison, changes: &Changes) -> [Opti
     };
     let (mut added, mut removed) = (None, None);
     for (index, group) in changes.groups.iter().enumerate() {
-        let mut excerpt = &report.text[group.bytes.clone()];
+        let range = group.byte_range();
+        let mut excerpt = &report.text[range.clone()];
         // A clipped edit borrows the LF at the start of the notice.
-        if report.rendering_limited && report.text[group.bytes.end..].starts_with('[') {
+        if report.rendering_limited && report.text[range.end..].starts_with('[') {
             excerpt = excerpt.strip_suffix('\n').unwrap_or(excerpt);
         }
         while !excerpt.is_empty() {
-            let (line, rest) = excerpt.split_once('\n').unwrap_or((excerpt, ""));
-            // A missing-newline annotation belongs only to the preceding edit.
-            let newline = line.len() != excerpt.len() && !rest.starts_with("\\ ");
+            // Tiny groups often contain a single short line. Avoid search
+            // dispatch there, and use the vectorized scan for longer text.
+            let end = if excerpt.len() <= 32 {
+                excerpt.as_bytes().iter().position(|b| *b == b'\n')
+            } else {
+                memchr::memchr(b'\n', excerpt.as_bytes())
+            }
+            .map_or(excerpt.len(), |i| i + 1);
+            let (line, rest) = excerpt.split_at(end);
             excerpt = rest;
             let (dest, side, bytes) = match line.as_bytes() {
                 [b'+', ..] => (&mut added, "additions", changes.added_bytes),
                 [b'-', ..] => (&mut removed, "removals", changes.removed_bytes),
                 _ => continue,
             };
+            // A following missing-newline annotation means the preceding
+            // LF is only a display separator, not part of the copied side.
             let body = &line[1..];
-            if !body.is_empty() || newline {
+            let body = if rest.starts_with("\\ ") {
+                body.strip_suffix('\n').unwrap_or(body)
+            } else {
+                body
+            };
+            if !body.is_empty() {
                 let text = &mut dest.get_or_insert_with(|| buffer(side, bytes, index)).all;
                 text.push_str(body);
-                if newline {
-                    text.push('\n');
-                }
             }
         }
         if index + 1 < changes.len() {
@@ -288,6 +319,40 @@ mod tests {
         assert_eq!(highlights(1), [(true, tail.to_owned())]);
         assert_eq!(changes.added_bytes, "new\n🦀\n末".len());
         assert_eq!(changes.removed_bytes, "old\n界\n".len());
+    }
+
+    #[test]
+    fn offsets_and_clipboard_sides_stay_aligned_past_64k() {
+        let mut report = compare(snapshot("before\n"), snapshot("after\n"));
+        let header = "@@ -1 +1 @@\n";
+        let context = format!(" {}🌏\n", "x".repeat(70_000));
+        let alternating = "-old\n+new\n".repeat(1024);
+        let last = "-旧\n+新🦀";
+        let prefix = format!("{header}{context}{alternating} 未变\n");
+        report.text = format!("{prefix}{last}");
+        let changes = displayed_changes(&report.text);
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes.highlights(0).len(), 2048);
+        assert_eq!(changes.highlights(1).len(), 2);
+        let start = prefix.chars().count() as i32;
+        assert_eq!(
+            changes.excerpt(1),
+            start..start + last.chars().count() as i32
+        );
+        assert_eq!(&report.text[changes.groups[1].byte_range()], last);
+        let [added, removed] = side_copies(&report, &changes);
+        let added = added.unwrap();
+        let removed = removed.unwrap();
+        assert_eq!(
+            added.change(0).as_deref(),
+            Some("new\n".repeat(1024).as_str())
+        );
+        assert_eq!(
+            removed.change(0).as_deref(),
+            Some("old\n".repeat(1024).as_str())
+        );
+        assert_eq!(added.change(1).as_deref(), Some("新🦀"));
+        assert_eq!(removed.change(1).as_deref(), Some("旧\n"));
     }
 
     #[test]
