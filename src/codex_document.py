@@ -165,9 +165,32 @@ def table(rows):
 def data_file():
     import csv
     import json
-    raw = read_bounded(source, 4 * MIB).decode("utf-8-sig")
+    data = read_bounded(source, 4 * MIB)
+    if ext == "plist":
+        import plistlib
+
+        def display(value):
+            if isinstance(value, bytes):
+                return f"<{len(value)} bytes>"
+            return str(value)
+
+        value = plistlib.loads(data)
+        return emit("PLIST", json.dumps(value, ensure_ascii=False, indent=2, default=display))
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        raw = data.decode("utf-16")
+    else:
+        try:
+            raw = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            raw = data.decode("gb18030")
     if ext in ("csv", "tsv"):
-        reader = csv.reader(io.StringIO(raw, newline=""), delimiter="," if ext == "csv" else "\t")
+        delimiter = "\t"
+        if ext == "csv":
+            try:
+                delimiter = csv.Sniffer().sniff(raw[:8192], delimiters=",;\t").delimiter
+            except csv.Error:
+                delimiter = ","
+        reader = csv.reader(io.StringIO(raw, newline=""), delimiter=delimiter)
         return emit(ext.upper() + " · up to 16 columns", table(reader))
     try:
         if ext in ("jsonl", "ndjson"):
@@ -183,10 +206,90 @@ def data_file():
         emit("Source · unformatted", raw)
 
 
+def database():
+    import sqlite3
+    from contextlib import closing
+    data = read_bounded(source, 32 * MIB)
+    # Only a self-contained main database. Never open WALs, journals or paths.
+    if not data.startswith(b"SQLite format 3\0") or data[18:20] != b"\1\1":
+        raise ValueError("not a standalone SQLite snapshot")
+
+    def quote(name):
+        return '"' + name.replace('"', '""') + '"'
+
+    def display(value):
+        if isinstance(value, bytes):
+            return f"<BLOB {len(value)} B>"
+        return "NULL" if value is None else str(value)
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.deserialize(data)
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA temp_store=MEMORY")
+        db.execute("PRAGMA query_only=ON")
+        db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 4 * MIB)
+        tables = sorted(name for schema, name, kind, *_ in db.execute("PRAGMA main.table_list")
+                        if schema == "main" and kind == "table" and not name.lower().startswith("sqlite_"))
+        if not tables:
+            return emit("SQLite", "(no ordinary tables)")
+        name = quote(tables[page])
+        # Exclude generated and hidden columns. Do not run views or functions.
+        columns = [row[1] for row in db.execute(f"PRAGMA main.table_xinfo({name})") if row[6] == 0][:16]
+        if not columns:
+            raise ValueError("no ordinary columns")
+        db.set_authorizer(lambda op, *_: sqlite3.SQLITE_OK if op in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ)
+                          else sqlite3.SQLITE_DENY)
+        fields = ", ".join(map(quote, columns))
+        rows = db.execute(f"SELECT {fields} FROM main.{name} LIMIT 200")
+        body = table(itertools.chain([columns], ([display(v) for v in row] for row in rows)))
+        emit("SQLite · table", f"{tables[page]!r}\n\n{body}", len(tables))
+
+
+def message():
+    from email import policy
+    from email.parser import BytesParser
+    from html.parser import HTMLParser
+
+    class PlainText(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.lines = []
+            self.skip = 0
+
+        def handle_starttag(self, tag, attrs):
+            if tag in ("script", "style", "head"):
+                self.skip += 1
+            elif tag in ("br", "p", "li", "div", "tr") and not self.skip:
+                self.lines.append("\n")
+
+        def handle_endtag(self, tag):
+            if tag in ("script", "style", "head") and self.skip:
+                self.skip -= 1
+
+        def handle_data(self, data):
+            if not self.skip:
+                self.lines.append(data)
+
+    mail = BytesParser(policy=policy.default).parsebytes(read_bounded(source, 4 * MIB))
+    lines = [f"{k}: {mail[k]}" for k in ("Subject", "From", "To", "Cc", "Date") if k in mail]
+    for part in mail.iter_attachments():
+        lines.append(f"Attachment: {part.get_filename() or part.get_content_type()!r}")
+    body = mail.get_body(preferencelist=("plain", "html"))
+    if body:
+        text = body.get_content()
+        if body.get_content_type() == "text/html":
+            parser = PlainText()
+            parser.feed(text)
+            parser.close()
+            text = "".join(parser.lines).strip()
+        lines.extend(["", text])
+    emit("EML · text", "\n".join(lines))
+
+
 def archive():
     import tarfile
     import zipfile
-    if ext in ("zip", "jar", "whl", "apk", "cbz"):
+    if ext in ("zip", "jar", "whl", "apk", "cbz", "ipa", "aab", "vsix", "xpi", "nupkg", "war", "ear", "kmz"):
         with zipfile.ZipFile(source) as z:
             entries = [(item.file_size, item.filename) for item in z.infolist()[:501]]
     else:
@@ -207,7 +310,11 @@ def archive():
     emit(ext.upper() + " · bytes / name", "\n".join(lines) or "(empty)")
 
 
-def office():
+def office(file_type=ext):
+    ext = {"docm": "docx", "dotx": "docx", "dotm": "docx",
+           "xlsm": "xlsx", "xltx": "xlsx", "xltm": "xlsx",
+           "pptm": "pptx", "ppsx": "pptx", "ppsm": "pptx",
+           "potx": "pptx", "potm": "pptx"}.get(file_type, file_type)
     import zipfile
     import xml.etree.ElementTree as ET
 
@@ -305,11 +412,11 @@ def office():
             parts = ordered_parts(parts)
             root = xml(parts[page])
             if ext == "xlsx":
-                return emit("XLSX · sheet · up to 16 columns", table(sheet_rows(root)), len(parts))
-            return emit("PPTX · slide text", "\n".join(text(p) for p in root.iter() if tag(p) == "p"), len(parts))
+                return emit(file_type.upper() + " · sheet · up to 16 columns", table(sheet_rows(root)), len(parts))
+            return emit(file_type.upper() + " · slide text", "\n".join(text(p) for p in root.iter() if tag(p) == "p"), len(parts))
         if ext == "docx":
             root = xml("word/document.xml")
-            return emit("DOCX · text", "\n".join(text(p) for p in root.iter() if tag(p) == "p"))
+            return emit(file_type.upper() + " · text", "\n".join(text(p) for p in root.iter() if tag(p) == "p"))
         if ext == "epub":
             parts = [s for s in z.namelist() if s.lower().endswith((".xhtml", ".html", ".htm"))]
             parts = ordered_parts(parts)
@@ -328,4 +435,4 @@ def office():
 
 
 {"image": image, "pdf": pdf, "video": media, "audio": media, "font": font,
- "data": data_file, "archive": archive, "office": office}[kind]()
+ "database": database, "message": message, "data": data_file, "archive": archive, "office": office}[kind]()

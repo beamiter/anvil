@@ -51,6 +51,67 @@ class Documents(unittest.TestCase):
         notebook = b'{"cells":[{"cell_type":"code","source":["raise Exception()"],"outputs":["not source"]}]}'
         self.assertEqual(decode("data", "ipynb", notebook)[2], "[code]\nraise Exception()")
 
+    def test_regional_tables(self):
+        for enc in ("utf-16", "gb18030", "utf-8-sig"):
+            for sep in (";", "\t", ","):
+                data = f'城市{sep}销售额\r\n杭州{sep}"1,900"\r\n北京{sep}100'.encode(enc)
+                rows = decode("data", "csv", data)[2]
+                self.assertIn("城市", rows)
+                self.assertIn("杭州", rows)
+                self.assertIn("1,900", rows)
+                self.assertIn("│", rows)
+
+    def test_plist_and_office_templates(self):
+        import plistlib
+        for fmt in (plistlib.FMT_BINARY, plistlib.FMT_XML):
+            data = plistlib.dumps({"name": "工具", "payload": b"abcdef"}, fmt=fmt)
+            self.assertEqual(json.loads(decode("data", "plist", data)[2]),
+                             {"name": "工具", "payload": "<6 bytes>"})
+        package = archive(**{"word/document.xml": "<body><p><t>Invoice</t></p></body>",
+                              "word/vbaProject.bin": "ignored"})
+        self.assertEqual(decode("office", "dotm", package)[1:], ("DOTM · text", "Invoice"))
+        self.assertIn("vbaProject.bin", decode("archive", "vsix", package)[2])
+
+    def test_mail_is_text_only(self):
+        from email.message import EmailMessage
+        mail = EmailMessage()
+        mail["Subject"] = "报告"
+        mail.set_content('<head><style>ignored</style></head><p>正文</p>'
+                         '<img src="https://example.invalid/"><script>ignored</script>', subtype="html")
+        mail.add_attachment(b"secret", maintype="application", subtype="pdf", filename="summary.pdf")
+        body = decode("message", "eml", mail.as_bytes())[2]
+        for wanted in ("报告", "正文", "summary.pdf"):
+            self.assertIn(wanted, body)
+        for unwanted in ("ignored", "secret", "example.invalid"):
+            self.assertNotIn(unwanted, body)
+        self.assertIn("Hello", decode("message", "eml", b"Subject: Test\r\n\r\nHello")[2])
+
+    def test_sqlite_snapshot_without_views_or_generated_expressions(self):
+        import sqlite3
+        if not hasattr(sqlite3.Connection, "deserialize") or sqlite3.sqlite_version_info < (3, 37):
+            self.skipTest("SQLite snapshot support unavailable")
+        with sqlite3.connect(":memory:") as db:
+            db.executescript("""
+                CREATE TABLE "a""; end" ("my""column", derived AS (upper("my""column")));
+                INSERT INTO "a""; end" VALUES ('visible');
+                CREATE VIEW hidden AS SELECT 1;
+                CREATE TABLE b (x, y);
+                INSERT INTO b VALUES (NULL, X'010203');
+            """)
+            snapshot = db.serialize()
+        db.close()
+        pages, label, first = decode("database", "db", snapshot)
+        self.assertEqual(pages, 2)
+        self.assertIn("SQLite", label)
+        self.assertIn('my"column', first)
+        self.assertIn("visible", first)
+        self.assertNotIn("derived", first)
+        second = decode("database", "sqlite3", snapshot, page=1)[2]
+        self.assertIn("NULL", second)
+        self.assertIn("<BLOB 3 B>", second)
+        with self.assertRaises(subprocess.CalledProcessError):
+            decode("database", "db", snapshot[:18] + b"\x02\x02" + snapshot[20:])
+
     def test_archive_is_only_listed(self):
         package = archive(**{"../not-extracted": "hidden contents"})
         names = decode("archive", "zip", package)[2]

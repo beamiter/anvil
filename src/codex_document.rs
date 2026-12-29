@@ -8,6 +8,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, OnceLock};
 
 const TEXT_LIMIT: usize = 192 * 1024;
 const PIXELS: usize = 4 * 1024 * 1024;
@@ -63,10 +64,15 @@ fn kind(ext: &str) -> Option<&'static str> {
         | "icns" | "tiff" | "tif" | "avif" | "jp2" | "ppm" | "pgm" | "pbm" | "pnm" | "tga"
         | "psd" | "xbm" | "xpm" | "pcx" | "dds" | "svg" | "svgz" => "image",
         "pdf" => "pdf",
-        "docx" | "pptx" | "xlsx" | "odt" | "ods" | "odp" | "epub" => "office",
+        "docx" | "docm" | "dotx" | "dotm" | "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm"
+        | "xlsx" | "xlsm" | "xltx" | "xltm" | "odt" | "ods" | "odp" | "epub" => "office",
         "zip" | "jar" | "apk" | "whl" | "cbz" | "tar" | "tgz" | "gz" | "bz2" | "xz" | "tbz"
-        | "tbz2" | "txz" => "archive",
-        "json" | "jsonl" | "ndjson" | "ipynb" | "csv" | "tsv" => "data",
+        | "tbz2" | "txz" | "ipa" | "aab" | "vsix" | "xpi" | "nupkg" | "war" | "ear" | "kmz" => {
+            "archive"
+        }
+        "json" | "jsonl" | "ndjson" | "ipynb" | "csv" | "tsv" | "plist" => "data",
+        "db" | "db3" | "sqlite" | "sqlite3" => "database",
+        "eml" => "message",
         "mp4" | "m4v" | "webm" | "mov" | "mkv" | "avi" | "flv" | "mpeg" | "mpg" | "ogv" | "3gp"
         | "wmv" | "m2ts" | "vob" => "video",
         "mp3" | "mp2" | "wav" | "flac" | "opus" | "ogg" | "oga" | "aac" | "aiff" | "aif"
@@ -174,30 +180,66 @@ fn regular(path: &Path) -> io::Result<File> {
         .open(format!("/proc/self/fd/{}", held.as_raw_fd()))
 }
 
-/// Only the explicit button may hand the original local path to the desktop.
-/// No shell, URL handler, or renderer fallback. Keep preview and PTY alive.
-pub(crate) fn open_default(path: &Path) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-    let file = regular(path).map_err(|e| e.to_string())?;
-    let permissions = file.metadata().map_err(|e| e.to_string())?.permissions();
-    if extension(path) == "desktop" || permissions.mode() & 0o111 != 0 {
-        return Err("Desktop launchers and executable files cannot be opened here".into());
+/// Some xdg-open backends stay alive for the lifetime of the viewer. Only
+/// the worker waits for exit. Dropping this handle never closes that viewer.
+#[derive(Clone, Debug)]
+pub(crate) struct OpenRequest(Arc<OnceLock<Result<(), String>>>);
+
+impl OpenRequest {
+    pub(crate) fn poll(&self) -> Option<Result<(), String>> {
+        self.0.get().cloned()
     }
-    let mut child = Command::new("/usr/bin/xdg-open")
+
+    fn start(path: &Path, mut opener: Command) -> Result<Self, String> {
+        let result = Arc::new(OnceLock::new());
+        let worker = Arc::clone(&result);
+        let path = path.to_owned();
+        std::thread::Builder::new()
+            .name("codex-default-app".into())
+            .spawn(move || {
+                let _ = worker.set(launch(&path, &mut opener));
+            })
+            .map_err(|e| format!("Could not start the file opener: {e}"))?;
+        Ok(Self(result))
+    }
+}
+
+fn launch(path: &Path, opener: &mut Command) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let file = regular(path).map_err(|e| format!("Could not open local file: {e}"))?;
+    let permissions = file.metadata().map_err(|e| e.to_string())?.permissions();
+    if permissions.mode() & 0o111 != 0 {
+        return Err("Executable files cannot be opened here".into());
+    }
+    let status = opener
         .arg(path)
         .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .status()
         .map_err(|e| format!("Could not start xdg-open: {e}"))?;
-    std::thread::Builder::new()
-        .name("codex-default-app".into())
-        .spawn(move || {
-            let _ = child.wait();
-        })
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    if status.success() {
+        return Ok(());
+    }
+    Err(match status.code() {
+        Some(2) => "The file no longer exists.".into(),
+        Some(3) => {
+            "No default app or desktop tool available. Check file associations and xdg-utils."
+                .into()
+        }
+        _ => format!(
+            "Could not open file. Check the default app for this file type (xdg-open: {status})."
+        ),
+    })
+}
+
+/// Only an explicit gesture can hand the literal local path to the desktop.
+pub(crate) fn open_default(path: &Path) -> Result<OpenRequest, String> {
+    if extension(path) == "desktop" {
+        return Err("Desktop launchers cannot be opened here".into());
+    }
+    OpenRequest::start(path, Command::new("/usr/bin/xdg-open"))
 }
 
 fn visible(text: &str) -> String {
@@ -220,12 +262,45 @@ fn visible(text: &str) -> String {
     out
 }
 
+fn utf16_source(bytes: &[u8], truncated: bool) -> Option<String> {
+    let convert = match bytes.get(..2)? {
+        [0xff, 0xfe] => u16::from_le_bytes,
+        [0xfe, 0xff] => u16::from_be_bytes,
+        _ => return None,
+    };
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let mut units: Vec<_> = bytes[2..]
+        .chunks_exact(2)
+        .map(|b| convert([b[0], b[1]]))
+        .collect();
+    if truncated && matches!(units.last(), Some(0xd800..=0xdbff)) {
+        units.pop();
+    }
+    String::from_utf16(&units)
+        .ok()
+        .filter(|s| !s.contains('\0'))
+}
+
 fn source(file: File, size: u64) -> io::Result<Document> {
     use std::fmt::Write;
     let mut bytes = Vec::new();
     file.take(TEXT_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
     let truncated = bytes.len() > TEXT_LIMIT;
     bytes.truncate(TEXT_LIMIT);
+    if let Some(text) = utf16_source(&bytes, truncated) {
+        return Ok(Document {
+            label: if truncated {
+                "UTF-16 · partial"
+            } else {
+                "UTF-16"
+            }
+            .into(),
+            pages: 1,
+            content: Content::Text(visible(&text)),
+        });
+    }
     let valid = match std::str::from_utf8(&bytes) {
         Ok(text) => Some(text),
         Err(e) if truncated && e.error_len().is_none() => {
@@ -310,7 +385,7 @@ pub(crate) fn load(path: &Path, page: usize) -> Result<Document, String> {
         }
         return source(file, size).map_err(|e| e.to_string());
     };
-    if page == 0 && (kind == "data" || ext == "svg") {
+    if page == 0 && (matches!(kind, "data" | "database" | "message") || ext == "svg") {
         // Preserve a useful source preview if the optional renderer is
         // unavailable, the file is large or the edit is incomplete.
         use std::io::Seek;
@@ -326,7 +401,8 @@ pub(crate) fn load(path: &Path, page: usize) -> Result<Document, String> {
 fn render(file: File, size: u64, kind: &str, ext: &str, page: usize) -> Result<Document, String> {
     let limit = match kind {
         "video" | "audio" => 1024,
-        "data" => 4,
+        "data" | "message" => 4,
+        "database" => 32,
         _ => 64,
     };
     if size > limit * 1024 * 1024 || page >= 10000 {
@@ -417,6 +493,26 @@ mod tests {
     }
 
     #[test]
+    fn unicode_sources_and_new_document_routes() {
+        assert_eq!(utf16_source(b"\xff\xfe-N", false).as_deref(), Some("中"));
+        assert_eq!(
+            utf16_source(b"\xfe\xffN-\xd8\0", true).as_deref(),
+            Some("中")
+        );
+        assert!(utf16_source(b"\xff\xfe\0\xd8", false).is_none());
+        assert!(utf16_source(b"\xfe\xff\0", false).is_none());
+        for name in [
+            "case.SQLite3",
+            "export.EML",
+            "test.XLSM",
+            "data.plist",
+            "a.vsix",
+        ] {
+            assert!(prefers_document(Path::new(name)));
+        }
+    }
+
+    #[test]
     fn protocol_rejects_partial_pixels_and_stale_pages() {
         assert!(decode(b"2 1 1 PDF\n1234", 1).is_some());
         for invalid in [
@@ -427,6 +523,32 @@ mod tests {
         ] {
             assert!(decode(invalid, 1).is_none());
         }
+    }
+
+    #[test]
+    fn desktop_launch_reports_exit_and_revalidates_on_the_worker() {
+        use std::time::{Duration, Instant};
+        let root = std::env::temp_dir().join(format!("codex-open-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let file = root.join("draft #1.txt");
+        fs::write(&file, "text").unwrap();
+        let run = |bin| {
+            let request = OpenRequest::start(&file, Command::new(bin)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(result) = request.poll() {
+                    return result;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert_eq!(run("/usr/bin/true"), Ok(()));
+        assert!(run("/usr/bin/false").unwrap_err().contains("default app"));
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink("/dev/null", &file).unwrap();
+        assert!(run("/usr/bin/true").is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

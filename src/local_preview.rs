@@ -403,6 +403,10 @@ struct PreviewPanel {
     open_default: gtk4::Button,
     page: Cell<usize>,
     page_label: gtk4::Label,
+    page_count: Cell<usize>,
+    page_number: gtk4::Entry,
+    open_serial: Cell<u64>,
+    open_error: gtk4::Label,
     previous_page: gtk4::Button,
     next_page: gtk4::Button,
     codex: bool,
@@ -869,13 +873,21 @@ impl PreviewPanel {
         open_default.set_visible(remote.is_none());
         open_default.set_sensitive(false);
         let previous_page = gtk4::Button::from_icon_name("go-previous-symbolic");
-        previous_page.set_tooltip_text(Some("Previous page"));
+        previous_page.set_tooltip_text(Some("Previous page (Alt+PageUp) · First (Alt+Home)"));
         let next_page = gtk4::Button::from_icon_name("go-next-symbolic");
-        next_page.set_tooltip_text(Some("Next page"));
+        next_page.set_tooltip_text(Some("Next page (Alt+PageDown) · Last (Alt+End)"));
+        let page_number = gtk4::Entry::builder()
+            .width_chars(3)
+            .max_width_chars(5)
+            .max_length(5)
+            .input_purpose(gtk4::InputPurpose::Digits)
+            .tooltip_text("Enter page number and press Enter · Alt+Home / Alt+End")
+            .build();
         let page_label = gtk4::Label::new(None);
         let pages = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         pages.set_visible(false);
         pages.append(&previous_page);
+        pages.append(&page_number);
         pages.append(&page_label);
         pages.append(&next_page);
         tools.append(&open_default);
@@ -1091,6 +1103,11 @@ impl PreviewPanel {
         root.append(&meta);
         root.append(&status);
         root.append(&read_status);
+        let open_error = wrapped_label("");
+        open_error.add_css_class("local-preview-banner");
+        open_error.add_css_class("local-preview-banner-error");
+        open_error.set_visible(false);
+        root.append(&open_error);
         root.append(&approval);
         root.append(&tools);
         root.append(&outline_scroll);
@@ -1104,6 +1121,10 @@ impl PreviewPanel {
             previous_page,
             next_page,
             page_label,
+            page_count: Cell::new(1),
+            page_number,
+            open_serial: Cell::new(0),
+            open_error,
             page: Cell::new(0),
             codex: target.mode == ReadMode::Codex,
             document: remote.is_none() && target.use_document_reader(),
@@ -1268,11 +1289,43 @@ impl PreviewPanel {
                 return;
             };
             if let Some(target) = panel.target.borrow().as_ref() {
-                if let Err(error) = crate::codex_document::open_default(&target.path) {
-                    panel.show_read_banner(&error, true);
-                }
+                panel.launch_default(&target.path);
             };
         });
+        let weak = Rc::downgrade(&panel);
+        panel.page_number.connect_activate(move |entry| {
+            if let Some(panel) = weak.upgrade() {
+                let number = entry.text().trim().parse::<usize>().ok();
+                if let Some(n) = number.filter(|n| (1..=panel.page_count.get()).contains(n)) {
+                    if n - 1 != panel.page.get() {
+                        panel.read_page(n - 1);
+                    }
+                    if !panel.loading.get() {
+                        panel.reset_page_number();
+                    }
+                } else {
+                    entry.add_css_class("error");
+                }
+                entry.select_region(0, -1);
+            }
+        });
+        panel
+            .page_number
+            .connect_changed(|entry| entry.remove_css_class("error"));
+        let page_focus = gtk4::EventControllerFocus::new();
+        let weak = Rc::downgrade(&panel);
+        page_focus.connect_enter(move |_| {
+            if let Some(panel) = weak.upgrade() {
+                panel.select_page_number();
+            }
+        });
+        let weak = Rc::downgrade(&panel);
+        page_focus.connect_leave(move |_| {
+            if let Some(panel) = weak.upgrade() {
+                panel.reset_page_number();
+            }
+        });
+        panel.page_number.add_controller(page_focus);
         for (button, direction) in [(&panel.previous_page, -1), (&panel.next_page, 1)] {
             let weak = Rc::downgrade(&panel);
             button.connect_clicked(move |button| {
@@ -1306,6 +1359,9 @@ impl PreviewPanel {
                 return Proceed;
             }
             let mods = state & gtk4::accelerator_get_default_mod_mask();
+            if panel.page_shortcut(key, mods) {
+                return Stop;
+            }
             let shift_only = mods == ModifierType::SHIFT_MASK;
             let plain_or_shift = mods.is_empty() || shift_only;
             let editing_find = || {
@@ -1393,7 +1449,7 @@ impl PreviewPanel {
                         esc.set(true);
                     }
                 }
-                _ if plain_or_shift && panel.zoom_bar.is_visible() => {
+                _ if plain_or_shift && panel.zoom_bar.is_visible() && !panel.editing_page() => {
                     let current = ImageZoom::OPTIONS
                         .get(panel.zoom.selected() as usize)
                         .copied()
@@ -2507,7 +2563,103 @@ impl PreviewPanel {
         });
     }
 
-    fn update_page_controls(&self, page: usize, pages: usize) {
+    fn launch_default(self: &Rc<Self>, path: &std::path::Path) {
+        self.open_error.set_visible(false);
+        let serial = self.open_serial.get().wrapping_add(1);
+        self.open_serial.set(serial);
+        let request = match crate::codex_document::open_default(path) {
+            Ok(request) => request,
+            Err(error) => {
+                self.open_error.set_text(&error);
+                self.open_error.set_visible(true);
+                return;
+            }
+        };
+        // Some desktops wait for the viewer to close. Don't keep a retired
+        // panel alive or let a late result replace a newer launch.
+        let weak = Rc::downgrade(self);
+        gtk4::glib::spawn_future_local(async move {
+            let mut ms = 100;
+            loop {
+                gtk4::glib::timeout_future(Duration::from_millis(ms)).await;
+                let Some(panel) = weak
+                    .upgrade()
+                    .filter(|p| p.active.get() && p.open_serial.get() == serial)
+                else {
+                    break;
+                };
+                if let Some(result) = request.poll() {
+                    if let Err(error) = result {
+                        panel.open_error.set_text(&error);
+                        panel.open_error.set_visible(true);
+                    }
+                    break;
+                }
+                ms = (ms * 2).min(2000);
+            }
+        });
+    }
+
+    fn editing_page(&self) -> bool {
+        self.page_number
+            .delegate()
+            .and_downcast::<gtk4::Text>()
+            .is_some_and(|text| text.is_focus())
+    }
+
+    fn reset_page_number(&self) {
+        self.set_page_number(self.page.get());
+    }
+
+    fn set_page_number(&self, page: usize) {
+        let value = (page + 1).to_string();
+        // Replacing an unchanged value can clear the primary selection on X11.
+        if self.page_number.text().as_str() != value {
+            self.page_number.set_text(&value);
+        }
+        self.page_number.remove_css_class("error");
+    }
+
+    fn select_page_number(self: &Rc<Self>) {
+        // Wait until GTK has placed the caret and finished the current redraw.
+        let weak = Rc::downgrade(self);
+        let value = self.page_number.text();
+        gtk4::glib::idle_add_local_once(move || {
+            if let Some(panel) = weak
+                .upgrade()
+                .filter(|p| p.active.get() && p.editing_page() && p.page_number.text() == value)
+            {
+                panel.page_number.select_region(0, -1);
+            }
+        });
+    }
+
+    fn page_shortcut(self: &Rc<Self>, key: gtk4::gdk::Key, mods: gtk4::gdk::ModifierType) -> bool {
+        use gtk4::gdk::{Key, ModifierType};
+        let count = self.page_count.get();
+        if mods & gtk4::accelerator_get_default_mod_mask() != ModifierType::ALT_MASK
+            || !self.active.get()
+            || count < 2
+            || !self.page_controls.is_mapped()
+        {
+            return false;
+        }
+        let page = self.page.get();
+        let next = match key {
+            Key::Home | Key::KP_Home => 0,
+            Key::End | Key::KP_End => count - 1,
+            Key::Page_Up | Key::KP_Page_Up => page.saturating_sub(1),
+            Key::Page_Down | Key::KP_Page_Down => (page + 1).min(count - 1),
+            _ => return false,
+        };
+        self.reset_page_number();
+        if page != next {
+            self.read_page(next);
+        }
+        true
+    }
+
+    fn update_page_controls(self: &Rc<Self>, page: usize, pages: usize) {
         // GTK drops focus when the clicked button becomes insensitive at a
         // boundary. Keep Escape and Ctrl+O in this preview, but never steal
         // focus back if the user moved elsewhere during the asynchronous read.
@@ -2515,10 +2667,18 @@ impl PreviewPanel {
         let at_end = page + 1 == pages;
         let move_focus =
             (at_start && self.previous_page.is_focus()) || (at_end && self.next_page.is_focus());
+        let move_focus = move_focus || (pages == 1 && self.editing_page());
+        self.page_count.set(pages);
+        self.page_number
+            .set_width_chars(pages.to_string().len().max(3) as i32);
+        self.set_page_number(page);
+        if self.editing_page() {
+            self.select_page_number();
+        }
         self.page_controls.set_visible(pages > 1);
         self.previous_page.set_sensitive(!at_start);
         self.next_page.set_sensitive(!at_end);
-        self.page_label.set_text(&format!("{} / {pages}", page + 1));
+        self.page_label.set_text(&format!("/ {pages}"));
         if move_focus {
             if pages == 1 {
                 self.reload.grab_focus();
@@ -2542,6 +2702,7 @@ impl PreviewPanel {
         let (preview, label, pages) = match result {
             Ok(preview) => preview,
             Err(error) => {
+                self.reset_page_number();
                 let description = match error.kind() {
                     std::io::ErrorKind::NotFound => {
                         if self.remote.is_some() {
@@ -4113,6 +4274,21 @@ mod tests {
         assert!(!doc.page_controls.is_visible());
         doc.update_page_controls(0, 2);
         wait("page buttons", &|| doc.next_page.is_mapped());
+        let alt = gtk4::gdk::ModifierType::ALT_MASK;
+        assert!(!doc.page_shortcut(
+            gtk4::gdk::Key::Page_Down,
+            alt | gtk4::gdk::ModifierType::SHIFT_MASK
+        ));
+        assert!(doc.page_shortcut(gtk4::gdk::Key::Page_Up, alt));
+        assert!(!doc.loading.get());
+        assert!(doc.page_number.grab_focus());
+        assert!(doc.editing_page());
+        doc.page_number.set_text("0");
+        doc.page_number.emit_activate();
+        assert!(doc.page_number.has_css_class("error"));
+        doc.page_number.set_text("1");
+        assert!(!doc.page_number.has_css_class("error"));
+        assert!(!doc.loading.get());
         assert!(doc.next_page.grab_focus());
         doc.update_page_controls(1, 2);
         assert!(doc.previous_page.is_focus());
@@ -4124,6 +4300,7 @@ mod tests {
         assert!(doc.previous_page.grab_focus());
         doc.update_page_controls(0, 1);
         assert!(doc.reload.is_focus());
+        assert!(!doc.page_shortcut(gtk4::gdk::Key::End, alt));
         assert_eq!(window.width(), 280);
         state.close(&stack);
         assert!(!doc.active.get());

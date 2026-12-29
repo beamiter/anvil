@@ -2829,7 +2829,7 @@ Node installations managed by NVM when a desktop launcher supplies a minimal
 在本地全屏 Codex 中，单击文件链接即可预览。按 `Ctrl+X` 再按 `s` 聚焦侧栏。当底栏同时显示 `c copy path` 和 `p show path` 时，可以使用下表中的快捷键。
 按 `Ctrl+X` 再按 `z` 放大预览。在 Codex CLI 0.179.0 中，即使窗口仅有 20–24 列，只要放大后底部两行分别显示 `esc close` 和 `c copy path …`，快捷键仍可用。窗口更窄时请先加宽。没有路径视图的旧版（如 0.172.0-alpha.2）保留原生按键。
 
-**原生侧栏预览**　在 Codex 的文件栏按 `o`、双击标签文件名或单击底部的 **o open with…**。可以查找文字、缩放图片、翻阅 PDF 或切换工作表。点击 **Open in default app** 或在原生预览中按 `Ctrl+O`，可用系统默认应用打开原文件。预览失败时也能使用此按钮。按 `Esc` 或点关闭按钮返回。[支持的格式、可选依赖和限制](docs/codex-native-preview.md)
+**原生侧栏预览**　在 Codex 的文件栏按 `o`、双击标签文件名或单击底部的 **o open with…**。可以查找文字、缩放图片、翻阅 PDF 或切换工作表和 SQLite 表。按 `Alt+PageUp`、`Alt+PageDown` 翻页，按 `Alt+Home`、`Alt+End` 到首末页，也可输入页码后按回车跳转。按 `Ctrl+R` 刷新。点击 **Open in default app** 或在原生预览中按 `Ctrl+O`，可用系统默认应用打开原文件。预览失败时也能使用此按钮。按 `Esc` 或点关闭按钮返回。[支持的格式、可选依赖和限制](docs/codex-native-preview.md)
 
 **HTML 网页预览**　在源码侧栏按 `o` 或双击标签上的文件名，在独立的 WebKitGTK 窗口中渲染本地 `.html`、`.htm` 或 `.xhtml`。单击文件链接只看源码，不运行脚本。按 `Ctrl+R` 或 `F5` 刷新。按 `Esc` 依次收起查找栏和预览窗口，`Ctrl+W` 可直接关闭窗口。原会话和源码仍保留。
 
