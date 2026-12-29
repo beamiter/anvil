@@ -134,6 +134,11 @@ fn bounded_notebook_display(source: &str, max_bytes: usize) -> String {
     crate::review_input::safe_multiline_display(source, max_bytes)
 }
 
+fn notebook_source_for_copy(source: &str) -> Option<&str> {
+    // GDK clipboard text is NUL-terminated. Never copy only a script prefix.
+    (!source.contains('\0')).then_some(source)
+}
+
 #[derive(Debug, Clone)]
 struct CommandSpec {
     argv: Vec<String>,
@@ -1004,28 +1009,34 @@ impl CellOutputCapture {
             OutputStream::Stderr => 1,
         }];
         pending.extend_from_slice(&bytes[..count]);
-        let mut text = String::new();
-        loop {
-            match std::str::from_utf8(pending) {
+        // Advance a slice instead of shifting the entire buffer after each
+        // invalid byte. A deferred tail can span the full capture budget.
+        let mut unread = pending.as_slice();
+        let mut text = String::with_capacity(unread.len());
+        while !unread.is_empty() {
+            match std::str::from_utf8(unread) {
                 Ok(valid) => {
                     text.push_str(valid);
-                    pending.clear();
+                    unread = &[];
                     break;
                 }
                 Err(error) => {
-                    let valid = error.valid_up_to();
-                    text.push_str(
-                        std::str::from_utf8(&pending[..valid]).expect("validated prefix"),
-                    );
-                    if let Some(invalid) = error.error_len() {
-                        text.push('\u{fffd}');
-                        pending.drain(..valid + invalid);
-                    } else {
-                        pending.drain(..valid);
+                    let (valid, rest) = unread.split_at(error.valid_up_to());
+                    text.push_str(std::str::from_utf8(valid).expect("validated prefix"));
+                    unread = rest;
+                    let Some(invalid) = error.error_len() else {
                         break;
-                    }
+                    };
+                    text.push('\u{fffd}');
+                    unread = &unread[invalid..];
                 }
             }
+        }
+        pending.drain(..pending.len() - unread.len());
+        // GtkTextBuffer rejects the entire insertion if it contains a NUL.
+        // Charge the original byte once and preserve the surrounding text.
+        if text.contains('\0') {
+            text = text.replace('\0', "␀");
         }
         (text, first_truncation)
     }
@@ -1150,17 +1161,24 @@ impl CellController {
 
         let copy_button = gtk::Button::with_label("Copy");
         copy_button.add_css_class("flat");
-        if source_issue.is_some() {
+        if let Some(source) = notebook_source_for_copy(source) {
+            if source_issue.is_some() {
+                copy_button.set_tooltip_text(Some(
+                    "Copies the original blocked source; inspect it in a control-character-aware editor before use.",
+                ));
+            }
+            let source_for_copy = source.to_owned();
+            copy_button.connect_clicked(move |_| {
+                if let Some(display) = gtk::gdk::Display::default() {
+                    display.clipboard().set_text(&source_for_copy);
+                }
+            });
+        } else {
+            copy_button.set_sensitive(false);
             copy_button.set_tooltip_text(Some(
-                "Copies the original blocked source; inspect it in a control-character-aware editor before use.",
+                "This cell contains a NUL byte. Open the notebook in an editor to inspect the full source.",
             ));
         }
-        let source_for_copy = source.to_owned();
-        copy_button.connect_clicked(move |_| {
-            if let Some(display) = gtk::gdk::Display::default() {
-                display.clipboard().set_text(&source_for_copy);
-            }
-        });
         toolbar.append(&copy_button);
 
         let run_button = gtk::Button::with_label("Run");
@@ -1732,6 +1750,13 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_never_copies_only_the_prefix_of_a_nul_bearing_cell() {
+        assert_eq!(notebook_source_for_copy("echo first\0echo last"), None);
+        let source = "echo 中文\n# inspect \u{202e}direction";
+        assert_eq!(notebook_source_for_copy(source), Some(source));
+    }
+
+    #[test]
     fn worker_keeps_stdout_and_stderr_separate() {
         let handle = CellHandle::new();
         let receiver = spawn_cell_worker(
@@ -1778,11 +1803,17 @@ mod tests {
             .windows(b"ready".len())
             .any(|chunk| chunk == b"ready")
         {
-            assert!(std::time::Instant::now() < deadline, "cell did not start");
-            match receiver
-                .recv_timeout(Duration::from_millis(100))
-                .expect("ready output")
-            {
+            // Thread scheduling can consume more than one polling interval.
+            // All output fragments share the same startup deadline.
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                handle.cancel();
+                panic!("cell did not start");
+            }
+            match receiver.recv_timeout(remaining).unwrap_or_else(|error| {
+                handle.cancel();
+                panic!("ready output: {error}");
+            }) {
                 WorkerEvent::Output(OutputStream::Stdout, bytes) => {
                     stdout.extend(bytes);
                 }
@@ -1805,6 +1836,7 @@ mod tests {
         };
         assert_eq!(outcome, CellOutcome::Cancelled);
         assert!(handle.child.lock().expect("child slot").is_none());
+        assert_eq!(handle.pgid.load(Ordering::SeqCst), 0);
 
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         loop {
@@ -2317,6 +2349,36 @@ mod pipe_cleanup_tests {
 #[cfg(test)]
 mod output_capture_tests {
     use super::{CellOutputCapture, OutputStream};
+
+    #[test]
+    fn embedded_nuls_are_visible_without_hiding_neighbors_or_spending_extra_bytes() {
+        let mut capture = CellOutputCapture::new(8);
+        assert_eq!(
+            capture.append(OutputStream::Stdout, b"a\0b\xe4"),
+            ("a␀b".into(), false)
+        );
+        assert_eq!(
+            capture.append(OutputStream::Stderr, b"\0!"),
+            ("␀!".into(), false)
+        );
+        assert_eq!(
+            capture.append(OutputStream::Stdout, b"\xb8\xadZ"),
+            ("中".into(), true)
+        );
+        assert_eq!(capture.finish(), ["", ""]);
+    }
+
+    #[test]
+    fn binary_output_replaces_invalid_bytes_and_retains_only_the_incomplete_suffix() {
+        let mut capture = CellOutputCapture::new(8192);
+        let mut bytes = vec![0xff; 4096];
+        bytes.extend_from_slice(b"ok\xe2\x82");
+        let (text, clipped) = capture.append(OutputStream::Stderr, &bytes);
+        assert!(!clipped);
+        assert_eq!(text, format!("{}ok", "�".repeat(4096)));
+        assert_eq!(capture.append(OutputStream::Stderr, &[0xac]).0, "€");
+        assert_eq!(capture.finish(), ["", ""]);
+    }
 
     #[test]
     fn output_preserves_utf8_at_every_pipe_boundary() {
