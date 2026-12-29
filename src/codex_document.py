@@ -187,19 +187,27 @@ def table(rows, limit=200):
         return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in s)
 
     def cell(s):
-        s = s.replace("\n", " ↵ ").replace("\r", " ").replace("\t", " ")
-        return s if len(s) <= 48 else s[:47] + "…"
+        # Bound work before replacing newlines on repeated spreadsheet cells.
+        return s[:49].replace("\n", " ↵ ").replace("\r", " ").replace("\t", " ")
 
     data = [[cell(v) for v in row[:16]] for row in itertools.islice(rows, limit + 1)]
     clipped = len(data) > limit
     data = data[:limit]
-    widths = [max(map(width, col)) for col in itertools.zip_longest(*data, fillvalue="")]
-    lines = [" │ ".join(s + " " * (w - width(s)) for s, w in zip(row, widths)).rstrip() for row in data]
-    if len(lines) > 1:
-        lines.insert(1, "─┼─".join("─" * w for w in widths))
-    if clipped:
-        lines.append(f"… [first {limit} rows]")
-    return "\n".join(lines)
+    # emit() caps text by UTF-8 bytes. Shorten long cells before that cap
+    # can hide whole records, including on pages of wide CJK or emoji text.
+    # Leave room for the sheet/table name and keep short cells intact.
+    for size in (48, 32, 24, 16, 12, 8):
+        view = [[s if len(s) <= size else s[:size - 1] + "…" for s in row] for row in data]
+        widths = [max(map(width, col)) for col in itertools.zip_longest(*view, fillvalue="")]
+        lines = [" │ ".join(s + " " * (w - width(s)) for s, w in zip(row, widths)).rstrip() for row in view]
+        if len(lines) > 1:
+            lines.insert(1, "─┼─".join("─" * w for w in widths))
+        if clipped:
+            lines.append(f"… [first {limit} rows]")
+        body = "\n".join(lines)
+        if len(body.encode("utf-8", "replace")) <= 176 * 1024:
+            return body
+    raise ValueError("oversized table page")
 
 
 def data_file():
@@ -287,6 +295,21 @@ def data_file():
         emit("Source · unformatted", raw)
 
 
+def table_page(counts):
+    """Flatten the table and row windows into one keyboard page sequence."""
+    sizes = [max(1, (n + 199) // 200) for n in counts]
+    pages = sum(sizes)
+    check_page(pages)
+    remaining = page
+    for index, size in enumerate(sizes):
+        if remaining < size:
+            offset = remaining * 200
+            total = counts[index]
+            span = f" · {offset + 1}–{min(total, offset + 200)} / {total}" if total else ""
+            return index, offset, pages, span
+        remaining -= size
+
+
 def database():
     import sqlite3
     from contextlib import closing
@@ -309,22 +332,36 @@ def database():
         db.execute("PRAGMA temp_store=MEMORY")
         db.execute("PRAGMA query_only=ON")
         db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 4 * MIB)
-        tables = sorted(name for schema, name, kind, *_ in db.execute("PRAGMA main.table_list")
-                        if schema == "main" and kind == "table" and not name.lower().startswith("sqlite_"))
+        without_rowid = {name: wr for schema, name, kind, _, wr, *_ in db.execute("PRAGMA main.table_list")
+                         if schema == "main" and kind == "table" and not name.lower().startswith("sqlite_")}
+        tables = sorted(without_rowid)
         if not tables:
             return emit("SQLite", "(no ordinary tables)")
-        check_page(len(tables))
-        name = quote(tables[page])
+        if len(tables) > 10000:
+            raise ValueError("too many tables")
+        # Count only physical tables and never evaluate a view or generated
+        # column. Use the same table scan for each window, even with indexes.
+        counts = [db.execute(f"SELECT count(*) FROM main.{quote(t)} NOT INDEXED").fetchone()[0]
+                  for t in tables]
+        index, offset, pages, span = table_page(counts)
+        name = quote(tables[index])
         # Exclude generated and hidden columns. Do not run views or functions.
-        columns = [row[1] for row in db.execute(f"PRAGMA main.table_xinfo({name})") if row[6] == 0][:16]
+        info = [row for row in db.execute(f"PRAGMA main.table_xinfo({name})") if row[6] == 0]
+        columns = [row[1] for row in info[:16]]
+        order = ""
+        if without_rowid[tables[index]]:
+            # SQLite may choose a covering index despite NOT INDEXED for
+            # WITHOUT ROWID tables. Use the complete declared key in order.
+            keys = sorted((row[5], row[1]) for row in info if row[5])
+            order = " ORDER BY " + ", ".join(quote(key) for _, key in keys)
         if not columns:
             raise ValueError("no ordinary columns")
         db.set_authorizer(lambda op, *_: sqlite3.SQLITE_OK if op in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ)
                           else sqlite3.SQLITE_DENY)
         fields = ", ".join(map(quote, columns))
-        rows = db.execute(f"SELECT {fields} FROM main.{name} LIMIT 200")
-        body = table(itertools.chain([columns], ([display(v) for v in row] for row in rows)))
-        emit("SQLite · table", f"{tables[page]!r}\n\n{body}", len(tables))
+        rows = db.execute(f"SELECT {fields} FROM main.{name} NOT INDEXED{order} LIMIT 200 OFFSET ?", (offset,))
+        body = table(itertools.chain([columns], ([display(v) for v in row] for row in rows)), limit=201)
+        emit(f"SQLite · table {index + 1}/{len(tables)}" + span, f"{tables[index][:128]!r}\n\n{body}", pages)
 
 
 def message():
@@ -445,6 +482,8 @@ def office(file_type=ext):
 
     # Package filenames can be unrelated to the displayed order after a
     # slide or sheet move. Resolve only internal members of this same ZIP.
+    sheet_names = {}
+
     def ordered_parts(parts):
         from posixpath import dirname, join, normpath
         from urllib.parse import unquote
@@ -470,23 +509,87 @@ def office(file_type=ext):
                 return parts
             links = {el.get("Id"): relative(book, el.get("Target", ""))
                      for el in xml(rels) if el.get("TargetMode") != "External"}
-            refs = [val for el in xml(book).iter() if tag(el) == item
-                    for key, val in el.items() if key.endswith("}id")]
+            refs = []
+            for el in xml(book).iter():
+                if tag(el) != item:
+                    continue
+                for key, val in el.items():
+                    if key.endswith("}id"):
+                        refs.append(val)
+                        if ext == "xlsx" and val in links:
+                            sheet_names[links[val]] = el.get("name", "")
         members = set(parts)
         return [links[key] for key in refs if links.get(key) in members] or parts
 
-    def ods_rows(root):
-        def count(el, name, cap):
-            return min(cap, int(next((v for k, v in el.items() if k.endswith("}" + name)), 1)))
+    def ods_runs(root):
+        def attr(el, name, default=""):
+            return next((v for k, v in el.items() if k.rsplit("}", 1)[-1] == name), default)
+
+        # Office suites often encode the unused tail as a million empty
+        # rows. Preserve internal gaps without expanding any such runs.
+        blank = 0
         for row in root.iter():
             if tag(row) != "table-row":
                 continue
+            repeat = int(attr(row, "number-rows-repeated", "1"))
+            if not 1 <= repeat <= 1048576:
+                raise ValueError("invalid row count")
             cells = []
             for c in row:
-                cells.extend([" ".join(c.itertext())] * count(c, "number-columns-repeated", 16))
+                n = int(attr(c, "number-columns-repeated", "1"))
+                if n < 1:
+                    raise ValueError("invalid column count")
+                value = " ".join(c.itertext())
+                if not value.strip():
+                    value = (attr(c, "value") or attr(c, "date-value") or attr(c, "boolean-value")
+                             or attr(c, "time-value") or attr(c, "string-value"))
+                cells.extend([value] * min(n, 16 - len(cells)))
                 if len(cells) >= 16:
                     break
-            yield from itertools.repeat(cells, count(row, "number-rows-repeated", 201))
+            if not any(cells):
+                blank += repeat
+                continue
+            if blank:
+                yield blank, [""]
+                blank = 0
+            yield repeat, cells
+
+    def spreadsheet(parts):
+        if len(parts) > 10000:
+            raise ValueError("too many sheets")
+        if ext == "xlsx":
+            # Determine sheet lengths without retaining every parsed tree.
+            # Bound aggregate inflation and reject duplicate relationships.
+            if len(set(parts)) != len(parts) or sum(z.getinfo(p).file_size for p in parts) > 32 * MIB:
+                raise ValueError("invalid or oversized workbook")
+            counts = [sum(tag(row) == "row" for row in xml(p).iter()) for p in parts]
+        else:
+            counts = [sum(n for n, _ in ods_runs(sheet)) for sheet in parts]
+        index, offset, pages, span = table_page([max(0, n - 1) for n in counts])
+        part = parts[index]
+        if ext == "xlsx":
+            name = sheet_names.get(part)
+            records = sheet_rows(xml(part))
+            heading = next(records, [])
+            data = itertools.islice(records, offset, offset + 200)
+        else:
+            name = next((v for k, v in part.items() if k.rsplit("}", 1)[-1] == "name"), "")
+            heading, data = [], []
+            pos = 0
+            for n, cells in ods_runs(part):
+                if pos == 0:
+                    heading = cells
+                lo, hi = max(pos, offset + 1), min(pos + n, offset + 201)
+                if lo < hi:
+                    data.extend([cells] * (hi - lo))
+                pos += n
+                if pos >= offset + 201:
+                    break
+        body = table(itertools.chain([heading], data), limit=201)
+        if name:
+            body = f"{name[:128]!r}\n\n{body}"
+        emit(f"{file_type.upper()} · sheet {index + 1}/{len(parts)}" + span + " · up to 16 columns",
+             body, pages)
 
     with zipfile.ZipFile(source) as z:
         if ext in ("pptx", "xlsx"):
@@ -494,10 +597,10 @@ def office(file_type=ext):
             parts = sorted((s for s in z.namelist() if re.fullmatch(stem + r"\d+\.xml", s)),
                            key=lambda s: int(s[len(stem):-4]))
             parts = ordered_parts(parts)
+            if ext == "xlsx":
+                return spreadsheet(parts)
             check_page(len(parts))
             root = xml(parts[page])
-            if ext == "xlsx":
-                return emit(file_type.upper() + " · sheet · up to 16 columns", table(sheet_rows(root)), len(parts))
             return emit(file_type.upper() + " · slide text", "\n".join(text(p) for p in root.iter() if tag(p) == "p"), len(parts))
         if ext == "docx":
             root = xml("word/document.xml")
@@ -512,10 +615,10 @@ def office(file_type=ext):
             parts = [root]
             if ext in ("ods", "odp"):
                 parts = [el for el in root.iter() if tag(el) == ("table" if ext == "ods" else "page")]
+                if ext == "ods":
+                    return spreadsheet(parts)
                 check_page(len(parts))
                 root = parts[page]
-            if ext == "ods":
-                return emit("ODS · sheet · up to 16 columns", table(ods_rows(root)), len(parts))
         tags = {"p", "h", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "blockquote"}
         lines = ["".join(p.itertext()) for p in root.iter() if tag(p) in tags]
         emit(ext.upper() + " · text", "\n".join(lines), len(parts))

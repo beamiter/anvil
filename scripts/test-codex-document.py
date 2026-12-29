@@ -409,6 +409,112 @@ class Documents(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             decode("office", "pptx", deck, 2)
 
+    def test_workbook_windows_keep_header_and_relationship_order(self):
+        rows = "".join(f"<row><c><v>item-{i}</v></c></row>" for i in range(1, 408))
+        book = archive(**{
+            "xl/workbook.xml": '<book xmlns:r="rel"><sheet name="订单" r:id="a"/><sheet r:id="b"/></book>',
+            "xl/_rels/workbook.xml.rels": '<rels><r Id="a" Target="worksheets/sheet2.xml"/>'
+                                          '<r Id="b" Target="worksheets/sheet1.xml"/></rels>',
+            "xl/worksheets/sheet1.xml": "<sheet/>",
+            "xl/worksheets/sheet2.xml": f"<sheet><row><c><v>Item</v></c></row>{rows}</sheet>",
+        })
+        for page, ext in enumerate(("xlsx", "xlsm", "xltx")):
+            n, label, body = decode("office", ext, book, page)
+            start, end = page * 200 + 1, min(407, page * 200 + 200)
+            self.assertEqual(n, 4)
+            self.assertIn(f"sheet 1/2 · {start}–{end} / 407", label)
+            self.assertIn("'订单'\n\nItem\n", body)
+            self.assertEqual(body.splitlines()[4:], [f"item-{i}" for i in range(start, end + 1)])
+        self.assertIn("sheet 2/2", decode("office", "xltm", book, 3)[1])
+        with self.assertRaises(subprocess.CalledProcessError) as stale:
+            decode("office", "xlsx", book, 4)
+        self.assertEqual(stale.exception.returncode, 42)
+
+    def test_ods_repeated_rows_cross_pages_and_skip_empty_tail(self):
+        ods = archive(**{"content.xml": """
+        <doc xmlns:t="table" xmlns:o="office"><table t:name="Sales">
+          <table-row><cell>Order</cell></table-row>
+          <table-row t:number-rows-repeated="199"><cell>A</cell></table-row>
+          <table-row t:number-rows-repeated="2"><cell/></table-row>
+          <table-row t:number-rows-repeated="201"><cell o:value="68"/></table-row>
+          <table-row><cell o:date-value="2026-04-03"/></table-row>
+          <table-row t:number-rows-repeated="999000"><cell/></table-row>
+        </table><table/></doc>"""})
+        pages, label, body = decode("office", "ods", ods, 1)
+        self.assertEqual(pages, 4)
+        self.assertIn("201–400 / 403", label)
+        self.assertEqual(body.splitlines()[4:], [""] + ["68"] * 199)
+        last = decode("office", "ods", ods, 2)[2]
+        self.assertIn("'Sales'\n\nOrder", last)
+        self.assertEqual(last.splitlines()[-3:], ["68", "68", "2026-04-03"])
+        self.assertIn("sheet 2/2", decode("office", "ods", ods, 3)[1])
+
+    def test_invalid_sheet_data_does_not_trigger_stale_page_retry(self):
+        for ext, parts in (
+            ("ods", {"content.xml": '<table><table-row number-rows-repeated="-1"/></table>'}),
+            ("xlsx", {"xl/worksheets/sheet1.xml": "<sheet/>", "xl/worksheets/sheet2.xml": "<broken>"}),
+        ):
+            with self.assertRaises(subprocess.CalledProcessError) as invalid:
+                decode("office", ext, archive(**parts), 9)
+            self.assertNotEqual(invalid.exception.returncode, 42)
+
+    def test_sqlite_windows_keep_every_row_and_skip_views(self):
+        import sqlite3
+        if not hasattr(sqlite3.Connection, "deserialize") or sqlite3.sqlite_version_info < (3, 37):
+            self.skipTest("SQLite snapshot support unavailable")
+        with sqlite3.connect(":memory:") as db:
+            db.executescript("""
+                CREATE TABLE a (id INTEGER PRIMARY KEY, price) WITHOUT ROWID;
+                CREATE INDEX prices ON a(price);
+                CREATE VIEW b AS SELECT * FROM a;
+                CREATE TABLE c (empty);
+            """)
+            db.executemany("INSERT INTO a VALUES (?, ?)", ((i, 500 - i) for i in range(1, 404)))
+            snapshot = db.serialize()
+        db.close()
+        for page in range(3):
+            n, label, body = decode("database", "sqlite", snapshot, page)
+            self.assertEqual(n, 4)
+            start, end = page * 200 + 1, min(403, page * 200 + 200)
+            self.assertIn(f"table 1/2 · {start}–{end} / 403", label)
+            self.assertIn("price", body)
+            ids = [int(row.split("│")[0]) for row in body.splitlines()[4:]]
+            self.assertEqual(ids, list(range(start, end + 1)))
+        self.assertIn("'c'\n\nempty", decode("database", "sqlite", snapshot, 3)[2])
+
+    def test_wide_table_pages_never_discard_the_last_records(self):
+        header = ["id"] + ["Field"] * 14 + ["end"]
+        records = [[f"R{i:03}", *(["数据📚" * 12] * 14), f"END-{i:03}"] for i in range(1, 202)]
+        csv = "\n".join(",".join(row) for row in [header, *records]).encode()
+        rows = "".join("<row>" + "".join(f"<c><v>{v}</v></c>" for v in row) + "</row>"
+                       for row in [header, *records])
+        book = archive(**{"xl/worksheets/sheet1.xml": f"<sheet>{rows}</sheet>"})
+        for kind, ext, data in (("records", "csv", csv), ("office", "xlsx", book)):
+            pages, _, body = decode(kind, ext, data)
+            self.assertEqual(pages, 2)
+            self.assertLessEqual(len(body.encode()), 180 * 1024)
+            self.assertIn("…", body)
+            lines = body.splitlines()[2:]
+            self.assertEqual(len(lines), 200)
+            for line, record in zip(lines, records):
+                self.assertTrue(line.startswith(record[0]) and line.endswith(record[-1]))
+            last = decode(kind, ext, data, 1)[2]
+            self.assertIn(records[-1][1], last)
+            self.assertTrue(last.endswith("END-201"))
+
+    def test_ods_values_without_visible_paragraphs_are_not_empty_rows(self):
+        ods = archive(**{"content.xml": """
+        <table xmlns:o="office" xmlns:t="table">
+          <table-row><cell>Flag</cell><cell>Time</cell><cell>State</cell></table-row>
+          <table-row t:number-rows-repeated="201">
+            <cell o:boolean-value="false"/><cell o:time-value="PT12H34M"/>
+            <cell o:string-value="pending"> </cell>
+          </table-row>
+        </table>"""})
+        pages, _, body = decode("office", "ods", ods, 1)
+        self.assertEqual(pages, 2)
+        self.assertEqual(body.splitlines()[-1], "false │ PT12H34M │ pending")
+
     def test_sheets_keep_empty_cells(self):
         book = archive(**{"xl/sharedStrings.xml": "<sst><si><t>甲</t></si></sst>",
                           "xl/worksheets/sheet1.xml": "<sheet/>",

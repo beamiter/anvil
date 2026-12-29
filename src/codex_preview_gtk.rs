@@ -292,6 +292,7 @@ impl Flight {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Phase {
     Start(Action),
     Path,
@@ -582,6 +583,20 @@ fn notice(root: &gtk::Box, state: &State, message: &str) {
     }
 }
 
+// An interrupted path round-trip can leave the reader on its File path
+// page. Never send a blind Escape or retry a command on a newer frame.
+fn open_failure(action: Action, phase: &Phase, timed_out: bool) -> Option<&'static str> {
+    if !codex_document::native_open(action) {
+        return None;
+    }
+    Some(match (timed_out, phase) {
+        (true, Phase::Start(_)) => "Preview timed out. Focus the file and press o to retry.",
+        (false, Phase::Start(_)) => "Terminal busy. Focus the file and press o to retry.",
+        (true, _) => "Preview timed out. If File path appears, press Esc. Focus the file and press o to retry.",
+        (false, _) => "Terminal busy. If File path appears, press Esc. Focus the file and press o to retry.",
+    })
+}
+
 fn start<P: Pty>(
     pane: &Rc<TerminalPane<P>>,
     root: glib::WeakRef<gtk::Box>,
@@ -612,10 +627,9 @@ fn start<P: Pty>(
     let mut step = move |flight: &mut Flight| -> Option<()> {
         let pane = pane.upgrade()?;
         let root = root.upgrade()?;
-        if !focused(&pane) || pane.input_revision() != flight.revision || flight.preview.expired() {
+        if !focused(&pane) || pane.input_revision() != flight.revision {
             return None;
         }
-        let text = painted(pane.screen());
         // Require an exact match between the published grid and the visible
         // TextView. A new observer or a paint can lag by one display frame.
         let published;
@@ -639,6 +653,24 @@ fn start<P: Pty>(
             });
             local.as_ref()
         };
+        let entered = phase;
+        let report = |preview: &Preview, timed_out| {
+            if let Some(message) = open_failure(action, &entered, timed_out) {
+                if foreground_codex(pid).is_some_and(|group| preview.matches_foreground(group)) {
+                    notice(&root, &owner, message);
+                }
+            }
+        };
+        if flight.preview.expired() {
+            report(&flight.preview, true);
+            return None;
+        }
+        let send = |preview: &Preview, byte| {
+            pane.write_input(vec![byte])
+                .map_err(|_| report(preview, false))
+                .ok()
+        };
+        let text = painted(pane.screen());
         let Some(frame) = frame.filter(|f| !f.cursor().visible && Alternate::matches(f, &text))
         else {
             return Some(());
@@ -654,15 +686,20 @@ fn start<P: Pty>(
         if matches!(phase, Phase::Path) {
             let target = match flight.preview.poll(&text, pid, style) {
                 Poll::ShowPath => {
-                    pane.write_input(vec![b'p']).ok()?;
+                    send(&flight.preview, b'p')?;
                     flight.revision = pane.input_revision();
                     return Some(());
                 }
-                Poll::Cancel => return None,
+                Poll::Cancel => {
+                    if flight.preview.expired() {
+                        report(&flight.preview, true);
+                    }
+                    return None;
+                }
                 Poll::Waiting => return Some(()),
                 Poll::Restore(target) => target,
             };
-            pane.write_input(vec![b'p']).ok()?;
+            send(&flight.preview, b'p')?;
             flight.revision = pane.input_revision();
             // The write is not an acknowledgement. Even opening an editor
             // must wait for this pane to return to the same focused reader.
@@ -672,7 +709,12 @@ fn start<P: Pty>(
         }
 
         match flight.preview.restored(&text, pid) {
-            Resume::Cancel => return None,
+            Resume::Cancel => {
+                if flight.preview.expired() {
+                    report(&flight.preview, true);
+                }
+                return None;
+            }
             Resume::Waiting => return Some(()),
             Resume::Ready => {}
         }
@@ -736,7 +778,7 @@ fn start<P: Pty>(
             flight.preview = preview;
             flight.verified = None;
             let Some(feedback) = owner.collection.borrow_mut().local(&flight.preview) else {
-                pane.write_input(vec![flight.preview.initial_byte()]).ok()?;
+                send(&flight.preview, flight.preview.initial_byte())?;
                 flight.revision = pane.input_revision();
                 phase = Phase::Path;
                 break;
@@ -784,6 +826,22 @@ fn start<P: Pty>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_failures_only_suggest_escaping_after_the_path_request() {
+        for timed_out in [true, false] {
+            assert!(open_failure(Action::Edit, &Phase::Path, timed_out).is_none());
+            let initial =
+                open_failure(Action::Open, &Phase::Start(Action::Open), timed_out).unwrap();
+            assert!(!initial.contains("Esc"));
+            for phase in [Phase::Path, Phase::Returning] {
+                let message = open_failure(Action::Open, &phase, timed_out).unwrap();
+                assert_eq!(message.contains("timed out"), timed_out);
+                assert!(message.contains("File path"));
+                assert!(message.contains("press o"));
+            }
+        }
+    }
 
     #[test]
     fn double_click_requires_the_same_grid_cell_and_a_short_delay() {

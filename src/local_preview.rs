@@ -421,6 +421,7 @@ struct PreviewPanel {
     page: Cell<usize>,
     page_label: gtk4::Label,
     page_count: Cell<usize>,
+    submit_on_load: Cell<bool>,
     page_number: gtk4::Entry,
     open_serial: Cell<u64>,
     open_error: gtk4::Label,
@@ -1140,6 +1141,7 @@ impl PreviewPanel {
             next_page,
             page_label,
             page_count: Cell::new(1),
+            submit_on_load: Cell::new(false),
             page_number,
             open_serial: Cell::new(0),
             open_error,
@@ -1314,6 +1316,11 @@ impl PreviewPanel {
         let weak = Rc::downgrade(&panel);
         panel.page_number.connect_activate(move |entry| {
             if let Some(panel) = weak.upgrade() {
+                if panel.loading.get() && !panel.loaded.get() && panel.editing_page() {
+                    // The real bounds are only available after the first read.
+                    panel.submit_on_load.set(true);
+                    return;
+                }
                 let number = entry.text().trim().parse::<usize>().ok();
                 if let Some(n) = number.filter(|n| (1..=panel.page_count.get()).contains(n)) {
                     if n - 1 != panel.page.get() {
@@ -1328,9 +1335,13 @@ impl PreviewPanel {
                 entry.select_region(0, -1);
             }
         });
-        panel
-            .page_number
-            .connect_changed(|entry| entry.remove_css_class("error"));
+        let weak = Rc::downgrade(&panel);
+        panel.page_number.connect_changed(move |entry| {
+            entry.remove_css_class("error");
+            if let Some(panel) = weak.upgrade() {
+                panel.submit_on_load.set(false);
+            }
+        });
         let page_focus = gtk4::EventControllerFocus::new();
         let weak = Rc::downgrade(&panel);
         page_focus.connect_enter(move |_| {
@@ -1341,6 +1352,7 @@ impl PreviewPanel {
         let weak = Rc::downgrade(&panel);
         page_focus.connect_leave(move |_| {
             if let Some(panel) = weak.upgrade() {
+                panel.submit_on_load.set(false);
                 panel.reset_page_number();
             }
         });
@@ -2659,12 +2671,24 @@ impl PreviewPanel {
 
     fn page_shortcut(self: &Rc<Self>, key: gtk4::gdk::Key, mods: gtk4::gdk::ModifierType) -> bool {
         use gtk4::gdk::{Key, ModifierType};
-        let count = self.page_count.get();
-        if !self.active.get() || count < 2 || !self.page_controls.is_mapped() {
+        if !self.active.get() {
             return false;
         }
+        let count = self.page_count.get();
         let mods = mods & gtk4::accelerator_get_default_mod_mask();
-        if mods == ModifierType::CONTROL_MASK && matches!(key, Key::j | Key::J) {
+        let jump = mods == ModifierType::CONTROL_MASK && matches!(key, Key::j | Key::J);
+        if jump && self.codex && self.document && self.loading.get() && !self.loaded.get() {
+            // Close has the initial focus. Route a fast Ctrl+J, number and
+            // Enter into the entry even before the decoder knows the total.
+            self.page_label.set_text("/ …");
+            self.previous_page.set_sensitive(false);
+            self.next_page.set_sensitive(false);
+            self.page_controls.set_visible(true);
+        } else if count < 2 || !self.page_controls.is_mapped() {
+            return false;
+        }
+        if jump {
+            self.submit_on_load.set(false);
             self.page_number.grab_focus();
             self.page_number.select_region(0, -1);
             return true;
@@ -2699,9 +2723,13 @@ impl PreviewPanel {
         self.page_count.set(pages);
         self.page_number
             .set_width_chars(pages.to_string().len().max(3) as i32);
-        self.set_page_number(page);
-        if self.editing_page() {
-            self.select_page_number();
+        // Keep an in-progress edit intact if the first result arrives
+        // between the user's digits and Enter.
+        if self.loaded.get() || !self.editing_page() || self.page_number.text().is_empty() {
+            self.set_page_number(page);
+            if self.editing_page() {
+                self.select_page_number();
+            }
         }
         self.page_controls.set_visible(pages > 1);
         self.previous_page.set_sensitive(!at_start);
@@ -2719,6 +2747,7 @@ impl PreviewPanel {
     }
 
     fn finish(self: &Rc<Self>, result: std::io::Result<PreviewSnapshot>) {
+        let submit = self.submit_on_load.replace(false);
         self.loading.set(false);
         self.reload.set_sensitive(true);
         self.open_default
@@ -2731,6 +2760,9 @@ impl PreviewPanel {
         } = match result {
             Ok(preview) => preview,
             Err(error) => {
+                if !self.loaded.get() && self.page_controls.is_visible() {
+                    self.update_page_controls(0, 1);
+                }
                 self.reset_page_number();
                 let description = match error.kind() {
                     std::io::ErrorKind::NotFound => {
@@ -2932,6 +2964,9 @@ impl PreviewPanel {
             }
         }
         self.update_line_actions();
+        if submit && pages > 1 && self.editing_page() {
+            self.page_number.emit_activate();
+        }
     }
 
     fn jump_from_entry(&self) {
@@ -4344,6 +4379,35 @@ mod tests {
         assert!(doc.copy_path.is_focus());
         assert!(!doc.page_shortcut(gtk4::gdk::Key::End, alt));
         assert!(!doc.page_shortcut(gtk4::gdk::Key::j, ctrl));
+
+        // Start the first read again without pumping GTK between the
+        // keystrokes. Enter must never activate the focused Close button.
+        std::fs::write(
+            fixture.join("sample.csv"),
+            "item,count\n".to_owned() + &"Apple,3\n".repeat(401),
+        )
+        .unwrap();
+        doc.loaded.set(false);
+        doc.close.grab_focus();
+        doc.read();
+        assert!(doc.loading.get());
+        assert!(doc.page_shortcut(gtk4::gdk::Key::j, ctrl));
+        assert!(doc.editing_page());
+        doc.page_number.set_text("2");
+        doc.page_number.emit_activate();
+        assert!(doc.submit_on_load.get());
+        doc.page_number.set_text("3");
+        assert!(!doc.submit_on_load.get());
+        doc.page_number.emit_activate();
+        assert!(doc.close.grab_focus());
+        assert!(!doc.submit_on_load.get());
+        assert!(doc.page_shortcut(gtk4::gdk::Key::j, ctrl));
+        doc.page_number.set_text("3");
+        doc.page_number.emit_activate();
+        wait("jump requested before loading", &|| {
+            !doc.loading.get() && doc.page.get() == 2
+        });
+        assert_eq!(doc.page_number.text().as_str(), "3");
         assert_eq!(window.width(), 280);
         state.close(&stack);
         assert!(!doc.active.get());
