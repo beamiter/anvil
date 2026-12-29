@@ -9,7 +9,7 @@ use std::cell::OnceCell;
 #[derive(Default)]
 pub(super) struct ParentKey {
     parent: OnceCell<Box<str>>,
-    path_flags: OnceCell<u8>,
+    path_flags: OnceCell<u16>,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -70,20 +70,22 @@ impl Scope {
 /// for one field intersect to an empty result, just as two scopes would.
 #[derive(Default)]
 pub(super) struct Presence {
-    required: u8,
-    excluded: u8,
+    required: u16,
+    excluded: u16,
 }
 
 impl Presence {
-    const LINE: u8 = 1;
-    const COLUMN: u8 = 2;
-    const PARENT: u8 = 4;
-    const SPACE: u8 = 8;
-    const ABSOLUTE: u8 = 16;
-    const LOCATION: u8 = 32;
-    const HOST: u8 = 64;
-    const PORT: u8 = 128;
-    const PATH_FLAGS: u8 = Self::SPACE | Self::ABSOLUTE;
+    const LINE: u16 = 1;
+    const COLUMN: u16 = 2;
+    const PARENT: u16 = 4;
+    const SPACE: u16 = 8;
+    const ABSOLUTE: u16 = 16;
+    const LOCATION: u16 = 32;
+    const HOST: u16 = 64;
+    const PORT: u16 = 128;
+    const PATH: u16 = 256;
+    const NAME: u16 = 512;
+    const PATH_FLAGS: u16 = Self::SPACE | Self::ABSOLUTE;
 
     pub(super) fn add(&mut self, name: &str, exclude: bool) -> bool {
         let bit = match name {
@@ -95,6 +97,8 @@ impl Presence {
             "location" | "位置" => Self::LOCATION,
             "host" | "主机" => Self::HOST,
             "port" | "端口" => Self::PORT,
+            "path" | "路径" => Self::PATH,
+            "name" | "文件名" => Self::NAME,
             _ => return false,
         };
         if exclude {
@@ -109,12 +113,14 @@ impl Presence {
     // a URL anchor may have a line number but no local location. Leave each
     // projection lazy for queries that never ask about it.
     pub(super) fn matches_projections(&self, item: &Item) -> bool {
-        self.accepts(Self::LOCATION, || item.local_location().is_some())
+        self.accepts(Self::PATH, || item.local().is_some())
+            && self.accepts(Self::NAME, || item.file_name().is_some())
+            && self.accepts(Self::LOCATION, || item.local_location().is_some())
             && self.accepts(Self::HOST, || item.host().is_some())
             && self.accepts(Self::PORT, || item.endpoint().port.is_some())
     }
 
-    fn accepts(&self, flag: u8, present: impl FnOnce() -> bool) -> bool {
+    fn accepts(&self, flag: u16, present: impl FnOnce() -> bool) -> bool {
         if (self.required | self.excluded) & flag == 0 {
             true
         } else if present() {

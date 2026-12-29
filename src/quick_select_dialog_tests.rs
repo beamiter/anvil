@@ -432,6 +432,8 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     text.emit_paste_clipboard();
     wait_for("pasted filter", || query.text().starts_with("type:url"));
     assert_eq!(query.text().chars().count(), MAX_FILTER_CHARS + 1);
+    assert!(query.has_css_class("error"));
+    assert!(list.selected_row().is_none());
     assert!(widgets.iter().any(|w| w
         .downcast_ref::<gtk::Label>()
         .is_some_and(|label| label.is_visible() && label.text() == "Filter too long")));
@@ -463,8 +465,39 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     assert_eq!(clipboard, paste);
     owner.clipboard().set_text("untouched");
     query.delete_text(MAX_FILTER_CHARS as i32, -1);
+    assert!(!query.has_css_class("error"));
     assert!(copy.is_sensitive() && hosts.is_sensitive() && !paths.is_sensitive());
     assert_eq!(list.selected_row().unwrap().index(), 0);
+
+    // A syntax error, a corrected query with no matches, and a matching
+    // query must not share error state or a stale accessible selection.
+    let assert_error = |expected| {
+        assert_eq!(query.has_css_class("error"), expected);
+        // GTK_A11Y=none discards all accessible properties and states.
+        if gtk::test_accessible_has_property(query, gtk::AccessibleProperty::Label) {
+            assert_eq!(
+                gtk::test_accessible_has_state(query, gtk::AccessibleState::Invalid),
+                expected
+            );
+            assert_eq!(
+                gtk::test_accessible_has_property(query, gtk::AccessibleProperty::Description),
+                expected
+            );
+        }
+    };
+    query.set_text("有：主机 -“未闭合");
+    assert_error(true);
+    assert!(list.selected_row().is_none());
+    query.set_text("有：主机 -有：主机");
+    assert_error(false);
+    assert!(!copy.is_sensitive());
+    assert!(list.selected_row().is_none());
+    query.set_text("-unique:host");
+    assert_error(true);
+    assert_eq!(status_line.text(), "Invalid grouping");
+    query.set_text("unique:host");
+    assert_error(false);
+    assert!(copy.is_sensitive() && hosts.is_sensitive());
 
     query.set_text("-dir:");
     assert!(!copy.is_sensitive());
@@ -585,6 +618,7 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     assert!(dirs.is_sensitive());
     press(Key::F5, ModifierType::empty());
     assert_eq!(reloads.get(), 2);
+    assert!(!query.has_css_class("error"));
     assert!(!copy.is_sensitive() && !paths.is_sensitive() && !dirs.is_sensitive());
     assert!(!locations.is_sensitive());
     assert!(!names.is_sensitive());
@@ -760,6 +794,19 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
             "src/a.rs:9:1\n./b.rs:2\ntests/c.rs:12-16",
         );
     }
+    let (picker, controls) = reopen();
+    let entry = controls
+        .iter()
+        .find_map(|w| w.downcast_ref::<gtk::Entry>())
+        .unwrap();
+    entry.set_text("去重：路径");
+    press(Key::Return, ModifierType::CONTROL_MASK);
+    assert_closed(
+        &picker,
+        "copy the first original result per path",
+        "src/a.rs:7\n./b.rs#L2\ntests/c.rs:12-16",
+    );
+
     // The other bulk shortcuts still copy complete URL values.
     for (mods, expected) in [
         (ModifierType::CONTROL_MASK, "https://ignored:3000/"),

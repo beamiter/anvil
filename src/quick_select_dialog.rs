@@ -371,6 +371,22 @@ struct Results {
     hosts: gtk::Button,
 }
 
+// Focus stays in the entry while the list changes. Expose correction hints
+// there as well, without marking a valid empty result or a failed refresh.
+fn set_filter_error(query: &gtk::Entry, hint: Option<&str>) {
+    if let Some(hint) = hint {
+        query.add_css_class("error");
+        query.update_property(&[gtk::accessible::Property::Description(hint)]);
+        query.update_state(&[gtk::accessible::State::Invalid(
+            gtk::AccessibleInvalidState::True,
+        )]);
+    } else if query.has_css_class("error") {
+        query.remove_css_class("error");
+        query.reset_state(gtk::AccessibleState::Invalid);
+        query.reset_property(gtk::AccessibleProperty::Description);
+    }
+}
+
 impl Results {
     fn load(self: &Rc<Self>, query: &gtk::Entry, source: Option<Snapshot>) {
         // A delayed alternate-screen observation may complete after a new
@@ -392,9 +408,10 @@ impl Results {
         self.dirs.set_sensitive(false);
         self.hosts.set_sensitive(false);
         self.status.set_text("");
+        set_filter_error(query, None);
         let Some(source) = source else {
             self.populate(QuickSelect::unavailable());
-            self.filter(&query.text());
+            self.filter(query);
             return;
         };
         self.empty.set_text("Reading terminal…");
@@ -406,7 +423,7 @@ impl Results {
             };
             if results.generation.get() == generation {
                 results.populate(picker);
-                results.filter(&query.text());
+                results.filter(&query);
             }
         });
     }
@@ -502,13 +519,13 @@ impl Results {
         self.loading.set(false);
     }
 
-    fn filter(self: &Rc<Self>, text: &str) {
+    fn filter(self: &Rc<Self>, query: &gtk::Entry) {
         if self.loading.get() {
             return;
         }
         let rows = self.rows.borrow();
         let mut snapshot = self.snapshot.borrow_mut();
-        snapshot.filter(text);
+        snapshot.filter(&query.text());
         let mut visible = snapshot.results().enumerate().peekable();
         for (id, result) in rows.iter().enumerate() {
             let ResultRow {
@@ -530,14 +547,19 @@ impl Results {
                 }
             }
         }
-        self.empty
-            .set_text(if let Some(hint) = snapshot.filter_hint() {
-                hint
-            } else if rows.is_empty() {
-                "No copyable values in this terminal snapshot"
-            } else {
-                "No matches. Try a shorter filter."
-            });
+        // GTK can retain its selection when the selected row is hidden.
+        if snapshot.len() == 0 {
+            self.list.unselect_all();
+        }
+        let hint = snapshot.filter_hint();
+        set_filter_error(query, hint.filter(|_| snapshot.filter_invalid()));
+        self.empty.set_text(if let Some(hint) = hint {
+            hint
+        } else if rows.is_empty() {
+            "No copyable values in this terminal snapshot"
+        } else {
+            "No matches. Try a shorter filter."
+        });
         self.status.set_text(&snapshot.status());
         self.copy.set_sensitive(snapshot.len() != 0);
         self.all.set_sensitive(snapshot.len() != 0);
@@ -598,8 +620,10 @@ pub(crate) fn present(
               dir:src ext:rs -dir:generated -“test data”\n\
               parent:src or tree:src -tree:src/build\n\
               has:line -has:column or 有：父目录\n\
+              has:path has:name or 有：文件名\n\
               has:location or 有：位置\n\
               has:host -has:port or 有：主机 -有：端口\n\
+              unique:host or 去重：路径\n\
               path:src/* -路径：src/generated/*\n\
               type:path name:main.* line:7-20 col:3\n\
               scheme:https,ssh -协议：http\n\
@@ -623,6 +647,9 @@ pub(crate) fn present(
     let empty = gtk::Label::builder()
         .wrap(true)
         .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .justify(gtk::Justification::Center)
+        .margin_start(12)
+        .margin_end(12)
         .margin_top(24)
         .margin_bottom(24)
         .build();
@@ -830,7 +857,7 @@ pub(crate) fn present(
     results.load(&query, Some(initial));
     query.connect_changed({
         let results = results.clone();
-        move |entry| results.filter(&entry.text())
+        move |entry| results.filter(entry)
     });
 
     // Candidate selection belongs to the IME. In particular, arrows and

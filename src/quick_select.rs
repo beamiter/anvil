@@ -239,11 +239,46 @@ enum FilterError {
     Directory,
     DirectoryPath,
     Property,
+    Unique,
     Path,
     Line,
     Column,
     Port,
     Host,
+}
+
+/// Use the exact same key for selecting one representative and exporting
+/// a column. Paths preserve their spelling, hosts and locations normalize.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Projection {
+    Path,
+    Name,
+    Parent,
+    Location,
+    Host,
+}
+
+impl Projection {
+    fn parse(field: &str) -> Option<Self> {
+        match field {
+            "path" | "路径" => Some(Self::Path),
+            "name" | "文件名" => Some(Self::Name),
+            "parent" | "父目录" => Some(Self::Parent),
+            "location" | "位置" => Some(Self::Location),
+            "host" | "主机" => Some(Self::Host),
+            _ => None,
+        }
+    }
+
+    fn value(self, item: &Item) -> Option<&str> {
+        match self {
+            Self::Path => item.local_path(),
+            Self::Name => item.file_name(),
+            Self::Parent => item.local_dir(),
+            Self::Location => item.local_location(),
+            Self::Host => item.host(),
+        }
+    }
 }
 
 struct ExtensionGroup<'a> {
@@ -494,6 +529,7 @@ impl QuickSelect {
         // Each term narrows the current set, including exclusions. Parse all
         // labels before complementing a group so a typo can never widen a copy.
         let mut allowed = ALL_KINDS;
+        let mut unique = None;
         let mut origins = Origin::Grid as u16 | Origin::History as u16;
         let mut schemes = SchemeFilter::default();
         let mut words = Vec::new();
@@ -538,6 +574,18 @@ impl QuickSelect {
                 words.push(token);
                 continue;
             };
+            if matches!(field, "unique" | "去重") {
+                let Some(key) = Projection::parse(list) else {
+                    self.error = Some(FilterError::Unique);
+                    return;
+                };
+                if exclude || unique.is_some_and(|previous| previous != key) {
+                    self.error = Some(FilterError::Unique);
+                    return;
+                }
+                unique = Some(key);
+                continue;
+            }
             if matches!(field, "has" | "有") {
                 if !presence.add(list, exclude) {
                     self.error = Some(FilterError::Property);
@@ -734,6 +782,16 @@ impl QuickSelect {
                         .all(|&(phrase, exclude)| value.contains(phrase) != exclude))
                 .then_some(id)
             }));
+
+        // Deduplicate only after every predicate has run. A filtered-out
+        // row must never hide the first matching row with the same key.
+        if let Some(key) = unique {
+            let mut seen = std::collections::HashSet::with_capacity(self.visible.len());
+            self.visible.retain(|&id| {
+                key.value(&self.items[id])
+                    .is_some_and(|value| seen.insert(value))
+            });
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -742,6 +800,10 @@ impl QuickSelect {
 
     pub fn results(&self) -> impl ExactSizeIterator<Item = (usize, &Item)> {
         self.visible.iter().map(|&id| (id, &self.items[id]))
+    }
+
+    pub(crate) fn filter_invalid(&self) -> bool {
+        !matches!(self.error, None | Some(FilterError::Unavailable))
     }
 
     pub fn filter_error(&self) -> Option<&'static str> {
@@ -756,6 +818,7 @@ impl QuickSelect {
             FilterError::Directory => Some("Invalid directory"),
             FilterError::DirectoryPath => Some("Invalid directory path"),
             FilterError::Property => Some("Invalid property"),
+            FilterError::Unique => Some("Invalid grouping"),
             FilterError::Path => Some("Invalid path"),
             FilterError::Type => Some("Invalid type"),
             FilterError::Source => Some("Invalid source"),
@@ -780,7 +843,8 @@ impl QuickSelect {
             FilterError::Filename => {
                 Some("Try name:main.rs or -文件名：*.test.* · Only * is a wildcard")
             }
-            FilterError::Property => Some("Try has:line, has:location, has:host or -has:port"),
+            FilterError::Property => Some("Try has:path, has:line, has:location, has:host or -has:port"),
+            FilterError::Unique => Some("Choose one field for unique: path, name, parent, location or host"),
             FilterError::DirectoryPath => Some("Try parent:src or tree:src -tree:src/build"),
             FilterError::Directory => {
                 Some("Try dir:src or -目录：test* · Match one directory name at any depth")
@@ -870,13 +934,13 @@ impl QuickSelect {
     /// Copy only the same lowercased host that host: matches. Never apply
     /// these offsets to the original URL: folding its userinfo may add bytes.
     pub fn copy_hosts(&self) -> Option<String> {
-        self.copy_distinct(Item::host)
+        self.copy_distinct(Projection::Host)
     }
 
     /// Deduplicate only after filtering and stripping recognized coordinates.
     /// No filesystem lookup, URI decoding or shell escaping is involved.
     pub fn copy_paths(&self) -> Option<String> {
-        self.copy_distinct(Item::local_path)
+        self.copy_distinct(Projection::Path)
     }
 
     /// POSIX shell words use the same local paths as Copy paths. Quoting
@@ -893,22 +957,22 @@ impl QuickSelect {
     }
 
     pub fn copy_file_names(&self) -> Option<String> {
-        self.copy_distinct(Item::file_name)
+        self.copy_distinct(Projection::Name)
     }
 
     /// Normalize first, so equivalent anchors and compiler diagnostics
     /// share one row without collapsing different positions in the file.
     pub fn copy_locations(&self) -> Option<String> {
-        self.copy_distinct(Item::local_location)
+        self.copy_distinct(Projection::Location)
     }
 
     /// A sibling filename without a separator has no explicit parent.
     pub fn copy_dirs(&self) -> Option<String> {
-        self.copy_distinct(Item::local_dir)
+        self.copy_distinct(Projection::Parent)
     }
 
-    fn copy_distinct(&self, extract: fn(&Item) -> Option<&str>) -> Option<String> {
-        unique_lines(self.results().filter_map(|(_, item)| extract(item)))
+    fn copy_distinct(&self, key: Projection) -> Option<String> {
+        unique_lines(self.results().filter_map(|(_, item)| key.value(item)))
     }
 
     /// Only original, visible values belong in the JSON array. Do not
@@ -1002,6 +1066,139 @@ mod tests {
                 "{query}"
             );
         }
+    }
+
+    #[test]
+    fn unique_hosts_choose_the_first_eligible_original_after_filtering() {
+        let mut picker = QuickSelect::new();
+        picker.scan("https://API.test:443/first https://db.test https://api.test/second");
+        picker.scan_archive(
+            "ssh://API.test/repo https://DB.test/older",
+            std::iter::empty(),
+        );
+        let before = picker.copy_all();
+        picker.filter("UNIQUE:HOST");
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("https://API.test:443/first\nhttps://db.test")
+        );
+        assert_eq!(picker.copy_hosts().as_deref(), Some("api.test\ndb.test"));
+        assert_eq!(picker.copy_row(2), None);
+        for query in ["unique:host -has:port", "-有：端口 去重：主机 unique:host"] {
+            picker.filter(query);
+            assert!(!picker.filter_invalid());
+            assert_eq!(picker.copy_row(0), None);
+            assert_eq!(picker.copy_at(0).as_deref(), Some("https://db.test"));
+            assert_eq!(
+                picker.copy_json().as_deref(),
+                Some(r#"["https://db.test","https://api.test/second"]"#)
+            );
+        }
+        picker.filter("去重：主机 来源：历史");
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("ssh://API.test/repo\nhttps://DB.test/older")
+        );
+        picker.filter("");
+        assert_eq!(picker.copy_all(), before);
+    }
+
+    #[test]
+    fn unique_file_keys_agree_with_copy_and_keep_coordinates_in_visible_rows() {
+        let mut picker = QuickSelect::new();
+        picker.scan("src/İ.cs(8,3) src/İ.cs:8:3 src/İ.cs:9 other/İ.cs:10 src/İ.CS:8");
+        picker.scan("https://example.org/src/İ.cs#L8");
+        let originals = picker.copy_all();
+        let paths = picker.copy_paths();
+        let names = picker.copy_file_names();
+        let locations = picker.copy_locations();
+        let dirs = picker.copy_dirs();
+        for query in ["unique:path", "去重：路径"] {
+            picker.filter(query);
+            assert_eq!(picker.copy_paths(), paths);
+            assert_eq!(
+                picker.copy_all().as_deref(),
+                Some("src/İ.cs(8,3)\nother/İ.cs:10\nsrc/İ.CS:8")
+            );
+        }
+        picker.filter("去重：位置");
+        assert_eq!(picker.copy_locations(), locations);
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("src/İ.cs(8,3)\nsrc/İ.cs:9\nother/İ.cs:10\nsrc/İ.CS:8")
+        );
+        picker.filter("unique:parent");
+        assert_eq!(picker.copy_dirs(), dirs);
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("src/İ.cs(8,3)\nother/İ.cs:10")
+        );
+        picker.filter("去重：文件名");
+        assert_eq!(picker.copy_file_names(), names);
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("src/İ.cs(8,3)\nsrc/İ.CS:8")
+        );
+        picker.filter("unique:name line:9");
+        assert_eq!(picker.copy_all().as_deref(), Some("src/İ.cs:9"));
+        picker.filter("");
+        assert_eq!(picker.copy_all(), originals);
+    }
+
+    #[test]
+    fn path_and_name_presence_skip_url_components_and_missing_copy_targets() {
+        let mut picker = QuickSelect::new();
+        picker.scan("src/file.rs:8 https://example.org/file.rs#L7 [::1]:3000");
+        picker.scan("./dir/sub.rs");
+        for query in ["has:path", "有：文件名", "has:name 有：路径"] {
+            picker.filter(query);
+            assert_eq!(
+                picker.copy_all().as_deref(),
+                Some("src/file.rs:8\n./dir/sub.rs")
+            );
+        }
+        picker.filter("ext:rs -有：文件名");
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("https://example.org/file.rs#L7")
+        );
+        picker.filter("-has:path");
+        assert_eq!(picker.copy_paths(), None);
+        picker.filter("has:path -有：路径");
+        assert_eq!(picker.len(), 0);
+        assert!(!picker.filter_invalid());
+    }
+
+    #[test]
+    fn malformed_grouping_clears_every_copy_target_and_recovers() {
+        let mut picker = QuickSelect::new();
+        picker.scan("src/main.rs:8:2 https://docs.test");
+        for query in [
+            "unique:",
+            "-unique:host",
+            "去重：路",
+            "unique:host,path",
+            "unique:name 去重：父目录",
+            "type:url type:path unique:bad",
+        ] {
+            picker.filter("unique:path");
+            let id = picker.results().next().unwrap().0;
+            picker.filter(query);
+            assert!(picker.filter_invalid(), "{query}");
+            assert_eq!(picker.filter_error(), Some("Invalid grouping"));
+            assert!(picker.filter_hint().unwrap().contains("unique"));
+            assert_eq!(picker.copy_row(id), None);
+            assert_eq!(picker.copy_json(), None);
+            assert_eq!(picker.copy_args(), None);
+            assert_eq!(
+                picker.projection_availability(),
+                (false, false, false, false, false)
+            );
+        }
+        picker.filter("unique:host");
+        assert!(!picker.filter_invalid());
+        assert_eq!(picker.copy_all().as_deref(), Some("https://docs.test"));
+        assert!(!QuickSelect::unavailable().filter_invalid());
     }
 
     #[test]
