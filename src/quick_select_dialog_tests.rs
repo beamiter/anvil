@@ -258,6 +258,20 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
         press(Key::Down, ModifierType::empty());
     }
     assert_visible(48);
+    let value = list
+        .selected_row()
+        .unwrap()
+        .child()
+        .unwrap()
+        .first_child()
+        .and_downcast::<gtk::Label>()
+        .unwrap();
+    // The same result can need a tooltip after the dialog narrows.
+    let show_tooltip = || {
+        let tooltip: gtk::Tooltip = gtk::glib::Object::new();
+        value.emit_by_name::<bool>("query-tooltip", &[&0i32, &0i32, &false, &tooltip])
+    };
+    assert_eq!(show_tooltip(), value.layout().is_ellipsized());
     let keyboard = widgets
         .iter()
         .filter_map(|widget| widget.downcast_ref::<gtk::MenuButton>())
@@ -406,14 +420,8 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
         let b = widget.compute_bounds(&window).unwrap();
         assert!(b.x() >= 0.0 && b.x() + b.width() <= window.width() as f32 + 0.5);
     }
-    let value = list
-        .selected_row()
-        .unwrap()
-        .child()
-        .unwrap()
-        .first_child()
-        .and_downcast::<gtk::Label>()
-        .unwrap();
+    assert!(value.layout().is_ellipsized());
+    assert!(show_tooltip());
     let start = value.text().rfind(":123456:9876").unwrap();
     for offset in start..value.text().len() {
         assert!(value.layout().index_to_pos(offset as i32).width() > 0);

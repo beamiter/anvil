@@ -496,7 +496,16 @@ impl Results {
                 .hexpand(true)
                 .build();
             value.add_css_class("monospace");
-            value.set_tooltip_text(Some(&item.value));
+            // Recheck at hover time: filtering and resizing can change how
+            // much of a result fits without changing the underlying label.
+            value.set_has_tooltip(true);
+            value.connect_query_tooltip(|label, _, _, _, tooltip| {
+                if !label.layout().is_ellipsized() {
+                    return false;
+                }
+                tooltip.set_text(Some(&label.text()));
+                true
+            });
             let hint = gtk::Label::new(Some(&item.hint(index)));
             hint.set_xalign(0.0);
             hint.add_css_class("dim-label");
