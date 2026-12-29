@@ -725,6 +725,40 @@ fn hit_outcome_label(hit: &CrossBlockHit) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
+/// GTK 4.14 can drop GridView's scroll request before its first allocation.
+/// Keep selection synchronous, then reveal only the same still-selected row.
+fn select_result(list: &ResultList, index: usize) {
+    list.select(index);
+    let view = list.widget();
+    if view.height() > 0 || list.selected_index() != Some(index) {
+        return;
+    }
+    let position = index as u32;
+    let Some(row) = view.model().and_then(|model| model.item(position)) else {
+        return;
+    };
+    let row = row.downgrade();
+    let waited = Cell::new(false);
+    view.add_tick_callback(move |view, _| {
+        // Ticks precede layout. Allow one frame to allocate the list, even
+        // when several keys arrive before the results have been painted.
+        if view.height() == 0 && !waited.replace(true) {
+            return gtk::glib::ControlFlow::Continue;
+        }
+        let Some((model, row)) = view.model().zip(row.upgrade()) else {
+            return gtk::glib::ControlFlow::Break;
+        };
+        if view.height() > 0
+            && view.is_mapped()
+            && model.is_selected(position)
+            && model.item(position).as_ref() == Some(&row)
+        {
+            view.scroll_to(position, gtk::ListScrollFlags::empty(), None);
+        }
+        gtk::glib::ControlFlow::Break
+    });
+}
+
 /// Selection must leave keyboard focus and the editing caret in the entry.
 /// Use list coordinates so several key presses before a frame don't add
 /// offsets measured against the same (now stale) viewport allocation.
@@ -782,7 +816,7 @@ fn bind_query_navigation(
         if let (Some(list), Some(total)) = (results.upgrade(), ready_count()) {
             let current = list.selected_index();
             if let Some(next) = selection_index(current, total, direction) {
-                list.select(next);
+                select_result(&list, next);
             }
         }
         Propagation::Stop
@@ -1443,7 +1477,7 @@ pub(super) fn toggle(
                     // that finished scanning, even during a later refresh.
                     result_lease.set(Some((generation, version, mode)));
                     if let Some(index) = selected {
-                        result_list.select(index);
+                        select_result(&result_list, index);
                     }
                     update_actions(&result_list);
 
@@ -1526,7 +1560,7 @@ pub(super) fn toggle(
                                         );
                                         if let Some(index) = index {
                                             awaiting_selection = false;
-                                            result_list.select(index);
+                                            select_result(&result_list, index);
                                         }
                                     }
                                     update_actions(&result_list);
@@ -2390,7 +2424,7 @@ pub(super) fn toggle(
                                 hits.borrow().len(),
                                 SelectionMove::Next,
                             ) {
-                                result_list.select(next);
+                                select_result(&result_list, next);
                             }
                             filter_entry.grab_focus();
                         } else {
@@ -2424,7 +2458,7 @@ pub(super) fn toggle(
             };
             let current = result_list.selected_index();
             if let Some(next) = selection_index(current, hits.borrow().len(), movement) {
-                result_list.select(next);
+                select_result(&result_list, next);
             }
             gtk::glib::Propagation::Stop
         });
