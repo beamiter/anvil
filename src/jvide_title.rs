@@ -2,12 +2,20 @@
 //! shared title cleaner strips controls, and never inspect custom tab names.
 //! A matching label does not identify an editor, a session or a local path.
 
+// [+] means the current file changed. [*] is a clean foreground
+// file with edits elsewhere. Both carry only the foreground basename.
+pub(crate) fn parts(label: &str) -> Option<(&'static str, &str)> {
+    if let Some(name) = label.strip_prefix("JVide [+] · ") {
+        Some(("[+] ", name))
+    } else if let Some(name) = label.strip_prefix("JVide [*] · ") {
+        Some(("[*] ", name))
+    } else {
+        Some(("", label.strip_prefix("JVide · ")?))
+    }
+}
+
 pub(crate) fn for_display(reported: &str) -> &str {
-    let label = reported.trim_start();
-    let Some(name) = label
-        .strip_prefix("JVide · ")
-        .or_else(|| label.strip_prefix("JVide [+] · "))
-    else {
+    let Some((_, name)) = parts(reported.trim_start()) else {
         return reported;
     };
     if public_file(name) {
@@ -49,7 +57,7 @@ mod tests {
 
     #[test]
     fn only_invalid_jvide_filenames_lose_their_name_and_edit_marker() {
-        for prefix in ["JVide · ", "JVide [+] · "] {
+        for prefix in ["JVide · ", "JVide [+] · ", "JVide [*] · "] {
             for name in [
                 "",
                 " ",

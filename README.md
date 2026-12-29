@@ -710,6 +710,11 @@ Anvil advertises `JTERM_JVIDE_TUI=title-v1` to local interactive shells only,
 excluding remote launches, scripts and Flatpak host crossings. Set
 `let g:jvide_terminal_title = 0` in `~/.vimrc.before` to opt out.
 
+With a recent JVide, `[+]` marks edits in the current file. If you switch
+to a clean file, `[*]` means another local file still has unsaved changes.
+The title only names the current file. To hide the second marker, add
+`let g:jvide_terminal_title_others = 0` to `~/.vimrc.before`.
+
 Anvil checks automatic JVide titles before displaying them. For a dotfile,
 a credential such as `id_ed25519` or a key such as `client.pem`, the label
 shows only `JVide`. A path, hidden formatting character or filename longer

@@ -32,7 +32,7 @@ fn set_tooltip_if_changed(widget: &impl IsA<gtk::Widget>, text: &str) {
 /// the actual font and clips on grapheme boundaries as the window resizes.
 /// This only changes presentation of the already public title.
 pub(crate) fn title_ellipsize(title: &str) -> gtk::pango::EllipsizeMode {
-    if title.starts_with("JVide · ") || title.starts_with("JVide [+] · ") {
+    if crate::jvide_title::parts(title).is_some() {
         gtk::pango::EllipsizeMode::Middle
     } else {
         gtk::pango::EllipsizeMode::End
@@ -3759,7 +3759,11 @@ mod tests {
     #[test]
     fn jvide_title_keeps_the_suffix_until_the_shell_returns() {
         use gtk::pango::EllipsizeMode::{End, Middle};
-        for label in ["JVide · 结算.py", "JVide [+] · 结算.py"] {
+        for label in [
+            "JVide · 结算.py",
+            "JVide [+] · 结算.py",
+            "JVide [*] · 结算.py",
+        ] {
             assert_eq!(title_ellipsize(label), Middle);
         }
         for label in ["JVide", "Private", "Shell", "Job JVide · foo"] {
