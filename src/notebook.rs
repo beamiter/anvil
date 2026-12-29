@@ -1143,13 +1143,24 @@ impl OutputPane {
         scroll.set_propagate_natural_height(true);
         root.append(&scroll);
 
-        // TextView can revise the scroll range several times after one
-        // insertion as lines wrap. Follow the new range after layout.
+        // A resize can change the range before the next append, so record
+        // a reader's scroll as soon as it happens.
         let follow = Rc::new(Cell::new(true));
+        scroll.vadjustment().connect_value_changed({
+            let follow = Rc::clone(&follow);
+            move |adj| {
+                if adj.page_size() > 0.0 {
+                    follow.set(Self::at_end(adj));
+                }
+            }
+        });
+        // TextView can update the range several times as lines wrap.
+        // Scrolling before the first allocation makes GTK reset the value
+        // to zero, which looks just like the reader scrolling up.
         scroll.vadjustment().connect_changed({
             let follow = Rc::clone(&follow);
             move |adjustment| {
-                if follow.get() {
+                if follow.get() && adjustment.page_size() > 0.0 {
                     adjustment.set_value(adjustment.upper());
                 }
             }
@@ -1162,6 +1173,10 @@ impl OutputPane {
         }
     }
 
+    fn at_end(adj: &gtk::Adjustment) -> bool {
+        adj.upper() - adj.page_size() - adj.value() < 1.0
+    }
+
     fn clear(&self) {
         self.follow.set(true);
         self.buffer.set_text("");
@@ -1169,18 +1184,12 @@ impl OutputPane {
     }
 
     fn append(&self, text: &str) {
-        // Sample the reader's position before changing the buffer. GTK
-        // also emits value-changed during layout without a user scroll.
+        // Recheck before inserting. During initial layout a range with
+        // less than one pixel per line is still provisional.
         let adj = self.scroll.vadjustment();
-        // During initial layout GTK may still report just a few lines of
-        // height. A range with less than one pixel per visible text line
-        // cannot represent a real reading position yet.
         let laying_out = adj.upper() < f64::from(self.buffer.line_count());
-        self.follow.set(
-            !self.scroll.is_mapped()
-                || laying_out
-                || adj.upper() - adj.page_size() - adj.value() < 1.0,
-        );
+        self.follow
+            .set(!self.scroll.is_mapped() || laying_out || Self::at_end(&adj));
         self.root.set_visible(true);
         self.buffer.insert(&mut self.buffer.end_iter(), text);
     }
@@ -1240,10 +1249,16 @@ fn output_pane_follows_the_tail_until_the_reader_scrolls_up() {
     let page = "output line\n".repeat(150);
     pane.append(&page);
     wait("first batch reaches the bottom", &|| {
-        pane.scroll.is_mapped() && at_end()
+        pane.scroll.is_mapped() && adj.page_size() > 210.0 && at_end()
     });
 
     adj.set_value(5.0);
+    let initial_height = adj.page_size();
+    window.set_default_size(500, 210);
+    wait("a resize preserves the reading position", &|| {
+        adj.page_size() < initial_height && adj.page_size() > 0.0
+    });
+    assert!((adj.value() - 5.0).abs() < 1.0);
     let before = adj.upper();
     pane.append(&page);
     wait("more output is laid out", &|| adj.upper() > before);
