@@ -216,6 +216,10 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     assert_visible(1);
     press(Key::p, ModifierType::CONTROL_MASK);
     assert_visible(0);
+    query.set_text("has:host 有：端口");
+    assert!(hosts.is_sensitive() && !locations.is_sensitive());
+    query.set_text("有：位置");
+    assert!(locations.is_sensitive() && !hosts.is_sensitive());
     query.set_text("has:line");
     press(Key::f, ModifierType::CONTROL_MASK);
     assert_eq!(query.selection_bounds(), Some((0, 8)));
@@ -275,7 +279,13 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
             let Some(list_bounds) = scroll.compute_bounds(&window) else {
                 return false;
             };
-            let expected = copy.measure(gtk::Orientation::Vertical, copy.width()).1;
+            // measure() expects the whole button, including CSS padding and
+            // borders. width() reports only the content inside that box.
+            let copy_width = copy_bounds.width().round() as i32;
+            if copy_width < copy.measure(gtk::Orientation::Horizontal, -1).0 {
+                return false;
+            }
+            let expected = copy.measure(gtk::Orientation::Vertical, copy_width).1;
             status_line.layout().line_count() <= 2
                 && status_bounds.width() > 100.0
                 && status_bounds.y() + status_bounds.height() <= list_bounds.y() + 0.5

@@ -509,20 +509,27 @@ impl QuickSelect {
         let mut ports = Vec::new();
         let mut hosts = Vec::new();
         let mut rest = query.trim_start();
-        while let Some(first) = rest.chars().next() {
-            if matches!(first, '"' | '“' | '「' | '『') {
-                let Some((phrase, after)) = quoted_term(rest) else {
+        while !rest.is_empty() {
+            let exclude = rest.starts_with('-');
+            let term = rest.strip_prefix('-').unwrap_or(rest);
+            if term.starts_with(['"', '“', '「', '『']) {
+                let Some((phrase, after)) = quoted_term(term) else {
                     self.error = Some(FilterError::Phrase);
                     return;
                 };
-                phrases.push(phrase);
+                // An invisible character could silently make an exclusion
+                // miss a value. Reject the whole query before exposing rows.
+                if exclude && jterm_core::quick_select::unsafe_path_text(phrase) {
+                    self.error = Some(FilterError::Phrase);
+                    return;
+                }
+                phrases.push((phrase, exclude));
                 rest = after;
                 continue;
             }
             let input = rest;
             let (token, after) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
             rest = after.trim_start();
-            let exclude = token.starts_with('-');
             let Some((field, list)) = token
                 .strip_prefix('-')
                 .unwrap_or(token)
@@ -671,6 +678,7 @@ impl QuickSelect {
                     || (allowed != ALL_KINDS
                         && kind_bit(item.kind).is_none_or(|bit| allowed & bit == 0))
                     || !schemes.matches(item.kind, &item.value)
+                    || !presence.matches_projections(item)
                 {
                     return None;
                 }
@@ -721,7 +729,9 @@ impl QuickSelect {
                 }
                 // Quoted terms match only text that would reach the clipboard.
                 (words.iter().all(|word| item.search.contains(*word))
-                    && phrases.iter().all(|phrase| value.contains(*phrase)))
+                    && phrases
+                        .iter()
+                        .all(|&(phrase, exclude)| value.contains(phrase) != exclude))
                 .then_some(id)
             }));
     }
@@ -770,7 +780,7 @@ impl QuickSelect {
             FilterError::Filename => {
                 Some("Try name:main.rs or -文件名：*.test.* · Only * is a wildcard")
             }
-            FilterError::Property => Some("Try has:line, has:column or -has:parent"),
+            FilterError::Property => Some("Try has:line, has:location, has:host or -has:port"),
             FilterError::DirectoryPath => Some("Try parent:src or tree:src -tree:src/build"),
             FilterError::Directory => {
                 Some("Try dir:src or -目录：test* · Match one directory name at any depth")
@@ -784,7 +794,7 @@ impl QuickSelect {
                 "Try scheme:https,ssh or -协议：http · Use http, https, ws, wss, ssh, git, git+ssh, ftp, sftp or file",
             ),
             FilterError::Extension => Some("Try ext:rs,md or -后缀：tar.gz"),
-            FilterError::Phrase => Some("Use paired quotes around a phrase, e.g. “年度 报告”"),
+            FilterError::Phrase => Some("Use paired quotes and visible text, e.g. “年度 报告” or -“草稿”"),
         }
     }
 
@@ -990,6 +1000,66 @@ mod tests {
                     picker.has_hosts()
                 ),
                 "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn presence_filters_use_copyable_values_and_explicit_ports() {
+        let mut picker = QuickSelect::new();
+        picker.scan("src/App.cs(8,3) src/App.cs:8:3 https://API.example.org:443/a.cs#L8");
+        picker.scan("https://example.org/a.cs#L8 [::1]:8080 192.0.2.1 app.cs:8");
+        picker.scan_archive("src/历史.rs#L2-L4", std::iter::empty());
+        let all = picker.copy_all();
+        let hosts = picker.copy_hosts();
+        let locations = picker.copy_locations();
+        picker.filter("HAS:LOCATION");
+        assert_eq!(picker.copy_locations(), locations);
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("src/App.cs(8,3)\nsrc/App.cs:8:3\nsrc/历史.rs#L2-L4")
+        );
+        assert_eq!(picker.copy_hosts(), None);
+        picker.filter("有：位置 source:history line:3");
+        assert_eq!(picker.copy_locations().as_deref(), Some("src/历史.rs:2-4"));
+        picker.filter("has:line -has:location type:url");
+        assert_eq!(picker.len(), 2);
+        assert_eq!(picker.copy_locations(), None);
+        picker.filter("有：主机");
+        assert_eq!(picker.copy_hosts(), hosts);
+        picker.filter("has:host has:port");
+        assert_eq!(picker.copy_hosts().as_deref(), Some("api.example.org\n::1"));
+        picker.filter("type:url -有：端口");
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("https://example.org/a.cs#L8")
+        );
+        picker.filter("有：端口 port:8080");
+        assert_eq!(picker.copy_all().as_deref(), Some("[::1]:8080"));
+        for field in ["host", "port", "location"] {
+            picker.filter(&format!("has:{field} -has:{field}"));
+            assert_eq!(picker.filter_error(), None);
+            assert_eq!(picker.copy_all(), None);
+        }
+        picker.filter("");
+        assert_eq!(picker.copy_all(), all);
+    }
+
+    #[test]
+    fn malformed_projection_exclusions_cannot_reuse_a_selection() {
+        let mut picker = QuickSelect::new();
+        picker.scan("src/a.rs:7 https://example.org:443");
+        for bad in ["-has:locatio", "-有：主", "-has:ports", "has:host,port"] {
+            picker.filter("has:location");
+            let id = picker.results().next().unwrap().0;
+            picker.filter(bad);
+            assert_eq!(picker.filter_error(), Some("Invalid property"));
+            assert_eq!(picker.copy_row(id), None);
+            assert_eq!(picker.copy_json(), None);
+            assert_eq!(picker.copy_all(), None);
+            assert_eq!(
+                picker.projection_availability(),
+                (false, false, false, false, false)
             );
         }
     }
@@ -1837,8 +1907,10 @@ mod tests {
             let mut picker = QuickSelect::new();
             picker.scan(value);
             assert_eq!(picker.copy_at(0).as_deref(), Some(value));
-            picker.filter("port:1-65535");
-            assert_eq!(picker.copy_all(), None, "{value}");
+            for query in ["port:1-65535", "has:port"] {
+                picker.filter(query);
+                assert_eq!(picker.copy_all(), None, "{query} matched {value}");
+            }
         }
         let mut picker = QuickSelect::new();
         picker.scan("net/config.ini:443:192.0.2.7:8080");
@@ -2932,6 +3004,38 @@ mod tests {
             Some("./src/main.rs\n./main.c++")
         );
         assert_eq!(picker.filter_error(), None);
+    }
+
+    #[test]
+    fn excluded_phrases_match_only_original_values_and_preserve_order() {
+        let mut picker = QuickSelect::new();
+        picker.scan(r#""./项目 甲/年度 报告.pdf" "./项目 乙/年度 报告.pdf" ./a-draft.pdf"#);
+        picker.scan_archive("./项目/年度.pdf", std::iter::empty());
+        let before = picker.copy_all();
+        picker.filter(r#"ext:pdf -"项目 甲" -『DRAFT』"#);
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("./项目 乙/年度 报告.pdf\n./项目/年度.pdf")
+        );
+        assert_eq!(picker.copy_row(0), None);
+        picker.filter("“年度 报告” -「项目 乙」");
+        assert_eq!(
+            picker.copy_at(0).as_deref(),
+            Some("./项目 甲/年度 报告.pdf")
+        );
+        picker.filter("-“Path”");
+        assert_eq!(picker.copy_all(), before);
+        picker.filter("-draft"); // Unquoted hyphenated words are still literal.
+        assert_eq!(picker.copy_at(0).as_deref(), Some("./a-draft.pdf"));
+        for bad in ["-「", "-“草稿”x", "-\"\"", "-“草\u{200b}稿”", "-『草稿」"] {
+            picker.filter(bad);
+            assert_eq!(picker.filter_error(), Some("Invalid phrase"), "{bad}");
+            assert_eq!(picker.copy_row(0), None);
+            assert_eq!(picker.copy_json(), None);
+            assert_eq!(picker.copy_args(), None);
+        }
+        picker.filter("");
+        assert_eq!(picker.copy_all(), before);
     }
 
     #[test]

@@ -595,9 +595,11 @@ pub(crate) fn present(
         gtk::EntryIconPosition::Primary,
         Some(
             "Combine filters with spaces\n\
-              dir:src ext:rs -dir:generated\n\
+              dir:src ext:rs -dir:generated -“test data”\n\
               parent:src or tree:src -tree:src/build\n\
               has:line -has:column or 有：父目录\n\
+              has:location or 有：位置\n\
+              has:host -has:port or 有：主机 -有：端口\n\
               path:src/* -路径：src/generated/*\n\
               type:path name:main.* line:7-20 col:3\n\
               scheme:https,ssh -协议：http\n\

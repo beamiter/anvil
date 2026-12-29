@@ -1,6 +1,6 @@
-//! Path and source-position filters on a frozen Quick Select snapshot. No I/O,
+//! Path and property filters on a frozen Quick Select snapshot. No I/O,
 //! expansion of dot components or interpretation of URL authorities.
-use super::quoted_term;
+use super::{quoted_term, Item};
 use jterm_core::quick_select::{
     copy_path, local_root, path_components, unsafe_path_text, windows_path, SourceSpan,
 };
@@ -80,6 +80,9 @@ impl Presence {
     const PARENT: u8 = 4;
     const SPACE: u8 = 8;
     const ABSOLUTE: u8 = 16;
+    const LOCATION: u8 = 32;
+    const HOST: u8 = 64;
+    const PORT: u8 = 128;
     const PATH_FLAGS: u8 = Self::SPACE | Self::ABSOLUTE;
 
     pub(super) fn add(&mut self, name: &str, exclude: bool) -> bool {
@@ -89,6 +92,9 @@ impl Presence {
             "parent" | "父目录" => Self::PARENT,
             "space" | "空格" => Self::SPACE,
             "absolute" | "绝对路径" => Self::ABSOLUTE,
+            "location" | "位置" => Self::LOCATION,
+            "host" | "主机" => Self::HOST,
+            "port" | "端口" => Self::PORT,
             _ => return false,
         };
         if exclude {
@@ -97,6 +103,25 @@ impl Presence {
             self.required |= bit;
         }
         true
+    }
+
+    // Consult the same cached projections as the copy actions. In particular,
+    // a URL anchor may have a line number but no local location. Leave each
+    // projection lazy for queries that never ask about it.
+    pub(super) fn matches_projections(&self, item: &Item) -> bool {
+        self.accepts(Self::LOCATION, || item.local_location().is_some())
+            && self.accepts(Self::HOST, || item.host().is_some())
+            && self.accepts(Self::PORT, || item.endpoint().port.is_some())
+    }
+
+    fn accepts(&self, flag: u8, present: impl FnOnce() -> bool) -> bool {
+        if (self.required | self.excluded) & flag == 0 {
+            true
+        } else if present() {
+            self.excluded & flag == 0
+        } else {
+            self.required & flag == 0
+        }
     }
 
     pub(super) fn needs_position(&self) -> bool {
