@@ -267,7 +267,11 @@ impl FactoryComponent for TabRow {
                 #[watch]
                 set_css_classes: &self.button_classes(),
                 #[watch]
-                set_tooltip_text: Some(&self.title),
+                set_tooltip_text: Some(
+                    crate::jvide_tab::status_tooltip(&self.title, self.custom_title)
+                        .as_deref()
+                        .unwrap_or(&self.title)
+                ),
                 #[watch]
                 update_property: &[gtk::accessible::Property::Label(&self.title)],
                 connect_clicked[sender, id = self.id] => move |_| {

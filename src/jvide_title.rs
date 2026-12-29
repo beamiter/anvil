@@ -3,7 +3,7 @@
 //! A matching label does not identify an editor, a session or a local path.
 
 // [+] marks edits here, [*] edits elsewhere and [RO] a read-only file.
-// Each label carries only the foreground basename.
+// [E] and [W] refer to terminal diagnostics for the foreground file.
 pub(crate) fn parts(label: &str) -> Option<(&'static str, &str)> {
     if let Some(name) = label.strip_prefix("JVide [+] · ") {
         Some(("[+] ", name))
@@ -11,6 +11,10 @@ pub(crate) fn parts(label: &str) -> Option<(&'static str, &str)> {
         Some(("[*] ", name))
     } else if let Some(name) = label.strip_prefix("JVide [RO] · ") {
         Some(("[RO] ", name))
+    } else if let Some(name) = label.strip_prefix("JVide [E] · ") {
+        Some(("[E] ", name))
+    } else if let Some(name) = label.strip_prefix("JVide [W] · ") {
+        Some(("[W] ", name))
     } else {
         Some(("", label.strip_prefix("JVide · ")?))
     }
@@ -58,16 +62,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn readonly_marker_requires_the_exact_public_format() {
+    fn markers_require_the_exact_public_format() {
         assert_eq!(parts("JVide [RO] · 预览.rs"), Some(("[RO] ", "预览.rs")));
-        for other in ["JVide [ro] · file", "JVide [RO+] · file", "JVide [RO] file"] {
+        assert_eq!(parts("JVide [E] · 预览.rs"), Some(("[E] ", "预览.rs")));
+        assert_eq!(parts("JVide [W] · 预览.rs"), Some(("[W] ", "预览.rs")));
+        for other in [
+            "JVide [ro] · file",
+            "JVide [RO+] · file",
+            "JVide [RO] file",
+            "JVide [e] · file",
+            "JVide [w] · file",
+            "JVide [EW] · file",
+            "JVide [+] [E] · file",
+            "JVide [W] [RO] · file",
+            "JVide [E] file",
+        ] {
             assert_eq!(parts(other), None);
         }
     }
 
     #[test]
     fn only_invalid_jvide_filenames_lose_their_name_and_marker() {
-        for prefix in ["JVide · ", "JVide [+] · ", "JVide [*] · ", "JVide [RO] · "] {
+        for prefix in [
+            "JVide · ",
+            "JVide [+] · ",
+            "JVide [*] · ",
+            "JVide [RO] · ",
+            "JVide [E] · ",
+            "JVide [W] · ",
+        ] {
             for name in [
                 "",
                 " ",

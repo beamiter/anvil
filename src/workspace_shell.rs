@@ -3764,6 +3764,8 @@ mod tests {
             "JVide [+] · 结算.py",
             "JVide [*] · 结算.py",
             "JVide [RO] · 结算.py",
+            "JVide [E] · 结算.py",
+            "JVide [W] · 结算.py",
         ] {
             assert_eq!(title_ellipsize(label), Middle);
         }

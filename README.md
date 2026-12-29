@@ -714,18 +714,25 @@ editor terminal, the new local shell drops inherited markers for the outer PTY.
 JVide can then follow the new window's title and colors. SSH sessions,
 explicit child settings and commands keep their own environment.
 
-JVide shows only the current filename and one status marker. `[+]` means
+JVide shows the current filename and at most one status marker. `[+]` means
 this file has unsaved edits. When the current file is clean, `[*]` signals
 unsaved edits in another public local file. If neither marker applies,
 `JVide [RO] · main.rs` means Vim has set `readonly` or `nomodifiable`.
 In `~/.vimrc.before`, use `let g:jvide_terminal_title_readonly = 0` to hide
 `[RO]` or `let g:jvide_terminal_title_others = 0` to hide `[*]`.
 
+When none of these markers applies, `JVide [E] · main.rs` indicates a
+terminal error in this file and `[W]` indicates a warning. JVide checks
+the current quickfix list and the active window's location list for terminal
+diagnostics. Errors take precedence over warnings in the same file. To hide
+both markers, set `let g:jvide_terminal_title_diagnostics = 0` in `~/.vimrc.before`.
+
 When a marked title no longer fits in a top or sidebar tab, Anvil keeps the
 marker and the end of the filename visible where space allows, for example
-`[RO] …main.rs`. Very narrow tabs can show just `+`, `*`, `RO` or `R`.
-Widen the tab to restore the full title. Hover, search and screen readers
-use the complete public title at every width.
+`[RO] …main.rs`. Very narrow tabs can show just `+`, `*`, `RO`, `R`, `E` or `W`.
+Widen the tab to restore the full title. Hover over an automatic tab title
+to see the complete public title and what the marker means. Search and
+screen readers use the complete public title at every width.
 
 Anvil checks automatic JVide titles before displaying them. For a dotfile,
 a credential such as `id_ed25519` or a key such as `client.pem`, the label

@@ -8,6 +8,27 @@ struct Compact {
     file: Option<(i32, pango::Layout)>,
 }
 
+// Keep the explanation out of the searchable label. Only the already
+// visible title may supply text to the tooltip, never the log or a path.
+pub(crate) fn status_tooltip(title: &str, custom: bool) -> Option<String> {
+    if custom {
+        return None;
+    }
+    let (mark, file) = crate::jvide_title::parts(title)?;
+    let hint = match mark {
+        "[+] " => "Unsaved changes in this file",
+        "[*] " => "Unsaved changes in another file",
+        "[RO] " => "Read-only file",
+        "[E] " => "Terminal error in this file",
+        "[W] " => "Terminal warning in this file",
+        _ => return None,
+    };
+    if !crate::jvide_title::public_file(file) {
+        return Some("JVide".into());
+    }
+    Some(format!("{title}\n{hint}"))
+}
+
 // Reserve enough space for a short extension when a smaller marker fits.
 // At the smallest allocations, preserve the clearest marker that fits alone.
 fn marker_for_width(
@@ -20,6 +41,8 @@ fn marker_for_width(
         "[+] " => &["[+]", "+"],
         "[*] " => &["[*]", "*"],
         "[RO] " => &["[RO]", "RO", "R"],
+        "[E] " => &["[E]", "E"],
+        "[W] " => &["[W]", "W"],
         _ => return None,
     };
     let mut best = None;
@@ -155,6 +178,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn status_help_follows_only_public_automatic_titles() {
+        for (marker, hint) in [
+            ("[+]", "Unsaved changes in this file"),
+            ("[*]", "Unsaved changes in another file"),
+            ("[RO]", "Read-only file"),
+            ("[E]", "Terminal error in this file"),
+            ("[W]", "Terminal warning in this file"),
+        ] {
+            let title = format!("JVide {marker} · 源码.rs");
+            assert_eq!(
+                status_tooltip(&title, false),
+                Some(format!("{title}\n{hint}"))
+            );
+            assert_eq!(status_tooltip(&title, true), None);
+        }
+        for title in [
+            "Private",
+            "JVide · file",
+            "JVide [E] [W] · file",
+            "Shell [E] · file",
+        ] {
+            assert_eq!(status_tooltip(title, false), None);
+        }
+        for title in ["JVide [E] · .env", "JVide [W] · dir/file"] {
+            assert_eq!(status_tooltip(title, false).as_deref(), Some("JVide"));
+        }
+    }
+
+    #[test]
     fn preserves_extension_before_falling_back_to_marker_only() {
         let fit = |mark, width, reserve| {
             marker_for_width(mark, width, reserve, |text| text.len() as i32).map(|(text, _)| text)
@@ -167,6 +219,10 @@ mod tests {
         assert_eq!(fit("[RO] ", 1, 5), Some("R"));
         assert_eq!(fit("[+] ", 1, 5), Some("+"));
         assert_eq!(fit("[*] ", 1, 5), Some("*"));
+        assert_eq!(fit("[E] ", 8, 5), Some("[E]"));
+        assert_eq!(fit("[W] ", 6, 5), Some("W"));
+        assert_eq!(fit("[E] ", 1, 5), Some("E"));
+        assert_eq!(fit("[W] ", 1, 5), Some("W"));
         assert_eq!(fit("[+] ", 0, 5), None);
         assert_eq!(fit("", 8, 5), None);
     }
@@ -186,7 +242,7 @@ mod tests {
             slot.compact_title(&label)
         };
         let pixels = |text: &str| label.create_pango_layout(Some(text)).pixel_size().0;
-        for marker in ["[+]", "[*]", "[RO]"] {
+        for marker in ["[+]", "[*]", "[RO]", "[E]", "[W]"] {
             let title = format!("JVide {marker} · 订单明细归档记录长文件名.rs");
             label.set_text(&title);
             let width = pixels(&format!("{marker} …WW.rs"));
@@ -209,6 +265,12 @@ mod tests {
                 .map(|i| (i.offset() + i.length()) as usize)
                 .unwrap();
             assert!(file.text()[end..].ends_with(".rs"));
+            if matches!(marker, "[E]" | "[W]") {
+                let letter = &marker[1..2];
+                let tiny = fit(pixels(letter)).unwrap();
+                assert_eq!(tiny.marker.text(), letter);
+                assert!(tiny.file.is_none());
+            }
             assert_eq!(label.text(), title);
             assert!(fit(pixels(&title) + 2).is_none());
         }
