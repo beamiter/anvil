@@ -2,6 +2,7 @@
 //! The label itself stays intact for search, tooltips and assistive technology.
 use gtk::{gdk, glib, graphene, pango, prelude::*, subclass::prelude::*};
 use relm4::gtk;
+use unicode_segmentation::UnicodeSegmentation;
 
 struct Compact {
     marker: pango::Layout,
@@ -28,7 +29,7 @@ impl<'a> Status<'a> {
             });
         }
         let (mark, file) = crate::jvide_title::parts(title)?;
-        (!mark.is_empty() && crate::jvide_title::public_file(file)).then_some(Self {
+        crate::jvide_title::public_file(file).then_some(Self {
             mark,
             file: Some(file),
         })
@@ -69,7 +70,9 @@ impl<'a> Status<'a> {
 }
 
 pub(crate) fn status_description(title: &str, custom: bool) -> Option<&'static str> {
-    Status::read(title, custom).map(Status::hint)
+    Status::read(title, custom)
+        .filter(|s| !s.mark.is_empty())
+        .map(Status::hint)
 }
 
 pub(crate) fn status_tooltip(title: &str, custom: bool) -> Option<String> {
@@ -82,12 +85,12 @@ pub(crate) fn status_tooltip(title: &str, custom: bool) -> Option<String> {
     .then(|| "JVide".into())
 }
 
-// Reserve enough space for a short extension when a smaller marker fits.
+// Prefer the first filename budget that fits, then the clearest marker.
 // At the smallest allocations, preserve the clearest marker that fits alone.
 fn marker_for_width(
     mark: &str,
     width: i32,
-    reserve: i32,
+    reserves: &[i32],
     measure: impl Fn(&str) -> i32,
 ) -> Option<(&'static str, i32)> {
     let choices: &[&str] = match mark {
@@ -105,13 +108,18 @@ fn marker_for_width(
         _ => return None,
     };
     let mut best = None;
+    let mut rank = usize::MAX;
     for &choice in choices {
         let size = measure(choice);
         if size <= width {
-            if size + reserve <= width {
-                return Some((choice, size));
+            let budget = reserves.iter().take_while(|&&n| size + n > width).count();
+            if budget < rank {
+                rank = budget;
+                best = Some((choice, size));
+                if rank == 0 {
+                    break;
+                }
             }
-            best.get_or_insert((choice, size));
         }
     }
     // Never drop the severity just to make the extension fit. Only fall
@@ -136,28 +144,65 @@ fn compact(label: &gtk::Label, status: Status<'_>, width: i32) -> Option<Compact
     };
     let Some(file) = file else {
         // Shell titles never carry a filename. Keep the star even at one glyph.
-        let (text, _) = marker_for_width(mark, width, 0, measure)?;
+        let (text, _) = marker_for_width(mark, width, &[], measure)?;
         marker.set_text(text);
         return Some(Compact { marker, file: None });
     };
-    let gap = measure(" ");
-    let ellipsis = measure("…");
-    let tail = label.create_pango_layout(Some(file));
-    let suffix = file
-        .rfind('.')
-        .map_or(ellipsis, |i| measure(&format!("…{}", &file[i..])));
-    let reserve = gap + suffix.min(tail.size().0);
-    let (text, size) = marker_for_width(mark, width, reserve, measure)?;
+    let gap = if mark.is_empty() { 0 } else { measure(" ") };
+    let (text, size, name) = fit_file(mark, file, width, gap, measure)?;
     marker.set_text(text);
-    let offset = size + gap;
-    // Give only the basename to Pango. Its leading ellipsis keeps the
-    // suffix and never splits a grapheme or consumes the status marker.
-    let file = (width - offset >= ellipsis.min(tail.size().0)).then(|| {
-        tail.set_width(width - offset);
-        tail.set_ellipsize(pango::EllipsizeMode::Start);
-        (offset, tail)
-    });
+    let file = name.map(|name| (size + gap, label.create_pango_layout(Some(&name))));
     Some(Compact { marker, file })
+}
+
+// The public title is bounded to 48 Unicode scalars. Measure the actual
+// shaped text, cutting only between graphemes, even for a one-letter tab.
+fn fit_file(
+    mark: &str,
+    file: &str,
+    width: i32,
+    gap: i32,
+    measure: impl Fn(&str) -> i32,
+) -> Option<(&'static str, i32, Option<String>)> {
+    let file = file.trim();
+    let first = file.graphemes(true).next()?;
+    let suffix = file
+        .grapheme_indices(true)
+        .rfind(|&(i, g)| i > 0 && g == "." && i + 1 < file.len())
+        .map_or("", |(i, _)| &file[i..]);
+    let full = measure(file);
+    let with_suffix = measure(&format!("{first}…{suffix}"));
+    let with_dots = measure(&format!("{first}…"));
+    let initial = measure(first);
+    let reserves = [full, with_suffix, with_dots, initial].map(|n| gap + n);
+    let (text, size) = if mark.is_empty() {
+        if initial > width {
+            return None;
+        }
+        ("", 0)
+    } else {
+        marker_for_width(mark, width, &reserves, &measure)?
+    };
+    let available = width - size - gap;
+    let name = if full <= available {
+        Some(file.to_owned())
+    } else if with_suffix <= available || with_dots <= available {
+        // A leading ellipsis plus an extension would hide which file is open.
+        let suffix = if with_suffix <= available { suffix } else { "" };
+        let stem = &file[..file.len() - suffix.len()];
+        let ends: Vec<_> = stem
+            .grapheme_indices(true)
+            .skip(1)
+            .map(|(i, _)| i)
+            .collect();
+        let candidate = |end| format!("{}…{suffix}", &stem[..end]);
+        let count = ends.partition_point(|&i| measure(&candidate(i)) <= available);
+        let end = ends[..count].last().copied().unwrap_or(first.len());
+        Some(candidate(end))
+    } else {
+        (initial <= available).then(|| first.to_owned())
+    };
+    Some((text, size, name))
 }
 
 mod imp {
@@ -386,9 +431,41 @@ mod tests {
     }
 
     #[test]
+    fn narrow_files_keep_a_distinct_initial_before_the_extension() {
+        let fit = |mark: &str, file, width| {
+            let gap = i32::from(!mark.is_empty());
+            let (marker, _, name) =
+                fit_file(mark, file, width, gap, |s| s.graphemes(true).count() as i32).unwrap();
+            (marker, name.unwrap_or_default())
+        };
+        for (file, first) in [
+            ("cart_items.py", "c"),
+            ("tax_items.py", "t"),
+            ("订单归档记录.py", "订"),
+            ("e\u{301}ditions.py", "e\u{301}"),
+            ("👩‍💻notes.py", "👩‍💻"),
+        ] {
+            let short = format!("{first}….py");
+            assert_eq!(fit("[E+] ", file, 10), ("[E+]", short.clone()));
+            assert_eq!(fit("[E+] ", file, 8), ("E+", short.clone()));
+            assert_eq!(fit("", file, 5), ("", short));
+            assert_eq!(fit("[W*] ", file, 5), ("W*", format!("{first}…")));
+            assert_eq!(fit("[W*] ", file, 4), ("W*", first.to_owned()));
+            assert_eq!(fit("[W*] ", file, 3), ("W*", String::new()));
+        }
+        assert_eq!(fit("[+] ", "main.rs", 9), ("+", "main.rs".into()));
+        assert_eq!(fit("", "unicode.d.ts", 8).1, "unic….ts");
+        assert_eq!(fit("", "Makefile", 5).1, "Make…");
+        assert_eq!(fit("", "cart.unusuallylong", 4).1, "car…");
+        assert!(Status::read("JVide · cart.py", true).is_none());
+        assert!(Status::read("JVide · .hidden", false).is_none());
+    }
+
+    #[test]
     fn preserves_extension_before_falling_back_to_marker_only() {
         let fit = |mark, width, reserve| {
-            marker_for_width(mark, width, reserve, |text| text.len() as i32).map(|(text, _)| text)
+            marker_for_width(mark, width, &[reserve], |text| text.len() as i32)
+                .map(|(text, _)| text)
         };
         assert_eq!(fit("[RO] ", 9, 5), Some("[RO]"));
         assert_eq!(fit("[RO] ", 7, 5), Some("RO"));
@@ -450,24 +527,14 @@ mod tests {
         ] {
             let title = format!("JVide {marker} · 订单明细归档记录长文件名.rs");
             label.set_text(&title);
-            let width = pixels(&format!("{marker} …WW.rs"));
+            let width = pixels(&format!("{marker} 订….rs"));
             let short = fit(width).unwrap();
             assert_eq!(short.marker.text(), marker);
             assert_eq!(underline().is_some(), marker != "[RO]");
             let (offset, file) = short.file.unwrap();
-            assert!(file.is_ellipsized());
             assert!(offset + file.size().0 <= width * pango::SCALE);
-            // Pango reports the removed byte range on the ellipsis run.
-            let end = file
-                .line_readonly(0)
-                .unwrap()
-                .runs()
-                .iter()
-                .map(|run| run.item())
-                .find(|i| i32::from(i.analysis().flags()) & pango::ANALYSIS_FLAG_IS_ELLIPSIS != 0)
-                .map(|i| (i.offset() + i.length()) as usize)
-                .unwrap();
-            assert!(file.text()[end..].ends_with(".rs"));
+            assert!(file.text().starts_with('订'));
+            assert!(file.text().ends_with("….rs"));
             if marker.starts_with("[E") || marker.starts_with("[W") {
                 let pair = &marker[1..marker.len() - 1];
                 let bare = fit(pixels(pair)).unwrap();

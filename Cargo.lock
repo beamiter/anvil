@@ -103,6 +103,7 @@ dependencies = [
  "toml",
  "unicode-bidi",
  "unicode-bidi-mirroring",
+ "unicode-segmentation",
  "unicode-width",
  "uuid",
  "zstd",

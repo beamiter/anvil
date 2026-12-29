@@ -730,10 +730,10 @@ current quickfix and location lists and keeps `[RO]` when shown. To hide
 the diagnostic letter, set `let g:jvide_terminal_title_diagnostics = 0`
 in `~/.vimrc.before`.
 
-When a marked title no longer fits in a top or sidebar tab, Anvil keeps the
-marker and the end of the filename visible where space allows, for example
-`[RO] …main.rs`. A narrow tab shortens `[E+]` to `E+`. If only one symbol
-fits, the tab keeps `+` or `*`.
+Narrow tabs in the top bar and sidebar keep the start of the filename and
+its extension where possible, for example `[RO] ord….rs`. With less space,
+`[E+]` shortens to `E+` and the filename keeps its first characters before
+the extension. If only one symbol fits, the tab keeps `+` or `*`.
 Widen the tab to restore the full title. Hover over an automatic tab title
 to see the complete public title and what the marker means. Search and
 screen readers use the complete public title at every width.
