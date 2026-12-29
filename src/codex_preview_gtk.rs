@@ -15,6 +15,11 @@ use std::collections::HashSet;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
+#[path = "codex_hint_overlay.rs"]
+mod codex_hint_overlay;
+#[path = "codex_hints.rs"]
+mod codex_hints;
+
 #[path = "codex_grid.rs"]
 mod codex_grid;
 pub(crate) use codex_grid::Grid;
@@ -321,6 +326,7 @@ fn install<P: Pty>(
     pid: i32,
     embedded: Option<Weak<EmbeddedTerminal<P>>>,
 ) {
+    codex_hint_overlay::install(pane, pid, embedded.clone());
     let events = gtk::EventControllerLegacy::new();
     events.set_propagation_phase(gtk::PropagationPhase::Capture);
     let screen = pane.screen();
