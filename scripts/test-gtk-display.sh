@@ -139,6 +139,7 @@ tests=(
     block_view::incremental_find_tests::chat_incremental_find_reveals_exact_occurrence
     block_view::incremental_find_tests::navigation_recovers_both_edges_after_a_slow_native_selection
     quick_select_dialog::interaction_tests::filtered_navigation_and_preedit_keep_the_current_row
+    notebook::output_pane_follows_the_tail_until_the_reader_scrolls_up
     block_view::incremental_find_tests::block_filtered_single_hit_reopens_without_taking_focus
     block_view::incremental_find_tests::chat_filtered_single_hit_reopens_without_taking_focus
     block_view::incremental_find_tests::block_resized_reveal_restores_last_filtered_occurrence

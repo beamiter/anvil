@@ -2536,7 +2536,9 @@ Each cell displays up to 256 KiB of raw output shared across stdout and
 stderr. If the limit cuts a UTF-8 character in half, the viewer shows a
 replacement character before the truncation notice. The command can keep
 running and writing output after the limit. Anvil drains the pipes and
-reports the exit status without displaying the excess data.
+reports the exit status without displaying the excess data. Scroll up to
+read earlier output while a cell runs. Scroll back to the bottom to follow
+new output again.
 
 The installer provides a walkthrough at:
 

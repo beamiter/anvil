@@ -1112,6 +1112,7 @@ struct OutputPane {
     root: gtk::Box,
     buffer: gtk::TextBuffer,
     scroll: gtk::ScrolledWindow,
+    follow: Rc<Cell<bool>>,
 }
 
 impl OutputPane {
@@ -1142,25 +1143,119 @@ impl OutputPane {
         scroll.set_propagate_natural_height(true);
         root.append(&scroll);
 
+        // TextView can revise the scroll range several times after one
+        // insertion as lines wrap. Follow the new range after layout.
+        let follow = Rc::new(Cell::new(true));
+        scroll.vadjustment().connect_changed({
+            let follow = Rc::clone(&follow);
+            move |adjustment| {
+                if follow.get() {
+                    adjustment.set_value(adjustment.upper());
+                }
+            }
+        });
         Self {
             root,
             buffer,
             scroll,
+            follow,
         }
     }
 
     fn clear(&self) {
+        self.follow.set(true);
         self.buffer.set_text("");
         self.root.set_visible(false);
     }
 
     fn append(&self, text: &str) {
+        // Sample the reader's position before changing the buffer. GTK
+        // also emits value-changed during layout without a user scroll.
+        let adj = self.scroll.vadjustment();
+        self.follow
+            .set(!self.scroll.is_mapped() || adj.upper() - adj.page_size() - adj.value() < 1.0);
         self.root.set_visible(true);
-        let mut end = self.buffer.end_iter();
-        self.buffer.insert(&mut end, text);
-        let adjustment = self.scroll.vadjustment();
-        adjustment.set_value(adjustment.upper());
+        self.buffer.insert(&mut self.buffer.end_iter(), text);
     }
+}
+
+#[test]
+#[ignore = "requires an isolated GTK display"]
+fn output_pane_follows_the_tail_until_the_reader_scrolls_up() {
+    adw::init().unwrap();
+    let pane = OutputPane::new("stderr", true);
+    let window = gtk::Window::builder()
+        .default_width(600)
+        .default_height(350)
+        .child(&pane.root)
+        .build();
+    window.present();
+    let adj = pane.scroll.vadjustment();
+    // The first allocation can expose only a few pixels of scroll range.
+    // Wait until the viewport and at least another page are laid out.
+    let at_end = || {
+        adj.page_size() > 0.0
+            && adj.upper() > 2.0 * adj.page_size()
+            && adj.upper() - adj.page_size() - adj.value() < 1.0
+    };
+    let wait = |description: &str, ready: &dyn Fn() -> bool| {
+        // An initial estimate can precede TextView's actual allocation.
+        // Simulate input only after the range settles across two frames.
+        let frame = Rc::new(Cell::new(0));
+        let ticks = window.add_tick_callback({
+            let frame = Rc::clone(&frame);
+            move |_, _| {
+                frame.set(frame.get() + 1);
+                gtk::glib::ControlFlow::Continue
+            }
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let context = gtk::glib::MainContext::default();
+        let mut last = None;
+        let mut checked = 0;
+        loop {
+            assert!(std::time::Instant::now() < deadline, "{description}");
+            if !context.iteration(false) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if frame.get() != checked {
+                checked = frame.get();
+                let current = ready().then(|| (adj.upper(), adj.page_size(), adj.value()));
+                if current.is_some() && current == last {
+                    break;
+                }
+                last = current;
+            }
+        }
+        ticks.remove();
+    };
+
+    let page = "output line\n".repeat(150);
+    pane.append(&page);
+    wait("first batch reaches the bottom", &|| {
+        pane.scroll.is_mapped() && at_end()
+    });
+
+    adj.set_value(5.0);
+    let before = adj.upper();
+    pane.append(&page);
+    wait("more output is laid out", &|| adj.upper() > before);
+    assert!((adj.value() - 5.0).abs() < 1.0);
+
+    adj.set_value(adj.upper());
+    let before = adj.upper();
+    pane.append(&page);
+    wait("returning to the bottom resumes following", &|| {
+        adj.upper() > before && at_end()
+    });
+
+    adj.set_value(5.0);
+    pane.clear();
+    pane.append(&page);
+    wait("a new run follows its own output", &|| {
+        adj.upper() < before && at_end()
+    });
+    window.close();
 }
 
 type Completion = Box<dyn FnOnce(CellOutcome)>;
