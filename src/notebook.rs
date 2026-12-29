@@ -1008,10 +1008,14 @@ impl CellOutputCapture {
             OutputStream::Stdout => 0,
             OutputStream::Stderr => 1,
         }];
-        pending.extend_from_slice(&bytes[..count]);
+        // Borrow complete reads. Only stitch buffers across a split code point.
+        let mut unread = &bytes[..count];
+        if !pending.is_empty() {
+            pending.extend_from_slice(unread);
+            unread = pending.as_slice();
+        }
         // Advance a slice instead of shifting the entire buffer after each
         // invalid byte. A deferred tail can span the full capture budget.
-        let mut unread = pending.as_slice();
         let mut text = String::with_capacity(unread.len());
         while !unread.is_empty() {
             match std::str::from_utf8(unread) {
@@ -1032,10 +1036,15 @@ impl CellOutputCapture {
                 }
             }
         }
-        pending.drain(..pending.len() - unread.len());
+        let tail = unread.len();
+        if pending.is_empty() {
+            pending.extend_from_slice(&bytes[count - tail..count]);
+        } else {
+            pending.drain(..pending.len() - tail);
+        }
         // GtkTextBuffer rejects the entire insertion if it contains a NUL.
         // Charge the original byte once and preserve the surrounding text.
-        if text.contains('\0') {
+        if memchr::memchr(0, text.as_bytes()).is_some() {
             text = text.replace('\0', "␀");
         }
         (text, first_truncation)
@@ -2458,6 +2467,23 @@ mod output_capture_tests {
         );
         let mut zero = CellOutputCapture::new(0);
         assert_eq!(zero.append(OutputStream::Stdout, b"x"), ("".into(), true));
+    }
+
+    #[test]
+    fn split_code_point_survives_empty_reads_and_an_exhausted_budget() {
+        let mut capture = CellOutputCapture::new(4);
+        assert_eq!(capture.append(OutputStream::Stdout, b"ab\xe4").0, "ab");
+        assert_eq!(capture.append(OutputStream::Stdout, b"\xb8").0, "");
+        assert_eq!(
+            capture.append(OutputStream::Stdout, b""),
+            ("".into(), false)
+        );
+        assert_eq!(
+            capture.append(OutputStream::Stdout, b"\xad"),
+            ("".into(), true)
+        );
+        assert_eq!(capture.finish(), ["�", ""]);
+        assert_eq!(capture.finish(), ["", ""]);
     }
 
     #[test]
