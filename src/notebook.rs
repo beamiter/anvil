@@ -1172,8 +1172,15 @@ impl OutputPane {
         // Sample the reader's position before changing the buffer. GTK
         // also emits value-changed during layout without a user scroll.
         let adj = self.scroll.vadjustment();
-        self.follow
-            .set(!self.scroll.is_mapped() || adj.upper() - adj.page_size() - adj.value() < 1.0);
+        // During initial layout GTK may still report just a few lines of
+        // height. A range with less than one pixel per visible text line
+        // cannot represent a real reading position yet.
+        let laying_out = adj.upper() < f64::from(self.buffer.line_count());
+        self.follow.set(
+            !self.scroll.is_mapped()
+                || laying_out
+                || adj.upper() - adj.page_size() - adj.value() < 1.0,
+        );
         self.root.set_visible(true);
         self.buffer.insert(&mut self.buffer.end_iter(), text);
     }
