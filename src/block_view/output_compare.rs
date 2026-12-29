@@ -219,7 +219,12 @@ impl ChangeNavigation {
         // Four buttons leave too little room for the title and a multi-digit
         // count on small sheets. Move only the heading, keeping one accessible
         // title and leaving the focused controls in place across resizes.
-        let title_row = adw::Bin::builder().visible(false).build();
+        // Clear the bottom border of the themed header on compact sheets.
+        let title_row = adw::Bin::builder()
+            .visible(false)
+            .margin_top(10)
+            .margin_bottom(2)
+            .build();
         title_row.connect_visible_notify(move |row| {
             let (from, to) = if row.get_visible() {
                 (&inline, row)
