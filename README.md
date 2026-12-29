@@ -1424,6 +1424,10 @@ Filters can contain up to 2,048 characters. If **Filter too long** appears,
 check for missing exclusions at the end of the paste and shorten the filter
 before copying.
 
+Quick Select 支持用减号排除引号内的整段文字。例如 `ext:pdf -“内部 草稿”` 会排除文件名或路径中包含“内部 草稿”的结果，保留其他 PDF。普通的 `-draft` 仍按字面搜索。引号缺失或排除词含不可见控制字符时，修正筛选条件后才能复制。
+
+用 `有：位置`（`has:location`）只看 **Copy locations** 能复制的本地源码位置。`有：行号 -有：位置` 可找出带行号、但不能转换为本地位置的条目，例如网页上的行号锚点。用 `有：主机 -有：端口` 挑出未写明有效端口的主机。
+
 Use space-separated keywords in any order. For example, `type:path src .rs`
 matches only paths containing both `src` and `.rs`. Line anchors such as
 `lib.rs#L7-L9` and visible `sandbox:/mnt/data/…` paths are copied as displayed.
@@ -1439,6 +1443,12 @@ scheme. Combine it with host and port filters, for example
 `-scheme:http` keeps paths and bare addresses. Supported schemes are
 `http`, `https`, `ws`, `wss`, `ssh`, `git`, `git+ssh`, `ftp`, `sftp` and
 `file`. Scheme names ignore case. An invalid list disables copying.
+
+Use `has:host` to show only entries that contribute to **Copy hosts**.
+Combine it with `has:port` for an explicit port from 1 to 65535 or
+`-has:port` to omit those entries. Quick Select does not infer ports from
+URL schemes. A source line such as `src/app.rs:443` is a location, so
+`has:location` matches it and `has:port` skips it.
 
 Use `port:443,3000-3100 -port:3001` or `端口：443、3000-3100 -端口：3001`
 to filter addresses and URLs by explicit port. This matches `[::1]:3000`
@@ -1469,7 +1479,10 @@ to exclude older output. An empty or unknown source disables copying.
 
 A displayed path such as `“./monthly report.pdf”` stays in one piece. Use
 `type:path "monthly report"` to match that sequence, including the space.
-Quoted phrases search only the value you would copy, ignoring case. Use
+Quoted phrases search only the value you would copy, ignoring case.
+Use `type:path -"test data"` to exclude paths containing that exact phrase.
+Keep the minus sign next to the opening quote. Unquoted `-draft` still
+matches a literal hyphen followed by `draft`. Use
 double quotes, `“”`, `「」` or `『』` and separate terms with spaces. Empty or
 unfinished phrases display `Invalid phrase` and disable copying.
 
@@ -1508,6 +1521,12 @@ also works with `rg -n` output without a column. The location must start
 the line with an unquoted path containing a directory and an extension.
 For `net/config.ini:16:192.0.2.7:8080`, use `line:16` to select the file
 location or `type:address` to select the address with its port.
+
+Use `has:location` for entries that **Copy locations** can turn into
+local source references. This preserves individual results and their
+original spelling. The copy action normalizes and deduplicates them.
+Use `has:line -has:location` to find other references with line numbers,
+such as URL anchors.
 
 Use `line:8` or `行号：8` to find `src/lib.rs:8:2`, `Program.cs(8,3)` and
 file links whose anchor spans line 8, such as `README.md#L7-L12`.
@@ -2482,7 +2501,7 @@ is intentionally minimal. The viewer does not edit or save cells; **Open in
 Editor** hands the file to the desktop's default application. Unlabelled,
 `shell`, `bash`, `sh`, `zsh`, `fish`, `pwsh`, and `powershell` code fences get
 Run, Stop, and Copy controls. Other languages (including `python`) are
-preview-only: they keep Copy and never show a dead Run button. Unlabelled
+preview-only and normally offer Copy. Unlabelled
 and `shell` cells use anvil's configured shell (with the same safe fallback as
 new terminal panes); explicit fences use the named interpreter. Run All executes
 runnable cells sequentially, while Stop All
@@ -2494,7 +2513,10 @@ the active terminal but not sandboxed from the system.
 Notebook files are regular UTF-8 files capped at 1 MiB; segment and executable
 cell counts are capped independently. A cell larger than 256 KiB or containing
 hidden/bidirectional or unsafe control characters remains visible (with unsafe
-characters marked) and copyable, but has no Run action.
+characters marked) and has no Run action. Copy keeps the original source
+except for cells containing a NUL byte, where it is disabled to prevent a
+partial copy. In cell output, `␀` marks a NUL byte so the text on both sides
+remains visible. Each NUL counts as one byte against the output limit.
 
 The installer provides a walkthrough at:
 
