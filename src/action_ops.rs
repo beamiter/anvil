@@ -370,6 +370,27 @@ impl AppModel {
         self.show_live_toast(&self.workspace_toast, "Current directory copied.");
     }
 
+    pub(crate) fn select_workspace_wallpaper(&mut self, theme: crate::welcome_scene::WelcomeTheme) {
+        if self.safe_mode {
+            self.show_live_toast(
+                &self.workspace_toast,
+                "Wallpaper changes are unavailable in safe mode.",
+            );
+            return;
+        }
+        {
+            let mut config = self.config.borrow_mut();
+            config.welcome_theme = theme;
+            config.workspace_wallpaper = true;
+        }
+        self.sync_terminal_configs();
+        self.persist_config();
+        self.show_live_toast(
+            &self.workspace_toast,
+            &format!("Wallpaper: {} · {}", theme.label(), theme.chinese_name()),
+        );
+    }
+
     fn change_workspace_wallpaper(&mut self, action: Action) {
         if self.safe_mode {
             self.show_live_toast(
@@ -384,6 +405,8 @@ impl AppModel {
                 Action::ToggleWallpaperAnimation => {
                     config.wallpaper_animation = !config.wallpaper_animation;
                 }
+                Action::ShowWorkspaceWallpaper => config.workspace_wallpaper = true,
+                Action::HideWorkspaceWallpaper => config.workspace_wallpaper = false,
                 Action::ToggleWorkspaceWallpaper => {
                     config.workspace_wallpaper = !config.workspace_wallpaper
                 }
@@ -517,6 +540,8 @@ impl AppModel {
             Action::ToggleSidebar => self.toggle_sidebar(),
             Action::CopyCurrentDirectory => self.copy_current_directory(self.active_pane_id()),
             Action::ToggleWorkspaceWallpaper
+            | Action::ShowWorkspaceWallpaper
+            | Action::HideWorkspaceWallpaper
             | Action::ToggleWallpaperAnimation
             | Action::NextWallpaper
             | Action::PreviousWallpaper => {

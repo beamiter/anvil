@@ -100,7 +100,7 @@ impl FactoryComponent for PaletteRow {
         root = adw::ActionRow {
             set_title: &escape_markup(&self.label),
             set_subtitle: &escape_markup(self.sublabel.as_deref().unwrap_or("")),
-            set_activatable: true,
+            set_activatable: self.accept.is_available(),
             add_css_class: self.row_class,
             connect_activated[sender, accept = self.accept.clone(), generation = self.generation, revision = self.query_revision.clone()] => move |_| {
                 let _ = sender.output(PaletteRowOutput::Activate(generation, revision.get(), accept.clone()));
@@ -118,7 +118,9 @@ impl FactoryComponent for PaletteRow {
 
     fn init_model(entry: Self::Init, _index: &DynamicIndex, _sender: FactorySender<Self>) -> Self {
         let row_class = match &entry.entry.accept {
-            Accept::Action(_) => "palette-row-action",
+            Accept::Action(_) | Accept::SetWallpaper(_) | Accept::Unavailable => {
+                "palette-row-action"
+            }
             Accept::TypeCommand(command) if !command.is_empty() => "palette-row-history",
             Accept::TypeCommand(_) | Accept::AskAi(_) => "palette-row-ai",
             Accept::RunWorkflow(_) => "palette-row-workflow",
@@ -140,6 +142,7 @@ pub(crate) struct PaletteInit {
     pub(crate) parent: gtk::Window,
     pub(crate) keybindings: Rc<RefCell<KeybindingMap>>,
     pub(crate) workflows: Rc<RefCell<Vec<Workflow>>>,
+    pub(crate) current_wallpaper: Rc<dyn Fn() -> crate::welcome_scene::WelcomeTheme>,
 }
 
 #[derive(Debug)]
@@ -187,6 +190,7 @@ pub(crate) enum PaletteMsg {
 #[derive(Debug)]
 pub(crate) enum PaletteOutput {
     Action(Action),
+    SetWallpaper(crate::welcome_scene::WelcomeTheme),
     OpenCliTab(Action, Option<u64>),
     QuickSelect(Option<u64>),
     CopyCurrentDirectory(Option<u64>),
@@ -327,6 +331,7 @@ pub(crate) struct PaletteModel {
     parent: gtk::Window,
     keybindings: Rc<RefCell<KeybindingMap>>,
     workflows: Rc<RefCell<Vec<Workflow>>>,
+    current_wallpaper: Rc<dyn Fn() -> crate::welcome_scene::WelcomeTheme>,
     mode: PaletteMode,
     history_snapshot: Vec<palette_data::HistoryItem>,
     history_opened_at: Option<u64>,
@@ -543,6 +548,7 @@ impl Component for PaletteModel {
             parent: init.parent,
             keybindings: init.keybindings,
             workflows: init.workflows,
+            current_wallpaper: init.current_wallpaper,
             mode: PaletteMode::All,
             history_snapshot: Vec::new(),
             history_opened_at: None,
@@ -989,16 +995,21 @@ impl PaletteModel {
             return;
         };
         query.opened_at = self.history_opened_at;
-        let entries = palette_data::gather(
+        let mut entries = palette_data::gather(
             &query,
             &self.keybindings.borrow(),
             &self.history_snapshot,
             &self.workflows.borrow(),
             200,
         );
+        palette_data::mark_current_wallpaper(&mut entries, (self.current_wallpaper)());
         let mut rows = self.rows.guard();
         rows.clear();
-        for entry in entries {
+        for mut entry in entries {
+            if self.safe_mode && matches!(entry.accept, Accept::SetWallpaper(_)) {
+                entry.accept = Accept::Unavailable;
+                entry.sublabel = Some("Wallpaper changes are unavailable in safe mode".into());
+            }
             if self.safe_mode
                 && matches!(&entry.accept, Accept::Action(action) if !action.available_in_safe_mode())
             {
@@ -1121,6 +1132,12 @@ impl PaletteModel {
         root: &adw::Dialog,
         widgets: &PaletteModelWidgets,
     ) {
+        if !accept.is_available() {
+            return;
+        }
+        if self.safe_mode && matches!(accept, Accept::SetWallpaper(_)) {
+            return;
+        }
         let workflow_target = self.workflow_target;
         let output = match accept {
             Accept::Action(
@@ -1146,6 +1163,8 @@ impl PaletteModel {
                 PaletteOutput::SetVteCompanionExpanded(workflow_target, false)
             }
             Accept::Action(action) => PaletteOutput::Action(action),
+            Accept::SetWallpaper(theme) => PaletteOutput::SetWallpaper(theme),
+            Accept::Unavailable => return,
             Accept::TypeCommand(command) => {
                 PaletteOutput::TypeCommand(command.to_string(), workflow_target)
             }
@@ -1262,6 +1281,7 @@ pub(crate) fn exercise_companion_presentation_palette(
             parent: parent.clone(),
             keybindings: Rc::new(RefCell::new(KeybindingMap::from_defaults())),
             workflows: Rc::new(RefCell::new(Vec::new())),
+            current_wallpaper: Rc::new(|| crate::welcome_scene::WelcomeTheme::Winter),
         })
         .connect_receiver({
             let outputs = outputs.clone();
@@ -1498,6 +1518,7 @@ mod tests {
                 parent: parent.clone().upcast(),
                 keybindings: bindings.clone(),
                 workflows: Rc::new(RefCell::new(Vec::new())),
+                current_wallpaper: Rc::new(|| crate::welcome_scene::WelcomeTheme::Winter),
             })
             .connect_receiver({
                 let outputs = outputs.clone();

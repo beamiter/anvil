@@ -2,7 +2,7 @@
 //! rendering. No font coverage or retained particle state is needed.
 use std::f32::consts::{PI, TAU};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum WelcomeTheme {
     Aura,
     #[default]
@@ -17,6 +17,16 @@ pub enum WelcomeTheme {
     Dunes,
     Fireflies,
     Orbit,
+}
+
+// Keep the label, stable command ID and localized aliases together. All
+// palette strings are static so opening a picker needs no formatting pass.
+struct SceneName {
+    id: &'static str,
+    label: &'static str,
+    command_id: &'static str,
+    command_label: &'static str,
+    aliases: &'static [&'static str],
 }
 
 impl WelcomeTheme {
@@ -45,37 +55,109 @@ impl WelcomeTheme {
         Self::ALL[(index + step.rem_euclid(n as isize) as usize) % n]
     }
 
-    pub fn label(self) -> &'static str {
+    fn name(self) -> &'static SceneName {
+        macro_rules! scene {
+            ($id:literal, $label:literal, $zh:literal $(, $alias:literal)*) => {
+                &SceneName {
+                    id: $id,
+                    label: $label,
+                    command_id: concat!("wallpaper:", $id),
+                    command_label: concat!("Wallpaper · ", $label, " · ", $zh),
+                    aliases: &[$zh, $($alias),*],
+                }
+            };
+        }
         match self {
-            Self::Aura => "Aura",
-            Self::Winter => "Winter",
-            Self::Christmas => "Christmas",
-            Self::Rain => "Rain",
-            Self::Aurora => "Aurora",
-            Self::Sakura => "Sakura",
-            Self::Ocean => "Ocean",
-            Self::Meteors => "Meteors",
-            Self::Daylight => "Daylight",
-            Self::Dunes => "Dunes",
-            Self::Fireflies => "Fireflies",
-            Self::Orbit => "Orbit",
+            Self::Aura => scene!("aura", "Aura", "光晕"),
+            Self::Winter => scene!("winter", "Winter", "冬雪", "冬日", "冬季"),
+            Self::Christmas => scene!("christmas", "Christmas", "圣诞", "圣诞节"),
+            Self::Rain => scene!("rain", "Rain", "雨夜", "雨幕"),
+            Self::Aurora => scene!("aurora", "Aurora", "极光", "北极光"),
+            Self::Sakura => scene!("sakura", "Sakura", "樱花"),
+            Self::Ocean => scene!("ocean", "Ocean", "深海", "海洋"),
+            Self::Meteors => scene!("meteors", "Meteors", "流星雨", "流星"),
+            Self::Daylight => scene!("daylight", "Daylight", "日光", "昼夜"),
+            Self::Dunes => scene!("dunes", "Dunes", "沙丘"),
+            Self::Fireflies => scene!("fireflies", "Fireflies", "萤火虫", "萤火"),
+            Self::Orbit => scene!("orbit", "Orbit", "星轨", "轨道"),
         }
     }
 
+    pub fn label(self) -> &'static str {
+        self.name().label
+    }
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Aura => "aura",
-            Self::Winter => "winter",
-            Self::Christmas => "christmas",
-            Self::Rain => "rain",
-            Self::Aurora => "aurora",
-            Self::Sakura => "sakura",
-            Self::Ocean => "ocean",
-            Self::Meteors => "meteors",
-            Self::Daylight => "daylight",
-            Self::Dunes => "dunes",
-            Self::Fireflies => "fireflies",
-            Self::Orbit => "orbit",
+        self.name().id
+    }
+    pub fn command_id(self) -> &'static str {
+        self.name().command_id
+    }
+    pub fn command_label(self) -> &'static str {
+        self.name().command_label
+    }
+    pub fn chinese_name(self) -> &'static str {
+        self.name().aliases[0]
+    }
+    pub fn command_aliases(self) -> &'static [&'static str] {
+        self.name().aliases
+    }
+
+    /// Strict, interactive lookup. The configuration fallback in from_id
+    /// must never activate Winter for an unrecognized picker input.
+    pub fn from_name(name: &str) -> Option<Self> {
+        let name = name.trim();
+        Self::ALL.into_iter().find(|theme| {
+            name.eq_ignore_ascii_case(theme.as_str()) || theme.command_aliases().contains(&name)
+        })
+    }
+
+    fn wallpaper_value(query: &str) -> Option<&str> {
+        let (field, value) = query.trim().split_once([':', '：'])?;
+        (field.eq_ignore_ascii_case("wallpaper") || field == "壁纸").then(|| value.trim())
+    }
+
+    /// None delegates to ordinary command ranking. Some("") lists the
+    /// gallery. An unknown prefixed name stays scoped to an empty gallery.
+    pub fn palette_query(query: &str) -> Option<&str> {
+        if let Some(value) = Self::wallpaper_value(query) {
+            return (!["toggle", "motion", "next", "previous", "show", "hide"]
+                .iter()
+                .any(|s| value.eq_ignore_ascii_case(s)))
+            .then_some(value);
+        }
+        let raw = query.trim();
+        Self::from_name(raw).map(|_| raw)
+    }
+
+    pub fn matches_query(self, needle: &str) -> bool {
+        let needle = needle.trim();
+        needle.is_empty()
+            || self
+                .as_str()
+                .as_bytes()
+                .windows(needle.len())
+                .any(|part| part.eq_ignore_ascii_case(needle.as_bytes()))
+            || self
+                .command_aliases()
+                .iter()
+                .any(|alias| alias.contains(needle))
+    }
+
+    pub fn visibility_query(query: &str) -> Option<bool> {
+        let query = query.trim();
+        let value = Self::wallpaper_value(query);
+        if query == "显示壁纸"
+            || query.eq_ignore_ascii_case("show wallpaper")
+            || value.is_some_and(|v| v.eq_ignore_ascii_case("show"))
+        {
+            Some(true)
+        } else if query == "隐藏壁纸"
+            || query.eq_ignore_ascii_case("hide wallpaper")
+            || value.is_some_and(|v| v.eq_ignore_ascii_case("hide"))
+        {
+            Some(false)
+        } else {
+            None
         }
     }
 
@@ -818,6 +900,59 @@ fn reindeer(width: f32, ground: f32, s: f32, time: f64, emit: &mut impl FnMut(Sh
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wallpaper_queries_keep_exact_names_aliases_and_controls_unambiguous() {
+        for theme in WelcomeTheme::ALL {
+            assert!(theme.command_label().contains(theme.chinese_name()));
+            assert!(theme.command_label().contains(theme.label()));
+            assert_eq!(
+                WelcomeTheme::palette_query(theme.command_id()),
+                Some(theme.as_str())
+            );
+            assert_eq!(WelcomeTheme::from_name(theme.label()), Some(theme));
+            for name in theme.command_aliases() {
+                assert_eq!(WelcomeTheme::from_name(name), Some(theme));
+                let query = format!("壁纸： {name}");
+                let needle = WelcomeTheme::palette_query(&query).unwrap();
+                let hits: Vec<_> = WelcomeTheme::ALL
+                    .into_iter()
+                    .filter(|t| t.matches_query(needle))
+                    .collect();
+                assert_eq!(hits, [theme]);
+            }
+        }
+        assert_eq!(WelcomeTheme::palette_query(" wallpaper:  "), Some(""));
+        assert_eq!(WelcomeTheme::palette_query("壁纸："), Some(""));
+        assert_eq!(WelcomeTheme::palette_query("AuRoRa"), Some("AuRoRa"));
+        assert_eq!(WelcomeTheme::palette_query("au"), None);
+        assert_eq!(WelcomeTheme::palette_query("theme:aurora"), None);
+        let needle = WelcomeTheme::palette_query("WALLPAPER:AuR").unwrap();
+        assert_eq!(
+            WelcomeTheme::ALL
+                .into_iter()
+                .filter(|t| t.matches_query(needle))
+                .count(),
+            2
+        );
+        let invalid = WelcomeTheme::palette_query("wallpaper:no-such-scene").unwrap();
+        assert!(!WelcomeTheme::ALL
+            .into_iter()
+            .any(|t| t.matches_query(invalid)));
+        assert_eq!(WelcomeTheme::from_name(invalid), None);
+        for cmd in ["motion", "next", "previous", "toggle", "show", "hide"] {
+            assert!(WelcomeTheme::palette_query(&format!("wallpaper:{cmd}")).is_none());
+        }
+        for (show, hide) in [
+            ("显示壁纸", "隐藏壁纸"),
+            ("Show wallpaper", "HIDE wallpaper"),
+            ("wallpaper:show", "Wallpaper:hide"),
+        ] {
+            assert_eq!(WelcomeTheme::visibility_query(show), Some(true));
+            assert_eq!(WelcomeTheme::visibility_query(hide), Some(false));
+        }
+        assert_eq!(WelcomeTheme::visibility_query("wallpaper:toggle"), None);
+    }
 
     #[test]
     fn cycling_wraps_and_matches_the_gallery() {

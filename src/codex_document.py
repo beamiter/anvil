@@ -42,9 +42,9 @@ def read_bounded(stream, limit):
     return data
 
 
-def run(*args):
+def run(*args, env=None):
     source.seek(0)
-    return subprocess.run(args, check=True, timeout=5, stdin=source,
+    return subprocess.run(args, check=True, timeout=5, stdin=source, env=env,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
 
 
@@ -99,12 +99,27 @@ def image():
 
 
 def media():
-    # Restrict input to the inherited FD and ordinary media containers.
-    # No file/http protocols, concat, playlists, subtitles or filter scripts.
-    args = ["/usr/bin/ffmpeg", "-v", "error", "-nostdin", "-threads", "1",
-            "-filter_threads", "1", "-protocol_whitelist", "fd",
+    # Some distribution builds load OpenBLAS before FFmpeg can honor
+    # -threads. Keep its workers within the decoder's existing memory budget.
+    env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "OPENBLAS_NUM_THREADS": "1"}
+    binary = "/usr/bin/ffmpeg"
+    # Prefer seekable fd input. Older FFmpeg can stream from the same stdin
+    # via pipe:0. Probe without media and never retry a failed decode.
+    protocols = subprocess.run(
+        [binary, "-hide_banner", "-protocols"], check=True, timeout=2, env=env,
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    ).stdout.partition(b"Output:")[0].split()
+    if b"fd" in protocols:
+        protocol, location = "fd", ["-fd", "0", "-i", "fd:"]
+    elif b"pipe" in protocols:
+        protocol, location = "pipe", ["-i", "pipe:0"]
+    else:
+        raise ValueError("no available stdin protocol")
+    # Only the selected input protocol and ordinary media formats are allowed.
+    args = [binary, "-v", "error", "-nostdin", "-threads", "1",
+            "-filter_threads", "1", "-protocol_whitelist", protocol,
             "-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,flv,mpeg,mpegts,ogg,asf,mp3,wav,flac,aac,aiff,ac3",
-            "-fd", "0", "-i", "fd:"]
+            *location]
     if kind == "video":
         width, height = 960, 540
         args += ["-map", "0:v:0", "-vf",
@@ -116,7 +131,7 @@ def media():
                  "[0:a:0]atrim=duration=60,aresample=8000,apad=whole_len=960,showwavespic=s=960x240:colors=0x2299dd"]
         label = "Audio · waveform · up to 60 s"
     rgba = run(*args, "-an", "-sn", "-frames:v", "1", "-threads", "1",
-               "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1")
+               "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1", env=env)
     # showwavespic returns a fully transparent frame for digital silence
     # and signals below its drawing resolution. Keep a visible zero line.
     if kind == "audio" and len(rgba) == width * height * 4 and not any(rgba[3::4]):

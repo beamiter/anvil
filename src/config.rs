@@ -80,6 +80,8 @@ impl crate::keybindings::Action {
             && !matches!(
                 self,
                 Self::ToggleWorkspaceWallpaper
+                    | Self::ShowWorkspaceWallpaper
+                    | Self::HideWorkspaceWallpaper
                     | Self::ToggleWallpaperAnimation
                     | Self::NextWallpaper
                     | Self::PreviousWallpaper

@@ -1726,9 +1726,16 @@ impl SimpleComponent for AppModel {
                 parent: root.clone().upcast(),
                 keybindings: kbmap.clone(),
                 workflows: workflows.clone(),
+                current_wallpaper: {
+                    let config = config.clone();
+                    Rc::new(move || config.borrow().welcome_theme)
+                },
             })
             .forward(sender.input_sender(), |output| match output {
                 dialogs::command_palette::PaletteOutput::Action(action) => AppMsg::Action(action),
+                dialogs::command_palette::PaletteOutput::SetWallpaper(theme) => {
+                    AppMsg::SetWorkspaceWallpaper(theme)
+                }
                 dialogs::command_palette::PaletteOutput::OpenCliTab(action, pane_id) => {
                     AppMsg::OpenCliTab(action, pane_id)
                 }
@@ -3250,6 +3257,7 @@ impl SimpleComponent for AppModel {
             AppMsg::SettingsShowWelcomeOnStartup(enabled) => {
                 self.apply_settings_show_welcome_on_startup(enabled)
             }
+            AppMsg::SetWorkspaceWallpaper(theme) => self.select_workspace_wallpaper(theme),
             AppMsg::SettingsWelcomeTheme(theme) => {
                 if !self.safe_mode {
                     self.config.borrow_mut().welcome_theme = theme;
