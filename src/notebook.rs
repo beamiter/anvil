@@ -1116,10 +1116,12 @@ struct OutputPane {
     scroll: gtk::ScrolledWindow,
     follow: Rc<Cell<bool>>,
     wrap_chars: gtk::TextTag,
+    run_boundary: Option<gtk::TextTag>,
 }
 
 impl OutputPane {
     const WORD_WRAP_LIMIT: usize = 8192;
+    const RUN_STEP: usize = 16 * 1024;
 
     fn new(title: &str, is_error: bool) -> Self {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 3);
@@ -1138,6 +1140,15 @@ impl OutputPane {
             .wrap_mode(gtk::WrapMode::Char)
             .build();
         buffer.tag_table().add(&wrap_chars);
+        // Before 1.58.3 Pango summed a shaping run's width in i32 units.
+        // At 8 px per glyph, a 256 KiB ASCII line can be laid out as
+        // zero-width. A natural line-height attribute gives Pango a run
+        // boundary without inserting anything into the buffer.
+        let run_boundary = gtk::pango::version_check(1, 58, 3).map(|_| {
+            let tag = gtk::TextTag::builder().line_height(1.0).build();
+            buffer.tag_table().add(&tag);
+            tag
+        });
         let view = gtk::TextView::with_buffer(&buffer);
         view.set_editable(false);
         view.set_cursor_visible(false);
@@ -1180,6 +1191,7 @@ impl OutputPane {
             scroll,
             follow,
             wrap_chars,
+            run_boundary,
         }
     }
 
@@ -1204,6 +1216,27 @@ impl OutputPane {
         let first = self.buffer.char_count();
         let line = self.buffer.line_count() - 1;
         self.buffer.insert(&mut self.buffer.end_iter(), text);
+
+        if let Some(tag) = &self.run_boundary {
+            // Anchor boundaries to the buffer, independent of pipe chunks.
+            // Only mark a complete grapheme before a newly inserted character.
+            let start = (first as usize)
+                .next_multiple_of(Self::RUN_STEP)
+                .max(Self::RUN_STEP);
+            for offset in (start..self.buffer.char_count() as usize).step_by(Self::RUN_STEP) {
+                let mut end = self.buffer.iter_at_offset(offset as i32);
+                if end.line_offset() < Self::RUN_STEP as i32 {
+                    continue;
+                }
+                if !end.is_cursor_position() {
+                    end.backward_cursor_position();
+                }
+                let mut begin = end;
+                if begin.backward_cursor_position() && begin.line() == end.line() {
+                    self.buffer.apply_tag(tag, &begin, &end);
+                }
+            }
+        }
 
         // Pango's word fallback can stall for seconds on a single large
         // token. Every overlong line intersects this grid of new characters,
@@ -1313,6 +1346,22 @@ fn output_pane_follows_the_tail_until_the_reader_scrolls_up() {
     wait("a new run follows its own output", &|| {
         adj.upper() < before && at_end()
     });
+    // Exercise the 32-bit width boundary in the real TextView. Appending
+    // exactly up to a run boundary must not miss it in the next batch.
+    pane.clear();
+    window.set_default_size(820, 390);
+    let long = "x".repeat(MAX_OUTPUT_BYTES);
+    let (first, second) = long.split_at(long.len() / 2);
+    pane.append(first);
+    pane.append(second);
+    let view = pane.scroll.child().and_downcast::<gtk::TextView>().unwrap();
+    wait("a full unbroken line wraps and reaches the bottom", &|| {
+        at_end() && view.iter_location(&pane.buffer.end_iter()).y() > 0
+    });
+    let (start, end) = pane.buffer.bounds();
+    pane.buffer.select_range(&start, &end);
+    let (start, end) = pane.buffer.selection_bounds().unwrap();
+    assert_eq!(pane.buffer.text(&start, &end, false).as_str(), long);
     window.close();
 
     // A split long token and one embedded in a single batch should both

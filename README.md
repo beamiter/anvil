@@ -2572,7 +2572,9 @@ new output again.
 The viewer normally wraps at word boundaries. On very long lines (over
 8,192 characters in the text buffer) it wraps between characters to keep
 large unbroken output responsive. Wrapping does not insert newlines into
-the text you select and copy.
+the text you select and copy. On Pango versions before 1.58.3, the
+viewer also breaks very long lines into smaller layout runs to prevent
+a full 256 KiB line from appearing blank.
 
 The installer provides a walkthrough at:
 
