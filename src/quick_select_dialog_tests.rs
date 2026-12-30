@@ -71,6 +71,10 @@ fn snapshot() -> Snapshot {
             "https://node-{index}.example.test:{}/row/{index}\n",
             3000 + index
         ));
+        if index == 1 {
+            history.push_str(&format!("src/{}.rs\n", "x".repeat(2041)));
+            continue;
+        }
         history.push_str(&format!(
             "./历史/中文项目/very-long-directory/diagnostics-{index}.rs:123456:9876\n"
         ));
@@ -266,12 +270,8 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
         .first_child()
         .and_downcast::<gtk::Label>()
         .unwrap();
-    // The same result can need a tooltip after the dialog narrows.
-    let show_tooltip = || {
-        let tooltip: gtk::Tooltip = gtk::glib::Object::new();
-        value.emit_by_name::<bool>("query-tooltip", &[&0i32, &0i32, &false, &tooltip])
-    };
-    assert_eq!(show_tooltip(), value.layout().is_ellipsized());
+    let expanded_lines = value.layout().line_count();
+    assert!(!value.layout().is_ellipsized());
     let keyboard = widgets
         .iter()
         .filter_map(|widget| widget.downcast_ref::<gtk::MenuButton>())
@@ -420,12 +420,38 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
         let b = widget.compute_bounds(&window).unwrap();
         assert!(b.x() >= 0.0 && b.x() + b.width() <= window.width() as f32 + 0.5);
     }
-    assert!(value.layout().is_ellipsized());
-    assert!(show_tooltip());
+    assert!(!value.layout().is_ellipsized());
+    assert!(value.layout().line_count() > expanded_lines);
+    assert!(!value.has_tooltip());
     let start = value.text().rfind(":123456:9876").unwrap();
     for offset in start..value.text().len() {
         assert!(value.layout().index_to_pos(offset as i32).width() > 0);
     }
+
+    // The penultimate history row fills several pages. Arrows still
+    // navigate rows, while paging can reveal its middle without copying.
+    press(Key::End, ModifierType::CONTROL_MASK);
+    assert_visible(79);
+    press(Key::Up, ModifierType::empty());
+    let tall = list.selected_row().unwrap();
+    assert_eq!(tall.index(), 78);
+    let adj = scroll.vadjustment();
+    let bounds = tall.compute_bounds(list).unwrap();
+    let top = f64::from(bounds.y());
+    assert!(f64::from(bounds.height()) > adj.page_size() * 2.0);
+    assert!((adj.value() - top).abs() <= 1.0);
+    press(Key::Page_Down, ModifierType::empty());
+    assert_eq!(list.selected_row().as_ref(), Some(&tall));
+    assert!(adj.value() > top && adj.value() <= top + adj.page_size());
+    press(Key::Page_Up, ModifierType::empty());
+    assert_eq!(list.selected_row().as_ref(), Some(&tall));
+    assert!((adj.value() - top).abs() <= 1.0);
+    press(Key::Down, ModifierType::empty());
+    assert_visible(79);
+    press(Key::Up, ModifierType::empty());
+    adj.set_value(top + f64::from(bounds.height()) - adj.page_size());
+    press(Key::KP_Page_Down, ModifierType::empty());
+    assert_visible(79);
 
     // Exercise GtkText's native paste path: the old 2048-character cutoff
     // silently discarded the exclusion, enabling a copy of every URL.

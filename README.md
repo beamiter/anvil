@@ -1424,6 +1424,13 @@ Filters can contain up to 2,048 characters. If **Filter too long** appears,
 check for missing exclusions at the end of the paste and shorten the filter
 before copying.
 
+窄窗口会在列表中直接折行显示完整路径。选中的结果超过一屏时，可用 `Page Up` 和 `Page Down` 在这条结果内翻页，用方向键切换结果。
+
+Long results wrap inside Quick Select. When a selected result fills more
+than one screen, `Page Up` and `Page Down` scroll through it before
+moving on. Use ↑ or ↓ to switch results immediately. Copying preserves
+the original value without the visual line breaks.
+
 在 Quick Select 中输入 `序号：1、3-5`，一次选出当前结果的第 1、3、4、5 条。用 `-序号：2` 跳过第 2 条。序号从 1 开始，按普通筛选、重复判断和去重之后的顺序计算。多个序号条件使用同一份编号，结果保持原顺序。要筛选文件中的源代码行号，请用 `行号：`。
 
 Use `rows:1,3-5` to pick results 1, 3, 4 and 5 for copying. Add

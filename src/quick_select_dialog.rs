@@ -428,15 +428,46 @@ impl Results {
         });
     }
 
+    fn selected_bounds(&self) -> Option<(f64, f64)> {
+        let row = self.list.selected_row().filter(|row| row.is_visible())?;
+        let bounds = row.compute_bounds(&self.list)?;
+        Some((f64::from(bounds.y()), f64::from(bounds.height())))
+    }
+
     fn reveal_selected(&self) {
-        let Some(row) = self.list.selected_row().filter(|row| row.is_visible()) else {
-            return;
-        };
-        if let Some(bounds) = row.compute_bounds(&self.list) {
-            self.scroll
-                .vadjustment()
-                .clamp_page(bounds.y() as f64, (bounds.y() + bounds.height()) as f64);
+        if let Some((top, height)) = self.selected_bounds() {
+            // Enter a result taller than the viewport at its first line.
+            let adj = self.scroll.vadjustment();
+            adj.clamp_page(top, top + height.min(adj.page_size()));
         }
+    }
+
+    // Let keyboard users read a long wrapped result without changing the
+    // selection. At its edge the usual page navigation takes over.
+    fn page_within_result(&self, direction: ListMove) -> bool {
+        if !matches!(direction, ListMove::PageUp | ListMove::PageDown)
+            || self.reveal_ticks.get() != 0
+        {
+            return false;
+        }
+        let Some((top, height)) = self.selected_bounds() else {
+            return false;
+        };
+        let adj = self.scroll.vadjustment();
+        let page = adj.page_size();
+        if page <= 1.0 || height <= page {
+            return false;
+        }
+        let last = top + height - page;
+        let current = adj.value();
+        let step = adj.page_increment().clamp(1.0, page);
+        let target = match direction {
+            ListMove::PageDown if current < last - 0.5 => current + step,
+            ListMove::PageUp if current > top + 0.5 => current - step,
+            _ => return false,
+        };
+        adj.set_value(target.clamp(top, last));
+        true
     }
 
     // Filtering and refreshing can leave rows at their previous coordinates
@@ -484,28 +515,16 @@ impl Results {
             line.set_margin_end(10);
             line.set_margin_top(8);
             line.set_margin_bottom(8);
+            // Reflow in place so keyboard and touch users can read the
+            // entire value, including a diagnostic's line and column.
             let value = gtk::Label::builder()
                 .label(&*item.value)
                 .xalign(0.0)
-                .ellipsize(if item.kind == "Path" {
-                    // Keep the diagnostic's trailing line and column visible.
-                    gtk::pango::EllipsizeMode::Start
-                } else {
-                    gtk::pango::EllipsizeMode::Middle
-                })
+                .wrap(true)
+                .wrap_mode(gtk::pango::WrapMode::WordChar)
                 .hexpand(true)
                 .build();
             value.add_css_class("monospace");
-            // Recheck at hover time: filtering and resizing can change how
-            // much of a result fits without changing the underlying label.
-            value.set_has_tooltip(true);
-            value.connect_query_tooltip(|label, _, _, _, tooltip| {
-                if !label.layout().is_ellipsized() {
-                    return false;
-                }
-                tooltip.set_text(Some(&label.text()));
-                true
-            });
             let hint = gtk::Label::new(Some(&item.hint(index)));
             hint.set_xalign(0.0);
             hint.add_css_class("dim-label");
@@ -1114,6 +1133,9 @@ pub(crate) fn present(
                 Key::End | Key::KP_End if mods == ModifierType::CONTROL_MASK => ListMove::Last,
                 _ => return false.into(),
             };
+            if results.page_within_result(navigation) {
+                return true.into();
+            }
             let snapshot = snapshot.borrow();
             let current = list.selected_row().map(|row| row.index() as usize);
             let pos = snapshot
