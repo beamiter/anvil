@@ -1115,6 +1115,7 @@ struct OutputPane {
     buffer: gtk::TextBuffer,
     scroll: gtk::ScrolledWindow,
     follow: Rc<Cell<bool>>,
+    verbatim: gtk::TextTag,
     wrap_chars: gtk::TextTag,
     run_boundary: Option<gtk::TextTag>,
 }
@@ -1136,6 +1137,10 @@ impl OutputPane {
         root.append(&label);
 
         let buffer = gtk::TextBuffer::new(None);
+        // Automatic hyphens can be mistaken for literal output. Unlike
+        // paragraph wrapping, this attribute must cover every character.
+        let verbatim = gtk::TextTag::builder().insert_hyphens(false).build();
+        buffer.tag_table().add(&verbatim);
         let wrap_chars = gtk::TextTag::builder()
             .wrap_mode(gtk::WrapMode::Char)
             .build();
@@ -1190,6 +1195,7 @@ impl OutputPane {
             buffer,
             scroll,
             follow,
+            verbatim,
             wrap_chars,
             run_boundary,
         }
@@ -1218,7 +1224,8 @@ impl OutputPane {
         self.root.set_visible(true);
         let first = self.buffer.char_count();
         let line = self.buffer.line_count() - 1;
-        self.buffer.insert(&mut self.buffer.end_iter(), text);
+        self.buffer
+            .insert_with_tags(&mut self.buffer.end_iter(), text, &[&self.verbatim]);
 
         if let Some(tag) = &self.run_boundary {
             // Anchor boundaries to the buffer, independent of pipe chunks.
@@ -1375,6 +1382,13 @@ fn output_pane_follows_the_tail_until_the_reader_scrolls_up() {
         at_end() && view.iter_location(&pane.buffer.end_iter()).y() > 0
     });
     let (start, end) = pane.buffer.bounds();
+    // The whole line needs the tag, including both sides of the append.
+    assert!(pane.verbatim.is_insert_hyphens_set());
+    assert!(!pane.verbatim.is_insert_hyphens());
+    assert!(start.has_tag(&pane.verbatim));
+    let mut boundary = start;
+    boundary.forward_to_tag_toggle(Some(&pane.verbatim));
+    assert!(boundary.is_end());
     pane.buffer.select_range(&start, &end);
     let (start, end) = pane.buffer.selection_bounds().unwrap();
     assert_eq!(pane.buffer.text(&start, &end, false).as_str(), long);
@@ -1402,6 +1416,7 @@ fn output_pane_follows_the_tail_until_the_reader_scrolls_up() {
     );
     pane.clear();
     pane.append("new run");
+    assert!(pane.buffer.start_iter().has_tag(&pane.verbatim));
     assert!(!pane.buffer.start_iter().has_tag(&pane.wrap_chars));
 }
 
