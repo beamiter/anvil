@@ -163,6 +163,10 @@ fn match_rows(old: &[&str], new: &[&str], direction: i32) -> Option<Shift> {
     // inside the overlap are fine, but cannot establish motion on their own.
     let top = (0..n).find(|&i| from[i] != to[i])?;
     let end = (top..n).rfind(|&i| from[i] != to[i])? + 1;
+    // The score depends only on the source row and the unshifted
+    // destination. Ignore unchanged rows before scanning whitespace.
+    // Padded terminal rows need only a leading trim to establish ink.
+    let votes = |i: usize| from[i] != to[i] && !from[i].trim_start().is_empty();
     let mut best = None;
     let mut score = 2;
     for distance in 1..=(n / 3).min(12) {
@@ -175,15 +179,19 @@ fn match_rows(old: &[&str], new: &[&str], direction: i32) -> Option<Shift> {
         let mut weight = 0;
         let mut first = None;
         let mut distinct = false;
-        for i in top..end.saturating_sub(distance) {
+        let limit = end - distance;
+        for i in top..limit {
             if from[i] != to[i + distance] {
                 start = i + 1;
+                if limit - start < score {
+                    break;
+                }
                 weight = 0;
                 first = None;
                 distinct = false;
                 continue;
             }
-            if !from[i].trim().is_empty() && from[i] != to[i] {
+            if votes(i) {
                 weight += 1;
                 distinct |= first.is_some_and(|line| line != from[i]);
                 first.get_or_insert(from[i]);
@@ -204,6 +212,12 @@ fn match_rows(old: &[&str], new: &[&str], direction: i32) -> Option<Shift> {
                 band: start..i + distance + 1,
                 rows: direction * distance as i32,
             });
+        }
+        // A complete translation already accounts for all possible
+        // votes. Every larger shift loses the last source row, so only
+        // stop if that row voted. Otherwise a tie can still cancel it.
+        if start == top && weight == score && votes(limit - 1) {
+            break;
         }
     }
     best
@@ -401,6 +415,71 @@ mod tests {
                 rows: 2
             })
         );
+    }
+
+    #[test]
+    fn pruned_motion_matches_exhaustive_runs_in_both_directions() {
+        // Enumerate entire runs before scoring, without pruning or relying
+        // on the order in which equal candidates are encountered.
+        fn exhaustive(from: &[&str], to: &[&str]) -> Option<Shift> {
+            let top = (0..from.len()).find(|&i| from[i] != to[i])?;
+            let end = (top..from.len()).rfind(|&i| from[i] != to[i])? + 1;
+            let mut candidates = Vec::new();
+            for distance in 1..=(from.len() / 3).min(12) {
+                let mut i = top;
+                while i + distance < end {
+                    let start = i;
+                    let mut votes = Vec::new();
+                    while i + distance < end && from[i] == to[i + distance] {
+                        if !from[i].trim().is_empty() && from[i] != to[i] {
+                            votes.push(from[i]);
+                        }
+                        i += 1;
+                    }
+                    if votes.len() >= 3 && votes.iter().any(|row| *row != votes[0]) {
+                        candidates.push((
+                            votes.len(),
+                            Shift {
+                                band: start..i + distance,
+                                rows: distance as i32,
+                            },
+                        ));
+                    }
+                    i += 1;
+                }
+            }
+            candidates.sort_unstable_by_key(|(score, _)| *score);
+            let (score, winner) = candidates.pop()?;
+            candidates
+                .last()
+                .is_none_or(|other| other.0 != score)
+                .then_some(winner)
+        }
+
+        let lines = ["", "   ", "\u{3000}", "a   ", "b", "c", "中文", "👩‍💻"];
+        let mut seed = 137u32;
+        let mut pick = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            lines[(seed >> 29) as usize]
+        };
+        for n in [6, 9, 27, 48, 512] {
+            for step in 0..96 {
+                let from: Vec<_> = (0..n).map(|_| pick()).collect();
+                let distance = 1 + step % (n / 3).min(12);
+                let mut to = from.clone();
+                to.rotate_right(distance);
+                if step % 3 == 0 {
+                    to[n / 2] = pick();
+                    to[n - 1] = from[n - 1];
+                }
+                let mut expected = exhaustive(&from, &to);
+                assert_eq!(match_rows(&from, &to, 1), expected);
+                if let Some(shift) = &mut expected {
+                    shift.rows = -shift.rows;
+                }
+                assert_eq!(match_rows(&to, &from, -1), expected);
+            }
+        }
     }
 
     #[test]
