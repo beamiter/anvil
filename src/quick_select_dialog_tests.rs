@@ -194,17 +194,20 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     // Wait for the actual layout and reveal callbacks, then compare the
     // selected row to the number of uniform rows that fit in this window.
     assert_visible(0);
-    let frame = std::rc::Rc::new(std::cell::Cell::new(0));
-    let count = frame.clone();
-    list.add_tick_callback(move |_, _| {
-        count.set(count.get() + 1);
-        if count.get() == 3 {
-            gtk::glib::ControlFlow::Break
-        } else {
-            gtk::glib::ControlFlow::Continue
-        }
-    });
-    wait_for("three layout ticks", || frame.get() >= 3);
+    let wait_for_layout = || {
+        let frame = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = frame.clone();
+        list.add_tick_callback(move |_, _| {
+            count.set(count.get() + 1);
+            if count.get() == 3 {
+                gtk::glib::ControlFlow::Break
+            } else {
+                gtk::glib::ControlFlow::Continue
+            }
+        });
+        wait_for("three layout ticks", || frame.get() >= 3);
+    };
+    wait_for_layout();
     let first = list.row_at_index(0).unwrap();
     let row_height = first.compute_bounds(list).unwrap().height() as f64;
     let page = scroll.vadjustment().page_size();
@@ -457,6 +460,27 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     adj.set_value(top + f64::from(bounds.height()) - adj.page_size());
     press(Key::KP_Page_Down, ModifierType::empty());
     assert_visible(79);
+
+    // Paging past the only match must not reveal its first line again.
+    query.set_text("rows:79");
+    wait_for_layout();
+    assert_eq!(list.selected_row().as_ref(), Some(&tall));
+    let bottom = adj.upper() - adj.page_size();
+    assert!(bottom > adj.page_size());
+    while adj.value() < bottom - 0.5 {
+        let before = adj.value();
+        press(Key::Page_Down, ModifierType::empty());
+        assert!(adj.value() > before);
+    }
+    for key in [Key::Page_Down, Key::KP_Page_Down, Key::Down] {
+        press(key, ModifierType::empty());
+        assert_eq!(list.selected_row().as_ref(), Some(&tall));
+        assert!(
+            (adj.value() - bottom).abs() <= 1.0,
+            "{key:?} at the bottom should keep {bottom}, got {}",
+            adj.value()
+        );
+    }
 
     // Exercise GtkText's native paste path: the old 2048-character cutoff
     // silently discarded the exclusion, enabling a copy of every URL.

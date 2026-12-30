@@ -1163,6 +1163,16 @@ pub(crate) fn present(
                 },
             );
             if let Some((id, _)) = snapshot.results().nth(next) {
+                // At the last result there is no new row to enter. Revealing
+                // a tall row again would jump from its last page to its first.
+                if Some(id) == current
+                    && matches!(navigation, ListMove::Down | ListMove::PageDown)
+                    && results.selected_bounds().is_some_and(|(_, height)| {
+                        height > results.scroll.vadjustment().page_size()
+                    })
+                {
+                    return true.into();
+                }
                 if let Some(row) = list.row_at_index(id as i32) {
                     list.select_row(Some(&row));
                     if results.reveal_ticks.get() == 0 {
