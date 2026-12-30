@@ -160,11 +160,18 @@ pub(super) fn displayed_changes(report: &str) -> Changes {
         };
         // One highlight per consecutive run of the same marker. Each
         // line contributes one prefix byte to skip in the side copies.
+        // Scan short runs in place to avoid a bulk scanner call for
+        // each side of small alternating edits.
         let mut lines = 1;
-        if edit.is_some() && bytes.get(end) == Some(&prefix) {
-            let (remaining, more) = rest_of_run(prefix, &bytes[end..]);
-            end = bytes.len() - remaining;
-            lines += more;
+        while edit.is_some() && bytes.get(end) == Some(&prefix) {
+            if lines == 3 {
+                let (remaining, more) = rest_of_run(prefix, &bytes[end..]);
+                end = bytes.len() - remaining;
+                lines += more;
+                break;
+            }
+            lines += 1;
+            end = next_start(end);
         }
         // GTK counts characters. Scan intervening context as a single
         // slice, and never count a trailing stretch with no more edits.
@@ -663,6 +670,32 @@ mod tests {
                 assert_eq!(changes.added_bytes, after.len());
                 assert_eq!(side_changes(&report, &changes), [Some(after), Some(before)]);
             }
+        }
+    }
+
+    #[test]
+    fn short_and_batched_runs_share_one_highlight_per_side() {
+        let mut report = compare(snapshot("old\n"), snapshot("new\n"));
+        let header = "@@ -1 +1 @@\n";
+        for count in 1..=10 {
+            let removed = "-x\n".repeat(count);
+            let added = "+界\n".repeat(count);
+            let added = added.trim_end_matches('\n');
+            report.text = format!("{header}{removed}{added}");
+            let changes = displayed_changes(&report.text);
+            let runs = changes.highlights(0);
+            let start = header.len() as i32;
+            let split = start + removed.len() as i32;
+            let end = split + added.chars().count() as i32;
+            assert_eq!(runs.len(), 2);
+            assert_eq!(runs[0].range, start..split);
+            assert_eq!(runs[1].range, split..end);
+            assert_eq!(changes.excerpt(0), start..end);
+            let before = "x\n".repeat(count);
+            let after = "界\n".repeat(count).trim_end().to_owned();
+            assert_eq!(changes.removed_bytes, before.len());
+            assert_eq!(changes.added_bytes, after.len());
+            assert_eq!(side_changes(&report, &changes), [Some(after), Some(before)]);
         }
     }
 }
