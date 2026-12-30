@@ -12,7 +12,7 @@ use jterm_engine::{
     native_terminal::NativeTerminal,
     retained_history::RetainedHistory,
     terminal::Terminal,
-    Color, ScrollbackLine, UnderlineStyle,
+    Color, ScrollbackLine, TerminalCell, UnderlineStyle,
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -84,6 +84,42 @@ impl Builder {
             }
         }
         &mut line.last_mut().unwrap().0
+    }
+
+    // Common shell and log rows need at most one run. Prove the whole row
+    // is plain before allocating or consuming either budget. Even an ASCII
+    // head (including a space) can have a retained multi-scalar cluster.
+    fn push_plain(
+        &mut self,
+        cells: &[TerminalCell],
+        mut has_cluster: impl FnMut(usize) -> bool,
+    ) -> bool {
+        if self.reverse || cells.len() > MAX_COLS || cells.len() > self.text_left {
+            return false;
+        }
+        let mut end = 0;
+        for (i, cell) in cells.iter().enumerate() {
+            if !cell.flags.is_plain_text()
+                || cell.foreground != Color::Default
+                || cell.background != Color::Default
+                || !matches!(cell.character, ' '..='~')
+                || has_cluster(i)
+            {
+                return false;
+            }
+            if cell.character != ' ' {
+                end = i + 1;
+            }
+        }
+        let mut line = Vec::with_capacity(usize::from(end != 0));
+        if end != 0 {
+            self.text_left -= end;
+            let text = self.run(&mut line, (-1, -1, 0));
+            text.reserve_exact(end);
+            text.extend(cells[..end].iter().map(|cell| cell.character));
+        }
+        self.frame.rows.push(line);
+        true
     }
 
     // Work from the live bottom upwards. A large history or very decorated
@@ -221,10 +257,14 @@ impl Reply {
         let cursor = frame.cursor();
         b.frame.clipped |= frame.rows().len() > MAX_ROWS;
         for row in (0..frame.rows().len()).rev().take(MAX_ROWS) {
-            b.push(
-                frame.row_graphemes(row),
-                (cursor.visible && row == cursor.row).then_some(cursor.col),
-            );
+            let caret = (cursor.visible && row == cursor.row).then_some(cursor.col);
+            if caret.is_none()
+                && frame.row_clusters(row).next().is_none()
+                && b.push_plain(&frame.rows()[row].cells, |_| false)
+            {
+                continue;
+            }
+            b.push(frame.row_graphemes(row), caret);
         }
         if let Some(t) = terminal.filter(|_| !b.frame.alternate) {
             let count = t
@@ -236,7 +276,13 @@ impl Reply {
             }
             if let Ok(page) = t.history_page(0, count) {
                 for row in (0..count).rev() {
-                    b.push(page.row_graphemes(row), None);
+                    let plain = page.row_clusters(row).next().is_none()
+                        && page
+                            .row(row)
+                            .is_some_and(|line| b.push_plain(&line.cells, |_| false));
+                    if !plain {
+                        b.push(page.row_graphemes(row), None);
+                    }
                     b.frame.history += 1;
                 }
             } else {
@@ -257,11 +303,20 @@ impl Reply {
         );
         b.frame.clipped |= grid.rows() > MAX_ROWS;
         for row in (0..grid.rows()).rev().take(MAX_ROWS) {
+            let cursor = (row == screen.cursor_row && vt.protocol.modes().contains(&25))
+                .then_some(screen.cursor_col);
+            if cursor.is_none()
+                && grid.row_slice(row).is_some_and(|cells| {
+                    b.push_plain(cells, |col| {
+                        NativeRichRow::live_cluster(grid, row, col).is_some()
+                    })
+                })
+            {
+                continue;
+            }
             let Ok(live) = NativeRichRow::live(grid, row, grid.cols()) else {
                 return Self::Busy;
             };
-            let cursor = (row == screen.cursor_row && vt.protocol.modes().contains(&25))
-                .then_some(screen.cursor_col);
             b.push(live.graphemes(), cursor);
         }
         if !screen.use_alt_buffer {
@@ -385,6 +440,111 @@ impl Input {
 mod tests {
     use super::super::wire::MAX_INPUT_TEXT;
     use super::*;
+
+    fn grapheme_reference(frame: &CellFrame) -> Reply {
+        let mut b = Builder::new(
+            frame.cols(),
+            frame.stamp().screen == Screen::Alternate,
+            frame.reverse_video(),
+        );
+        let cursor = frame.cursor();
+        b.frame.clipped |= frame.rows().len() > MAX_ROWS;
+        for row in (0..frame.rows().len()).rev().take(MAX_ROWS) {
+            b.push(
+                frame.row_graphemes(row),
+                (cursor.visible && row == cursor.row).then_some(cursor.col),
+            );
+        }
+        b.result()
+    }
+
+    #[test]
+    fn plain_rows_and_complex_fallbacks_preserve_the_projection() {
+        let mut t = Terminal::new(8, 80).unwrap();
+        t.enable_grapheme_clusters();
+        t.feed(
+            concat!(
+                "  ASCII printed spaces   \r\n\r\n",
+                "e\u{301}   \r\n",
+                "plain\x1b[8mSECRET\x1b[0m!\r\n",
+                "\x1b[31mred\x1b[0m\x1b[44m  \x1b[0m\r\n",
+                "宽字  \r\n",
+                "cursor   "
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        for mode in [b"\x1b[?5l", b"\x1b[?5h"] {
+            t.feed(mode).unwrap();
+            let f = t.frame().unwrap();
+            let actual = serde_json::to_string(&Reply::hosted(&f)).unwrap();
+            assert_eq!(
+                actual,
+                serde_json::to_string(&grapheme_reference(&f)).unwrap()
+            );
+            assert!(!actual.contains("SECRET"));
+            assert!(actual.contains("e\u{301}"));
+        }
+    }
+
+    #[test]
+    fn plain_row_preflight_never_spends_a_partial_budget() {
+        let mut cells = [TerminalCell::default(); 8];
+        cells[0].character = 'X';
+        let mut b = Builder::new(8, false, false);
+        b.runs_left = 1;
+        b.text_left = 7;
+        assert!(!b.push_plain(&cells, |_| false));
+        b.text_left = 8;
+        assert!(!b.push_plain(&cells, |col| col == 7));
+        cells[7].flags.set_concealed(true);
+        assert!(!b.push_plain(&cells, |_| false));
+        cells[7].flags.set_concealed(false);
+        cells[7].character = '\x7f';
+        assert!(!b.push_plain(&cells, |_| false));
+        assert!(b.frame.rows.is_empty());
+        assert_eq!((b.text_left, b.runs_left, b.frame.clipped), (8, 1, false));
+        cells[7].character = ' ';
+        assert!(b.push_plain(&cells, |_| false));
+        assert_eq!(b.frame.rows[0][0].0, "X");
+        assert_eq!((b.text_left, b.runs_left, b.frame.clipped), (7, 0, false));
+    }
+
+    #[test]
+    #[ignore = "manual release profile comparison, not a timing assertion"]
+    fn compare_plain_projection() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let mut t = Terminal::new(96, 240).unwrap();
+        for width in [14, 220] {
+            t.feed(b"\x1b[2J\x1b[H").unwrap();
+            t.feed(vec!["A".repeat(width); 96].join("\r\n").as_bytes())
+                .unwrap();
+            let frame = t.frame().unwrap();
+            for (name, project) in [
+                ("graphemes", grapheme_reference as fn(&CellFrame) -> Reply),
+                ("optimized", Reply::hosted),
+            ] {
+                let mut samples = [0; 7];
+                for sample in &mut samples {
+                    let start = Instant::now();
+                    for _ in 0..50 {
+                        let Reply::Frame { frame } = project(black_box(&frame)) else {
+                            panic!()
+                        };
+                        black_box(frame.finish(""));
+                    }
+                    *sample = start.elapsed().as_nanos() / 50;
+                }
+                samples.sort_unstable();
+                eprintln!(
+                    "{name} 96x240 filled={width} median {} ns/frame",
+                    samples[3]
+                );
+            }
+        }
+    }
+
     #[test]
     fn native_named_keys_and_submission() {
         let key = |key| Input::Key { key };
