@@ -423,6 +423,11 @@ fn filtered_navigation_and_preedit_keep_the_current_row() {
     assert!(!value.layout().is_ellipsized());
     assert!(value.layout().line_count() > expanded_lines);
     assert!(!value.has_tooltip());
+    let attrs = value.attributes().unwrap();
+    assert_eq!(
+        attrs.iterator().get(gtk::pango::AttrType::InsertHyphens),
+        Some(gtk::pango::AttrInt::new_insert_hyphens(false).into())
+    );
     let start = value.text().rfind(":123456:9876").unwrap();
     for offset in start..value.text().len() {
         assert!(value.layout().index_to_pos(offset as i32).width() > 0);

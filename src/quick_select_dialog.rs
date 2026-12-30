@@ -498,6 +498,9 @@ impl Results {
     fn populate(&self, picker: QuickSelect) {
         // Allocate each row once. Its immutable index identifies the original
         // value even across a query edit between pointer press and release.
+        // A wrap must not add hyphens to the displayed path or URL.
+        let attrs = gtk::pango::AttrList::new();
+        attrs.insert(gtk::pango::AttrInt::new_insert_hyphens(false));
         let mut rows = Vec::new();
         for (index, item) in picker.results() {
             let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
@@ -519,6 +522,7 @@ impl Results {
             // entire value, including a diagnostic's line and column.
             let value = gtk::Label::builder()
                 .label(&*item.value)
+                .attributes(&attrs)
                 .xalign(0.0)
                 .wrap(true)
                 .wrap_mode(gtk::pango::WrapMode::WordChar)
