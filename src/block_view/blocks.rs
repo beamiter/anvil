@@ -7528,6 +7528,42 @@ fn live_rows_height_px(cell_h: i32, rows: i64, insets: i32) -> i32 {
         .saturating_add(insets.max(0))
 }
 
+#[cfg(anvil_shared_terminal)]
+fn shared_visible_rows(
+    state: BlockState,
+    rows: i64,
+    preserve_scrollback: bool,
+    force_full: bool,
+    high_water: &Cell<i64>,
+    drawn_rows: impl FnOnce() -> i64,
+) -> i64 {
+    // Do not capture a frame just to discard its extent on a full grid.
+    if preserve_scrollback
+        || matches!(
+            state,
+            BlockState::Idle | BlockState::RawFallback | BlockState::AltScreen
+        )
+    {
+        return rows;
+    }
+    let drawn = drawn_rows();
+    if matches!(
+        state,
+        BlockState::CollectingOutput | BlockState::PostCommand
+    ) {
+        // A temporary full card must still record growth for later layouts.
+        let extent = drawn.max(high_water.get());
+        high_water.set(extent);
+        if force_full {
+            rows
+        } else {
+            extent.clamp(1, rows)
+        }
+    } else {
+        super::chat::composer_rows(1, drawn, rows)
+    }
+}
+
 impl ActiveBlock {
     /// `pub(super)`: only `TermView::new` constructs the live block, and it is
     /// the owner of the engine-side `raw_output` ring passed in here.
@@ -7907,27 +7943,14 @@ impl ActiveBlock {
         }
         let (cols, rows) = terminal.fit_grid(width, canvas_height);
         let rows = i64::from(rows);
-        let drawn = terminal.drawn_rows();
-        let visible = if matches!(
+        let visible = shared_visible_rows(
             state,
-            BlockState::Idle | BlockState::RawFallback | BlockState::AltScreen
-        ) || self.preserve_live_scrollback()
-        {
-            rows
-        } else if matches!(
-            state,
-            BlockState::CollectingOutput | BlockState::PostCommand
-        ) {
-            let extent = drawn.max(self.live_extent_rows.get());
-            self.live_extent_rows.set(extent);
-            if force_full {
-                rows
-            } else {
-                extent.clamp(1, rows)
-            }
-        } else {
-            super::chat::composer_rows(1, drawn, rows)
-        };
+            rows,
+            self.preserve_live_scrollback(),
+            force_full,
+            &self.live_extent_rows,
+            || terminal.drawn_rows(),
+        );
         let mut grid_height = live_rows_height_px(cell_height, rows, top * 2);
         let mut visible_height = live_rows_height_px(cell_height, visible, top * 2);
         if matches!(
@@ -8265,6 +8288,46 @@ fn chat_command_columns(command: &str, pane_cols: i64) -> i64 {
 #[cfg(test)]
 mod chat_geometry_tests {
     use super::*;
+
+    #[cfg(anvil_shared_terminal)]
+    #[test]
+    fn drawn_rows_are_lazy_only_when_the_grid_determines_height() {
+        use BlockState::*;
+        let high_water = Cell::new(2);
+        for state in [
+            Idle,
+            RawFallback,
+            AltScreen,
+            CollectingPrompt,
+            AwaitingCommand,
+            CollectingOutput,
+            PostCommand,
+        ] {
+            for preserve in [false, true] {
+                if preserve || matches!(state, Idle | RawFallback | AltScreen) {
+                    let height =
+                        shared_visible_rows(state, 20, preserve, false, &high_water, || {
+                            panic!("unnecessary frame capture for {state:?}")
+                        });
+                    assert_eq!(height, 20);
+                    assert_eq!(high_water.get(), 2);
+                }
+            }
+        }
+        let height = |state, force, drawn| {
+            shared_visible_rows(state, 20, false, force, &high_water, || drawn)
+        };
+        assert_eq!(
+            height(CollectingPrompt, false, 4),
+            super::super::chat::composer_rows(1, 4, 20)
+        );
+        assert_eq!(high_water.get(), 2);
+        assert_eq!(height(CollectingOutput, true, 9), 20);
+        assert_eq!(high_water.get(), 9);
+        assert_eq!(height(PostCommand, false, 3), 9);
+        assert_eq!(height(CollectingOutput, false, 22), 20);
+        assert_eq!(high_water.get(), 22);
+    }
 
     #[test]
     fn live_rail_leaves_one_cell_before_using_a_tiny_clip() {
