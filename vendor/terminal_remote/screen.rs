@@ -16,7 +16,13 @@ use jterm_engine::{
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+const INVERSE: u8 = 4;
+const UNDERLINE: u8 = 8;
 const CURSOR: u8 = 16;
+
+fn invisible_space(bg: i32, style: u8) -> bool {
+    bg == -1 && style & (CURSOR | INVERSE | UNDERLINE) == 0
+}
 
 fn color(c: Color) -> i32 {
     if let Color::Rgb(r, g, b) = c {
@@ -26,14 +32,24 @@ fn color(c: Color) -> i32 {
     }
 }
 
+// DECSCNM swaps the default colors and the black/white palette pairs.
+// Explicit colors (including RGB) otherwise keep their roles.
+fn reverse_color(index: i32) -> i32 {
+    match index {
+        0 | 7 | 8 | 15 => index ^ 7,
+        _ => index,
+    }
+}
+
 struct Builder {
     frame: Frame,
+    reverse: bool,
     text_left: usize,
     runs_left: usize,
 }
 
 impl Builder {
-    fn new(cols: usize, alternate: bool) -> Self {
+    fn new(cols: usize, alternate: bool, reverse: bool) -> Self {
         Self {
             frame: Frame {
                 rows: Vec::new(),
@@ -45,9 +61,29 @@ impl Builder {
                 clipped: cols > MAX_COLS,
                 history: 0,
             },
+            reverse,
             text_left: MAX_TEXT,
             runs_left: MAX_RUNS,
         }
+    }
+
+    // Continuing the final styled run costs nothing. When a new style
+    // no longer fits, collapse to plain text but preserve the cursor.
+    fn run<'a>(&mut self, line: &'a mut Vec<Run>, mut paint: (i32, i32, u8)) -> &'a mut String {
+        let last = line.last().map(|r| (r.1, r.2, r.3));
+        if last != Some(paint) {
+            if self.runs_left == 0 {
+                let plain = (-1, -1, paint.2 & CURSOR);
+                self.frame.clipped |= paint != plain;
+                paint = plain;
+            } else {
+                self.runs_left -= 1;
+            }
+            if last != Some(paint) {
+                line.push(Run(String::new(), paint.0, paint.1, paint.2));
+            }
+        }
+        &mut line.last_mut().unwrap().0
     }
 
     // Work from the live bottom upwards. A large history or very decorated
@@ -55,8 +91,9 @@ impl Builder {
     // truncating text and keep the cursor at the physical grapheme head.
     fn push<'a>(&mut self, cells: impl Iterator<Item = CellGrapheme<'a>>, cursor: Option<usize>) {
         let mut line: Vec<Run> = Vec::new();
+        let mut spaces = 0;
         for glyph in cells.take(MAX_COLS) {
-            if glyph.column >= MAX_COLS {
+            if glyph.column + glyph.cells.len() > MAX_COLS {
                 self.frame.clipped = true;
                 break;
             }
@@ -71,14 +108,9 @@ impl Builder {
             } else {
                 glyph.text()
             };
-            let Some(left) = self.text_left.checked_sub(text.len()) else {
-                self.frame.clipped = true;
-                break;
-            };
-            self.text_left = left;
             let block = cursor
                 .is_some_and(|c| (glyph.column..glyph.column + glyph.cells.len()).contains(&c));
-            let (fg, bg, mut style) = if self.runs_left == 0 || concealed {
+            let (mut fg, mut bg, mut style) = if concealed {
                 (-1, -1, 0)
             } else {
                 (
@@ -91,30 +123,39 @@ impl Builder {
                         | (u8::from(cell.flags.italic()) << 5),
                 )
             };
+            if self.reverse {
+                // v1 swaps the two defaults only for inverse runs. Pre-swap
+                // explicit colors so the browser paints them on the right side.
+                (fg, bg) = (reverse_color(bg), reverse_color(fg));
+                style ^= INVERSE;
+            }
             if block {
                 style |= CURSOR;
             }
-            if line
-                .last()
-                .is_none_or(|r| (r.1, r.2, r.3) != (fg, bg, style))
-            {
-                line.push(Run(String::new(), fg, bg, style));
-                self.runs_left = self.runs_left.saturating_sub(1);
+
+            // Defer invisible padding. Never allocate or charge the frame's
+            // byte/run budgets for the unpainted tail of a sparse row.
+            let plain_gap = invisible_space(bg, style);
+            if plain_gap && matches!(text, " " | "  ") {
+                spaces += text.len();
+                continue;
             }
-            let out = &mut line.last_mut().unwrap().0;
+            let Some(left) = self.text_left.checked_sub(spaces + text.len()) else {
+                self.frame.clipped = true;
+                break;
+            };
+            self.text_left = left;
+            let paint = (fg, bg, style);
+            if spaces != 0 {
+                let gap = if plain_gap { paint } else { (-1, -1, 0) };
+                self.run(&mut line, gap)
+                    .extend(std::iter::repeat_n(' ', spaces));
+                spaces = 0;
+            }
+            let out = self.run(&mut line, paint);
             for c in text.chars() {
                 out.push(if unsafe_character(c) { ' ' } else { c });
             }
-        }
-        while let Some(Run(text, _, -1, bits)) = line.last_mut() {
-            if *bits & (CURSOR | 4 | 8) != 0 {
-                break;
-            }
-            text.truncate(text.trim_end_matches(' ').len());
-            if !text.is_empty() {
-                break;
-            }
-            line.pop();
         }
         self.frame.rows.push(line);
     }
@@ -126,6 +167,31 @@ impl Builder {
 }
 
 impl Frame {
+    // A completed card has no live cursor. Remove the resulting padding,
+    // keeping backgrounds, underlines and reversed blank regions intact.
+    #[allow(dead_code)] // Only GTK captures completed cards.
+    pub(crate) fn into_card_rows(mut self) -> Vec<Vec<Run>> {
+        for row in &mut self.rows {
+            for run in row.iter_mut() {
+                run.3 &= !CURSOR;
+            }
+            while let Some(Run(text, _, bg, style)) = row.last_mut() {
+                if !invisible_space(*bg, *style) {
+                    break;
+                }
+                text.truncate(text.trim_end_matches(' ').len());
+                if !text.is_empty() {
+                    break;
+                }
+                row.pop();
+            }
+        }
+        while self.rows.last().is_some_and(Vec::is_empty) {
+            self.rows.pop();
+        }
+        self.rows
+    }
+
     pub(super) fn finish(mut self, known: &str) -> Reply {
         // This is a cache validator, never an identity or authorization token.
         let mut hash = DefaultHasher::new();
@@ -147,7 +213,11 @@ impl Reply {
     }
 
     pub(crate) fn hosted_with_history(frame: &CellFrame, terminal: Option<&Terminal>) -> Self {
-        let mut b = Builder::new(frame.cols(), frame.stamp().screen == Screen::Alternate);
+        let mut b = Builder::new(
+            frame.cols(),
+            frame.stamp().screen == Screen::Alternate,
+            frame.reverse_video(),
+        );
         let cursor = frame.cursor();
         b.frame.clipped |= frame.rows().len() > MAX_ROWS;
         for row in (0..frame.rows().len()).rev().take(MAX_ROWS) {
@@ -161,11 +231,16 @@ impl Reply {
                 .history_rows()
                 .min(HISTORY)
                 .min(MAX_ROWS - b.frame.rows.len());
+            if count == 0 {
+                return b.result();
+            }
             if let Ok(page) = t.history_page(0, count) {
                 for row in (0..count).rev() {
                     b.push(page.row_graphemes(row), None);
                     b.frame.history += 1;
                 }
+            } else {
+                b.frame.clipped = true;
             }
         }
         b.result()
@@ -175,7 +250,11 @@ impl Reply {
     pub(crate) fn native(vt: &NativeTerminal, history: &RetainedHistory<ScrollbackLine>) -> Self {
         let screen = &vt.screen;
         let grid = &screen.grid;
-        let mut b = Builder::new(grid.cols(), screen.use_alt_buffer);
+        let mut b = Builder::new(
+            grid.cols(),
+            screen.use_alt_buffer,
+            vt.protocol.modes().contains(&5),
+        );
         b.frame.clipped |= grid.rows() > MAX_ROWS;
         for row in (0..grid.rows()).rev().take(MAX_ROWS) {
             let Ok(live) = NativeRichRow::live(grid, row, grid.cols()) else {
@@ -362,5 +441,94 @@ mod tests {
         };
         let row: String = frame.rows[0].iter().map(|run| run.0.as_str()).collect();
         assert!(row.starts_with("真e\u{301}          !X"), "{row:?}");
+    }
+
+    #[test]
+    fn padding_never_displaces_older_text_or_carries_cursor_paint() {
+        let mut t = Terminal::new(3, 80).unwrap();
+        t.feed(b"old\r\nnow  ").unwrap();
+        let frame = t.frame().unwrap();
+        let mut b = Builder::new(80, false, false);
+        b.text_left = 9; // old + now + two spaces + cursor
+        b.push(frame.row_graphemes(2), None);
+        b.push(frame.row_graphemes(1), Some(5));
+        b.push(frame.row_graphemes(0), None);
+        assert_eq!(b.text_left, 0);
+        assert!(!b.frame.clipped);
+        assert!(b.frame.rows[0].is_empty());
+        let line = &b.frame.rows[1];
+        assert_eq!(line.len(), 2);
+        assert_eq!(line[0].0, "now  ");
+        assert_eq!(line[1].0, " ");
+        assert_eq!(line[1].3, CURSOR);
+        assert_eq!(b.frame.rows[2][0].0, "old");
+    }
+
+    #[test]
+    fn reverse_video_composes_with_inverse_and_completed_cards_keep_paint() {
+        let mut t = Terminal::new(2, 8).unwrap();
+        t.feed(b"\x1b[?5hA\x1b[7mB\x1b[0;31;40mC\x1b[38;2;1;2;3;49mD\x1b[0m")
+            .unwrap();
+        let Reply::Frame { frame } = Reply::hosted(&t.frame().unwrap()) else {
+            panic!()
+        };
+        assert_ne!(frame.rows[0][0].3 & INVERSE, 0);
+        assert_eq!(frame.rows[0][1].3 & INVERSE, 0);
+        let red = &frame.rows[0][2];
+        assert_eq!((red.1, red.2, red.3), (7, 1, INVERSE));
+        let rgb = &frame.rows[0][3];
+        assert_eq!((rgb.1, rgb.2, rgb.3), (-1, 0x1010203, INVERSE));
+        let rows = frame.into_card_rows();
+        assert!(rows.iter().flatten().all(|r| r.3 & CURSOR == 0));
+        assert_eq!(rows[1][0].0, "        ");
+        assert_ne!(rows[1][0].3 & INVERSE, 0);
+
+        t.feed(b"\x1b[?5l\x1b[2J\x1b[H\x1b[4m  \x1b[0m  ").unwrap();
+        let Reply::Frame { frame } = Reply::hosted(&t.frame().unwrap()) else {
+            panic!()
+        };
+        let rows = frame.into_card_rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].len(), 1);
+        assert_eq!(rows[0][0].0, "  ");
+        assert_ne!(rows[0][0].3 & UNDERLINE, 0);
+    }
+
+    #[test]
+    fn style_exhaustion_keeps_final_run_text_and_cursor_and_reports_clipping() {
+        let mut t = Terminal::new(1, 10).unwrap();
+        t.feed(b"\x1b[31mABC\x1b[32mDEF").unwrap();
+        let frame = t.frame().unwrap();
+        let mut b = Builder::new(10, false, false);
+        b.runs_left = 1;
+        b.push(frame.row_graphemes(0), Some(6));
+        assert!(b.frame.clipped);
+        let line = &b.frame.rows[0];
+        assert_eq!(line.len(), 3);
+        assert_eq!(line[0].0, "ABC");
+        assert_ne!(line[0].1, -1);
+        assert_eq!(line[1].0, "DEF");
+        assert_eq!(line[1].1, -1);
+        assert_eq!(line[2].3, CURSOR);
+        let Reply::Frame { frame } = b.frame.finish("") else {
+            panic!()
+        };
+        assert!(frame.valid());
+    }
+
+    #[test]
+    fn native_wide_grapheme_must_fit_both_columns() {
+        let mut grid = jterm_engine::TerminalGrid::new(1, MAX_COLS + 1);
+        grid.get_mut(0, 0).character = 'A';
+        let head = grid.get_mut(0, MAX_COLS - 1);
+        head.character = '宽';
+        head.flags.set_wide(true);
+        grid.get_mut(0, MAX_COLS).flags.set_wide_continuation(true);
+        let row = NativeRichRow::live(&grid, 0, grid.cols()).unwrap();
+        let mut b = Builder::new(MAX_COLS, false, false);
+        b.push(row.graphemes(), Some(MAX_COLS - 1));
+        assert!(b.frame.clipped);
+        assert_eq!(b.frame.rows[0].len(), 1);
+        assert_eq!(b.frame.rows[0][0].0, "A");
     }
 }

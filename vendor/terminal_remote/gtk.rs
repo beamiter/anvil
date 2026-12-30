@@ -53,6 +53,7 @@ fn bind(app: App, screen: &TextView, handle: impl Fn(Job) + 'static) {
 struct Card {
     visible: Box<dyn Fn() -> bool>,
     rows: VecDeque<Vec<Run>>,
+    clipped: bool,
 }
 
 #[derive(Default)]
@@ -82,7 +83,7 @@ impl Recent {
         if !self.current() {
             return;
         }
-        let Some(Reply::Frame { mut frame }) = terminal.inspect(|t| {
+        let Some(Reply::Frame { frame }) = terminal.inspect(|t| {
             if t.publication_held() || t.alternate_screen_active() {
                 return None;
             }
@@ -90,27 +91,16 @@ impl Recent {
         }) else {
             return;
         };
-        for row in &mut frame.rows {
-            for run in row.iter_mut() {
-                run.3 &= !16;
-            }
-            while row
-                .last()
-                .is_some_and(|run| run.0.trim().is_empty() && run.2 == -1)
-            {
-                row.pop();
-            }
-        }
-        while frame.rows.last().is_some_and(Vec::is_empty) {
-            frame.rows.pop();
-        }
-        if frame.rows.is_empty() {
+        let clipped = frame.clipped;
+        let rows = frame.into_card_rows();
+        if rows.is_empty() {
             return;
         }
         let mut cards = self.cards.borrow_mut();
         cards.push_back(Card {
             visible: Box::new(visible),
-            rows: frame.rows.into(),
+            rows: rows.into(),
+            clipped,
         });
         let (mut lines, mut bytes, mut runs) = (0, 0, 0);
         for card in cards.iter_mut().rev() {
@@ -125,6 +115,7 @@ impl Recent {
                     lines <= HISTORY && bytes <= CARD_BYTES && runs <= CARD_RUNS
                 })
                 .count();
+            card.clipped |= count < card.rows.len();
             card.rows.drain(..card.rows.len() - count);
         }
         cards.retain(|card| !card.rows.is_empty());
@@ -139,14 +130,17 @@ impl Recent {
                 .saturating_sub(frame.rows.len())
                 .min(HISTORY.saturating_sub(frame.history));
             let cards = self.cards.borrow();
-            let mut rows: Vec<_> = cards
-                .iter()
-                .rev()
-                .filter(|card| (card.visible)())
-                .flat_map(|card| card.rows.iter().rev())
-                .take(limit)
-                .cloned()
-                .collect();
+            let mut rows = Vec::new();
+            for card in cards.iter().rev() {
+                let remaining = limit - rows.len();
+                if remaining == 0 {
+                    break;
+                }
+                if (card.visible)() {
+                    frame.clipped |= card.clipped || card.rows.len() > remaining;
+                    rows.extend(card.rows.iter().rev().take(remaining).cloned());
+                }
+            }
             frame.history += rows.len();
             rows.reverse();
             frame.rows.splice(0..0, rows);

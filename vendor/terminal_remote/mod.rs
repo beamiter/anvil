@@ -24,6 +24,7 @@ const DISCOVERY_INTERVAL: Duration = Duration::from_secs(2);
 struct Slot {
     pane: Pane,
     pending: Mutex<Option<Job>>,
+    view: Arc<Mutex<View>>,
     wake: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -108,6 +109,7 @@ impl Portal {
                 writable,
             },
             pending: Mutex::new(None),
+            view: Arc::default(),
             wake: Box::new(wake),
         });
         let mut slots = directory.lock().unwrap();
@@ -123,9 +125,48 @@ impl Portal {
     pub(crate) fn take(&self) -> Option<Job> {
         self.0.as_ref()?.pending.lock().ok()?.take()
     }
+
+    /// A passive frame poll can skip the toolkit's input and repaint pass.
+    /// Leave writes queued for the normal owner path.
+    #[allow(dead_code)] // Used by the Iced frontend.
+    pub(crate) fn take_read(&self) -> Option<Job> {
+        self.0
+            .as_ref()?
+            .pending
+            .lock()
+            .ok()?
+            .take_if(|job| matches!(job.request, Request::Read { .. }))
+    }
+}
+
+// A pane UUID survives broker restarts so a phone can find the same PTY.
+// The wire generation must not: a gateway behind a relay may never see a
+// short local disconnect. Publish a new serial for each distinct binding.
+#[derive(Default)]
+struct View {
+    binding: Option<(u64, u32, bool)>,
+    serial: u32,
+}
+
+impl View {
+    fn publish(&mut self, epoch: u64, generation: u32, writable: bool) -> Option<u32> {
+        let binding = Some((epoch, generation, writable));
+        if self.binding != binding {
+            self.binding = None;
+            self.serial = self.serial.checked_add(1)?;
+            self.binding = binding;
+        }
+        Some(self.serial)
+    }
+
+    fn permits(&self, epoch: u64, generation: u32, expected: u32) -> bool {
+        self.serial == expected && self.binding == Some((epoch, generation, true))
+    }
 }
 
 pub(crate) struct Job {
+    epoch: u64,
+    view: Arc<Mutex<View>>,
     request: Request,
     reply: mpsc::SyncSender<Reply>,
     deadline: Instant,
@@ -149,9 +190,18 @@ impl Job {
                 Request::List => Reply::Invalid,
                 Request::Read { known, .. } => match handle(None) {
                     Reply::Frame { mut frame } => {
-                        frame.generation = generation;
-                        frame.writable = writable;
-                        frame.finish(&known)
+                        let serial = self
+                            .view
+                            .lock()
+                            .unwrap()
+                            .publish(self.epoch, generation, writable);
+                        if let Some(serial) = serial {
+                            frame.generation = serial;
+                            frame.writable = writable;
+                            frame.finish(&known)
+                        } else {
+                            Reply::Gone
+                        }
                     }
                     other => other,
                 },
@@ -160,10 +210,15 @@ impl Job {
                     input,
                     ..
                 } => {
-                    if expected != generation {
-                        Reply::Gone
-                    } else if !writable {
+                    if !writable {
                         Reply::ReadOnly
+                    } else if !self
+                        .view
+                        .lock()
+                        .unwrap()
+                        .permits(self.epoch, generation, expected)
+                    {
+                        Reply::Gone
                     } else if !input.valid() {
                         Reply::Invalid
                     } else {
@@ -206,16 +261,16 @@ fn connect(runtime: &Path, app: App, directory: &Directory) -> io::Result<()> {
     }
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-    CONNECTION.fetch_add(1, Ordering::Release);
+    let epoch = CONNECTION.fetch_add(1, Ordering::Release).wrapping_add(1);
     let _connected = Connected;
     loop {
         let request: Request = wire::receive(&mut stream, wire::MAX_REQUEST)?;
-        let reply = dispatch(directory, request);
+        let reply = dispatch(directory, request, epoch);
         wire::send(&mut stream, &reply, wire::MAX_REPLY)?;
     }
 }
 
-fn dispatch(directory: &Directory, request: Request) -> Reply {
+fn dispatch(directory: &Directory, request: Request, epoch: u64) -> Reply {
     if !request.valid() {
         return Reply::Invalid;
     }
@@ -235,9 +290,12 @@ fn dispatch(directory: &Directory, request: Request) -> Reply {
         }
     };
     let Some(slot) = slot else { return Reply::Gone };
+    let writing = matches!(request, Request::Write { .. });
     let (reply, result) = mpsc::sync_channel(1);
     let deadline = Instant::now() + RESPONSE_LIMIT;
     *slot.pending.lock().unwrap() = Some(Job {
+        view: slot.view.clone(),
+        epoch,
         request,
         reply,
         deadline,
@@ -247,11 +305,12 @@ fn dispatch(directory: &Directory, request: Request) -> Reply {
     match result.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(reply) => reply,
         Err(_) => {
-            if slot.pending.lock().unwrap().take().is_some() {
-                Reply::Busy
-            } else {
+            let claimed = slot.pending.lock().unwrap().take().is_none();
+            if writing && claimed {
                 // A GUI that has already claimed the job may have written it.
                 Reply::Unconfirmed
+            } else {
+                Reply::Busy
             }
         }
     }
@@ -263,6 +322,120 @@ mod tests {
     use wire::Key;
 
     #[test]
+    fn only_a_claimed_write_can_have_an_uncertain_receipt() {
+        let id = "a".repeat(32);
+        let slot: Arc<Slot> = Arc::new_cyclic(|weak: &Weak<Slot>| {
+            let weak = weak.clone();
+            Slot {
+                pane: Pane {
+                    id: id.clone(),
+                    app: App::Frost,
+                    label: String::new(),
+                    pid: 1,
+                    number: 1,
+                    writable: true,
+                },
+                view: Arc::default(),
+                pending: Mutex::new(None),
+                wake: Box::new(move || {
+                    // Drop the response channel after claiming the job.
+                    let portal = Portal(weak.upgrade());
+                    if let Some(read) = portal.take_read() {
+                        assert!(matches!(read.request, Request::Read { .. }));
+                    } else {
+                        assert!(matches!(
+                            portal.take().unwrap().request,
+                            Request::Write { .. }
+                        ));
+                    }
+                }),
+            }
+        });
+        let directory = Mutex::new(vec![Arc::downgrade(&slot)]);
+        let read = Request::Read {
+            pane: id.clone(),
+            known: String::new(),
+        };
+        let write = Request::Write {
+            pane: id,
+            generation: 1,
+            input: Input::Key { key: Key::Enter },
+        };
+        assert!(matches!(dispatch(&directory, read, 1), Reply::Busy));
+        assert!(matches!(dispatch(&directory, write, 1), Reply::Unconfirmed));
+    }
+
+    #[test]
+    fn same_pane_reconnect_requires_a_fresh_frame_and_generation() {
+        let view = Arc::new(Mutex::new(View::default()));
+        let exchange = |epoch, generation, request| {
+            let (reply, result) = mpsc::sync_channel(1);
+            Job {
+                epoch,
+                view: view.clone(),
+                request,
+                reply,
+                writable: true,
+                deadline: Instant::now() + RESPONSE_LIMIT,
+            }
+            .answer(generation, true, |input| {
+                if input.is_some() {
+                    Reply::Accepted
+                } else {
+                    Reply::hosted(
+                        &jterm_engine::terminal::Terminal::new(2, 20)
+                            .unwrap()
+                            .frame()
+                            .unwrap(),
+                    )
+                }
+            });
+            result.recv().unwrap()
+        };
+        let read = |known| Request::Read {
+            pane: "a".repeat(32),
+            known,
+        };
+        let write = |generation| Request::Write {
+            pane: "a".repeat(32),
+            generation,
+            input: Input::Key { key: Key::Enter },
+        };
+        assert!(matches!(exchange(1, 7, write(7)), Reply::Gone));
+        let Reply::Frame { frame: first } = exchange(1, 7, read(String::new())) else {
+            panic!()
+        };
+        assert!(matches!(
+            exchange(1, 7, read(first.revision.clone())),
+            Reply::Unchanged
+        ));
+        assert!(matches!(
+            exchange(1, 7, write(first.generation)),
+            Reply::Accepted
+        ));
+        assert!(matches!(
+            exchange(3, 7, write(first.generation)),
+            Reply::Gone
+        ));
+        let Reply::Frame { frame: next } = exchange(3, 7, read(first.revision)) else {
+            panic!()
+        };
+        assert_ne!(first.generation, next.generation);
+        assert!(matches!(
+            exchange(3, 7, write(first.generation)),
+            Reply::Gone
+        ));
+        assert!(matches!(
+            exchange(3, 7, write(next.generation)),
+            Reply::Accepted
+        ));
+        assert!(matches!(
+            exchange(3, 8, write(next.generation)),
+            Reply::Gone
+        ));
+    }
+
+    #[test]
     fn retired_and_read_only_views_never_admit_writes() {
         for (generation, writable, local, expired) in [
             (8, true, true, false),
@@ -272,6 +445,11 @@ mod tests {
         ] {
             let (reply, result) = mpsc::sync_channel(1);
             let job = Job {
+                epoch: 1,
+                view: Arc::new(Mutex::new(View {
+                    binding: Some((1, 7, true)),
+                    serial: 7,
+                })),
                 request: Request::Write {
                     pane: "a".repeat(32),
                     generation: 7,
