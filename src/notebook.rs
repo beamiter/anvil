@@ -1206,12 +1206,15 @@ impl OutputPane {
     }
 
     fn append(&self, text: &str) {
-        // Recheck before inserting. During initial layout a range with
-        // less than one pixel per line is still provisional.
+        // A pane may be mapped before its first allocation. Keep the
+        // previous choice while hidden or without a usable scroll range.
         let adj = self.scroll.vadjustment();
-        let laying_out = adj.upper() < f64::from(self.buffer.line_count());
-        self.follow
-            .set(!self.scroll.is_mapped() || laying_out || Self::at_end(&adj));
+        if self.scroll.is_mapped()
+            && adj.page_size() > 0.0
+            && adj.upper() >= f64::from(self.buffer.line_count())
+        {
+            self.follow.set(Self::at_end(&adj));
+        }
         self.root.set_visible(true);
         let first = self.buffer.char_count();
         let line = self.buffer.line_count() - 1;
@@ -1316,6 +1319,9 @@ fn output_pane_follows_the_tail_until_the_reader_scrolls_up() {
     };
 
     let page = "output line\n".repeat(150);
+    // A single unbroken line can already report a positive upper bound
+    // before the first allocation, when the reader cannot scroll yet.
+    pane.append("starting");
     pane.append(&page);
     wait("first batch reaches the bottom", &|| {
         pane.scroll.is_mapped() && adj.page_size() > 210.0 && at_end()
@@ -1331,6 +1337,16 @@ fn output_pane_follows_the_tail_until_the_reader_scrolls_up() {
     let before = adj.upper();
     pane.append(&page);
     wait("more output is laid out", &|| adj.upper() > before);
+    assert!((adj.value() - 5.0).abs() < 1.0);
+
+    window.set_visible(false);
+    let hidden = adj.upper();
+    pane.append(&page);
+    window.present();
+    wait(
+        "output while hidden preserves the reading position",
+        &|| pane.scroll.is_mapped() && adj.upper() > hidden,
+    );
     assert!((adj.value() - 5.0).abs() < 1.0);
 
     adj.set_value(adj.upper());
