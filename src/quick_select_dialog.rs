@@ -346,7 +346,7 @@ fn close_picker(dialog: &adw::Dialog, closing: &Cell<bool>) {
 struct ResultRow {
     row: gtk::ListBoxRow,
     hint: gtk::Label,
-    last_slot: Cell<Option<usize>>,
+    last_slot: Cell<usize>,
 }
 
 struct Results {
@@ -520,7 +520,7 @@ impl Results {
             rows.push(ResultRow {
                 row,
                 hint,
-                last_slot: Cell::new((index < 9).then_some(index)),
+                last_slot: Cell::new(index),
             });
         }
         *self.rows.borrow_mut() = rows;
@@ -545,10 +545,8 @@ impl Results {
             let show = visible.peek().is_some_and(|(_, (index, _))| *index == id);
             row.set_visible(show);
             if let Some((pos, (_, item))) = show.then(|| visible.next()).flatten() {
-                // Only the first nine positions have numbered hints.
                 // Hidden rows keep their last label until shown again.
-                let slot = (pos < 9).then_some(pos);
-                if last_slot.replace(slot) != slot {
+                if last_slot.replace(pos) != pos {
                     hint.set_text(&item.hint(pos));
                 }
                 if pos == 0 {
@@ -634,6 +632,7 @@ pub(crate) fn present(
               has:host -has:port or 有：主机 -有：端口\n\
               unique:host or 去重：路径\n\
               repeated:name or 重复：路径 去重：路径\n\
+              rows:1,3-5 or 序号：1、3-5\n\
               path:src/* -路径：src/generated/*\n\
               type:path name:main.* line:7-20 col:3\n\
               scheme:https,ssh -协议：http\n\

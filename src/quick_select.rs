@@ -8,7 +8,7 @@ use jterm_core::quick_select::{explicit_port, PortGroup, SchemeFilter};
 use jterm_core::quick_select::{grep_location, MAX_ITEMS, MAX_VALUE};
 use jterm_core::quick_select::{
     local_root, matches_location, windows_path, Candidate, FileReference, GridLine, PositionGroup,
-    Scanner,
+    PositionRange, Scanner,
 };
 use jterm_core::quick_select::{path_components, unique_lines, WildcardPattern};
 use std::{
@@ -221,7 +221,7 @@ impl Item {
         if position < 9 {
             format!("Alt+{}  ·  {}{suffix}", position + 1, self.kind)
         } else {
-            format!("{}{suffix}", self.kind)
+            format!("#{}  ·  {}{suffix}", position + 1, self.kind)
         }
     }
 }
@@ -241,6 +241,7 @@ enum FilterError {
     Property,
     Unique,
     Repeated,
+    Rows,
     Path,
     Line,
     Column,
@@ -549,6 +550,7 @@ impl QuickSelect {
         let mut allowed = ALL_KINDS;
         let mut unique = None;
         let mut repeated = None;
+        let mut rows = Vec::new();
         let mut origins = Origin::Grid as u16 | Origin::History as u16;
         let mut schemes = SchemeFilter::default();
         let mut words = Vec::new();
@@ -692,6 +694,7 @@ impl QuickSelect {
                 continue;
             }
             let numeric = match field {
+                "rows" | "序号" => Some((&mut rows, FilterError::Rows)),
                 "line" | "行号" => Some((&mut lines, FilterError::Line)),
                 "col" | "column" | "列" | "列号" => Some((&mut columns, FilterError::Column)),
                 _ => None,
@@ -818,13 +821,25 @@ impl QuickSelect {
             key.retain_repeated(&self.items, &mut self.visible, exclude);
         }
 
-        // Deduplicate only after every predicate has run. A filtered-out
-        // row must never hide the first matching row with the same key.
+        // A filtered-out row must never hide the first matching row with
+        // the same key.
         if let Some(key) = unique {
             let mut seen = std::collections::HashSet::with_capacity(self.visible.len());
             self.visible.retain(|&id| {
                 key.value(&self.items[id])
                     .is_some_and(|value| seen.insert(value))
+            });
+        }
+
+        // Every row group refers to the same one-based list, after filtering
+        // and grouping. Count before retaining so exclusions never shift a
+        // later range, and keep the original IDs for copy and hit testing.
+        if !rows.is_empty() {
+            let mut position = 0;
+            self.visible.retain(|_| {
+                position += 1;
+                let row = PositionRange::single(position);
+                rows.iter().all(|group| group.matches(Some(row)))
             });
         }
     }
@@ -855,6 +870,7 @@ impl QuickSelect {
             FilterError::Property => Some("Invalid property"),
             FilterError::Unique => Some("Invalid grouping"),
             FilterError::Repeated => Some("Invalid repetition filter"),
+            FilterError::Rows => Some("Invalid result numbers"),
             FilterError::Path => Some("Invalid path"),
             FilterError::Type => Some("Invalid type"),
             FilterError::Source => Some("Invalid source"),
@@ -882,6 +898,7 @@ impl QuickSelect {
             FilterError::Property => Some("Try has:path, has:line, has:location, has:host or -has:port"),
             FilterError::Unique => Some("Choose one field for unique: path, name, parent, location or host"),
             FilterError::Repeated => Some("Use one repeated filter, e.g. repeated:path or -repeated:host"),
+            FilterError::Rows => Some("Try rows:1,3-5 or -序号：2 · Result numbers start at 1"),
             FilterError::DirectoryPath => Some("Try parent:src or tree:src -tree:src/build"),
             FilterError::Directory => {
                 Some("Try dir:src or -目录：test* · Match one directory name at any depth")
@@ -1103,6 +1120,104 @@ mod tests {
                 "{query}"
             );
         }
+    }
+
+    #[test]
+    fn result_numbers_intersect_before_renumbering_and_preserve_snapshot_ids() {
+        let mut picker = QuickSelect::new();
+        for id in 1..=MAX_ITEMS {
+            picker.scan(&format!("src/item-{id}.rs:99"));
+        }
+        let all = picker.copy_all();
+        for query in [
+            "rows:128,10-12,10,1 -rows:11",
+            "-序号：11 序号：1、10-12，128",
+            "rows:1-128 rows:1,010,12,128",
+        ] {
+            picker.filter(query);
+            assert_eq!(
+                picker.results().map(|(id, _)| id).collect::<Vec<_>>(),
+                [0, 9, 11, 127],
+                "{query}"
+            );
+            assert_eq!(picker.copy_at(1).as_deref(), Some("src/item-10.rs:99"));
+            assert_eq!(picker.copy_at(4), None);
+            assert_eq!(picker.copy_row(10), None);
+            assert_eq!(picker.copy_row(127).as_deref(), Some("src/item-128.rs:99"));
+        }
+        picker.filter("rows:129-4294967295");
+        assert_eq!(picker.len(), 0);
+        assert!(!picker.filter_invalid());
+        picker.filter("");
+        assert_eq!(picker.copy_all(), all);
+        assert_eq!(
+            picker.results().last().unwrap().1.hint(127),
+            "#128  ·  Path"
+        );
+    }
+
+    #[test]
+    fn result_numbers_follow_ordinary_filters_repetition_and_grouping() {
+        let mut picker = QuickSelect::new();
+        picker.scan("src/x.md:8 src/b.rs:6 src/a.rs:8 src/b.rs:2 src/c.rs:9");
+        picker.scan_archive("src/a.rs:1 src/d.rs:2 src/d.rs:8", std::iter::empty());
+        for query in [
+            "ROWS:2-3 ext:rs repeated:path unique:path",
+            "去重：路径 序号：2、3 后缀：rs 重复：路径",
+            "ext:rs repeated:path unique:path -rows:1",
+        ] {
+            picker.filter(query);
+            assert_eq!(
+                picker.copy_json().as_deref(),
+                Some(r#"["src/a.rs:8","src/d.rs:2"]"#),
+                "{query}"
+            );
+            assert_eq!(picker.copy_paths().as_deref(), Some("src/a.rs\nsrc/d.rs"));
+            assert_eq!(picker.copy_locations(), picker.copy_all());
+            assert_eq!(picker.copy_row(1), None);
+        }
+        picker.filter("行号：8 序号：2");
+        assert_eq!(picker.copy_all().as_deref(), Some("src/a.rs:8"));
+        picker.filter("source:history -rows:2");
+        assert_eq!(picker.copy_all().as_deref(), Some("src/a.rs:1\nsrc/d.rs:8"));
+        picker.filter("rows:1 -rows:1");
+        assert_eq!(picker.copy_all(), None);
+        assert!(!picker.filter_invalid());
+    }
+
+    #[test]
+    fn malformed_result_numbers_disable_copy_until_corrected() {
+        let mut picker = QuickSelect::new();
+        picker.scan("src/lib.rs:2 https://docs.test/rows:0");
+        for bad in [
+            "rows:",
+            "rows:0",
+            "-序号：1，",
+            "rows:2-1",
+            "rows:+1",
+            "rows:2--3",
+            "rows:1 -rows:4294967296",
+            "type:url type:path rows:no",
+        ] {
+            picker.filter("rows:1");
+            assert_eq!(picker.copy_row(0).as_deref(), Some("src/lib.rs:2"));
+            picker.filter(bad);
+            assert!(picker.filter_invalid(), "{bad}");
+            assert_eq!(picker.filter_error(), Some("Invalid result numbers"));
+            assert!(picker.filter_hint().unwrap().contains("rows:1"));
+            assert_eq!(picker.copy_row(0), None);
+            assert_eq!(picker.copy_json(), None);
+            assert_eq!(picker.copy_args(), None);
+            assert_eq!(
+                picker.projection_availability(),
+                (false, false, false, false, false)
+            );
+        }
+        picker.filter("“rows:0”");
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("https://docs.test/rows:0")
+        );
     }
 
     #[test]
@@ -1505,7 +1620,7 @@ mod tests {
             assert_eq!(picker.copy_row(1), None);
             let (_, item) = picker.results().next().unwrap();
             assert_eq!(item.hint(0), "Alt+1  ·  Path  ·  History");
-            assert_eq!(item.hint(9), "Path  ·  History");
+            assert_eq!(item.hint(9), "#10  ·  Path  ·  History");
         }
         picker.filter("来源：历史，屏幕");
         assert_eq!(picker.copy_all().as_deref(), Some(all.as_str()));

@@ -1424,6 +1424,20 @@ Filters can contain up to 2,048 characters. If **Filter too long** appears,
 check for missing exclusions at the end of the paste and shorten the filter
 before copying.
 
+在 Quick Select 中输入 `序号：1、3-5`，一次选出当前结果的第 1、3、4、5 条。用 `-序号：2` 跳过第 2 条。序号从 1 开始，按普通筛选、重复判断和去重之后的顺序计算。多个序号条件使用同一份编号，结果保持原顺序。要筛选文件中的源代码行号，请用 `行号：`。
+
+Use `rows:1,3-5` to pick results 1, 3, 4 and 5 for copying. Add
+`-rows:4` to skip the fourth result. All row conditions refer to the same
+list after ordinary filters, `repeated:` and `unique:`, regardless of term
+order. Ranges are inclusive. Overlapping ranges keep one copy in list
+order. Use `line:` for source line numbers.
+
+For example, `ext:rs unique:path rows:2-4` picks the second through fourth
+distinct Rust files. The remaining rows are renumbered for navigation.
+`Alt+1` copies the first visible result, `Ctrl+Enter` copies the selected
+subset, and `Shift+Enter` copies that subset as JSON. After position 9
+the label shows a number such as `#10` without an Alt shortcut.
+
 Quick Select 支持用减号排除引号内的整段文字。例如 `ext:pdf -“内部 草稿”` 会排除文件名或路径中包含“内部 草稿”的结果，保留其他 PDF。普通的 `-draft` 仍按字面搜索。引号缺失或排除词含不可见控制字符时，修正筛选条件后才能复制。
 
 用 `有：位置`（`has:location`）只看 **Copy locations** 能复制的本地源码位置。`有：行号 -有：位置` 可找出带行号、但不能转换为本地位置的条目，例如网页上的行号锚点。用 `有：主机 -有：端口` 挑出未写明有效端口的主机。
@@ -1452,7 +1466,7 @@ leaves no repeated path. Adding `unique:path` instead keeps just
 
 Choose one field for `repeated:` from the same five fields as `unique:`.
 Quick Select applies ordinary filters first, counts repetitions next,
-and picks unique rows last, regardless of term order. You can combine
+and picks unique rows before applying `rows:`. You can combine
 different fields, e.g. `repeated:name unique:path`. An exclusion such as
 `-repeated:host` keeps singletons and rows without a host. Add `has:host`
 to require a host. Conflicting repetition filters disable copying.
