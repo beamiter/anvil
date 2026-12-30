@@ -282,6 +282,10 @@ struct OpenWait {
 }
 
 impl OpenWait {
+    fn accepts(path: &std::path::Path) -> bool {
+        !codex_document::is_html(path)
+    }
+
     fn new(action: Action) -> Option<Self> {
         codex_document::native_open(action).then(|| Self {
             since: Instant::now(),
@@ -311,6 +315,15 @@ impl Drop for OpenWait {
         if let Some(toast) = self.toast.take() {
             toast.dismiss();
         }
+    }
+}
+
+// The initial request and the eventual dispatch must use the same viewer filter.
+fn begin_preview(text: &str, pid: i32, action: Action) -> Option<Preview> {
+    if codex_document::native_open(action) {
+        Preview::begin_with_viewer(text, pid, action, OpenWait::accepts)
+    } else {
+        Preview::begin(text, pid, action)
     }
 }
 
@@ -576,7 +589,7 @@ fn install<P: Pty>(
         } else {
             drop(ongoing);
             let text = painted(pane.screen());
-            let Some(preview) = Preview::begin(&text, pid, action) else {
+            let Some(preview) = begin_preview(&text, pid, action) else {
                 return glib::Propagation::Proceed;
             };
             if !start(
@@ -724,6 +737,17 @@ fn start<P: Pty>(
         let text = painted(pane.screen());
         let Some(frame) = frame.filter(|f| !f.cursor().visible && Alternate::matches(f, &text))
         else {
+            // When the shell takes over there may never be a matching reader
+            // frame again. Retire the visible hint with its foreground job.
+            if flight
+                .waiting
+                .as_ref()
+                .is_some_and(|wait| wait.toast.is_some())
+                && !foreground_codex(pid)
+                    .is_some_and(|group| flight.preview.matches_foreground(group))
+            {
+                return None;
+            }
             return Some(());
         };
         let style = |row: usize, col: usize| {
@@ -778,7 +802,7 @@ fn start<P: Pty>(
         if let Some(target) = staged.take() {
             message = Some(match target {
                 Some(Target::Vim(path, _) | Target::System(path))
-                    if codex_document::native_open(action) && !codex_document::is_html(&path) =>
+                    if codex_document::native_open(action) && OpenWait::accepts(&path) =>
                 {
                     if let Err(message) = preview_codex_file(pane.screen().upcast_ref(), path) {
                         notice(&root, &owner, message);
@@ -822,11 +846,20 @@ fn start<P: Pty>(
                 },
                 Phase::Path => unreachable!(),
             };
-            let mut preview = Preview::begin(&text, pid, action)?;
-            if !flight.preview.same_job(&preview) || !preview.capture(style) {
+            // Revalidate the gesture (including its click coordinates) on
+            // the published frame. For a viewer open, restored() above has
+            // also verified the original focused reader. Keep that request
+            // so painting cannot reset either the native or HTML deadline.
+            let preview = Preview::begin(&text, pid, action)?;
+            if !flight.preview.same_job(&preview) {
                 return None;
             }
-            flight.preview = preview;
+            if flight.waiting.is_none() {
+                flight.preview = preview;
+            }
+            if !flight.preview.capture(style) {
+                return None;
+            }
             flight.verified = None;
             let Some(feedback) = owner.collection.borrow_mut().local(&flight.preview) else {
                 send(&flight.preview, flight.preview.initial_byte())?;
@@ -899,6 +932,16 @@ mod tests {
             let wait = OpenWait::new(action).unwrap();
             assert!(!wait.due(wait.since + Duration::from_millis(599)));
             assert!(wait.due(wait.since + Duration::from_millis(600)));
+        }
+    }
+
+    #[test]
+    fn viewer_wait_excludes_webkit_paths() {
+        for name in ["index.HTML", "page.htm", "book.Xhtml"] {
+            assert!(!OpenWait::accepts(std::path::Path::new(name)));
+        }
+        for name in ["main.rs", "report.pdf", "a.html.cbz", "README"] {
+            assert!(OpenWait::accepts(std::path::Path::new(name)));
         }
     }
 
