@@ -157,9 +157,24 @@ fn style_margins(style: &gtk::CssProvider, screen: &gtk::TextView, config: &Conf
     ));
 }
 
-/// The cursor already guarantees its own row and every row above it.
-/// Output below the cursor can still determine the live card's height.
-fn drawn_row_count(frame: &jterm_engine::frame::CellFrame) -> usize {
+/// Scrolling output normally leaves the cursor on the last live row. Use
+/// the engine's grid, since GTK may already be proposing a different size.
+/// An anchor includes scrollback and is unavailable on the alternate screen.
+fn full_primary_rows(terminal: &jterm_engine::terminal::Terminal) -> Option<usize> {
+    let rows = terminal.window_geometry()?.rows;
+    let cursor = terminal.primary_cursor_anchor()?.row;
+    let live_row = cursor.checked_sub(terminal.history_extent().end)?;
+    (live_row == (rows - 1) as u64).then_some(rows)
+}
+
+fn drawn_row_count(terminal: &jterm_engine::terminal::Terminal) -> usize {
+    if let Some(rows) = full_primary_rows(terminal) {
+        return rows;
+    }
+    // Output below the cursor can still determine the live card's height.
+    let Ok(frame) = terminal.frame() else {
+        return 1;
+    };
     let minimum = frame.cursor().row + 1;
     frame
         .rows()
@@ -481,11 +496,7 @@ impl SharedActiveTerminal {
     }
 
     pub(super) fn drawn_rows(&self) -> i64 {
-        self.terminal.inspect(|terminal| {
-            terminal
-                .frame()
-                .map_or(1, |frame| drawn_row_count(&frame) as i64)
-        })
+        self.terminal.inspect(drawn_row_count) as i64
     }
 
     pub(super) fn capture(&self, start: (i64, i64), end: (i64, i64)) -> Option<String> {
@@ -594,6 +605,37 @@ pub(super) fn directory_uri(bytes: &[u8]) -> Option<&str> {
 }
 
 #[test]
+fn drawn_rows_follow_scrollback_resize_and_alternate_screen() {
+    use jterm_engine::native_window_ops::NativeWindowPixels;
+    let pixels = NativeWindowPixels::Cell {
+        width: 8,
+        height: 16,
+    };
+    let mut terminal = jterm_engine::terminal::Terminal::new(6, 16).unwrap();
+    terminal.enable_grapheme_clusters();
+    terminal.set_history_row_limit(8);
+    terminal
+        .feed("编译 1️⃣ 👩🏽‍💻 e\u{301}\r\n".repeat(64).as_bytes())
+        .unwrap();
+    assert!(terminal.history_extent().start > 0);
+    assert_eq!(full_primary_rows(&terminal), None);
+    assert_eq!(drawn_row_count(&terminal), 6);
+    terminal.set_window_pixels(6, 16, pixels).unwrap();
+    assert_eq!(full_primary_rows(&terminal), Some(6));
+    terminal
+        .resize_with_window_pixels(8, 16, Some(pixels), || Ok(()))
+        .unwrap();
+    terminal.feed(b"\x1b[8;1H0123456789abcdef").unwrap();
+    assert_eq!(full_primary_rows(&terminal), Some(8));
+    terminal.feed(b"\x1b[?1049h\x1b[8;1H").unwrap();
+    assert_eq!(full_primary_rows(&terminal), None);
+    assert_eq!(drawn_row_count(&terminal), 8);
+    terminal.feed(b"\x1b[?1049l\x1b[1;1H").unwrap();
+    assert_eq!(full_primary_rows(&terminal), None);
+    assert_eq!(drawn_row_count(&terminal), 8);
+}
+
+#[test]
 fn drawn_rows_match_full_scan_at_every_cursor_row() {
     for (output, last) in [
         ("", 0),
@@ -606,6 +648,16 @@ fn drawn_rows_match_full_scan_at_every_cursor_row() {
         let mut terminal = jterm_engine::terminal::Terminal::new(6, 16).unwrap();
         terminal.enable_grapheme_clusters();
         terminal.track_printed_spaces();
+        terminal
+            .set_window_pixels(
+                6,
+                16,
+                jterm_engine::native_window_ops::NativeWindowPixels::Cell {
+                    width: 8,
+                    height: 16,
+                },
+            )
+            .unwrap();
         terminal.feed(output.as_bytes()).unwrap();
         for row in 1_usize..=6 {
             terminal.feed(format!("\x1b[{row};1H").as_bytes()).unwrap();
@@ -617,7 +669,12 @@ fn drawn_rows_match_full_scan_at_every_cursor_row() {
             });
             let previous = 1 + drawn.unwrap_or(0).max(frame.cursor().row);
             assert_eq!(previous, row.max(last), "{output:?} at row {row}");
-            assert_eq!(drawn_row_count(&frame), previous, "{output:?} at row {row}");
+            assert_eq!(full_primary_rows(&terminal), (row == 6).then_some(6));
+            assert_eq!(
+                drawn_row_count(&terminal),
+                previous,
+                "{output:?} at row {row}"
+            );
         }
     }
 }
