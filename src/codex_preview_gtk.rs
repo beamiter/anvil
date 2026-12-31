@@ -381,6 +381,10 @@ fn install<P: Pty>(
     pid: i32,
     embedded: Option<Weak<EmbeddedTerminal<P>>>,
 ) {
+    pane.set_image_upload(
+        move || jterm_core::ssh_image::Target::observe(pid),
+        jterm_core::ssh_image::Target::upload,
+    );
     codex_hint_overlay::install(pane, pid, embedded.clone());
     let events = gtk::EventControllerLegacy::new();
     events.set_propagation_phase(gtk::PropagationPhase::Capture);

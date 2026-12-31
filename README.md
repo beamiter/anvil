@@ -2960,6 +2960,12 @@ Node installations managed by NVM when a desktop launcher supplies a minimal
 打开或复制的图片保留 Codex 发给终端的像素，分辨率可能低于原文件。
 图片粘贴已在 Codex CLI 0.179.0 上验证。使用旧版时可直接按 `Ctrl+V` 让 Codex 读取截图。
 
+通过 SSH 连接后，在远端全屏 Codex CLI 中按 **`Ctrl+V`** 可添加本机截图。看到 `[Image #1]` 后再发送。
+终端会复用已有 SSH 连接，或对已信任的主机使用免交互认证，无需转发 X11。
+仅上传纯图片剪贴板中的 PNG、JPEG、WebP 或 GIF，单张上限 8 MiB。
+图片保存在远端私有目录 `/tmp/jterm-codex-<随机值>/`，供稍后提交时读取，直至用户或系统清理。
+此流程已用 Codex CLI 0.180.0 验证。
+
 在支持侧栏的 Codex 全屏会话中，点击回复里的图片链接即可在侧栏预览。
 在本地全屏 Codex CLI 0.180.0 中，按 `Ctrl+X` 再按 `t` 打开 **Open in sidebar**。
 用方向键选中 **Files** 下的文件，按 `Enter` 只在侧栏预览。单击回复里的文件链接也能预览。
