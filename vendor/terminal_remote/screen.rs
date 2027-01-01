@@ -7,14 +7,20 @@ use super::wire::{
 };
 use jterm_engine::{
     frame::{CellFrame, CellGrapheme, Screen},
-    input::{encode_kitty_named_press, legacy_function_key_sequence, Modifiers},
+    input::{
+        encode_kitty_disambiguated_key, encode_kitty_named_press, legacy_function_key_sequence,
+        xterm_encode_modify_other_keys, Key as EngineKey, KittyKey, Modifiers,
+    },
     native_rich_text::NativeRichRow,
     native_terminal::NativeTerminal,
     retained_history::RetainedHistory,
-    terminal::Terminal,
+    terminal::{BracketedPasteFraming, Terminal},
     Color, ScrollbackLine, TerminalCell, UnderlineStyle,
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
+
+#[path = "history.rs"]
+mod history;
 
 const INVERSE: u8 = 4;
 const UNDERLINE: u8 = 8;
@@ -60,6 +66,7 @@ impl Builder {
                 writable: false,
                 clipped: cols > MAX_COLS,
                 history: 0,
+                history_cursor: String::new(),
             },
             reverse,
             text_left: MAX_TEXT,
@@ -125,9 +132,14 @@ impl Builder {
     // Work from the live bottom upwards. A large history or very decorated
     // older row cannot displace the most recent prompt. Drop decoration before
     // truncating text and keep the cursor at the physical grapheme head.
-    fn push<'a>(&mut self, cells: impl Iterator<Item = CellGrapheme<'a>>, cursor: Option<usize>) {
+    fn push<'a>(
+        &mut self,
+        cells: impl Iterator<Item = CellGrapheme<'a>>,
+        cursor: Option<usize>,
+    ) -> bool {
         let mut line: Vec<Run> = Vec::new();
         let mut spaces = 0;
+        let mut complete = true;
         for glyph in cells.take(MAX_COLS) {
             if glyph.column + glyph.cells.len() > MAX_COLS {
                 self.frame.clipped = true;
@@ -178,6 +190,7 @@ impl Builder {
             }
             let Some(left) = self.text_left.checked_sub(spaces + text.len()) else {
                 self.frame.clipped = true;
+                complete = false;
                 break;
             };
             self.text_left = left;
@@ -194,6 +207,7 @@ impl Builder {
             }
         }
         self.frame.rows.push(line);
+        complete
     }
 
     fn result(mut self) -> Reply {
@@ -271,30 +285,32 @@ impl Reply {
                 .history_rows()
                 .min(HISTORY)
                 .min(MAX_ROWS - b.frame.rows.len());
-            if count == 0 {
-                return b.result();
-            }
-            if let Ok(page) = t.history_page(0, count) {
-                for row in (0..count).rev() {
-                    let plain = page.row_clusters(row).next().is_none()
-                        && page
-                            .row(row)
-                            .is_some_and(|line| b.push_plain(&line.cells, |_| false));
-                    if !plain {
-                        b.push(page.row_graphemes(row), None);
-                    }
-                    b.frame.history += 1;
+            if count > 0 {
+                if let Ok(page) = t.history_page(0, count) {
+                    b.hosted_rows(&page);
+                } else {
+                    b.frame.clipped = true;
                 }
-            } else {
-                b.frame.clipped = true;
             }
+            b.frame.hosted_cursor(t.history_extent(), b.reverse);
         }
         b.result()
     }
 
     #[allow(dead_code)] // Ember and Frost own a native grid.
-    pub(crate) fn native(vt: &NativeTerminal, history: &RetainedHistory<ScrollbackLine>) -> Self {
+    pub(crate) fn native(
+        vt: &NativeTerminal,
+        history: &RetainedHistory<ScrollbackLine>,
+        cursor: Option<&str>,
+    ) -> Self {
         let screen = &vt.screen;
+        if let Some(cursor) = cursor {
+            return if screen.use_alt_buffer {
+                Self::Expired
+            } else {
+                Self::native_history(&screen.grid, history, cursor)
+            };
+        }
         let grid = &screen.grid;
         let mut b = Builder::new(
             grid.cols(),
@@ -320,18 +336,13 @@ impl Reply {
             b.push(live.graphemes(), cursor);
         }
         if !screen.use_alt_buffer {
-            for line in history
-                .iter()
-                .rev()
-                .take(HISTORY.min(MAX_ROWS - b.frame.rows.len()))
-            {
-                let Ok(retained) = NativeRichRow::retained(line, MAX_COLS) else {
-                    b.frame.clipped = true;
-                    break;
-                };
-                b.push(retained.graphemes(), None);
-                b.frame.history += 1;
-            }
+            b.native_rows(
+                grid,
+                history,
+                history.len() + grid.rows().saturating_sub(MAX_ROWS),
+                HISTORY.min(MAX_ROWS - b.frame.rows.len()),
+                0,
+            );
         }
         b.result()
     }
@@ -378,18 +389,35 @@ impl Key {
 }
 
 impl Input {
+    #[allow(dead_code)]
+    pub(crate) fn is_submission(&self) -> bool {
+        matches!(self, Self::Text { submit: true, .. })
+    }
+
     /// A single queue admission includes the optional explicit submit.
     /// No user-supplied escape or control byte can reach this encoder.
     pub(crate) fn encode(
         &self,
         mut key: impl FnMut(&str, bool, bool) -> Option<Vec<u8>>,
+        codex_framing: impl FnOnce() -> Option<BracketedPasteFraming>,
     ) -> Option<Vec<u8>> {
         if !self.valid() {
             return None;
         }
         match self {
             Self::Text { text, submit } => {
-                let mut out = text.as_bytes().to_vec();
+                // Codex treats a rapid run of ordinary keystrokes, including
+                // Enter, as a multiline paste. Delimit only the submitted
+                // text when the foreground client requests bracketed paste.
+                // Keep Enter outside the markers in the same queue item.
+                let mut out = Vec::with_capacity(text.len() + 20);
+                if let Some(markers) = submit.then(codex_framing).flatten() {
+                    out.extend_from_slice(markers.opening());
+                    out.extend_from_slice(text.as_bytes());
+                    out.extend_from_slice(markers.closing());
+                } else {
+                    out.extend_from_slice(text.as_bytes());
+                }
                 if *submit {
                     out.extend(key("Enter", false, false)?);
                 }
@@ -403,35 +431,102 @@ impl Input {
     }
 
     #[allow(dead_code)]
+    pub(crate) fn hosted_bytes(
+        &self,
+        terminal: &Terminal,
+        is_codex: impl FnOnce() -> bool,
+    ) -> Option<Vec<u8>> {
+        self.encode(
+            |name, shift, ctrl| terminal.encode_key(name, shift, false, ctrl).ok(),
+            || terminal.bracketed_paste_framing().filter(|_| is_codex()),
+        )
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn native_bytes(
         &self,
-        application: bool,
-        backarrow: bool,
-        flags: u16,
+        terminal: &NativeTerminal,
+        codex_framing: impl FnOnce() -> Option<BracketedPasteFraming>,
     ) -> Option<Vec<u8>> {
-        self.encode(|name, shift, ctrl| {
-            let key = Terminal::key_from_name(name).ok()?;
-            let modifiers = Modifiers {
-                shift,
-                ctrl,
-                ..Default::default()
-            };
-            if let Some(bytes) = encode_kitty_named_press(key, modifiers, flags) {
+        let protocol = &terminal.protocol;
+        let keys = NativeKeys {
+            application: protocol.modes().contains(&1),
+            backarrow: protocol.modes().contains(&67),
+            flags: protocol.keyboard_enhancement_flags(),
+            modify: protocol.xterm_modify_other_keys(),
+            format: protocol.xterm_format_other_keys(),
+        };
+        keys.input(self, codex_framing)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn legacy_key(name: &str, shift: bool, ctrl: bool) -> Option<Vec<u8>> {
+        NativeKeys::default().key(name, shift, ctrl)
+    }
+}
+
+/// The native renderers own a VT state instead of a hosted Terminal. Use
+/// the same negotiated protocol order for the phone's finite set of keys.
+#[derive(Clone, Copy, Default)]
+struct NativeKeys {
+    application: bool,
+    backarrow: bool,
+    flags: u16,
+    modify: u16,
+    format: u16,
+}
+
+impl NativeKeys {
+    fn input(
+        self,
+        input: &Input,
+        codex_framing: impl FnOnce() -> Option<BracketedPasteFraming>,
+    ) -> Option<Vec<u8>> {
+        input.encode(
+            |name, shift, ctrl| self.key(name, shift, ctrl),
+            codex_framing,
+        )
+    }
+
+    fn key(self, name: &str, shift: bool, ctrl: bool) -> Option<Vec<u8>> {
+        let key = Terminal::key_from_name(name).ok()?;
+        let modifiers = Modifiers {
+            shift,
+            ctrl,
+            ..Default::default()
+        };
+        if let Some(bytes) = encode_kitty_named_press(key, modifiers, self.flags) {
+            return Some(bytes);
+        }
+        if let EngineKey::Character(ch) = key {
+            if let Some(bytes) =
+                encode_kitty_disambiguated_key(KittyKey::Unicode(ch), modifiers, self.flags as u8)
+            {
                 return Some(bytes);
             }
-            if let Some(seq) = legacy_function_key_sequence(key, modifiers, application) {
-                return Some(seq.as_bytes().to_vec());
+            if let Some(sequence) = xterm_encode_modify_other_keys(
+                key,
+                modifiers,
+                self.modify,
+                self.format,
+                false,
+                Some(ch),
+            ) {
+                return Some(sequence.into_bytes());
             }
-            Some(match name {
-                "Backspace" if backarrow => vec![8],
-                "Backspace" => vec![127],
-                "Escape" => vec![27],
-                "Enter" => vec![13],
-                "Tab" if shift => vec![27, b'[', b'Z'],
-                "Tab" => vec![9],
-                _ if ctrl => vec![name.as_bytes()[0] & 31],
-                _ => return None,
-            })
+        }
+        if let Some(seq) = legacy_function_key_sequence(key, modifiers, self.application) {
+            return Some(seq.as_bytes().to_vec());
+        }
+        Some(match name {
+            "Backspace" if self.backarrow => vec![8],
+            "Backspace" => vec![127],
+            "Escape" => vec![27],
+            "Enter" => vec![13],
+            "Tab" if shift => vec![27, b'[', b'Z'],
+            "Tab" => vec![9],
+            _ if ctrl => vec![name.as_bytes()[0] & 31],
+            _ => return None,
         })
     }
 }
@@ -547,26 +642,38 @@ mod tests {
 
     #[test]
     fn native_named_keys_and_submission() {
-        let key = |key| Input::Key { key };
+        let application = NativeKeys {
+            application: true,
+            ..Default::default()
+        };
+        let plain = NativeKeys::default();
+        let press =
+            |keys: NativeKeys, key| keys.input(&Input::Key { key }, || unreachable!()).unwrap();
+        assert_eq!(press(application, Key::Up), b"\x1bOA");
+        assert_eq!(press(plain, Key::Up), b"\x1b[A");
+        assert_eq!(press(application, Key::CtrlC), [3]);
+        assert_eq!(press(plain, Key::BackTab), b"\x1b[Z");
+        let kitty = NativeKeys {
+            flags: 9,
+            ..Default::default()
+        };
+        assert_eq!(press(kitty, Key::CtrlC), b"\x1b[99;5u");
+        assert_eq!(press(kitty, Key::Enter), b"\x1b[13u");
+        let xterm = NativeKeys {
+            modify: 2,
+            ..Default::default()
+        };
+        assert_eq!(press(xterm, Key::CtrlC), b"\x1b[27;5;99~");
         assert_eq!(
-            key(Key::Up).native_bytes(true, false, 0).unwrap(),
-            b"\x1bOA"
-        );
-        assert_eq!(
-            key(Key::Up).native_bytes(false, false, 0).unwrap(),
-            b"\x1b[A"
-        );
-        assert_eq!(key(Key::CtrlC).native_bytes(true, false, 0).unwrap(), [3]);
-        assert_eq!(
-            key(Key::BackTab).native_bytes(false, false, 0).unwrap(),
-            b"\x1b[Z"
+            press(NativeKeys { format: 1, ..xterm }, Key::CtrlC),
+            b"\x1b[99;5u"
         );
         let text = Input::Text {
             text: "中文".into(),
             submit: true,
         };
         assert_eq!(
-            text.native_bytes(true, false, 0).unwrap(),
+            application.input(&text, || None).unwrap(),
             "中文\r".as_bytes()
         );
         let boundary = Input::Text {
@@ -574,9 +681,52 @@ mod tests {
             submit: true,
         };
         for flags in 0..=31 {
-            let bytes = boundary.native_bytes(false, false, flags).unwrap();
-            assert!(bytes.len() > MAX_INPUT_TEXT);
-            assert!(bytes.len() <= jterm_engine::terminal::MAX_INPUT_BYTES);
+            for mode in [None, Some(BracketedPasteFraming::SevenBit)] {
+                let bytes = NativeKeys {
+                    flags,
+                    ..Default::default()
+                }
+                .input(&boundary, || mode)
+                .unwrap();
+                assert!(bytes.len() > MAX_INPUT_TEXT);
+                assert!(bytes.len() <= jterm_engine::terminal::MAX_INPUT_BYTES);
+            }
+        }
+    }
+
+    #[test]
+    fn codex_submission_delimits_only_text_and_only_on_opt_in() {
+        let mut terminal = Terminal::new(4, 80).unwrap();
+        let text = |value: &str, submit| Input::Text {
+            text: value.into(),
+            submit,
+        };
+        let message = text("手机实测 123", true);
+        let raw = "手机实测 123\r".as_bytes();
+        let delimited = "\x1b[200~手机实测 123\x1b[201~\r".as_bytes();
+        assert_eq!(
+            message.hosted_bytes(&terminal, || unreachable!()).unwrap(),
+            raw
+        );
+        terminal.feed(b"\x1b[?2004h").unwrap();
+        assert_eq!(message.hosted_bytes(&terminal, || false).unwrap(), raw);
+        assert_eq!(message.hosted_bytes(&terminal, || true).unwrap(), delimited);
+        assert_eq!(
+            NativeKeys::default()
+                .input(&message, || Some(BracketedPasteFraming::SevenBit))
+                .unwrap(),
+            delimited
+        );
+        assert_eq!(
+            text("只输入", false)
+                .hosted_bytes(&terminal, || unreachable!())
+                .unwrap(),
+            "只输入".as_bytes()
+        );
+        for invalid in ["\x1b[201~", "\r", "\n", "\u{9b}201~"] {
+            assert!(text(invalid, true)
+                .hosted_bytes(&terminal, || unreachable!())
+                .is_none());
         }
     }
     #[test]

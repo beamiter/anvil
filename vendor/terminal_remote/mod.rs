@@ -122,8 +122,34 @@ impl Portal {
     }
 
     /// Take at most one operation. All terminal access happens on its owner.
+    #[allow(dead_code)] // Iced routes writes through take_after_output.
     pub(crate) fn take(&self) -> Option<Job> {
         self.0.as_ref()?.pending.lock().ok()?.take()
+    }
+
+    /// Iced delivers PTY output and phone wakeups on separate streams. Do
+    /// not claim a write until all batches already published at dispatch
+    /// have reached the parser. An unclaimed timeout remains cancellable.
+    #[allow(dead_code)]
+    pub(crate) fn take_after_output(
+        &self,
+        published: &AtomicU64,
+        applied: u64,
+        resume_at: &mut Option<u64>,
+    ) -> Option<Job> {
+        *resume_at = None;
+        self.0.as_ref()?.pending.lock().ok()?.take_if(|job| {
+            if job.is_write() {
+                let end = *job
+                    .output_end
+                    .get_or_insert_with(|| published.load(Ordering::Acquire));
+                if applied < end {
+                    *resume_at = Some(end);
+                    return false;
+                }
+            }
+            true
+        })
     }
 
     /// A passive frame poll can skip the toolkit's input and repaint pass.
@@ -135,7 +161,7 @@ impl Portal {
             .pending
             .lock()
             .ok()?
-            .take_if(|job| matches!(job.request, Request::Read { .. }))
+            .take_if(|job| matches!(job.request, Request::Read { .. } | Request::History { .. }))
     }
 }
 
@@ -146,22 +172,42 @@ impl Portal {
 struct View {
     binding: Option<(u64, u32, bool)>,
     serial: u32,
+    alternate: bool,
 }
 
 impl View {
-    fn publish(&mut self, epoch: u64, generation: u32, writable: bool) -> Option<u32> {
+    fn publish(
+        &mut self,
+        epoch: u64,
+        generation: u32,
+        writable: bool,
+        alternate: bool,
+    ) -> Option<u32> {
         let binding = Some((epoch, generation, writable));
         if self.binding != binding {
             self.binding = None;
             self.serial = self.serial.checked_add(1)?;
             self.binding = binding;
         }
+        self.alternate = alternate;
         Some(self.serial)
     }
 
     fn permits(&self, epoch: u64, generation: u32, expected: u32) -> bool {
-        self.serial == expected && self.binding == Some((epoch, generation, true))
+        self.matches(epoch, generation, true, expected)
     }
+
+    fn matches(&self, epoch: u64, generation: u32, writable: bool, expected: u32) -> bool {
+        self.serial == expected && self.binding == Some((epoch, generation, writable))
+    }
+}
+
+/// Bind the command to the last live frame, even when the phone or the
+/// relay predates screen-aware input. Check this at the PTY owner: a full-
+/// screen program may have exited since the most recent screen poll.
+pub(crate) struct LiveWrite<'a> {
+    pub input: &'a Input,
+    pub alternate: bool,
 }
 
 pub(crate) struct Job {
@@ -171,16 +217,31 @@ pub(crate) struct Job {
     reply: mpsc::SyncSender<Reply>,
     deadline: Instant,
     writable: bool,
+    output_end: Option<u64>,
 }
 
 impl Job {
+    #[allow(dead_code)] // Only native event loops separate pre-paint writes.
+    pub(crate) fn is_write(&self) -> bool {
+        matches!(self.request, Request::Write { .. })
+    }
+
+    /// Only page requests allocate. Pass this to the existing owner-side
+    /// reader; neither live frames nor input should capture a history page.
+    pub(crate) fn history_cursor(&self) -> Option<String> {
+        match &self.request {
+            Request::History { cursor, .. } => Some(cursor.clone()),
+            _ => None,
+        }
+    }
+
     /// A frame binds input to the live view generation. An old tab, a parked
     /// view or a late wake must never send bytes into the current selection.
     pub(crate) fn answer(
         self,
         generation: u32,
         can_write: bool,
-        handle: impl FnOnce(Option<&Input>) -> Reply,
+        handle: impl FnOnce(Option<LiveWrite<'_>>) -> Reply,
     ) {
         let writable = self.writable && can_write;
         let result = if Instant::now() >= self.deadline {
@@ -188,16 +249,20 @@ impl Job {
         } else {
             match self.request {
                 Request::List => Reply::Invalid,
-                Request::Read { known, .. } => match handle(None) {
+                Request::Read { known, pages, .. } => match handle(None) {
                     Reply::Frame { mut frame } => {
-                        let serial = self
-                            .view
-                            .lock()
-                            .unwrap()
-                            .publish(self.epoch, generation, writable);
+                        let serial = self.view.lock().unwrap().publish(
+                            self.epoch,
+                            generation,
+                            writable,
+                            frame.alternate,
+                        );
                         if let Some(serial) = serial {
                             frame.generation = serial;
                             frame.writable = writable;
+                            if !pages {
+                                frame.history_cursor.clear();
+                            }
                             frame.finish(&known)
                         } else {
                             Reply::Gone
@@ -205,6 +270,27 @@ impl Job {
                     }
                     other => other,
                 },
+                Request::History {
+                    generation: expected,
+                    ..
+                } => {
+                    // A historical read may follow a read-only live frame.
+                    // It may never establish or refresh a write binding.
+                    if self
+                        .view
+                        .lock()
+                        .unwrap()
+                        .matches(self.epoch, generation, writable, expected)
+                    {
+                        match handle(None) {
+                            Reply::History(page) if page.valid() => Reply::History(page),
+                            other @ (Reply::Expired | Reply::Busy | Reply::Gone) => other,
+                            _ => Reply::Invalid,
+                        }
+                    } else {
+                        Reply::Gone
+                    }
+                }
                 Request::Write {
                     generation: expected,
                     input,
@@ -212,17 +298,20 @@ impl Job {
                 } => {
                     if !writable {
                         Reply::ReadOnly
-                    } else if !self
-                        .view
-                        .lock()
-                        .unwrap()
-                        .permits(self.epoch, generation, expected)
-                    {
-                        Reply::Gone
                     } else if !input.valid() {
                         Reply::Invalid
                     } else {
-                        handle(Some(&input))
+                        let view = self.view.lock().unwrap();
+                        if view.permits(self.epoch, generation, expected) {
+                            let alternate = view.alternate;
+                            drop(view);
+                            handle(Some(LiveWrite {
+                                input: &input,
+                                alternate,
+                            }))
+                        } else {
+                            Reply::Gone
+                        }
                     }
                 }
             }
@@ -279,14 +368,15 @@ fn dispatch(directory: &Directory, request: Request, epoch: u64) -> Reply {
         slots.retain(|p| p.strong_count() > 0);
         let mut live = slots.iter().filter_map(Weak::upgrade);
         match &request {
-            Request::List => {
+            command if command.is_catalog() => {
                 return Reply::Catalog {
                     panes: live.map(|slot| slot.pane.clone()).collect(),
                 }
             }
-            Request::Read { pane, .. } | Request::Write { pane, .. } => {
-                live.find(|slot| &slot.pane.id == pane)
-            }
+            Request::List => unreachable!(),
+            Request::Read { pane, .. }
+            | Request::History { pane, .. }
+            | Request::Write { pane, .. } => live.find(|slot| &slot.pane.id == pane),
         }
     };
     let Some(slot) = slot else { return Reply::Gone };
@@ -300,6 +390,7 @@ fn dispatch(directory: &Directory, request: Request, epoch: u64) -> Reply {
         reply,
         deadline,
         writable: slot.pane.writable,
+        output_end: None,
     });
     (slot.wake)();
     match result.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
@@ -326,6 +417,7 @@ mod tests {
         let id = "a".repeat(32);
         let slot: Arc<Slot> = Arc::new_cyclic(|weak: &Weak<Slot>| {
             let weak = weak.clone();
+            let published = AtomicU64::new(0);
             Slot {
                 pane: Pane {
                     id: id.clone(),
@@ -341,12 +433,34 @@ mod tests {
                     // Drop the response channel after claiming the job.
                     let portal = Portal(weak.upgrade());
                     if let Some(read) = portal.take_read() {
-                        assert!(matches!(read.request, Request::Read { .. }));
-                    } else {
                         assert!(matches!(
-                            portal.take().unwrap().request,
-                            Request::Write { .. }
+                            read.request,
+                            Request::Read { .. } | Request::History { .. }
                         ));
+                    } else {
+                        let mut resume = None;
+                        let claim =
+                            |n, at: &mut Option<u64>| portal.take_after_output(&published, n, at);
+                        if published.load(Ordering::Acquire) == 0 {
+                            // No published output. Claim the first write now,
+                            // even if the PTY worker might publish next.
+                            assert!(claim(0, &mut resume).unwrap().is_write());
+                            assert_eq!(resume, None);
+                            published.store(4, Ordering::Release);
+                            return;
+                        }
+                        // The next write must stay cancellable. Further PTY
+                        // publications cannot move the goal or run it twice.
+                        assert!(claim(2, &mut resume).is_none());
+                        assert_eq!(resume, Some(4));
+                        published.store(10, Ordering::Release);
+                        assert!(claim(3, &mut resume).is_none());
+                        assert_eq!(resume, Some(4));
+                        assert!(portal.take_read().is_none());
+                        let job = claim(4, &mut resume).unwrap();
+                        assert!(job.is_write());
+                        assert_eq!(resume, None);
+                        assert!(claim(10, &mut resume).is_none());
                     }
                 }),
             }
@@ -355,14 +469,67 @@ mod tests {
         let read = Request::Read {
             pane: id.clone(),
             known: String::new(),
+            pages: false,
         };
-        let write = Request::Write {
-            pane: id,
+        let write = || Request::Write {
+            pane: id.clone(),
             generation: 1,
             input: Input::Key { key: Key::Enter },
         };
         assert!(matches!(dispatch(&directory, read, 1), Reply::Busy));
-        assert!(matches!(dispatch(&directory, write, 1), Reply::Unconfirmed));
+        let history = Request::History {
+            pane: id.clone(),
+            generation: 1,
+            cursor: "older".into(),
+        };
+        assert!(matches!(dispatch(&directory, history, 1), Reply::Busy));
+        for _ in 0..2 {
+            assert!(matches!(
+                dispatch(&directory, write(), 1),
+                Reply::Unconfirmed
+            ));
+        }
+    }
+
+    #[test]
+    fn a_page_can_use_but_never_publish_or_upgrade_a_read_only_binding() {
+        let view = Arc::new(Mutex::new(View::default()));
+        let page = |epoch, local, writable, generation| {
+            let (reply, result) = mpsc::sync_channel(1);
+            let job = Job {
+                epoch,
+                view: view.clone(),
+                request: Request::History {
+                    pane: "a".repeat(32),
+                    generation,
+                    cursor: "older".into(),
+                },
+                reply,
+                writable,
+                deadline: Instant::now() + RESPONSE_LIMIT,
+                output_end: None,
+            };
+            assert_eq!(job.history_cursor().as_deref(), Some("older"));
+            assert!(!job.is_write());
+            job.answer(local, true, |input| {
+                assert!(input.is_none());
+                Reply::History(wire::HistoryPage {
+                    rows: vec![vec![]],
+                    cols: 20,
+                    clipped: false,
+                    cursor: String::new(),
+                })
+            });
+            result.recv().unwrap()
+        };
+        assert!(matches!(page(1, 7, false, 1), Reply::Gone));
+        assert!(view.lock().unwrap().binding.is_none());
+        let serial = view.lock().unwrap().publish(1, 7, false, false).unwrap();
+        assert!(matches!(page(1, 7, false, serial), Reply::History(_)));
+        assert!(matches!(page(3, 7, false, serial), Reply::Gone));
+        assert!(matches!(page(1, 8, false, serial), Reply::Gone));
+        assert!(matches!(page(1, 7, true, serial), Reply::Gone));
+        assert!(!view.lock().unwrap().permits(1, 7, serial));
     }
 
     #[test]
@@ -377,6 +544,7 @@ mod tests {
                 reply,
                 writable: true,
                 deadline: Instant::now() + RESPONSE_LIMIT,
+                output_end: None,
             }
             .answer(generation, true, |input| {
                 if input.is_some() {
@@ -395,6 +563,7 @@ mod tests {
         let read = |known| Request::Read {
             pane: "a".repeat(32),
             known,
+            pages: false,
         };
         let write = |generation| Request::Write {
             pane: "a".repeat(32),
@@ -449,6 +618,7 @@ mod tests {
                 view: Arc::new(Mutex::new(View {
                     binding: Some((1, 7, true)),
                     serial: 7,
+                    alternate: false,
                 })),
                 request: Request::Write {
                     pane: "a".repeat(32),
@@ -457,6 +627,7 @@ mod tests {
                 },
                 reply,
                 writable,
+                output_end: None,
                 deadline: Instant::now()
                     + if expired {
                         Duration::ZERO
@@ -464,6 +635,7 @@ mod tests {
                         RESPONSE_LIMIT
                     },
             };
+            assert!(job.is_write());
             job.answer(generation, local, |_| panic!("unexpected write"));
             assert!(matches!(
                 result.recv().unwrap(),

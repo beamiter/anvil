@@ -2,16 +2,20 @@
 //! GTK runs input and embedded frame reads on the main context. A retained
 //! runtime contributes an observer only while the phone is actually reading.
 use crate::remote_gtk::{glib, prelude::*, TextView};
-use crate::terminal_remote::{
-    connection,
-    wire::{Run, CARD_BYTES, CARD_RUNS, HISTORY, MAX_ROWS},
-    App, Job, Portal, Reply,
+use crate::terminal_remote::{connection, App, Job, Portal, Reply};
+#[path = "cards.rs"]
+mod cards;
+use cards::Cards;
+use jterm_engine::terminal::HistoryPage as PhysicalPage;
+use jterm_gtk_view::{
+    Attachment, EmbeddedTerminal, ObserverFrame, Pty, RuntimeObserver, RuntimeShell, TerminalPane,
 };
-use jterm_gtk_view::{EmbeddedTerminal, Pty, RuntimeObserver, TerminalPane};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 type Pump = Rc<dyn Fn()>;
@@ -47,19 +51,10 @@ fn bind(app: App, screen: &TextView, handle: impl Fn(Job) + 'static) {
     });
 }
 
-// Block and Chat reset the grid when they move a command to a card.
-// Keep only a small, already masked tail from the current local connection.
-// Neither the shell command metadata nor persisted/restored cards are read.
-struct Card {
-    visible: Box<dyn Fn() -> bool>,
-    rows: VecDeque<Vec<Run>>,
-    clipped: bool,
-}
-
 #[derive(Default)]
 pub(crate) struct Recent {
     epoch: Cell<Option<u64>>,
-    cards: RefCell<VecDeque<Card>>,
+    cards: RefCell<Cards>,
 }
 
 impl Recent {
@@ -83,69 +78,7 @@ impl Recent {
         if !self.current() {
             return;
         }
-        let Some(Reply::Frame { frame }) = terminal.inspect(|t| {
-            if t.publication_held() || t.alternate_screen_active() {
-                return None;
-            }
-            Some(Reply::hosted_with_history(&t.frame().ok()?, Some(t)))
-        }) else {
-            return;
-        };
-        let clipped = frame.clipped;
-        let rows = frame.into_card_rows();
-        if rows.is_empty() {
-            return;
-        }
-        let mut cards = self.cards.borrow_mut();
-        cards.push_back(Card {
-            visible: Box::new(visible),
-            rows: rows.into(),
-            clipped,
-        });
-        let (mut lines, mut bytes, mut runs) = (0, 0, 0);
-        for card in cards.iter_mut().rev() {
-            let count = card
-                .rows
-                .iter()
-                .rev()
-                .take_while(|row| {
-                    lines += 1;
-                    bytes += row.iter().map(|run| run.0.len()).sum::<usize>();
-                    runs += row.len();
-                    lines <= HISTORY && bytes <= CARD_BYTES && runs <= CARD_RUNS
-                })
-                .count();
-            card.clipped |= count < card.rows.len();
-            card.rows.drain(..card.rows.len() - count);
-        }
-        cards.retain(|card| !card.rows.is_empty());
-    }
-
-    fn prepend(&self, mut reply: Reply) -> Reply {
-        if let Reply::Frame { frame } = &mut reply {
-            if frame.alternate || !self.current() {
-                return reply;
-            }
-            let limit = MAX_ROWS
-                .saturating_sub(frame.rows.len())
-                .min(HISTORY.saturating_sub(frame.history));
-            let cards = self.cards.borrow();
-            let mut rows = Vec::new();
-            for card in cards.iter().rev() {
-                let remaining = limit - rows.len();
-                if remaining == 0 {
-                    break;
-                }
-                if (card.visible)() {
-                    frame.clipped |= card.clipped || card.rows.len() > remaining;
-                    rows.extend(card.rows.iter().rev().take(remaining).cloned());
-                }
-            }
-            frame.history += rows.len();
-            rows.reverse();
-            frame.rows.splice(0..0, rows);
-        }
-        reply
+        terminal.inspect(|t| self.cards.borrow_mut().capture(t, visible));
     }
 }
 
@@ -158,10 +91,20 @@ pub(crate) fn embedded<P: Pty>(app: App, terminal: &Rc<EmbeddedTerminal<P>>) -> 
             return job.reject(Reply::Gone);
         };
         let pane = terminal.pane();
-        job.answer(1, pane.view_is_attached(), |input| {
-            if let Some(input) = input {
+        let history = job.history_cursor();
+        let attached = pane.view_is_attached();
+        job.answer(1, attached, |input| {
+            if let Some(write) = input {
+                if terminal.inspect(|t| t.publication_held()) {
+                    return Reply::Busy;
+                }
+                if terminal.inspect(|t| t.alternate_screen_active()) != write.alternate {
+                    return Reply::Gone;
+                }
                 let bytes = terminal.inspect(|t| {
-                    input.encode(|name, shift, ctrl| t.encode_key(name, shift, false, ctrl).ok())
+                    write
+                        .input
+                        .hosted_bytes(t, || pane.pty().is_some_and(|p| p.foreground_is_codex()))
                 });
                 return Reply::admitted(bytes.is_some_and(|bytes| pane.write_input(bytes).is_ok()));
             }
@@ -169,14 +112,102 @@ pub(crate) fn embedded<P: Pty>(app: App, terminal: &Rc<EmbeddedTerminal<P>>) -> 
                 if t.publication_held() {
                     return Reply::Busy;
                 }
+                if let Some(cursor) = &history {
+                    if !attached || !tail.current() {
+                        return Reply::Gone;
+                    }
+                    return tail.cards.borrow().history(t, cursor);
+                }
                 let Ok(frame) = t.frame() else {
                     return Reply::Busy;
                 };
-                tail.prepend(Reply::hosted_with_history(&frame, Some(t)))
+                let mut reply = Reply::hosted_with_history(&frame, Some(t));
+                if attached && tail.current() {
+                    return tail.cards.borrow().prepend(reply);
+                }
+                if let Reply::Frame { frame } = &mut reply {
+                    frame.history_cursor.clear();
+                }
+                reply
             })
         });
     });
     recent
+}
+
+// Allow an older pinned GTK dependency to compile unchanged. Its observer
+// has no stable history coordinates, so it advertises only the live grid.
+// The new inherent methods take precedence over these fallback methods.
+#[allow(dead_code)]
+trait LegacyObserver {
+    fn latest_with_history(&self) -> Option<(Arc<ObserverFrame>, Range<u64>)>;
+}
+impl LegacyObserver for RuntimeObserver {
+    fn latest_with_history(&self) -> Option<(Arc<ObserverFrame>, Range<u64>)> {
+        self.latest().map(|frame| (frame, 0..0))
+    }
+}
+
+#[allow(dead_code)]
+trait LegacyShell {
+    fn attached_key_bytes(
+        &self,
+        _: &Attachment,
+        name: &str,
+        shift: bool,
+        ctrl: bool,
+    ) -> Option<Vec<u8>> {
+        crate::terminal_remote::wire::Input::legacy_key(name, shift, ctrl)
+    }
+
+    fn attached_codex_paste(
+        &self,
+        _: &Attachment,
+    ) -> Option<jterm_engine::terminal::BracketedPasteFraming> {
+        None
+    }
+
+    fn observed_history_page(
+        &self,
+        _: &Attachment,
+        _: u64,
+        _: usize,
+    ) -> Result<Option<(u64, PhysicalPage)>, String> {
+        Ok(None)
+    }
+}
+impl LegacyShell for RuntimeShell {}
+
+// Unmodified GTK pins can compare only the latest publication. The current
+// pane checks and submits under the runtime lock instead.
+#[allow(dead_code)]
+trait LegacyPane {
+    fn write_input_for_screen(
+        &self,
+        expected: &Attachment,
+        alternate: bool,
+        bytes: Vec<u8>,
+    ) -> Result<bool, String>;
+}
+impl<P: Pty> LegacyPane for TerminalPane<P> {
+    fn write_input_for_screen(
+        &self,
+        expected: &Attachment,
+        alternate: bool,
+        bytes: Vec<u8>,
+    ) -> Result<bool, String> {
+        let current = self
+            .runtime()
+            .ok_or("runtime unavailable")?
+            .observe()?
+            .latest()
+            .ok_or("screen unavailable")?;
+        if (current.frame.stamp().screen == jterm_engine::frame::Screen::Alternate) != alternate {
+            return Ok(false);
+        }
+        self.write_input_for_attachment(expected, bytes)?;
+        Ok(true)
+    }
 }
 
 pub(crate) fn runtime<P: Pty>(app: App, pane: &Rc<TerminalPane<P>>) {
@@ -196,15 +227,32 @@ pub(crate) fn runtime<P: Pty>(app: App, pane: &Rc<TerminalPane<P>>) {
         let Ok(owner) = pane.view_attachment() else {
             return job.reject(Reply::Gone);
         };
+        let history = job.history_cursor();
+        let attached = pane.view_is_attached();
         job.answer(
             owner.generation,
-            pane.view_is_attached() && runtime.child_pid().is_some(),
+            attached && runtime.child_pid().is_some(),
             |input| {
-                if let Some(input) = input {
-                    let Some(bytes) = input.native_bytes(false, false, 0) else {
+                if let Some(write) = input {
+                    let Some(bytes) = write.input.encode(
+                        |name, shift, ctrl| runtime.attached_key_bytes(&owner, name, shift, ctrl),
+                        || runtime.attached_codex_paste(&owner),
+                    ) else {
                         return Reply::Invalid;
                     };
-                    return Reply::admitted(pane.write_input_for_attachment(&owner, bytes).is_ok());
+                    return match pane.write_input_for_screen(&owner, write.alternate, bytes) {
+                        Ok(true) => Reply::Accepted,
+                        Ok(false) => Reply::Gone,
+                        Err(_) => Reply::Busy,
+                    };
+                }
+                if let Some(cursor) = &history {
+                    if !attached {
+                        return Reply::Gone;
+                    }
+                    return Reply::observed_history(cursor, |before, limit| {
+                        runtime.observed_history_page(&owner, before, limit)
+                    });
                 }
                 last_read.set(Instant::now());
                 if observer.borrow().is_none() {
@@ -228,8 +276,16 @@ pub(crate) fn runtime<P: Pty>(app: App, pane: &Rc<TerminalPane<P>>) {
                 observer
                     .borrow()
                     .as_ref()
-                    .and_then(RuntimeObserver::latest)
-                    .map_or(Reply::Busy, |publication| Reply::hosted(&publication.frame))
+                    .and_then(|view| view.latest_with_history())
+                    .map_or(Reply::Busy, |(publication, extent)| {
+                        let mut reply = Reply::hosted(&publication.frame);
+                        if let Reply::Frame { frame } = &mut reply {
+                            if attached && !publication.closed {
+                                frame.hosted_cursor(extent, publication.frame.reverse_video());
+                            }
+                        }
+                        reply
+                    })
             },
         );
     });
