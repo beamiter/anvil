@@ -92,6 +92,7 @@ pub(crate) fn embedded<P: Pty>(app: App, terminal: &Rc<EmbeddedTerminal<P>>) -> 
         };
         let pane = terminal.pane();
         let history = job.history_cursor();
+        let codex = job.wants_codex();
         let attached = pane.view_is_attached();
         job.answer(1, attached, |input| {
             if let Some(write) = input {
@@ -121,7 +122,10 @@ pub(crate) fn embedded<P: Pty>(app: App, terminal: &Rc<EmbeddedTerminal<P>>) -> 
                 let Ok(frame) = t.frame() else {
                     return Reply::Busy;
                 };
-                let mut reply = Reply::hosted_with_history(&frame, Some(t));
+                let mut reply = Reply::hosted_with_history(&frame, Some(t))
+                    .for_hosted_codex(t, || {
+                        codex && attached && pane.pty().is_some_and(|p| p.foreground_is_codex())
+                    });
                 if attached && tail.current() {
                     return tail.cards.borrow().prepend(reply);
                 }
@@ -150,6 +154,14 @@ impl LegacyObserver for RuntimeObserver {
 
 #[allow(dead_code)]
 trait LegacyShell {
+    fn inspect_attached_codex<R>(
+        &self,
+        _: &Attachment,
+        _: impl FnOnce(&jterm_engine::terminal::Terminal) -> R,
+    ) -> Option<R> {
+        None
+    }
+
     fn attached_key_bytes(
         &self,
         _: &Attachment,
@@ -182,6 +194,15 @@ impl LegacyShell for RuntimeShell {}
 // pane checks and submits under the runtime lock instead.
 #[allow(dead_code)]
 trait LegacyPane {
+    fn write_input_for_codex(
+        &self,
+        _: &Attachment,
+        _: bool,
+        _: impl FnOnce(&jterm_engine::terminal::Terminal) -> Option<Vec<u8>>,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
+
     fn write_input_for_screen(
         &self,
         expected: &Attachment,
@@ -228,12 +249,22 @@ pub(crate) fn runtime<P: Pty>(app: App, pane: &Rc<TerminalPane<P>>) {
             return job.reject(Reply::Gone);
         };
         let history = job.history_cursor();
+        let codex = job.wants_codex();
         let attached = pane.view_is_attached();
         job.answer(
             owner.generation,
             attached && runtime.child_pid().is_some(),
             |input| {
                 if let Some(write) = input {
+                    if write.input.is_codex_action() {
+                        return match pane.write_input_for_codex(&owner, write.alternate, |t| {
+                            write.input.hosted_bytes(t, || true)
+                        }) {
+                            Ok(true) => Reply::Accepted,
+                            Ok(false) => Reply::Gone,
+                            Err(_) => Reply::Busy,
+                        };
+                    }
                     let Some(bytes) = write.input.encode(
                         |name, shift, ctrl| runtime.attached_key_bytes(&owner, name, shift, ctrl),
                         || runtime.attached_codex_paste(&owner),
@@ -278,7 +309,15 @@ pub(crate) fn runtime<P: Pty>(app: App, pane: &Rc<TerminalPane<P>>) {
                     .as_ref()
                     .and_then(|view| view.latest_with_history())
                     .map_or(Reply::Busy, |(publication, extent)| {
-                        let mut reply = Reply::hosted(&publication.frame);
+                        let live = codex && attached && !publication.closed;
+                        let mut reply = live
+                            .then(|| {
+                                runtime.inspect_attached_codex(&owner, |t| {
+                                    Reply::hosted(&publication.frame).for_hosted_codex(t, || true)
+                                })
+                            })
+                            .flatten()
+                            .unwrap_or_else(|| Reply::hosted(&publication.frame));
                         if let Reply::Frame { frame } = &mut reply {
                             if attached && !publication.closed {
                                 frame.hosted_cursor(extent, publication.frame.reverse_video());

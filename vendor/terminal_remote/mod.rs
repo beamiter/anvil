@@ -173,6 +173,7 @@ struct View {
     binding: Option<(u64, u32, bool)>,
     serial: u32,
     alternate: bool,
+    codex: Option<wire::CodexView>,
 }
 
 impl View {
@@ -226,6 +227,10 @@ impl Job {
         matches!(self.request, Request::Write { .. })
     }
 
+    pub(crate) fn wants_codex(&self) -> bool {
+        matches!(self.request, Request::Read { codex: true, .. })
+    }
+
     /// Only page requests allocate. Pass this to the existing owner-side
     /// reader; neither live frames nor input should capture a history page.
     pub(crate) fn history_cursor(&self) -> Option<String> {
@@ -249,14 +254,20 @@ impl Job {
         } else {
             match self.request {
                 Request::List => Reply::Invalid,
-                Request::Read { known, pages, .. } => match handle(None) {
+                Request::Read {
+                    known,
+                    pages,
+                    codex,
+                    ..
+                } => match handle(None) {
                     Reply::Frame { mut frame } => {
-                        let serial = self.view.lock().unwrap().publish(
-                            self.epoch,
-                            generation,
-                            writable,
-                            frame.alternate,
-                        );
+                        if !codex {
+                            frame.codex = None;
+                        }
+                        let mut view = self.view.lock().unwrap();
+                        view.codex = frame.codex.as_deref().cloned();
+                        let serial =
+                            view.publish(self.epoch, generation, writable, frame.alternate);
                         if let Some(serial) = serial {
                             frame.generation = serial;
                             frame.writable = writable;
@@ -302,7 +313,13 @@ impl Job {
                         Reply::Invalid
                     } else {
                         let view = self.view.lock().unwrap();
-                        if view.permits(self.epoch, generation, expected) {
+                        let available = match &input {
+                            Input::Codex { action } => {
+                                view.codex.as_ref().is_some_and(|cx| cx.permits(action))
+                            }
+                            _ => true,
+                        };
+                        if available && view.permits(self.epoch, generation, expected) {
                             let alternate = view.alternate;
                             drop(view);
                             handle(Some(LiveWrite {
@@ -470,6 +487,7 @@ mod tests {
             pane: id.clone(),
             known: String::new(),
             pages: false,
+            codex: false,
         };
         let write = || Request::Write {
             pane: id.clone(),
@@ -564,6 +582,7 @@ mod tests {
             pane: "a".repeat(32),
             known,
             pages: false,
+            codex: false,
         };
         let write = |generation| Request::Write {
             pane: "a".repeat(32),
@@ -618,6 +637,7 @@ mod tests {
                 view: Arc::new(Mutex::new(View {
                     binding: Some((1, 7, true)),
                     serial: 7,
+                    codex: None,
                     alternate: false,
                 })),
                 request: Request::Write {

@@ -19,6 +19,9 @@ use jterm_engine::{
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+#[path = "codex.rs"]
+mod codex;
+
 #[path = "history.rs"]
 mod history;
 
@@ -67,6 +70,7 @@ impl Builder {
                 clipped: cols > MAX_COLS,
                 history: 0,
                 history_cursor: String::new(),
+                codex: None,
             },
             reverse,
             text_left: MAX_TEXT,
@@ -210,6 +214,36 @@ impl Builder {
         complete
     }
 
+    #[allow(dead_code)]
+    fn native_grid(vt: &NativeTerminal) -> Option<Self> {
+        let screen = &vt.screen;
+        let grid = &screen.grid;
+        let mut b = Builder::new(
+            grid.cols(),
+            screen.use_alt_buffer,
+            vt.protocol.modes().contains(&5),
+        );
+        b.frame.clipped |= grid.rows() > MAX_ROWS;
+        for row in (0..grid.rows()).rev().take(MAX_ROWS) {
+            let cursor = (row == screen.cursor_row && vt.protocol.modes().contains(&25))
+                .then_some(screen.cursor_col);
+            if cursor.is_none()
+                && grid.row_slice(row).is_some_and(|cells| {
+                    b.push_plain(cells, |col| {
+                        NativeRichRow::live_cluster(grid, row, col).is_some()
+                    })
+                })
+            {
+                continue;
+            }
+            let Ok(live) = NativeRichRow::live(grid, row, grid.cols()) else {
+                return None;
+            };
+            b.push(live.graphemes(), cursor);
+        }
+        Some(b)
+    }
+
     fn result(mut self) -> Reply {
         self.frame.rows.reverse();
         Reply::Frame { frame: self.frame }
@@ -311,30 +345,10 @@ impl Reply {
                 Self::native_history(&screen.grid, history, cursor)
             };
         }
+        let Some(mut b) = Builder::native_grid(vt) else {
+            return Self::Busy;
+        };
         let grid = &screen.grid;
-        let mut b = Builder::new(
-            grid.cols(),
-            screen.use_alt_buffer,
-            vt.protocol.modes().contains(&5),
-        );
-        b.frame.clipped |= grid.rows() > MAX_ROWS;
-        for row in (0..grid.rows()).rev().take(MAX_ROWS) {
-            let cursor = (row == screen.cursor_row && vt.protocol.modes().contains(&25))
-                .then_some(screen.cursor_col);
-            if cursor.is_none()
-                && grid.row_slice(row).is_some_and(|cells| {
-                    b.push_plain(cells, |col| {
-                        NativeRichRow::live_cluster(grid, row, col).is_some()
-                    })
-                })
-            {
-                continue;
-            }
-            let Ok(live) = NativeRichRow::live(grid, row, grid.cols()) else {
-                return Self::Busy;
-            };
-            b.push(live.graphemes(), cursor);
-        }
         if !screen.use_alt_buffer {
             b.native_rows(
                 grid,
@@ -394,6 +408,11 @@ impl Input {
         matches!(self, Self::Text { submit: true, .. })
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn is_codex_action(&self) -> bool {
+        matches!(self, Self::Codex { .. })
+    }
+
     /// A single queue admission includes the optional explicit submit.
     /// No user-supplied escape or control byte can reach this encoder.
     pub(crate) fn encode(
@@ -427,6 +446,31 @@ impl Input {
                 let (name, shift, ctrl) = k.event();
                 key(name, shift, ctrl)
             }
+            Self::Codex { action } => {
+                use super::wire::CodexAction;
+                let markers = codex_framing()?;
+                match action {
+                    CodexAction::Transcript => key("t", false, true),
+                    CodexAction::Inspect => key("F4", false, false),
+                    CodexAction::Find => key("F3", false, false),
+                    CodexAction::Warnings => key("F2", false, false),
+                    CodexAction::Latest => key("Escape", false, false),
+                    CodexAction::Slash => Some(vec![b'/']),
+                    CodexAction::Mention => Some(vec![b'@']),
+                    CodexAction::Paste { text, submit } => {
+                        let mut out = Vec::with_capacity(text.len() + 24);
+                        out.extend_from_slice(markers.opening());
+                        out.extend_from_slice(text.as_bytes());
+                        out.extend_from_slice(markers.closing());
+                        if *submit {
+                            out.extend(key("Enter", false, false)?);
+                        }
+                        (out.len() <= jterm_engine::terminal::MAX_INPUT_BYTES).then_some(out)
+                    }
+                    // Pointer actions also need a fresh owner-side projection.
+                    CodexAction::Toggle { .. } | CodexAction::Scroll { .. } => None,
+                }
+            }
         }
     }
 
@@ -436,6 +480,13 @@ impl Input {
         terminal: &Terminal,
         is_codex: impl FnOnce() -> bool,
     ) -> Option<Vec<u8>> {
+        if self.needs_view() {
+            self.check_hosted_view(terminal)?;
+        }
+        if let Some(action) = self.pointer_action() {
+            terminal.bracketed_paste_framing().filter(|_| is_codex())?;
+            return Self::hosted_pointer(terminal, action);
+        }
         self.encode(
             |name, shift, ctrl| terminal.encode_key(name, shift, false, ctrl).ok(),
             || terminal.bracketed_paste_framing().filter(|_| is_codex()),
@@ -448,6 +499,13 @@ impl Input {
         terminal: &NativeTerminal,
         codex_framing: impl FnOnce() -> Option<BracketedPasteFraming>,
     ) -> Option<Vec<u8>> {
+        if self.needs_view() {
+            self.check_native_view(terminal)?;
+        }
+        if let Some(action) = self.pointer_action() {
+            codex_framing()?;
+            return Self::native_pointer(terminal, action);
+        }
         let protocol = &terminal.protocol;
         let keys = NativeKeys {
             application: protocol.modes().contains(&1),
@@ -691,6 +749,29 @@ mod tests {
                 assert!(bytes.len() > MAX_INPUT_TEXT);
                 assert!(bytes.len() <= jterm_engine::terminal::MAX_INPUT_BYTES);
             }
+        }
+    }
+
+    #[test]
+    fn explicit_codex_paste_preserves_lines_in_one_verified_admission() {
+        use super::super::wire::CodexAction;
+        for submit in [true, false] {
+            let item = Input::Codex {
+                action: CodexAction::Paste {
+                    text: "说明\n\tlet a=1;".into(),
+                    submit,
+                },
+            };
+            let keys = NativeKeys::default();
+            assert!(keys.input(&item, || None).is_none());
+            let bytes = keys
+                .input(&item, || Some(BracketedPasteFraming::SevenBit))
+                .unwrap();
+            let enter = if submit { "\r" } else { "" };
+            assert_eq!(
+                bytes,
+                format!("\x1b[200~说明\n\tlet a=1;\x1b[201~{enter}").as_bytes()
+            );
         }
     }
 
