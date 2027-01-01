@@ -1253,6 +1253,11 @@ impl SimpleComponent for AppModel {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            let tx = sender.clone();
+            terminal_remote_gtk::install_tabs(move || tx.input(AppMsg::PhoneNewTab));
+        }
         root.connect_visible_dialog_notify(jterm_gtk_view::guard_dialog_teardown(
             adw::ApplicationWindow::visible_dialog,
         ));
@@ -2691,6 +2696,12 @@ impl SimpleComponent for AppModel {
             }
 
             AppMsg::ResumeAgentSession(request) => self.add_agent_session_tab(*request, &sender),
+            #[cfg(target_os = "linux")]
+            AppMsg::PhoneNewTab => {
+                if let Some(job) = terminal_remote_gtk::take_tab() {
+                    job.open_tab(|pane, start| self.open_phone_tab(pane, start, &sender));
+                }
+            }
             AppMsg::NewTab => {
                 let startup = self.config.borrow().startup_commands.clone();
                 self.add_tab(startup, &sender);

@@ -7,6 +7,8 @@ use crate::keybindings::Action;
 
 #[derive(Debug, Clone)]
 pub(crate) enum AppMsg {
+    #[cfg(target_os = "linux")]
+    PhoneNewTab,
     NewTab,
     NewTabInMode(crate::config::TerminalMode),
     #[cfg(anvil_shared_terminal)]

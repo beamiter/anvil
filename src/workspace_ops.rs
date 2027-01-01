@@ -949,6 +949,85 @@ impl AppModel {
         tab_drop_preview_is_valid(&identities, source_tab_id, target_tab_id)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_phone_tab(
+        &mut self,
+        source: &str,
+        start: crate::terminal_remote::wire::Start,
+        sender: &ComponentSender<AppModel>,
+    ) -> Result<String, crate::terminal_remote::Reply> {
+        use crate::terminal_remote::{wire::Start, Reply};
+        use crate::terminal_remote_gtk::pane_id;
+        let mode = match start {
+            Start::Shell | Start::Codex | Start::Agy => TerminalMode::Vte,
+            Start::Block => TerminalMode::Block,
+            Start::Unified => TerminalMode::Unified,
+            Start::Chat => TerminalMode::Chat,
+        };
+        if self.safe_mode || self.window.visible_dialog().is_some() {
+            return Err(Reply::Busy);
+        }
+        let (tab, pane) = self
+            .tabs
+            .iter()
+            .find_map(|tab| {
+                let pane = tab
+                    .panes
+                    .iter()
+                    .find(|pane| pane_id(&pane.terminal.widget()).as_deref() == Some(source))?;
+                Some((tab, pane))
+            })
+            .ok_or(Reply::Gone)?;
+        if tab.private_title
+            || pane.cwd_external
+            || tab.remote.as_ref().is_some_and(|r| r.pane_id == pane.id)
+        {
+            return Err(Reply::ReadOnly);
+        }
+        let (cwd, argv, command) = match start {
+            Start::Shell | Start::Block | Start::Unified | Start::Chat => (
+                pane.working_directory_for_launch(),
+                self.shell_argv.clone(),
+                None,
+            ),
+            Start::Codex | Start::Agy => {
+                let action = if start == Start::Codex {
+                    Action::OpenCodexCli
+                } else {
+                    Action::OpenAgyCli
+                };
+                let child = match &pane.terminal {
+                    #[cfg(anvil_shared_terminal)]
+                    TermCtl::Shared(view) => view
+                        .pane()
+                        .and_then(|p| p.runtime())
+                        .and_then(|r| r.child_pid()),
+                    _ => Some(pane.probe.shell_pid.get()),
+                };
+                let (cwd, argv) = crate::cli_tab::prepare(action, self.safe_mode, child)
+                    .map_err(|_| Reply::Unavailable)?;
+                (Some(cwd), Rc::new(argv), Some(CommandTab::Explicit))
+            }
+        };
+        let (tab_id, id) = self
+            .add_tab_full_inner(
+                Some(mode),
+                InitialCommands::default(),
+                cwd,
+                argv,
+                command,
+                Vec::new(),
+                sender,
+            )
+            .ok_or(Reply::Busy)?;
+        self.tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .and_then(|tab| tab.panes.iter().find(|pane| pane.id == id))
+            .and_then(|pane| pane_id(&pane.terminal.widget()))
+            .ok_or(Reply::Unconfirmed)
+    }
+
     pub(crate) fn add_tab(
         &mut self,
         initial_commands: Option<String>,

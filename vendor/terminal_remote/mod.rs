@@ -121,6 +121,12 @@ impl Portal {
         Self(Some(slot))
     }
 
+    /// An owner uses the actual new slot as the receipt. An attachment,
+    /// title, focus change or catalog difference is not a receipt.
+    pub(crate) fn id(&self) -> Option<&str> {
+        self.0.as_ref().map(|slot| slot.pane.id.as_str())
+    }
+
     /// Take at most one operation. All terminal access happens on its owner.
     #[allow(dead_code)] // Iced routes writes through take_after_output.
     pub(crate) fn take(&self) -> Option<Job> {
@@ -227,6 +233,38 @@ impl Job {
         matches!(self.request, Request::Write { .. })
     }
 
+    pub(crate) fn tab(&self) -> Option<(&str, wire::Start)> {
+        match &self.request {
+            Request::Open {
+                target: wire::OpenTarget::Tab { pane },
+                start,
+            } => Some((pane, *start)),
+            _ => None,
+        }
+    }
+
+    /// The UI must find the original live slot again, including when a
+    /// toolkit hands the request to a second event loop. Never synthesize
+    /// a keyboard shortcut or run anything in the source PTY.
+    pub(crate) fn open_tab(self, launch: impl FnOnce(&str, wire::Start) -> Result<String, Reply>) {
+        let reply = if !self.writable {
+            Reply::ReadOnly
+        } else if Instant::now() >= self.deadline {
+            Reply::Busy
+        } else if connection() != Some(self.epoch) {
+            Reply::Gone
+        } else if let Some((source, start)) = self.tab() {
+            match launch(source, start) {
+                Ok(pane) if pane != source && wire::valid_pane(&pane) => Reply::Opened { pane },
+                Ok(_) => Reply::Unconfirmed,
+                Err(reply) => reply,
+            }
+        } else {
+            Reply::Invalid
+        };
+        let _ = self.reply.try_send(reply);
+    }
+
     pub(crate) fn wants_codex(&self) -> bool {
         matches!(self.request, Request::Read { codex: true, .. })
     }
@@ -253,7 +291,7 @@ impl Job {
             Reply::Busy
         } else {
             match self.request {
-                Request::List => Reply::Invalid,
+                Request::List | Request::Open { .. } => Reply::Invalid,
                 Request::Read {
                     known,
                     pages,
@@ -385,19 +423,45 @@ fn dispatch(directory: &Directory, request: Request, epoch: u64) -> Reply {
         slots.retain(|p| p.strong_count() > 0);
         let mut live = slots.iter().filter_map(Weak::upgrade);
         match &request {
+            command if command.wants_workspace() => {
+                let panes: Vec<_> = live.map(|slot| slot.pane.clone()).collect();
+                let tabs = panes
+                    .iter()
+                    .filter(|p| p.writable)
+                    .map(|p| p.id.clone())
+                    .collect();
+                return Reply::Workspace {
+                    panes,
+                    windows: vec![],
+                    tabs,
+                };
+            }
             command if command.is_catalog() => {
                 return Reply::Catalog {
                     panes: live.map(|slot| slot.pane.clone()).collect(),
                 }
             }
             Request::List => unreachable!(),
-            Request::Read { pane, .. }
+            // Windows belong to the computer's explicit local policy.
+            Request::Open {
+                target: wire::OpenTarget::Window { .. },
+                ..
+            } => return Reply::Invalid,
+            Request::Open {
+                target: wire::OpenTarget::Tab { pane },
+                ..
+            }
+            | Request::Read { pane, .. }
             | Request::History { pane, .. }
             | Request::Write { pane, .. } => live.find(|slot| &slot.pane.id == pane),
         }
     };
     let Some(slot) = slot else { return Reply::Gone };
-    let writing = matches!(request, Request::Write { .. });
+    let opening = matches!(request, Request::Open { .. });
+    if opening && !slot.pane.writable {
+        return Reply::ReadOnly;
+    }
+    let writing = opening || matches!(request, Request::Write { .. });
     let (reply, result) = mpsc::sync_channel(1);
     let deadline = Instant::now() + RESPONSE_LIMIT;
     *slot.pending.lock().unwrap() = Some(Job {
@@ -428,6 +492,75 @@ fn dispatch(directory: &Directory, request: Request, epoch: u64) -> Reply {
 mod tests {
     use super::*;
     use wire::Key;
+
+    #[test]
+    fn native_tab_uses_a_live_writable_owner_and_a_distinct_receipt() {
+        let id = "a".repeat(32);
+        let slot = Arc::new(Slot {
+            pane: Pane {
+                id: id.clone(),
+                app: App::Forge,
+                label: String::new(),
+                pid: 1,
+                number: 1,
+                writable: false,
+            },
+            view: Arc::default(),
+            pending: Mutex::new(None),
+            wake: Box::new(|| panic!("read-only owners must not be woken")),
+        });
+        let directory = Mutex::new(vec![Arc::downgrade(&slot)]);
+        let request = || Request::Open {
+            target: wire::OpenTarget::Tab { pane: id.clone() },
+            start: wire::Start::Shell,
+        };
+        assert!(matches!(dispatch(&directory, Request::open_catalog(), 1),
+            Reply::Workspace { panes, windows, tabs } if panes.len()==1 && windows.is_empty() && tabs.is_empty()));
+        assert!(matches!(
+            dispatch(&directory, Request::List, 1),
+            Reply::Catalog { .. }
+        ));
+        assert!(matches!(
+            dispatch(&directory, request(), 1),
+            Reply::ReadOnly
+        ));
+        assert!(matches!(
+            dispatch(
+                &directory,
+                Request::Open {
+                    target: wire::OpenTarget::Window { app: App::Forge },
+                    start: wire::Start::Shell
+                },
+                1
+            ),
+            Reply::Invalid
+        ));
+        drop(slot);
+        assert!(matches!(dispatch(&directory, request(), 1), Reply::Gone));
+        for (writable, expired) in [(true, true), (true, false), (false, false)] {
+            let (reply, result) = mpsc::sync_channel(1);
+            let mut deadline = Instant::now();
+            if !expired {
+                deadline += Duration::from_secs(1);
+            }
+            let job = Job {
+                epoch: 0,
+                request: request(),
+                view: Arc::default(),
+                reply,
+                deadline,
+                writable,
+                output_end: None,
+            };
+            job.open_tab(|_, _| panic!("inactive request must expire without opening"));
+            let observed = result.try_recv().unwrap();
+            assert!(match (writable, expired) {
+                (false, _) => matches!(observed, Reply::ReadOnly),
+                (true, true) => matches!(observed, Reply::Busy),
+                _ => matches!(observed, Reply::Gone),
+            });
+        }
+    }
 
     #[test]
     fn only_a_claimed_write_can_have_an_uncertain_receipt() {

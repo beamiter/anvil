@@ -1,7 +1,7 @@
 // Synced from jterm_core/adapters/terminal_remote by scripts/sync-terminal-remote.py.
 //! GTK runs input and embedded frame reads on the main context. A retained
 //! runtime contributes an observer only while the phone is actually reading.
-use crate::remote_gtk::{glib, prelude::*, TextView};
+use crate::remote_gtk::{glib, prelude::*, TextView, Widget};
 use crate::terminal_remote::{connection, App, Job, Portal, Reply};
 #[path = "cards.rs"]
 mod cards;
@@ -19,8 +19,54 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 type Pump = Rc<dyn Fn()>;
+
+struct Binding {
+    pump: Pump,
+    screen: glib::WeakRef<TextView>,
+    pane: String,
+}
+
 thread_local! {
-    static PUMPS: RefCell<BTreeMap<u64, Pump>> = const { RefCell::new(BTreeMap::new()) };
+    static PUMPS: RefCell<BTreeMap<u64, Binding>> = const { RefCell::new(BTreeMap::new()) };
+    static WAKE_TAB: RefCell<Option<Pump>> = const { RefCell::new(None) };
+    static PENDING_TAB: RefCell<Option<Job>> = const { RefCell::new(None) };
+}
+
+// GTK owns one toplevel terminal window per process. Let both Relm4 and
+// direct GTK updates recheck the original child after the main-loop handoff.
+pub(crate) fn install_tabs(wake: impl Fn() + 'static) {
+    WAKE_TAB.with(|current| *current.borrow_mut() = Some(Rc::new(wake)));
+}
+
+pub(crate) fn take_tab() -> Option<Job> {
+    PENDING_TAB.with(|current| current.borrow_mut().take())
+}
+
+fn wake_tab(job: Job) {
+    if let Some(wake) = WAKE_TAB.with(|current| current.borrow().clone()) {
+        if let Some(old) = PENDING_TAB.with(|current| current.borrow_mut().replace(job)) {
+            old.reject(Reply::Busy);
+        }
+        wake();
+    } else {
+        job.reject(Reply::Unavailable);
+    }
+}
+
+/// Look up the live PTY under one terminal leaf, never the active page or
+/// a guessed child number. Ambiguous widget trees do not name a destination.
+pub(crate) fn pane_id(root: &Widget) -> Option<String> {
+    PUMPS.with(|all| {
+        let bindings = all.borrow();
+        let mut matches = bindings.values().filter(|binding| {
+            binding
+                .screen
+                .upgrade()
+                .is_some_and(|screen| screen.is_ancestor(root))
+        });
+        let pane = matches.next()?.pane.clone();
+        matches.next().is_none().then_some(pane)
+    })
 }
 
 fn bind(app: App, screen: &TextView, handle: impl Fn(Job) + 'static) {
@@ -30,21 +76,30 @@ fn bind(app: App, screen: &TextView, handle: impl Fn(Job) + 'static) {
         glib::idle_add_once(move || {
             // Clone before calling into GTK. Synchronous teardown may remove
             // this very entry, or install a new pane with a different id.
-            let pump = PUMPS.with(|all| all.borrow().get(&id).cloned());
+            let pump = PUMPS.with(|all| all.borrow().get(&id).map(|p| p.pump.clone()));
             if let Some(pump) = pump {
                 pump();
             }
         });
     });
-    PUMPS.with(|all| {
-        all.borrow_mut().insert(
-            id,
-            Rc::new(move || {
-                if let Some(job) = portal.take() {
+    let Some(pane) = portal.id().map(str::to_owned) else {
+        return;
+    };
+    let binding = Binding {
+        pane,
+        screen: screen.downgrade(),
+        pump: Rc::new(move || {
+            if let Some(job) = portal.take() {
+                if job.tab().is_some() {
+                    wake_tab(job);
+                } else {
                     handle(job);
                 }
-            }),
-        );
+            }
+        }),
+    };
+    PUMPS.with(|all| {
+        all.borrow_mut().insert(id, binding);
     });
     screen.connect_destroy(move |_| {
         PUMPS.with(|all| all.borrow_mut().remove(&id));
