@@ -177,6 +177,12 @@ pub(crate) enum TabRowOutput {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum TabAction {
+    #[cfg(target_os = "linux")]
+    CaptureSession,
+    #[cfg(target_os = "linux")]
+    ShareSession,
+    #[cfg(target_os = "linux")]
+    MirrorSession,
     Duplicate,
     ToggleMarked,
     TogglePinned,
@@ -802,6 +808,19 @@ fn show_context_menu(
         sender.clone(),
         move |sender| sender.output(TabRowOutput::Action(id, TabAction::Duplicate)),
     );
+    #[cfg(target_os = "linux")]
+    {
+        // The model owns current pane focus, including for background tabs.
+        let _ = sender.output(TabRowOutput::Action(id, TabAction::CaptureSession));
+        for (label, action) in [
+            ("Share / Manage Session…", TabAction::ShareSession),
+            ("Mirror Shared Session", TabAction::MirrorSession),
+        ] {
+            add_menu_item(&menu, label, &popover, sender.clone(), move |sender| {
+                sender.output(TabRowOutput::Action(id, action))
+            });
+        }
+    }
     add_menu_item(
         &menu,
         if marked { "Unmark" } else { "Mark Important" },

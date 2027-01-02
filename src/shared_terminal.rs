@@ -29,6 +29,8 @@ pub(crate) struct SharedTerminal {
     find: Option<Rc<jterm_gtk_view::TerminalFind<OwnedPty>>>,
     config: Rc<RefCell<Config>>,
     standalone: bool,
+    #[cfg(target_os = "linux")]
+    pub(crate) session_helper: bool,
     launch_error: Option<String>,
     #[cfg(target_os = "linux")]
     runtime_guard: Option<std::sync::Arc<crate::gtk_process::Guard>>,
@@ -189,6 +191,8 @@ impl SharedTerminal {
             pane: Some(pane),
             config,
             standalone: true,
+            #[cfg(target_os = "linux")]
+            session_helper: false,
             launch_error: None,
             #[cfg(target_os = "linux")]
             runtime_guard,
@@ -373,6 +377,7 @@ impl SharedTerminal {
         hosted_attachment: bool,
         inline_task: bool,
     ) -> Option<Self> {
+        let session_helper = crate::shared_session::is_helper(argv);
         let build = |runtime: Rc<RuntimeShell>| {
             let pid = runtime
                 .child_pid()
@@ -393,8 +398,9 @@ impl SharedTerminal {
                 Self::links(),
             )?;
             let settings = config.borrow();
-            #[cfg(target_os = "linux")]
-            crate::terminal_remote_gtk::runtime(crate::terminal_remote::App::Anvil, &pane);
+            if !session_helper {
+                crate::terminal_remote_gtk::runtime(crate::terminal_remote::App::Anvil, &pane);
+            }
             pane.set_history_row_limit(settings.terminal_scrollback_lines as usize);
             Self::refresh_clipboard_policy(&pane, settings.allow_remote_clipboard_write)
                 .unwrap_or_else(|error| {
@@ -415,6 +421,7 @@ impl SharedTerminal {
                 pane: Some(pane),
                 config: config.clone(),
                 standalone: false,
+                session_helper,
                 launch_error: None,
                 runtime_guard: Some(guard),
                 view_controls,
@@ -432,6 +439,7 @@ impl SharedTerminal {
                     pane: None,
                     config,
                     standalone: false,
+                    session_helper,
                     launch_error: Some(message),
                     runtime_guard: None,
                     view_controls: None,

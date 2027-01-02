@@ -950,6 +950,41 @@ impl AppModel {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn shareable_pane(&self, id: u64) -> Option<String> {
+        let tab = self.tabs.get(self.index_of(id)?)?;
+        let pane = tab.panes.get(tab.active_pane)?;
+        if tab.private_title
+            || pane.cwd_external
+            || tab.remote.as_ref().is_some_and(|r| r.pane_id == pane.id)
+        {
+            return None;
+        }
+        #[cfg(anvil_shared_terminal)]
+        if let TermCtl::Shared(view) = &pane.terminal {
+            if !view.pane()?.view_is_attached() {
+                return None;
+            }
+        }
+        crate::terminal_remote_gtk::pane_id(&pane.terminal.widget())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_shared_session(
+        &mut self,
+        action: crate::shared_session::Action<'_>,
+        sender: &ComponentSender<AppModel>,
+    ) {
+        if self.safe_mode || self.window.visible_dialog().is_some() {
+            self.show_toast("Shared sessions need a regular window with no open dialogs.");
+            return;
+        }
+        match action.prepare(std::env::var_os("PATH").as_deref()) {
+            Ok((label, argv)) => self.add_command_tab(label, argv, sender),
+            Err(message) => self.show_toast(message),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn open_phone_tab(
         &mut self,
         source: &str,
@@ -1817,6 +1852,10 @@ impl AppModel {
                 tab.panes.iter().any(|pane| {
                     #[cfg(anvil_shared_terminal)]
                     if pane.terminal.is_standalone_shared() {
+                        return true;
+                    }
+                    #[cfg(all(anvil_shared_terminal, target_os = "linux"))]
+                    if matches!(&pane.terminal, TermCtl::Shared(view) if view.session_helper) {
                         return true;
                     }
                     pane.task_role.is_some()

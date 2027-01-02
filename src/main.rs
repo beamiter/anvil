@@ -28,6 +28,8 @@ mod gtk_process;
 #[cfg(anvil_legacy_renderer)]
 mod gtk_spawn;
 mod immersive_command;
+#[cfg(target_os = "linux")]
+mod shared_session;
 mod vte_reference;
 
 mod action_ops;
@@ -535,6 +537,9 @@ struct AppModel {
     /// hover preview is reverted if the source still exists when drag ends.
     tab_drag_origin: Option<(u64, u64, u64)>,
     tab_drag_coordinator: Rc<tab_strip::TabDragCoordinator>,
+    /// Stable (tab, portal) pair captured on right-click before a split can close.
+    #[cfg(target_os = "linux")]
+    tab_menu_session: Option<(u64, String)>,
     next_id: u64,
     next_pane_id: u64,
     /// Conventional VTE split spawns complete asynchronously. Until their
@@ -2007,6 +2012,8 @@ impl SimpleComponent for AppModel {
             active: 0,
             tab_drag_origin: None,
             tab_drag_coordinator,
+            #[cfg(target_os = "linux")]
+            tab_menu_session: None,
             next_id: 0,
             next_pane_id: 0,
             pending_split_spawns: std::collections::HashMap::new(),
@@ -3446,13 +3453,34 @@ impl SimpleComponent for AppModel {
                     }
                     return;
                 }
-                self.select_tab(id, &sender);
                 let action = match action {
+                    #[cfg(target_os = "linux")]
+                    tab_strip::TabAction::CaptureSession => {
+                        self.tab_menu_session = self.shareable_pane(id).map(|pane| (id, pane));
+                        return;
+                    }
+                    #[cfg(target_os = "linux")]
+                    tab_strip::TabAction::ShareSession => {
+                        let Some((_, pane)) = self.tab_menu_session.take().filter(|(tab, pane)| {
+                            *tab == id && self.shareable_pane(id).as_ref() == Some(pane)
+                        }) else {
+                            self.show_toast("Reopen the menu on a live, non-private local pane with terminal sharing enabled.");
+                            return;
+                        };
+                        self.open_shared_session(shared_session::Action::Manage(&pane), &sender);
+                        return;
+                    }
+                    #[cfg(target_os = "linux")]
+                    tab_strip::TabAction::MirrorSession => {
+                        self.open_shared_session(shared_session::Action::Mirror, &sender);
+                        return;
+                    }
                     tab_strip::TabAction::Duplicate => Action::DuplicateTab,
                     tab_strip::TabAction::ToggleMarked => Action::ToggleTabMarked,
                     tab_strip::TabAction::TogglePinned => Action::ToggleTabPinned,
                     tab_strip::TabAction::TogglePrivateTitle => unreachable!(),
                 };
+                self.select_tab(id, &sender);
                 self.execute_action(action, &sender);
             }
             AppMsg::SetTabFilter(text) => self.set_tab_filter(text),
