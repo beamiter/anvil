@@ -813,8 +813,8 @@ fn show_context_menu(
         // The model owns current pane focus, including for background tabs.
         let _ = sender.output(TabRowOutput::Action(id, TabAction::CaptureSession));
         for (label, action) in [
-            ("Share / Manage Session…", TabAction::ShareSession),
-            ("Mirror Shared Session", TabAction::MirrorSession),
+            ("Share to Pool / Manage…", TabAction::ShareSession),
+            ("Probe Session Pool…", TabAction::MirrorSession),
         ] {
             add_menu_item(&menu, label, &popover, sender.clone(), move |sender| {
                 sender.output(TabRowOutput::Action(id, action))
