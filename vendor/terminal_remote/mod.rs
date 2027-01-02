@@ -425,7 +425,7 @@ fn dispatch(directory: &Directory, request: Request, epoch: u64) -> Reply {
         match &request {
             command if command.wants_workspace() => {
                 let panes: Vec<_> = live.map(|slot| slot.pane.clone()).collect();
-                let tabs = panes
+                let tabs: Vec<_> = panes
                     .iter()
                     .filter(|p| p.writable)
                     .map(|p| p.id.clone())
@@ -433,6 +433,11 @@ fn dispatch(directory: &Directory, request: Request, epoch: u64) -> Reply {
                 return Reply::Workspace {
                     panes,
                     windows: vec![],
+                    chords: if command.wants_chords() {
+                        tabs.clone()
+                    } else {
+                        vec![]
+                    },
                     tabs,
                 };
             }
@@ -515,7 +520,7 @@ mod tests {
             start: wire::Start::Shell,
         };
         assert!(matches!(dispatch(&directory, Request::open_catalog(), 1),
-            Reply::Workspace { panes, windows, tabs } if panes.len()==1 && windows.is_empty() && tabs.is_empty()));
+            Reply::Workspace { panes, windows, tabs, chords } if panes.len()==1 && windows.is_empty() && tabs.is_empty() && chords.is_empty()));
         assert!(matches!(
             dispatch(&directory, Request::List, 1),
             Reply::Catalog { .. }

@@ -217,14 +217,14 @@ trait LegacyShell {
         None
     }
 
-    fn attached_key_bytes(
+    fn attached_key_with_base(
         &self,
         _: &Attachment,
         name: &str,
-        shift: bool,
-        ctrl: bool,
+        base: Option<char>,
+        modifiers: jterm_engine::input::Modifiers,
     ) -> Option<Vec<u8>> {
-        crate::terminal_remote::wire::Input::legacy_key(name, shift, ctrl)
+        crate::terminal_remote::wire::Input::legacy_key(name, base, modifiers)
     }
 
     fn attached_codex_paste(
@@ -321,7 +321,9 @@ pub(crate) fn runtime<P: Pty>(app: App, pane: &Rc<TerminalPane<P>>) {
                         };
                     }
                     let Some(bytes) = write.input.encode(
-                        |name, shift, ctrl| runtime.attached_key_bytes(&owner, name, shift, ctrl),
+                        |name, base, modifiers| {
+                            runtime.attached_key_with_base(&owner, name, base, modifiers)
+                        },
                         || runtime.attached_codex_paste(&owner),
                     ) else {
                         return Reply::Invalid;

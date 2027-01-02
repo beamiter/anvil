@@ -8,8 +8,9 @@ use super::wire::{
 use jterm_engine::{
     frame::{CellFrame, CellGrapheme, Screen},
     input::{
-        encode_kitty_disambiguated_key, encode_kitty_named_press, legacy_function_key_sequence,
-        xterm_encode_modify_other_keys, Key as EngineKey, KittyKey, Modifiers,
+        encode_kitty_disambiguated_key, encode_kitty_named_press, legacy_backspace_sequence,
+        legacy_function_key_sequence, xterm_encode_modify_other_keys, Key as EngineKey, KittyKey,
+        Modifiers,
     },
     native_rich_text::NativeRichRow,
     native_terminal::NativeTerminal,
@@ -417,12 +418,23 @@ impl Input {
     /// No user-supplied escape or control byte can reach this encoder.
     pub(crate) fn encode(
         &self,
-        mut key: impl FnMut(&str, bool, bool) -> Option<Vec<u8>>,
+        mut encode: impl FnMut(&str, Option<char>, Modifiers) -> Option<Vec<u8>>,
         codex_framing: impl FnOnce() -> Option<BracketedPasteFraming>,
     ) -> Option<Vec<u8>> {
         if !self.valid() {
             return None;
         }
+        let mut key = |name: &str, shift, ctrl| {
+            encode(
+                name,
+                None,
+                Modifiers {
+                    shift,
+                    ctrl,
+                    ..Default::default()
+                },
+            )
+        };
         match self {
             Self::Text { text, submit } => {
                 // Codex treats a rapid run of ordinary keystrokes, including
@@ -445,6 +457,25 @@ impl Input {
             Self::Key { key: k } => {
                 let (name, shift, ctrl) = k.event();
                 key(name, shift, ctrl)
+            }
+            Self::Chord {
+                key,
+                shift,
+                alt,
+                ctrl,
+            } => {
+                let name = super::wire::chord_name(key, *shift)?;
+                let base = (key.len() == 1).then(|| key.as_bytes()[0] as char);
+                encode(
+                    name,
+                    base,
+                    Modifiers {
+                        shift: *shift,
+                        alt: *alt,
+                        ctrl: *ctrl,
+                        ..Default::default()
+                    },
+                )
             }
             Self::Codex { action } => {
                 use super::wire::CodexAction;
@@ -488,7 +519,11 @@ impl Input {
             return Self::hosted_pointer(terminal, action);
         }
         self.encode(
-            |name, shift, ctrl| terminal.encode_key(name, shift, false, ctrl).ok(),
+            |name, base, m| {
+                terminal
+                    .encode_key_with_base(name, base, m.shift, m.alt, m.ctrl)
+                    .ok()
+            },
             || terminal.bracketed_paste_framing().filter(|_| is_codex()),
         )
     }
@@ -518,8 +553,12 @@ impl Input {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn legacy_key(name: &str, shift: bool, ctrl: bool) -> Option<Vec<u8>> {
-        NativeKeys::default().key(name, shift, ctrl)
+    pub(crate) fn legacy_key(
+        name: &str,
+        base: Option<char>,
+        modifiers: Modifiers,
+    ) -> Option<Vec<u8>> {
+        NativeKeys::default().key(name, base, modifiers)
     }
 }
 
@@ -541,51 +580,92 @@ impl NativeKeys {
         codex_framing: impl FnOnce() -> Option<BracketedPasteFraming>,
     ) -> Option<Vec<u8>> {
         input.encode(
-            |name, shift, ctrl| self.key(name, shift, ctrl),
+            |name, base, modifiers| self.key(name, base, modifiers),
             codex_framing,
         )
     }
 
-    fn key(self, name: &str, shift: bool, ctrl: bool) -> Option<Vec<u8>> {
+    fn key(self, name: &str, base: Option<char>, modifiers: Modifiers) -> Option<Vec<u8>> {
         let key = Terminal::key_from_name(name).ok()?;
-        let modifiers = Modifiers {
-            shift,
-            ctrl,
-            ..Default::default()
-        };
+        let Modifiers {
+            shift, alt, ctrl, ..
+        } = modifiers;
         if let Some(bytes) = encode_kitty_named_press(key, modifiers, self.flags) {
             return Some(bytes);
         }
         if let EngineKey::Character(ch) = key {
-            if let Some(bytes) =
-                encode_kitty_disambiguated_key(KittyKey::Unicode(ch), modifiers, self.flags as u8)
+            let kitty = if ch == ' ' {
+                KittyKey::Space
+            } else {
+                KittyKey::Unicode(base.unwrap_or_else(|| ch.to_ascii_lowercase()))
+            };
+            if let Some(bytes) = encode_kitty_disambiguated_key(kitty, modifiers, self.flags as u8)
             {
                 return Some(bytes);
-            }
-            if let Some(sequence) = xterm_encode_modify_other_keys(
-                key,
-                modifiers,
-                self.modify,
-                self.format,
-                false,
-                Some(ch),
-            ) {
-                return Some(sequence.into_bytes());
             }
         }
         if let Some(seq) = legacy_function_key_sequence(key, modifiers, self.application) {
             return Some(seq.as_bytes().to_vec());
         }
-        Some(match name {
-            "Backspace" if self.backarrow => vec![8],
-            "Backspace" => vec![127],
-            "Escape" => vec![27],
-            "Enter" => vec![13],
-            "Tab" if shift => vec![27, b'[', b'Z'],
-            "Tab" => vec![9],
-            _ if ctrl => vec![name.as_bytes()[0] & 31],
+        // Native renderers expose the VT protocol without a hosted Terminal.
+        // Match Terminal::encode_key_with_base for the phone's ASCII layout.
+        let backspace = legacy_backspace_sequence(self.backarrow, ctrl).as_bytes()[0];
+        let (ch, report) = match key {
+            EngineKey::Enter => ('\r', true),
+            EngineKey::Tab => ('\t', !alt && ctrl && (!shift || self.modify >= 2)),
+            EngineKey::Escape => ('\x1b', !alt && self.modify >= 2),
+            EngineKey::Backspace if !alt => (backspace as char, shift && self.modify >= 2),
+            EngineKey::Backspace => ('\x7f', false),
+            EngineKey::Character(c) => (
+                c,
+                c == ' ' && self.flags == 0 && shift && !ctrl && !alt && self.modify >= 2,
+            ),
             _ => return None,
-        })
+        };
+        let legacy = !alt && matches!(key, EngineKey::Backspace | EngineKey::Escape);
+        if self.modify != 0 && (report || ((ctrl || alt) && !legacy)) {
+            let force = report
+                || (ctrl && self.modify == 1 && (ch == '?' || ctrl_ascii(ch).is_ascii_graphic()));
+            let level = if force { 2 } else { self.modify };
+            if let Some(seq) =
+                xterm_encode_modify_other_keys(key, modifiers, level, self.format, false, Some(ch))
+            {
+                return Some(seq.into_bytes());
+            }
+        }
+        let mut bytes = match key {
+            EngineKey::Enter => vec![13],
+            EngineKey::Escape if !alt || (!ctrl && !shift) => vec![27],
+            EngineKey::Backspace if !alt || !shift => vec![backspace],
+            EngineKey::Tab if !alt || !ctrl => {
+                if shift {
+                    b"\x1b[Z".to_vec()
+                } else {
+                    vec![9]
+                }
+            }
+            EngineKey::Character(c) if ctrl => vec![ctrl_ascii(c)],
+            EngineKey::Character(c) => vec![c as u8],
+            _ => return None,
+        };
+        if alt {
+            bytes.insert(0, 27);
+        }
+        Some(bytes)
+    }
+}
+
+fn ctrl_ascii(c: char) -> u8 {
+    match c {
+        '@' | '`' | ' ' | '2' => 0,
+        'a'..='z' | 'A'..='Z' => c as u8 & 31,
+        '[' | '{' | '3' => 27,
+        '\\' | '|' | '4' => 28,
+        ']' | '}' | '5' => 29,
+        '^' | '~' | '6' => 30,
+        '_' | '/' | '7' => 31,
+        '?' | '8' => 127,
+        _ => c as u8,
     }
 }
 
@@ -694,6 +774,126 @@ mod tests {
                     "{name} 96x240 filled={width} median {} ns/frame",
                     samples[3]
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn chords_match_the_hosted_keyboard_in_each_mode() {
+        let names = [
+            "left",
+            "right",
+            "up",
+            "down",
+            "home",
+            "end",
+            "insert",
+            "delete",
+            "page_up",
+            "page_down",
+            "backspace",
+            "enter",
+            "escape",
+            "tab",
+            "space",
+            "f1",
+            "f2",
+            "f3",
+            "f4",
+            "f5",
+            "f6",
+            "f7",
+            "f8",
+            "f9",
+            "f10",
+            "f11",
+            "f12",
+        ];
+        let keys: Vec<String> = names
+            .iter()
+            .map(|s| s.to_string())
+            .chain(
+                "abcdefghijklmnopqrstuvwxyz`1234567890-=[]\\;',./"
+                    .chars()
+                    .map(|c| c.to_string()),
+            )
+            .collect();
+        for (setup, native) in [
+            ("", NativeKeys::default()),
+            (
+                "\x1b[?1h\x1b[?67h",
+                NativeKeys {
+                    application: true,
+                    backarrow: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "\x1b[>4;1m",
+                NativeKeys {
+                    modify: 1,
+                    ..Default::default()
+                },
+            ),
+            (
+                "\x1b[>4;2m",
+                NativeKeys {
+                    modify: 2,
+                    ..Default::default()
+                },
+            ),
+            (
+                "\x1b[>4;2m\x1b[>4;1f",
+                NativeKeys {
+                    modify: 2,
+                    format: 1,
+                    ..Default::default()
+                },
+            ),
+            (
+                "\x1b[>1u",
+                NativeKeys {
+                    flags: 1,
+                    ..Default::default()
+                },
+            ),
+            (
+                "\x1b[>9u",
+                NativeKeys {
+                    flags: 9,
+                    ..Default::default()
+                },
+            ),
+            (
+                "\x1b[>31u",
+                NativeKeys {
+                    flags: 31,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let mut hosted = Terminal::new(8, 80).unwrap();
+            hosted.enable_native_keyboard_reporting();
+            hosted.feed(setup.as_bytes()).unwrap();
+            for key in &keys {
+                for mask in 0..8 {
+                    let input = Input::Chord {
+                        key: key.clone(),
+                        shift: mask & 1 != 0,
+                        alt: mask & 2 != 0,
+                        ctrl: mask & 4 != 0,
+                    };
+                    assert!(input.valid());
+                    let actual = native.input(&input, || unreachable!());
+                    assert_eq!(
+                        actual,
+                        input.hosted_bytes(&hosted, || unreachable!()),
+                        "{setup:?} {key} {mask}"
+                    );
+                    if setup.is_empty() && key == "left" && mask == 1 {
+                        assert_eq!(actual.unwrap(), b"\x1b[1;2D");
+                    }
+                }
             }
         }
     }

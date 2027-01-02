@@ -36,11 +36,13 @@ jwm-remote terminal serve --apps anvil --allow-lan
 Linux 上需要支持 `terminal session` 的 `jwm-remote`。如果本机已运行五终端手机服务，可以直接使用。否则，在一个单独的终端运行 `jwm-remote terminal session serve`。要允许协作者输入，启动服务时加 `--allow-input`。
 
 1. 右键单击要共享的 Anvil 标签，选 **Share / Manage Session…**。分屏时只共享选中的窗格。核对预览，选 `1` 只读、`2` 提案或 `3` 编辑。编辑允许以你的账户执行命令，需输入 `edit` 确认。回车接受默认会话名。
-2. 在管理标签输入 `all` 并回车。Frost、Ember、Forge 和 Aether 会各开一个镜像窗口，共用原来的 shell 或 Codex 进程。只想打开 Ember 时输入 `ember`。请保持源标签运行。
-3. 镜像底栏显示「直接输入」时，按键会发往源窗格。`Ctrl+T` 申请或释放专注输入，`Ctrl+G` 在镜像和提案板间切换。在提案板默认模式按回车只发布想法。`Ctrl+Q` 仅断开当前镜像。
+2. 在管理页点 **5 补齐**，其余四端中缺少的镜像会在本机打开。只想开 Ember 时，点 **Ember** 或输入 `ember` 并回车。也可用 ↑↓ 选择、Enter 确认。请保持源标签运行。
+3. 镜像顶栏显示「直接输入」时，按键会发往源窗格。`Ctrl+O` 查看成员和按键，在信息页按 `Tab` 可切换「本地只看」，按 Esc 返回。`Ctrl+T` 申请或释放专注输入，`Ctrl+G` 切换到提案板，默认回车只发布想法。`Ctrl+Q` 仅断开当前镜像。
 4. 要结束共享，在原标签重开 **Share / Manage Session…**，选择结束并按提示确认。单独关闭管理标签不会结束共享。
 
 如果要在已有窗口接入，右键该窗口的普通终端标签，选 **Mirror Shared Session**。只有一个本机共享时会直接打开，有多个时可选择。
+
+新版 `jwm-remote` 支持 **Ctrl+F** 本地搜索输出，↑↓ 切换匹配行，PgUp 加载更早的历史，Esc 返回。新版源窗格支持 Shift+← 等组合键。源端管理页选 **p** 可暂停镜像和 agent 输入，选 **u** 并输入 `edit` 恢复。镜像显示「输入已恢复」后按 Ctrl+G 继续。选 **+** 可以给当前共享续时。
 
 ### 从命令行打开其余四端
 
@@ -49,10 +51,11 @@ Linux 上需要支持 `terminal session` 的 `jwm-remote`。如果本机已运�
 ```bash
 jwm-remote terminal session list
 jwm-remote terminal session share PANE_ID --role edit --minutes 120
-jwm-remote terminal session open SESSION_ID --to all
+jwm-remote terminal session open SESSION_ID
+jwm-remote terminal session status SESSION_ID
 ```
 
-只有一个 Anvil 共享时也可以用 `jwm-remote terminal session open anvil --to all`。每次运行都会新开窗口。对照源标签的新输出确认同步，详见[核对在线成员和排列窗口](https://github.com/beamiter/jwm/blob/master/docs/terminal-session.zh-CN.md#从当前标签打开其余四端)。
+只有一个 Anvil 共享时也可以用 `jwm-remote terminal session open anvil`。默认跳过在线的同名终端，显示名由参与者自报。加 `--to ember` 另开一个 Ember，加 `--to all` 另开四个窗口。对照源标签的新输出确认同步，详见[核对在线成员和排列窗口](https://github.com/beamiter/jwm/blob/master/docs/terminal-session.zh-CN.md#从当前标签打开其余四端)。
 
 ## 启动与输入
 
